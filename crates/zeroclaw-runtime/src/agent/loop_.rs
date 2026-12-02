@@ -1528,6 +1528,12 @@ fn project_cli_terminal_completion_error(error: anyhow::Error) -> anyhow::Error 
     anyhow::Error::msg(user_message)
 }
 
+// Only ordinary provider-turn failures leave the interactive CLI running.
+// Setup, model-selection and persistence errors must still reach its caller.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct RecoverableCliTurnError(anyhow::Error);
+
 // The native owner spans route changes and retries, so a model switch does
 // not terminalize the turn and cause the next loop entry to replay a receipt.
 async fn execute_cli_turn(
@@ -1627,86 +1633,93 @@ async fn prepare_skill_child(
     )))
 }
 
-async fn execute_skill_child<T: serde::Serialize + Send>(
+fn execute_skill_child<T: serde::Serialize + Send>(
     child: Option<PreparedSkillChild>,
     engine: impl std::future::Future<Output = Result<T>> + Send,
-) -> Result<T> {
-    let Some(mut child) = child else {
-        return engine.await;
-    };
-    let port = child
-        .port
-        .as_ref()
-        .ok_or_else(|| {
+) -> impl std::future::Future<Output = Result<T>> + Send {
+    // Keep the nested skill engine out of the parent turn and task-local
+    // futures. Polling and cancellation still happen in the caller's scope.
+    Box::pin(async move {
+        let Some(mut child) = child else {
+            return engine.await;
+        };
+        let port = child
+            .port
+            .as_ref()
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
+                    "skill_child_execution_handle_missing"
+                );
+                anyhow::Error::msg("skill child execution handle missing")
+            })?
+            .clone();
+        let mut observed = None;
+        let recorded = port
+            .execute(Box::pin(async {
+                let result = engine.await;
+                let terminal = match &result {
+                    Ok(value) => serde_json::to_string(value).map_err(anyhow::Error::from),
+                    Err(error) => {
+                        let diagnostic = crate::agent::Agent::session_execution_diagnostic(error);
+                        ::zeroclaw_log::record!(
+                            ERROR,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Fail
+                            )
+                            .with_attrs(serde_json::json!({"error": diagnostic})),
+                            "skill_child_execution_failed"
+                        );
+                        Err(anyhow::Error::msg(diagnostic))
+                    }
+                };
+                observed = Some(result);
+                terminal
+            }))
+            .await;
+        if let Err(error) = recorded
+            && (observed.is_none()
+                || zeroclaw_api::session_events::capture::is_capture_stopped(&error)
+                || error.chain().any(|source| {
+                    source.is::<zeroclaw_kernel::session::SessionError>()
+                        || source.is::<zeroclaw_api::session_events::AppendError>()
+                        || source.is::<zeroclaw_api::session_events::ReadError>()
+                }))
+        {
+            if let Err(cleanup) = child.interrupted("skill_child_execution_stopped").await {
+                return Err(zeroclaw_api::session_events::capture::capture_stopped(
+                    error.context(format!(
+                        "skill_child_interruption_capture_failed: {}",
+                        crate::agent::Agent::session_execution_diagnostic(&cleanup)
+                    )),
+                ));
+            }
+            return Err(zeroclaw_api::session_events::capture::capture_stopped(
+                error,
+            ));
+        }
+        child.port = None;
+        let result = observed.ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
-                "skill_child_execution_handle_missing"
+                "skill_child_result_missing"
             );
-            anyhow::Error::msg("skill child execution handle missing")
-        })?
-        .clone();
-    let mut observed = None;
-    let recorded = port
-        .execute(Box::pin(async {
-            let result = engine.await;
-            let terminal = match &result {
-                Ok(value) => serde_json::to_string(value).map_err(anyhow::Error::from),
-                Err(error) => {
-                    let diagnostic = crate::agent::Agent::session_execution_diagnostic(error);
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_attrs(serde_json::json!({"error": diagnostic})),
-                        "skill_child_execution_failed"
-                    );
-                    Err(anyhow::Error::msg(diagnostic))
-                }
-            };
-            observed = Some(result);
-            terminal
-        }))
-        .await;
-    if let Err(error) = recorded
-        && (observed.is_none()
-            || zeroclaw_api::session_events::capture::is_capture_stopped(&error)
-            || error.chain().any(|source| {
+            anyhow::Error::msg("skill child result missing")
+        })?;
+        result.map_err(|error| {
+            if error.chain().any(|source| {
                 source.is::<zeroclaw_kernel::session::SessionError>()
                     || source.is::<zeroclaw_api::session_events::AppendError>()
                     || source.is::<zeroclaw_api::session_events::ReadError>()
-            }))
-    {
-        if let Err(cleanup) = child.interrupted("skill_child_execution_stopped").await {
-            return Err(zeroclaw_api::session_events::capture::capture_stopped(
-                error.context(format!(
-                    "skill_child_interruption_capture_failed: {}",
-                    crate::agent::Agent::session_execution_diagnostic(&cleanup)
-                )),
-            ));
-        }
-        return Err(zeroclaw_api::session_events::capture::capture_stopped(
-            error,
-        ));
-    }
-    child.port = None;
-    let result = observed.ok_or_else(|| {
-        ::zeroclaw_log::record!(
-            ERROR,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
-            "skill_child_result_missing"
-        );
-        anyhow::Error::msg("skill child result missing")
-    })?;
-    result.map_err(|error| {
-        if error.chain().any(|source| {
-            source.is::<zeroclaw_kernel::session::SessionError>()
-                || source.is::<zeroclaw_api::session_events::AppendError>()
-                || source.is::<zeroclaw_api::session_events::ReadError>()
-        }) {
-            zeroclaw_api::session_events::capture::capture_stopped(error)
-        } else {
-            error
-        }
+            }) {
+                zeroclaw_api::session_events::capture::capture_stopped(error)
+            } else {
+                error
+            }
+        })
     })
 }
 
@@ -1779,7 +1792,54 @@ async fn record_cli_context(history: &[ChatMessage], breadcrumb: bool) -> Result
     }
     Ok(())
 }
+/// Compatibility adapter for [`run_with_capabilities`]: builds the
+/// config-backed capabilities, which reproduce the provider, memory and
+/// observer construction this entry point performed inline.
+///
+/// Returns the inner future directly rather than wrapping it in another
+/// `async fn` state machine: the turn future is deep enough that one more
+/// layer overflows the auto-trait recursion limit where callers require
+/// `Send`.
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    config: Config,
+    agent_alias: &str,
+    message: Option<String>,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    temperature: Option<f64>,
+    peripheral_overrides: Vec<String>,
+    interactive: bool,
+    session_state_file: Option<PathBuf>,
+    allowed_tools: Option<Vec<String>>,
+    origin: TurnOrigin,
+    overrides: AgentRunOverrides,
+) -> impl std::future::Future<Output = Result<String>> + '_ {
+    run_inner(
+        config,
+        None,
+        None,
+        agent_alias,
+        message,
+        provider_override,
+        model_override,
+        temperature,
+        peripheral_overrides,
+        interactive,
+        session_state_file,
+        allowed_tools,
+        origin,
+        overrides,
+    )
+}
 
+/// Run an agent turn (or an interactive session) with supplied capabilities.
+///
+/// The provider for the turn and for any mid-turn model switch, the agent's
+/// memory, the observer, and any source-supplied tools come from
+/// `capabilities`; `principal` reaches the provider source with each provider
+/// request. An `overrides.memory` handle still takes precedence over the
+/// memory source, as it does for [`run`].
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub async fn run_with_capabilities(
     config: Config,
@@ -1900,7 +1960,7 @@ async fn run_inner(
         memory_namespace = %memory_composite,
     );
     // Keep the full runner out of each caller and instrumentation future.
-    let __zc_body = Box::pin(async move {
+    let __zc_body = async move {
         let _execution_admission = execution_admission;
         let agent_alias: &str = __zc_alias.as_str();
         // ── Effective per-agent runtime tunables ──────────────────────
@@ -1910,10 +1970,19 @@ async fn run_inner(
         let eff_compact_context = agent.resolved.compact_context;
         let eff_max_system_prompt_chars = agent.resolved.max_system_prompt_chars;
         let eff_prompt_injection_mode = agent.resolved.prompt_injection_mode;
-        let base_observer = observability::create_observer(&config.observability);
-        let observer: Arc<dyn Observer> = Arc::from(base_observer);
+        let observer: Arc<dyn Observer> = Arc::clone(&capabilities.observer);
+        // What operations started inside this turn inherit: a spawned
+        // sub-agent, a delegate, a peer turn, a cross-agent SOP step.
+        let bound_capabilities = crate::composition::BoundCapabilities {
+            capabilities: capabilities.clone(),
+            principal: principal.clone(),
+        };
         let turn_id = zeroclaw_api::session_events::capture::current_engine_turn_id()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // This frame owns the turn id and the model-switch retries below, so
+        // it backstops the turn's elicitation hint record: a handoff that
+        // never re-enters the loop must not leak it.
+        let _hint_scope = TurnHintScope::new(&turn_id);
         let channel_name = if interactive { "cli" } else { "daemon" };
         let _flush_guard = interactive.then(|| observability::FlushGuard::new(observer.clone()));
         if interactive
@@ -2020,7 +2089,6 @@ async fn run_inner(
                     .as_ref()
                     .map(AgentExecutionCapability::config_handle),
                 execution_capability: execution_capability.clone(),
-                acp_sessions: None,
             })?,
             None => tools::supplied_registry_base()?,
         };
@@ -2632,16 +2700,12 @@ async fn run_inner(
                 })
                 .unwrap_or_default();
             let context = hw_context;
-            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
-            let enriched = if context.is_empty() {
-                format!("[{now}] {effective_msg}")
-            } else {
-                format!("{context}[{now}] {effective_msg}")
-            };
+            let timestamp = chrono::Utc::now().timestamp_millis();
+            let enriched = format!("{context}{effective_msg}");
 
             let mut history = vec![
                 ChatMessage::system(&system_prompt),
-                ChatMessage::user(&enriched),
+                ChatMessage::user(&enriched).with_timestamp(timestamp),
             ];
             let mut native_restored_crumb = false;
             if let Some(port) = zeroclaw_api::session_events::capture::current_session_execution()
@@ -2657,7 +2721,7 @@ async fn run_inner(
                 }
                 normalize_system_messages(&mut history);
                 crate::agent::history_pruner::remove_orphaned_tool_messages(&mut history);
-                history.push(ChatMessage::user(&enriched));
+                history.push(ChatMessage::user(&enriched).with_timestamp(timestamp));
             }
             let execution_tree_budget = ExecutionTreeBudget::current()
                 .map(|budget| budget.child())
@@ -2847,29 +2911,21 @@ async fn run_inner(
                                 .map(|allowed| effort_scoped_provider_config(&config, allowed));
                             let switch_provider_config =
                                 switch_provider_config.as_deref().unwrap_or(&config);
-                            model_provider =
-                                record_cli_model_selection(
-                                    &new_model_provider,
-                                    &new_model,
-                                    automatic_model_routing,
-                                    active_effort_provider_refs.is_some(),
-                                    zeroclaw_providers::create_routed_model_provider_with_options(
-                                    switch_provider_config,
-                                    &new_model_provider,
-                                    switch_api_key.as_deref(),
-                                    switch_uri.as_deref(),
-                                    &config.reliability,
-                                    &switch_provider_config.model_routes,
-                                    &new_model,
-                                    &zeroclaw_providers::options_for_provider_ref(
-                                        &config,
-                                        &new_model_provider,
-                                        &zeroclaw_providers::provider_runtime_options_for_agent(
-                                            &config,
-                                            agent_alias,
-                                        ),
-                                    ),
-                                )).await?;
+                            model_provider = record_cli_model_selection(
+                                &new_model_provider,
+                                &new_model,
+                                automatic_model_routing,
+                                active_effort_provider_refs.is_some(),
+                                capabilities.providers.switched_model_provider(
+                                    &crate::composition::ProviderRequest {
+                                        config: switch_provider_config,
+                                        agent_alias,
+                                        provider_ref: Some(&new_model_provider),
+                                        model: Some(&new_model),
+                                        principal: principal.as_ref(),
+                                    },
+                                ).map(|provider| Box::new(provider) as Box<dyn ModelProvider>),
+                            ).await?;
 
                             provider_name = new_model_provider;
                             model_name = new_model;
@@ -2930,7 +2986,7 @@ async fn run_inner(
                 let tool_calls = crate::skills::creator::extract_tool_calls_from_history(&history);
                 if tool_calls.len() >= 2 {
                     let creator = crate::skills::creator::SkillCreator::new(
-                        config.agent_workspace_dir(agent_alias),
+                        config.data_dir.clone(),
                         config.skills.skill_creation.clone(),
                     );
                     // Opt-in reflection synthesizes a `SKILL.md` from a bounded
@@ -3039,6 +3095,7 @@ async fn run_inner(
                                 model_provider.as_ref(),
                                 &provider_name,
                                 &model_name,
+                                effective_temperature,
                                 observer.as_ref(),
                                 &config.multimodal,
                                 &config.pacing,
@@ -3046,6 +3103,7 @@ async fn run_inner(
                                 agent.resolved.effective_context_budget(),
                                 None, // cancellation_token — no parent token in single-shot run
                                 Some(agent_alias),
+                                Some(&bound_capabilities),
                             ),
                         ),
                     )
@@ -3406,14 +3464,10 @@ async fn run_inner(
                     })
                     .unwrap_or_default();
                 let context = hw_context;
-                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
-                let enriched = if context.is_empty() {
-                    format!("[{now}] {effective_input}")
-                } else {
-                    format!("{context}[{now}] {effective_input}")
-                };
+                let timestamp = chrono::Utc::now().timestamp_millis();
+                let enriched = format!("{context}{effective_input}");
 
-                history.push(ChatMessage::user(&enriched));
+                history.push(ChatMessage::user(&enriched).with_timestamp(timestamp));
                 let execution_tree_budget = ExecutionTreeBudget::current()
                     .map(|budget| budget.child())
                     .or_else(|| {
@@ -3624,7 +3678,9 @@ async fn run_inner(
                     {
                         Ok(resp) => break Ok(resp),
                         Err(e) => {
-                            if is_tool_loop_cancelled(&e) {
+                            if is_tool_loop_cancelled(&e)
+                                || zeroclaw_api::session_events::capture::is_capture_stopped(&e)
+                            {
                                 break Err(e);
                             }
                             if let Some((new_model_provider, new_model)) =
@@ -3648,29 +3704,21 @@ async fn run_inner(
                                     .map(|allowed| effort_scoped_provider_config(&config, allowed));
                                 let switch_provider_config =
                                     switch_provider_config.as_deref().unwrap_or(&config);
-                                model_provider =
-                                    record_cli_model_selection(
-                                        &new_model_provider,
-                                        &new_model,
-                                        automatic_model_routing,
-                                        active_effort_provider_refs.is_some(),
-                                        zeroclaw_providers::create_routed_model_provider_with_options(
-                                        switch_provider_config,
-                                        &new_model_provider,
-                                        switch_api_key2.as_deref(),
-                                        switch_uri2.as_deref(),
-                                        &config.reliability,
-                                        &switch_provider_config.model_routes,
-                                        &new_model,
-                                        &zeroclaw_providers::options_for_provider_ref(
-                                            &config,
-                                            &new_model_provider,
-                                            &zeroclaw_providers::provider_runtime_options_for_agent(
-                                                &config,
-                                                agent_alias,
-                                            ),
-                                        ),
-                                    )).await?;
+                                model_provider = record_cli_model_selection(
+                                    &new_model_provider,
+                                    &new_model,
+                                    automatic_model_routing,
+                                    active_effort_provider_refs.is_some(),
+                                    capabilities.providers.switched_model_provider(
+                                        &crate::composition::ProviderRequest {
+                                            config: switch_provider_config,
+                                            agent_alias,
+                                            provider_ref: Some(&new_model_provider),
+                                            model: Some(&new_model),
+                                            principal: principal.as_ref(),
+                                        },
+                                    ).map(|provider| Box::new(provider) as Box<dyn ModelProvider>),
+                                ).await?;
 
                                 provider_name = new_model_provider;
                                 model_name = new_model;
@@ -3797,12 +3845,12 @@ async fn run_inner(
                                             recovery_budget,
                                         )
                                     );
-                                    break Err(e);
+                                    break Err(RecoverableCliTurnError(e).into());
                                 }
                             }
 
                             let error = project_cli_terminal_completion_error(e);
-                            break Err(error);
+                            break Err(RecoverableCliTurnError(error).into());
                         }
                     }
                         }
@@ -3818,14 +3866,27 @@ async fn run_inner(
 
                 let response = match response_result {
                     Ok(response) => response,
-                    Err(error) if is_tool_loop_cancelled(&error) => {
+                    Err(error)
+                        if is_tool_loop_cancelled(&error)
+                            && !zeroclaw_api::session_events::capture::is_capture_stopped(
+                                &error,
+                            ) =>
+                    {
                         eprintln!("\n\x1b[2m(cancelled)\x1b[0m");
                         String::new()
                     }
-                    Err(error) => {
+                    Err(error)
+                        if error
+                            .chain()
+                            .any(|cause| cause.is::<RecoverableCliTurnError>())
+                            && !zeroclaw_api::session_events::capture::is_capture_stopped(
+                                &error,
+                            ) =>
+                    {
                         eprintln!("\nError: {error}\n");
                         String::new()
                     }
+                    Err(error) => return Err(error),
                 };
                 final_output = response;
                 if content_was_streamed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3932,7 +3993,11 @@ async fn run_inner(
         turn_guard.finish();
 
         Ok(final_output)
-    });
+    };
+    // Keep tracing wrappers out of the concrete turn future's Send proof.
+    let __zc_body: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String>> + Send + '_>,
+    > = Box::pin(__zc_body);
     __zc_body
         .instrument(__zc_scope_span)
         .instrument(__zc_attribution_span)
@@ -3969,9 +4034,9 @@ pub async fn process_message(
 /// inner future directly, for the same recursion-limit reason as [`run`].
 pub(crate) fn process_message_shared<'a>(
     config: Arc<Config>,
-    agent_alias: &str,
-    message: impl Into<ChatMessage>,
-    session_id: Option<&str>,
+    agent_alias: &'a str,
+    message: impl Into<ChatMessage> + 'a,
+    session_id: Option<&'a str>,
     origin: TurnOrigin,
     internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
@@ -4000,7 +4065,7 @@ pub fn process_message_with_capabilities<'a>(
     capabilities: RuntimeCapabilities,
     principal: Option<PrincipalId>,
     agent_alias: &'a str,
-    message: &'a str,
+    message: impl Into<ChatMessage> + 'a,
     session_id: Option<&'a str>,
     origin: TurnOrigin,
     internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
@@ -4028,7 +4093,7 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
     capabilities: RuntimeCapabilities,
     principal: Option<PrincipalId>,
     agent_alias: &'a str,
-    message: &'a str,
+    message: impl Into<ChatMessage> + 'a,
     session_id: Option<&'a str>,
     origin: TurnOrigin,
     execution_admission: Option<AgentExecutionAdmission>,
@@ -4373,7 +4438,6 @@ async fn process_message_inner(
                 sop_audit,
                 live_config: live_config.clone(),
                 execution_capability: execution_capability.clone(),
-                acp_sessions: None,
             })?,
             None => tools::supplied_registry_base()?,
         };
@@ -4773,12 +4837,8 @@ async fn process_message_inner(
             })
             .unwrap_or_default();
         let context = hw_context;
-        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
-        let enriched = if context.is_empty() {
-            format!("[{now}] {effective_message}")
-        } else {
-            format!("{context}[{now}] {effective_message}")
-        };
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        let enriched = format!("{context}{effective_message}");
 
         let native = zeroclaw_api::session_events::capture::current_session_execution();
         let restored = if let Some(port) = &native {
@@ -4801,7 +4861,11 @@ async fn process_message_inner(
             }
             normalize_system_messages(&mut history);
         }
-        history.push(ChatMessage::user(&enriched).with_attachments(__zc_message.attachments));
+        history.push(
+            ChatMessage::user(&enriched)
+                .with_timestamp(timestamp)
+                .with_attachments(__zc_message.attachments),
+        );
         let mut excluded_tools = compute_excluded_mcp_tools(
             &tools_registry,
             &agent.resolved.tool_filter_groups,
@@ -20569,101 +20633,6 @@ Let me check the result."#;
     /// and the configured route behind the counting endpoint is never
     /// contacted, whether the source refuses the route or serves it.
     #[tokio::test]
-    async fn skill_review_routes_vision_through_the_turns_binding() {
-        use crate::composition::test_support::{
-            IMAGE_TURN, VisionRouteProviders, capabilities_with_providers, counting_endpoint,
-        };
-        use crate::observability::noop::NoopObserver;
-
-        let principal =
-            zeroclaw_api::principal::PrincipalId::for_oidc("https://issuer.example", "subject-sr");
-        for refuse in [true, false] {
-            let endpoint = counting_endpoint().await;
-            let workspace = tempfile::TempDir::new().unwrap();
-            let mut config = Config {
-                data_dir: workspace.path().join("data"),
-                config_path: workspace.path().join("config.toml"),
-                ..Config::default()
-            };
-            config.providers.models.custom.insert(
-                "vision".to_string(),
-                zeroclaw_config::schema::CustomModelProviderConfig {
-                    base: zeroclaw_config::schema::ModelProviderConfig {
-                        uri: Some(endpoint.url.clone()),
-                        model: Some("vision-model".to_string()),
-                        api_key: Some("ambient-key".to_string()),
-                        ..zeroclaw_config::schema::ModelProviderConfig::default()
-                    },
-                },
-            );
-            config.multimodal.vision_model_provider = Some("custom.vision".to_string());
-            let providers = Arc::new(if refuse {
-                VisionRouteProviders::refusing()
-            } else {
-                VisionRouteProviders::default()
-            });
-            let bound = crate::composition::BoundCapabilities {
-                capabilities: capabilities_with_providers(Arc::clone(&providers) as _),
-                principal: Some(principal.clone()),
-            };
-            let model_provider = ScriptedModelProvider {
-                responses: Arc::new(Mutex::new(VecDeque::from([ChatResponse {
-                    text: Some("Nothing to save.".to_string()),
-                    tool_calls: Vec::new(),
-                    usage: None,
-                    reasoning_content: None,
-                }]))),
-                capabilities: ProviderCapabilities::default(),
-            };
-            let mut history = review_test_history();
-            history[1] = ChatMessage::user(IMAGE_TURN);
-            let review_config = zeroclaw_config::schema::SkillImprovementConfig {
-                enabled: true,
-                cooldown_secs: 0,
-                nudge_interval_iterations: 1,
-                max_review_iterations: 2,
-            };
-
-            crate::skills::review::maybe_run_skill_review(
-                Some(&config),
-                workspace.path().to_path_buf(),
-                review_config,
-                false,
-                history,
-                Vec::new(),
-                &model_provider,
-                "mock-provider",
-                "mock-model",
-                None,
-                &NoopObserver,
-                &config.multimodal,
-                &zeroclaw_config::schema::PacingConfig::default(),
-                0,
-                0,
-                None,
-                Some("reviewed-agent"),
-                Some(&bound),
-            )
-            .await;
-
-            let vision = providers.vision.lock();
-            assert!(
-                !vision.is_empty(),
-                "the review fork asks the turn's source for the vision route (refuse = {refuse})"
-            );
-            for request in vision.iter() {
-                assert_eq!(request.provider_ref.as_deref(), Some("custom.vision"));
-                assert_eq!(request.principal.as_ref(), Some(&principal));
-            }
-            assert_eq!(
-                endpoint.connections(),
-                0,
-                "the configured vision route was contacted (refuse = {refuse})"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn native_post_turn_skills_capture_children_without_changing_parent_context() {
         use crate::live_config_authority::{AgentHistoryAuthority, LiveConfigAuthority};
         use crate::observability::noop::NoopObserver;
@@ -20847,6 +20816,7 @@ Let me check the result."#;
                     &provider,
                     "ollama.default",
                     "mock-model",
+                    None,
                     &NoopObserver,
                     &zeroclaw_config::schema::MultimodalConfig::default(),
                     &zeroclaw_config::schema::PacingConfig::default(),
@@ -20854,6 +20824,7 @@ Let me check the result."#;
                     0,
                     None,
                     Some("skill-agent"),
+                    None,
                 ),
             )
             .await
@@ -21307,6 +21278,103 @@ Let me check the result."#;
                     "unstarted sibling must be settled without execution"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_review_routes_vision_through_the_turns_binding() {
+        use crate::composition::test_support::{
+            VisionRouteProviders, capabilities_with_providers, counting_endpoint, image_turn,
+        };
+        use crate::observability::noop::NoopObserver;
+
+        let principal =
+            zeroclaw_api::principal::PrincipalId::for_oidc("https://issuer.example", "subject-sr");
+        for refuse in [true, false] {
+            let endpoint = counting_endpoint().await;
+            let workspace = tempfile::TempDir::new().unwrap();
+            let mut config = Config {
+                data_dir: workspace.path().join("data"),
+                config_path: workspace.path().join("config.toml"),
+                ..Config::default()
+            };
+            config.providers.models.custom.insert(
+                "vision".to_string(),
+                zeroclaw_config::schema::CustomModelProviderConfig {
+                    base: zeroclaw_config::schema::ModelProviderConfig {
+                        uri: Some(endpoint.url.clone()),
+                        model: Some("vision-model".to_string()),
+                        api_key: Some("ambient-key".to_string()),
+                        ..zeroclaw_config::schema::ModelProviderConfig::default()
+                    },
+                },
+            );
+            config.multimodal.vision_model_provider = Some("custom.vision".to_string());
+            let providers = Arc::new(if refuse {
+                VisionRouteProviders::refusing()
+            } else {
+                VisionRouteProviders::default()
+            });
+            let bound = crate::composition::BoundCapabilities {
+                capabilities: capabilities_with_providers(Arc::clone(&providers) as _),
+                principal: Some(principal.clone()),
+            };
+            let model_provider = ScriptedModelProvider {
+                responses: Arc::new(Mutex::new(VecDeque::from([ChatResponse {
+                    output_blocks: Vec::new(),
+                    text: Some("Nothing to save.".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                }]))),
+                capabilities: ProviderCapabilities::default(),
+            };
+            let mut history = review_test_history();
+            history[1] = image_turn();
+            let review_config = zeroclaw_config::schema::SkillImprovementConfig {
+                enabled: true,
+                cooldown_secs: 0,
+                nudge_interval_iterations: 1,
+                max_review_iterations: 2,
+            };
+
+            crate::skills::review::maybe_run_skill_review(
+                Some(&config),
+                workspace.path().to_path_buf(),
+                review_config,
+                false,
+                history,
+                Vec::new(),
+                &model_provider,
+                "mock-provider",
+                "mock-model",
+                None,
+                &NoopObserver,
+                &config.multimodal,
+                &zeroclaw_config::schema::PacingConfig::default(),
+                0,
+                0,
+                None,
+                Some("reviewed-agent"),
+                Some(&bound),
+            )
+            .await
+            .expect("review handles the provider source outcome");
+
+            let vision = providers.vision.lock();
+            assert!(
+                !vision.is_empty(),
+                "the review fork asks the turn's source for the vision route (refuse = {refuse})"
+            );
+            for request in vision.iter() {
+                assert_eq!(request.provider_ref.as_deref(), Some("custom.vision"));
+                assert_eq!(request.principal.as_ref(), Some(&principal));
+            }
+            assert_eq!(
+                endpoint.connections(),
+                0,
+                "the configured vision route was contacted (refuse = {refuse})"
+            );
         }
     }
 
@@ -26460,7 +26528,7 @@ mod capability_entry_point_tests {
     #[tokio::test]
     async fn process_message_asks_the_supplied_source_for_the_vision_route() {
         use crate::composition::test_support::{
-            IMAGE_TURN, VISION_REFUSAL, VisionRouteProviders, capabilities_with_providers,
+            VISION_REFUSAL, VisionRouteProviders, capabilities_with_providers, image_turn,
         };
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -26504,7 +26572,7 @@ mod capability_entry_point_tests {
             capabilities_with_providers(Arc::clone(&providers) as _),
             Some(principal.clone()),
             "test-agent",
-            IMAGE_TURN,
+            image_turn(),
             None,
             TurnOrigin::SubTurn,
             None,
@@ -26758,6 +26826,7 @@ mod capability_entry_point_tests {
             if self.switched {
                 assert_eq!(model, SWITCH_MODEL);
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(SWITCH_REPLY.into()),
                     tool_calls: vec![],
                     usage: None,
@@ -26771,6 +26840,7 @@ mod capability_entry_point_tests {
                 assert_eq!(tools.len(), 1);
                 assert_eq!(tools[0].name, "model_switch");
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: None,
                     tool_calls: vec![ToolCall {
                         id: "supplied-cli-switch-call".into(),
@@ -27433,6 +27503,7 @@ mod capability_entry_point_tests {
                 ),
             };
             Ok(zeroclaw_api::model_provider::ChatResponse {
+                output_blocks: Vec::new(),
                 text,
                 tool_calls,
                 usage: None,
@@ -27544,7 +27615,7 @@ mod capability_entry_point_tests {
     /// Runs one CLI turn that makes two supplied tool calls with skill creation
     /// and skill review both enabled; `native` selects the native recipe and
     /// `native_calls` native tool calls instead of XML ones. Returns (provider
-    /// chats, tool executions, generated skills visible to the selected agent).
+    /// chats, tool executions, skill files under the creator's directory).
     async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize, usize) {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = Config {
@@ -27586,13 +27657,10 @@ mod capability_entry_point_tests {
             AliasedAgentConfig {
                 model_provider: "openai.fast".into(),
                 risk_profile: "skill-hooks".into(),
-                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
-                    path: Some(tmp.path().join("custom-workspace")),
-                    ..Default::default()
-                },
                 ..Default::default()
             },
         );
+        let skills_dir = config.data_dir.join("skills");
         let chats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut capabilities = recording_capabilities(
@@ -27608,7 +27676,7 @@ mod capability_entry_point_tests {
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             super::run_with_capabilities(
-                config.clone(),
+                config,
                 capabilities,
                 None,
                 "skill-agent",
@@ -27628,14 +27696,10 @@ mod capability_entry_point_tests {
         .expect("bounded skill hook turn")
         .expect("the supplied provider serves the turn");
         assert_eq!(reply, SKILL_HOOK_REPLY);
-        assert_eq!(skill_files(&config.data_dir.join("skills")), 0);
         (
             chats.load(std::sync::atomic::Ordering::SeqCst),
             executions.load(std::sync::atomic::Ordering::SeqCst),
-            crate::skills::load_skills_for_agent_from_config(&config, "skill-agent")
-                .iter()
-                .filter(|skill| skill.name == "probe-the-supplied-tool-twice")
-                .count(),
+            skill_files(&skills_dir),
         )
     }
 
@@ -27655,15 +27719,16 @@ mod capability_entry_point_tests {
         }
     }
 
-    /// Both call formats create a workspace skill with the native recipe.
-    /// The native tool messages also trigger the post-turn review.
+    /// The same turns with the native recipe still run both hooks, so the
+    /// supplied-only control above is not passing vacuously. Skill creation
+    /// reads XML calls from the history; skill review counts native tool
+    /// messages, so each hook is shown with the call style it reads.
     #[tokio::test]
     async fn run_native_compat_turn_keeps_post_turn_skill_creation_and_review() {
         let (_, executions, skills) = run_skill_hook_turn(true, false).await;
         assert_eq!(executions, 2, "the XML turn made both supplied tool calls");
         assert_eq!(skills, 1, "skill creation wrote one skill");
-        let (chats, executions, skills) = run_skill_hook_turn(true, true).await;
-        assert_eq!(skills, 1, "the native turn wrote one workspace skill");
+        let (chats, executions, _) = run_skill_hook_turn(true, true).await;
         assert_eq!(
             executions, 2,
             "the native turn made both supplied tool calls"

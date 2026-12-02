@@ -10,7 +10,7 @@ use zeroclaw_api::media::{
     image_mime_from_magic, is_provider_image_mime,
 };
 use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_config::schema::{MultimodalConfig, build_runtime_proxy_client_with_timeouts};
+use zeroclaw_config::schema::MultimodalConfig;
 
 /// Bounds for the content-validation decode in
 /// [`validate_image_content_with_projection`].
@@ -721,17 +721,17 @@ impl<'a> From<&'a MultimodalConfig> for ImagePreparationPolicy<'a> {
 
 pub async fn prepare_messages_for_provider<'a>(
     messages: &[ChatMessage],
-    config: &MultimodalConfig,
+    config: impl Into<ImagePreparationPolicy<'a>>,
 ) -> Result<PreparedMessages, MultimodalError> {
-    prepare_messages_inner(messages, config, None).await
+    prepare_messages_inner(messages, config.into(), None).await
 }
 
-pub async fn prepare_messages_for_provider_cached(
+pub async fn prepare_messages_for_provider_cached<'a>(
     messages: &[ChatMessage],
     config: impl Into<ImagePreparationPolicy<'a>>,
     cache: &mut LocalImageCache,
 ) -> Result<PreparedMessages, MultimodalError> {
-    prepare_messages_inner(messages, config, Some(cache)).await
+    prepare_messages_inner(messages, config.into(), Some(cache)).await
 }
 
 async fn prepare_messages_inner(
@@ -739,6 +739,7 @@ async fn prepare_messages_inner(
     policy: ImagePreparationPolicy<'_>,
     mut cache: Option<&mut LocalImageCache>,
 ) -> Result<PreparedMessages, MultimodalError> {
+    let config = policy.config;
     let mut candidates = if config.max_image_turns > 0 {
         trim_images_by_age(messages, config.max_image_turns)
     } else {
@@ -749,7 +750,6 @@ async fn prepare_messages_inner(
     }
     let dispositions = attachment_dispositions(&candidates);
     let max_bytes = config.max_image_size_mb.clamp(1, 20) * 1024 * 1024;
-    let remote_client = build_runtime_proxy_client_with_timeouts("provider.multimodal", 30, 10);
     let mut remaining_decode_budget = AGGREGATE_DECODE_BUDGET_BYTES;
     let mut prepared = Vec::with_capacity(candidates.len());
     for (index, message) in candidates.iter().enumerate().rev() {
@@ -766,7 +766,7 @@ async fn prepare_messages_inner(
                         &refs,
                         config,
                         max_bytes,
-                        &remote_client,
+                        policy.nat64_prefixes,
                         &ImageNormalizeCtx {
                             message_index: index,
                             role: &message.role,
@@ -3337,6 +3337,37 @@ mod tests {
         assert_eq!(
             omit_image_attachments(&projected).content,
             projected.content
+        );
+    }
+
+    #[test]
+    fn jpeg_projection_matches_locked_decoder_version() {
+        let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let contents = match std::fs::read_to_string(&lock_path) {
+            Ok(contents) => contents,
+            // The published crate is tested outside the repository's workspace.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("could not read {}: {error}", lock_path.display()),
+        };
+        let lock: toml::Table = contents.parse().expect("valid workspace Cargo.lock");
+        let versions: Vec<_> = lock["package"]
+            .as_array()
+            .expect("Cargo.lock package array")
+            .iter()
+            .filter(|package| package["name"].as_str() == Some("zune-jpeg"))
+            .map(|package| {
+                package["version"]
+                    .as_str()
+                    .expect("Cargo.lock package version")
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            ["0.5.15"],
+            "Recheck jpeg_frame_header, jpeg_first_scan, jpeg_retained_metadata_allocation, and \
+             zune_jpeg_segment_overread against the locked decoder before updating this test. \
+             See https://github.com/zeroclaw-labs/zeroclaw/pull/11637 for the measurement harness \
+             and decoder source references."
         );
     }
 
@@ -7832,6 +7863,7 @@ mod tests {
         let messages = vec![
             ChatMessage::user("Inspect this screenshot.".to_string()),
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -7844,6 +7876,7 @@ mod tests {
                 &["/tmp/tool-image.png".to_string()],
             )),
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -7869,6 +7902,7 @@ mod tests {
         let messages = vec![
             (native_carrier("tc1", "Generated", &["/tmp/stale-tool.png".to_string()])),
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -7897,6 +7931,7 @@ mod tests {
             ChatMessage::user("Create an image, then check the weather.".to_string()),
             (native_carrier("tc1", "Generated", &["/tmp/same-turn-tool.png".to_string()])),
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,

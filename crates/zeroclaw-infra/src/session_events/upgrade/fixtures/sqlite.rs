@@ -12,9 +12,6 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_api::session_backend::{
-    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState,
-};
 
 /// How long opening the session store waits on another connection that holds
 /// the database.
@@ -311,8 +308,14 @@ impl SessionBackend for SqliteSessionBackend {
         let rows = statement
             .query_map(params![session_key], |row| {
                 Ok(ChatMessage {
+                    timestamp: None,
+                    tool_calls: Vec::new(),
+                    tool_result: None,
+                    reasoning_content: None,
                     role: row.get(0)?,
                     content: row.get(1)?,
+
+                    attachments: Vec::new(),
                 })
             })
             .map_err(std::io::Error::other)?;
@@ -330,8 +333,14 @@ impl SessionBackend for SqliteSessionBackend {
 
         let rows = match stmt.query_map(params![session_key], |row| {
             Ok(ChatMessage {
+                timestamp: None,
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
                 role: row.get(0)?,
                 content: row.get(1)?,
+
+                attachments: Vec::new(),
             })
         }) {
             Ok(r) => r,
@@ -339,25 +348,6 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         rows.filter_map(|r| r.ok()).collect()
-    }
-
-    /// Like `load`, but a transcript that can't be read, or a row that can't be
-    /// decoded, is an error rather than a shorter history.
-    fn try_load(&self, session_key: &str) -> std::io::Result<Vec<ChatMessage>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT role, content FROM sessions WHERE session_key = ?1 ORDER BY id ASC")
-            .map_err(std::io::Error::other)?;
-        let rows = stmt
-            .query_map(params![session_key], |row| {
-                Ok(ChatMessage {
-                    role: row.get(0)?,
-                    content: row.get(1)?,
-                })
-            })
-            .map_err(std::io::Error::other)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(std::io::Error::other)
     }
 
     fn load_with_timestamps(
@@ -382,7 +372,15 @@ impl SessionBackend for SqliteSessionBackend {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
             Ok(TimestampedMessage {
-                message: ChatMessage { role, content },
+                message: ChatMessage {
+                    timestamp: None,
+                    tool_calls: Vec::new(),
+                    tool_result: None,
+                    reasoning_content: None,
+                    role,
+                    content,
+                    attachments: Vec::new(),
+                },
                 created_at,
             })
         }) {
@@ -398,67 +396,6 @@ impl SessionBackend for SqliteSessionBackend {
         let conn = self.conn.lock();
         let now = Utc::now().to_rfc3339();
         Self::append_on(&conn, session_key, message, &now).map_err(std::io::Error::other)
-    }
-
-    fn append_authorized(
-        &self,
-        session_key: &str,
-        message: &ChatMessage,
-        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
-        committed: &mut dyn FnMut(),
-    ) -> std::io::Result<usize> {
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(std::io::Error::other)?;
-        // Missing is not an ownerless row: never recreate a deleted session.
-        let owner: Option<String> = tx
-            .query_row(
-                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
-                params![session_key],
-                |row| row.get(0),
-            )
-            .map_err(std::io::Error::other)?;
-        let _authority = authorize(owner.as_deref())?;
-        Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())
-            .map_err(std::io::Error::other)?;
-        let count: usize = tx
-            .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE session_key = ?1",
-                params![session_key],
-                |row| row.get(0),
-            )
-            .map_err(std::io::Error::other)?;
-        tx.commit().map_err(std::io::Error::other)?;
-        committed();
-        Ok(count)
-    }
-
-    fn set_session_name_authorized(
-        &self,
-        session_key: &str,
-        name: &str,
-        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
-    ) -> std::io::Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(std::io::Error::other)?;
-        let owner: Option<String> = tx
-            .query_row(
-                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
-                params![session_key],
-                |row| row.get(0),
-            )
-            .map_err(std::io::Error::other)?;
-        let _authority = authorize(owner.as_deref())?;
-        let name_val = if name.is_empty() { None } else { Some(name) };
-        tx.execute(
-            "UPDATE session_metadata SET name = ?1 WHERE session_key = ?2",
-            params![name_val, session_key],
-        )
-        .map_err(std::io::Error::other)?;
-        tx.commit().map_err(std::io::Error::other)
     }
 
     fn rewrite_messages(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
@@ -583,6 +520,11 @@ impl SessionBackend for SqliteSessionBackend {
             params![message.role, message.content, id],
         )
         .map_err(std::io::Error::other)?;
+
+        // NOTE: FTS index becomes stale here (no UPDATE trigger, only
+        // INSERT/DELETE triggers). This is acceptable — update_last is
+        // used for transient streaming snapshots. The final content will
+        // be correct in the sessions table for load().
 
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
@@ -746,92 +688,6 @@ impl SessionBackend for SqliteSessionBackend {
         .map_err(std::io::Error::other)?;
 
         Ok(true)
-    }
-
-    fn with_session_owner(
-        &self,
-        session_key: &str,
-        effect: &mut dyn FnMut(Option<&str>) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        let conn = self.conn.lock();
-        let owner: Option<String> = conn
-            .query_row(
-                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
-                params![session_key],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map_err(std::io::Error::other)?
-            .flatten();
-        effect(owner.as_deref())
-    }
-
-    fn delete_session_authorized(
-        &self,
-        session_key: &str,
-        expected_owner: Option<&str>,
-        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
-    ) -> std::io::Result<bool> {
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(std::io::Error::other)?;
-        let owner: Option<Option<String>> = tx
-            .query_row(
-                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
-                params![session_key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(std::io::Error::other)?;
-        let _authority = authorize(owner.as_ref().and_then(|owner| owner.as_deref()))?;
-        if owner
-            .as_ref()
-            .is_none_or(|owner| owner.as_deref() != expected_owner)
-        {
-            return Ok(false);
-        }
-        tx.execute(
-            "DELETE FROM sessions WHERE session_key = ?1",
-            params![session_key],
-        )
-        .map_err(std::io::Error::other)?;
-        tx.execute(
-            "DELETE FROM session_metadata WHERE session_key = ?1 AND principal_id IS ?2",
-            params![session_key, expected_owner],
-        )
-        .map_err(std::io::Error::other)?;
-        tx.commit().map_err(std::io::Error::other)?;
-        Ok(true)
-    }
-
-    fn set_session_state_authorized(
-        &self,
-        session_key: &str,
-        state: &str,
-        turn_id: Option<&str>,
-        _live_owner: Option<&str>,
-        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
-    ) -> std::io::Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(std::io::Error::other)?;
-        let owner: Option<String> = tx
-            .query_row(
-                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
-                params![session_key],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map_err(std::io::Error::other)?
-            .flatten();
-        let _authority = authorize(owner.as_deref())?;
-        let now = Utc::now().to_rfc3339();
-        let started_at = (state == "running").then_some(now.as_str());
-        tx.execute("UPDATE session_metadata SET state = ?1, turn_id = ?2, turn_started_at = ?3 WHERE session_key = ?4", params![state, turn_id, started_at, session_key]).map_err(std::io::Error::other)?;
-        tx.commit().map_err(std::io::Error::other)?;
-        Ok(())
     }
 
     fn delete_session_owned(

@@ -341,6 +341,12 @@ impl RpcOutbound {
         true
     }
 
+    /// Reserve frame capacity before a caller performs its final authorization.
+    /// Sending through the returned permit is synchronous.
+    pub async fn reserve_frame(&self) -> Option<mpsc::OwnedPermit<String>> {
+        self.writer_tx.clone().reserve_owned().await.ok()
+    }
+
     /// Resolve when the writer end is closed (peer dropped). Useful for
     /// long-lived forwarders that need to exit on disconnect even when
     /// there is no payload to send.
@@ -734,6 +740,106 @@ mod tests {
             }
             assert_eq!(rpc.pending_count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_request_counts_escapes_envelope_and_newline_before_enqueueing() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let outbound = RpcOutbound::new(tx);
+        let params = json!({ "prompt": "\n\"\0" });
+        let encoded = serde_json::to_string(&JsonRpcRequest::new(
+            "echo",
+            params.clone(),
+            Value::String(format!("{OUTBOUND_ID_PREFIX}0")),
+        ))
+        .unwrap();
+        let limit = encoded.len() as u64;
+        // Bounded wait: if the frame check ever let this through, the
+        // request would sit queued with no reply and the test would hang.
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            outbound.request_bounded("echo", params.clone(), limit),
+        )
+        .await
+        .expect("an oversized request is refused at once, not queued")
+        .unwrap_err();
+        assert_eq!(refused.code, error_codes::INVALID_PARAMS);
+        assert_eq!(refused.data.unwrap()["reason"], "frame_too_large");
+        assert_eq!(outbound.pending_count(), 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // The same escaped payload fits with the newline included. Its
+        // response still reaches the caller after the preceding refusal.
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(outbound.request_bounded("echo", params, limit + 1), async {
+                let body = rx.recv().await.unwrap();
+                assert_eq!(body.len() as u64 + 1, limit + 1);
+                let request: JsonRpcRequest = serde_json::from_str(&body).unwrap();
+                let id = request.id.unwrap();
+                assert!(
+                    outbound.dispatch_validated_response(id.as_str().unwrap(), Ok(json!("ok")))
+                );
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.unwrap(), json!("ok"));
+        assert_eq!(outbound.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn closed_writer_request_leaves_no_pending_responder() {
+        let (tx, rx) = mpsc::channel(1);
+        let outbound = RpcOutbound::new(tx);
+        drop(rx);
+        let error = outbound.request("echo", json!({})).await.unwrap_err();
+
+        assert_eq!(error.code, error_codes::INTERNAL_ERROR);
+        assert_eq!(outbound.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_releases_its_responder_and_does_not_poison_next_request() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let outbound = RpcOutbound::new(tx);
+        let mut waiting = Box::pin(outbound.request("echo", json!({ "value": "first" })));
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut waiting => panic!("request completed before its response: {result:?}"),
+                line = rx.recv() => line.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        let request: JsonRpcRequest = serde_json::from_str(&queued).unwrap();
+        let id = request.id.unwrap();
+        assert_eq!(outbound.pending_count(), 1);
+
+        drop(waiting);
+
+        assert_eq!(outbound.pending_count(), 0);
+        assert!(!outbound.dispatch_validated_response(id.as_str().unwrap(), Ok(json!("late"))));
+
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                outbound.request("echo", json!({ "value": "next" })),
+                async {
+                    let queued = rx.recv().await.unwrap();
+                    let request: JsonRpcRequest = serde_json::from_str(&queued).unwrap();
+                    let id = request.id.unwrap();
+                    assert!(
+                        outbound.dispatch_validated_response(id.as_str().unwrap(), Ok(json!("ok")))
+                    );
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer.unwrap(), json!("ok"));
+        assert_eq!(outbound.pending_count(), 0);
     }
 
     #[test]

@@ -94,6 +94,23 @@ impl KiloCliModelProvider {
         Ok(())
     }
 
+    fn env_var_allowed(key: &str) -> bool {
+        crate::acp_cli::env::base_env_allowed(key)
+            || crate::acp_cli::env::env_name_starts_with(key, "KILO_")
+    }
+
+    fn apply_env_allowlist_from(
+        cmd: &mut Command,
+        env_iter: impl IntoIterator<Item = (String, String)>,
+    ) {
+        cmd.env_clear();
+        for (key, value) in env_iter {
+            if Self::env_var_allowed(&key) {
+                cmd.env(key, value);
+            }
+        }
+    }
+
     /// Invoke the kilo binary with the given prompt and optional model.
     /// Returns the trimmed stdout output as the assistant response.
     async fn invoke_cli(&self, message: &str, model: &str) -> anyhow::Result<String> {

@@ -682,7 +682,7 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
 }
 
 /// Memory handle retained across config deletion for the owned-state cascade.
-#[cfg(all(feature = "gateway", feature = "agent-runtime"))]
+#[cfg(feature = "agent-runtime")]
 type OwnedStateHandles = std::sync::Arc<dyn zeroclaw_memory::Memory>;
 
 #[cfg(not(feature = "agent-runtime"))]
@@ -964,13 +964,16 @@ pub async fn handle_providers(cmd: ProvidersCommands, config: &mut Config) -> Re
             to,
         } => {
             let category = parse_provider_category(&category)?;
-            let kind = AliasKind::Provider { category, family };
             #[cfg(feature = "agent-runtime")]
             let _offline_ownership = if category == ProviderCategory::Models {
                 match route_agent_mutation(
                     config,
                     "config/map-key-rename",
-                    serde_json::json!({ "path": section_path(&kind), "from": from, "to": to }),
+                    serde_json::json!({
+                        "path": format!("providers.models.{family}"),
+                        "from": from,
+                        "to": to,
+                    }),
                 )
                 .await?
                 {
@@ -980,25 +983,13 @@ pub async fn handle_providers(cmd: ProvidersCommands, config: &mut Config) -> Re
             } else {
                 None
             };
-            let native_history_guard = if category == ProviderCategory::Models {
-                let guard =
-                    zeroclaw_infra::session_events::installation::InstallationGuard::acquire(
-                        &config.data_dir.join("sessions"),
-                    )?;
-                guard.require_legacy().map_err(|_| {
-                    anyhow::Error::msg(mt(
-                        "cli-alias-rename-model-native-history",
-                        "model provider aliases cannot be renamed while native session history exists or is being migrated; keep the existing alias so recorded model selections remain resolvable",
-                    ))
-                })?;
-                Some(guard)
-            } else {
-                None
-            };
-            rename_config(config, &kind, &from, &to)?;
-            let result = save(config).await;
-            drop(native_history_guard);
-            result
+            rename_config(
+                config,
+                &AliasKind::Provider { category, family },
+                &from,
+                &to,
+            )?;
+            save(config).await
         }
         ProvidersCommands::Delete {
             category,

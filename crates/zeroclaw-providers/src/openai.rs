@@ -1056,10 +1056,14 @@ pub(crate) async fn run_responses_sse(
             None => break,
         };
 
-        chunk_buf = chunk_buf.replace("\r\n", "\n");
-        while let Some(idx) = chunk_buf.find("\n\n") {
-            let chunk_str = chunk_buf[..idx].to_string();
-            chunk_buf = chunk_buf[idx + 2..].to_string();
+        // Cursor-based SSE framing: scan all complete records in `chunk_buf`
+        // without shifting on each event, then compact once per read.
+        let mut cursor = 0;
+        let mut stop_stream = false;
+        while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
+            let end = cursor + rel_idx;
+            let chunk_str = &chunk_buf[cursor..end];
+            cursor = end + 2;
 
             match process_sse_chunk(chunk_str, &mut state) {
                 Ok(events) => {
@@ -1078,6 +1082,10 @@ pub(crate) async fn run_responses_sse(
                         } else if tx.send(Ok(event)).await.is_err() {
                             return;
                         }
+                    }
+                    if state.saw_completion {
+                        stop_stream = true;
+                        break;
                     }
                 }
                 Err(err) => {
@@ -1657,12 +1665,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
         let parser = async move {
-            let (instructions, input) = build_responses_input(&messages_owned);
-            let instructions = if instructions.is_empty() {
-                None
-            } else {
-                Some(instructions)
-            };
+            let (instructions, input) = build_responses_input(&messages_owned, &model);
+            let instructions = instructions.filter(|text| !text.is_empty());
             let tools = convert_tools(tools_owned.as_deref());
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = has_responses_tools(tools.as_deref());
@@ -1948,6 +1952,9 @@ mod tool_round_policy_tests {
         policy: Option<ToolRoundPolicy>,
         tool_shape: u8,
     ) -> serde_json::Value {
+        // The proxy tests point the process-wide runtime proxy at a throwaway
+        // server for the OpenAI services; a client built while one of them
+        // runs would send this fixture's request there instead.
         let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
         let captured = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&captured);

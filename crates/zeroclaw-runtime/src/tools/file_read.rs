@@ -1336,6 +1336,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, path)| ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: format!("read-{index}"),
@@ -1347,6 +1348,7 @@ mod tests {
                 reasoning_content: None,
             })
             .chain(std::iter::once(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("Recovered and read the notes.".into()),
                 tool_calls: vec![],
                 usage: None,

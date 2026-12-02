@@ -4000,10 +4000,23 @@ impl SlackChannel {
             return Ok(true);
         }
 
-        if let Some(msg) = Self::parse_block_action_as_command(envelope, bot_user_id, &self.alias)
-            && tx.send(msg).await.is_err()
-        {
-            return Ok(false);
+        if let Some(msg) = Self::parse_block_action_as_command(envelope, bot_user_id, &self.alias) {
+            if !self.is_user_allowed(&msg.sender) {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "sender": msg.sender,
+                            "channel_id": msg.reply_target,
+                        })),
+                    "Slack block_actions command rejected for unauthorized user"
+                );
+                return true;
+            }
+            if tx.send(msg).await.is_err() {
+                return false;
+            }
         }
 
         Ok(true)

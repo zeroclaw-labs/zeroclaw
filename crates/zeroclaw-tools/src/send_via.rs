@@ -83,6 +83,24 @@ fn schema_for_routing(routing_available: bool) -> serde_json::Value {
             "body": {
                 "type": "string",
                 "description": crate::i18n::get_required_tool_string("tool-send-via-param-body")
+            },
+            "attachments": {
+                "type": "array",
+                "items": { "type": "object", "properties": {
+                    "target": { "type": "string", "description": "Existing workspace file or HTTP(S) URL supported by the destination channel" },
+                    "kind": { "type": "string", "enum": ["image", "audio", "video", "document"] }
+                }, "required": ["target", "kind"], "additionalProperties": false },
+                "description": "Files to attach. Sent with body immediately, or with the final reply when body is omitted."
+            },
+            "locations": {
+                "type": "array", "items": {
+                    "type": "object", "properties": {
+                        "lat": {"type":"number", "minimum":-90, "maximum":90},
+                        "lng": {"type":"number", "minimum":-180, "maximum":180},
+                        "name": {"type":"string"}, "address": {"type":"string"}
+                    }, "required":["lat","lng"], "additionalProperties":false
+                },
+                "description": "Native location pins for supported WhatsApp destinations."
             }
         }
     });
@@ -421,44 +439,7 @@ impl Tool for SendViaTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "target": {
-                    "type": "string",
-                    "description": "Channel alias (e.g. telegram.default) or peer group name. \
-                                    Required when body is present. Optional otherwise (omit = same channel)."
-                },
-                "modality": {
-                    "type": "string",
-                    "enum": ["text", "voice"],
-                    "description": "Delivery modality. Omit to inherit from the peer group's output_modality."
-                },
-                "body": {
-                    "type": "string",
-                    "description": "Message content for an immediate fanout send. \
-                                    Omit to set a routing instruction for the current reply instead."
-                },
-                "attachments": {
-                    "type": "array",
-                    "items": { "type": "object", "properties": {
-                        "target": { "type": "string", "description": "Existing workspace file or HTTP(S) URL supported by the destination channel" },
-                        "kind": { "type": "string", "enum": ["image", "audio", "video", "document"] }
-                    }, "required": ["target", "kind"], "additionalProperties": false },
-                    "description": "Files to attach. Sent with body immediately, or with the final reply when body is omitted."
-                },
-                "locations": {
-                    "type": "array", "items": {
-                        "type": "object", "properties": {
-                            "lat": {"type":"number", "minimum":-90, "maximum":90},
-                            "lng": {"type":"number", "minimum":-180, "maximum":180},
-                            "name": {"type":"string"}, "address": {"type":"string"}
-                        }, "required":["lat","lng"], "additionalProperties":false
-                    },
-                    "description": "Native location pins for supported WhatsApp destinations."
-                }
-            }
-        })
+        schema_for_current_turn()
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
@@ -610,6 +591,16 @@ impl Tool for SendViaTool {
         }
 
         // ── Routing instruction mode (no body) ───────────────────────────────
+        if !has_turn_routing() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::json(json!({
+                    "status": "rejected",
+                    "reason": crate::i18n::get_required_tool_string("tool-send-via-error-no-active-reply")
+                })),
+                error: None,
+            });
+        }
         if target.is_none()
             && explicit_modality.is_none()
             && attachments.is_empty()

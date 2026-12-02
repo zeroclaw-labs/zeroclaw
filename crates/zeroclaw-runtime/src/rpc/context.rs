@@ -245,7 +245,7 @@ impl ApprovalPendingMap {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .any(|entry| entry.session_id == session_id)
+            .any(|entry| entry.registration.session_id == session_id)
     }
 
     #[cfg(test)]

@@ -75,8 +75,8 @@ export interface ChatMessage {
   toolCall?: ToolCallInfo;
   timestamp: Date;
   /** True for messages composed locally in the web UI (verbatim user input).
-   *  Such content never carries a server prefix, so the bubble must NOT run
-   *  the server-prefix stripping on it — otherwise a user message
+   *  Such content never carries the gateway's `[timestamp]` prefix, so the
+   *  bubble must NOT run stripServerTimestamp on it — otherwise a user message
    *  that happens to start with a bracketed datetime would be clipped. Only
    *  server-sourced messages (live stream + hydrated history) can be prefixed. */
   local?: boolean;
@@ -94,6 +94,7 @@ export interface ChatMessage {
 export interface AgentContextValue {
   messages: ChatMessage[];
   sendMessage: (content: string, attachments?: AttachmentReference[]) => void;
+  /** Ready to send; a per-socket conversation first waits for `session_start`. */
   connected: boolean;
   /** The gateway refused this conversation at the account's conversation limit;
    * the socket stays closed until `retryConnection`. */
@@ -1407,6 +1408,27 @@ export function AgentProvider({
   }, [modelInfoVersion, agentAlias]);
 
   const sendMessage = useCallback((content: string, attachments: AttachmentReference[] = []) => {
+    if (perSocket && pendingSendRef.current !== null) return;
+    if (perSocket && !wsRef.current?.connected) {
+      // No conversation is open: this message starts one on a new socket.
+      pendingSendRef.current = content;
+      setError(null);
+      setConversationLimited(false);
+      setStartsConversationOnSend(false);
+      localMessageMutationVersionRef.current += 1;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: generateUUID(),
+          role: 'user',
+          content,
+          timestamp: new Date(),
+          local: true,
+        },
+      ]);
+      setSocketGeneration((g) => g + 1);
+      return;
+    }
     if (!wsRef.current?.connected) return;
     try {
       wsRef.current.sendMessage(content, attachments);

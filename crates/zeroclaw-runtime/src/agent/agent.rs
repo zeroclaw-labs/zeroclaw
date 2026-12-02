@@ -26,6 +26,7 @@ use zeroclaw_providers::{self, ChatMessage, ConversationMessage, ModelProvider};
 
 #[path = "session_adapter.rs"]
 mod session_adapter;
+pub use session_adapter::build_session_model_provider_with_capabilities;
 use session_adapter::{RestoreTurnModel, SessionModelProvider};
 
 // Re-export TurnEvent from zeroclaw-types for backwards compatibility.
@@ -41,6 +42,103 @@ struct TurnModelSelection {
     allowed_provider_refs: Option<Arc<HashSet<String>>>,
 }
 
+/// The physical target and handle for one turn. Adapter-built routers continue
+/// to decode the original selector; a supplied route provider receives its model.
+struct ResolvedTurnRoute {
+    dispatch_model: String,
+    selected_route: zeroclaw_providers::router::ResolvedModelRoute,
+    allowed_provider_refs: Option<Arc<HashSet<String>>>,
+    provider: Option<Box<dyn ModelProvider>>,
+}
+
+/// A validated `<type>.<alias>` reference, its configured entry if any, and
+/// the model a session on it serves.
+struct SessionModel<'c> {
+    family: String,
+    alias: String,
+    entry: Option<&'c zeroclaw_config::schema::ModelProviderConfig>,
+    model_name: String,
+}
+
+/// Validate a `<type>.<alias>` reference and resolve the model a session on it
+/// serves: the override when one is given, else the entry's configured model.
+fn resolve_session_model<'c>(
+    config: &'c Config,
+    model_provider_ref: &str,
+    model_override: Option<&str>,
+) -> Result<SessionModel<'c>> {
+    let (model_provider_name, model_provider_alias) = model_provider_ref
+        .split_once('.')
+        .map(|(t, a)| (t.to_string(), a.to_string()))
+        .ok_or_else(|| {
+            anyhow::Error::msg(format!(
+                "model_provider reference `{model_provider_ref}` must be `<type>.<alias>`"
+            ))
+        })?;
+
+    let entry = config
+        .providers
+        .models
+        .find(&model_provider_name, &model_provider_alias);
+    let model_name = model_override
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            entry
+                .and_then(|e| e.model.as_deref())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| {
+            anyhow::Error::msg(format!(
+                "model_provider `{model_provider_ref}` has no `model` configured and no model \
+                 override was supplied"
+            ))
+        })?;
+    Ok(SessionModel {
+        family: model_provider_name,
+        alias: model_provider_alias,
+        entry,
+        model_name,
+    })
+}
+
+pub fn build_session_model_provider(
+    config: &Config,
+    model_provider_ref: &str,
+    model_override: Option<&str>,
+) -> Result<SessionModelProvider> {
+    let SessionModel {
+        family,
+        alias,
+        entry,
+        model_name,
+    } = resolve_session_model(config, model_provider_ref, model_override)?;
+
+    let model_provider_runtime_options =
+        zeroclaw_providers::provider_runtime_options_for_alias(config, &family, &alias);
+
+    let (model_provider, model_route_resolver) =
+        zeroclaw_providers::create_routed_model_provider_with_options_and_resolver(
+            config,
+            model_provider_ref,
+            entry.and_then(|e| e.api_key.as_deref()),
+            entry.and_then(|e| e.uri.as_deref()),
+            &config.reliability,
+            &config.model_routes,
+            &model_name,
+            &model_provider_runtime_options,
+        )?;
+
+    Ok((
+        model_provider,
+        model_provider_ref.to_string(),
+        model_name,
+        model_route_resolver,
+    ))
+}
 /// Resolve the tool dispatcher with the same provider-capability fallback
 /// used by fresh agent construction.
 #[must_use]
@@ -519,19 +617,11 @@ pub struct Agent {
     channel_name: String,
     #[cfg(any(test, feature = "test-util"))]
     turn_datetime: Option<Arc<dyn Fn() -> chrono::DateTime<chrono::Local> + Send + Sync>>,
-    /// The `DelegateTool` this Agent's registry registered, in its concrete
-    /// type. Test-only: `tools` erases it behind `dyn Tool`, so a regression
-    /// otherwise cannot drive the *constructed* delegate's nested-registry
-    /// build and can only re-derive the wiring by hand - which is precisely
-    /// what must not be trusted for live-config threading. `None` when the
-    /// agent has no configured delegation targets.
-    ///
-    /// `allow(dead_code)`: its only reader is the delegated live-config
-    /// regression, which additionally needs `plugins-wasm-cranelift` to have a
-    /// plugin tool to execute at all. Under a narrower test feature set the
-    /// field is written and never read.
-    #[cfg(test)]
-    #[allow(dead_code)]
+    /// Concrete delegate registered in this Agent's tool set. Owned sessions
+    /// bind their principal to it before delegation can construct child tools,
+    /// and RPC admission binds its child builders to the caller's live
+    /// admission resolver without reconstructing a second tool or copying
+    /// authorization policy.
     pub(crate) delegate_tool: Option<Arc<crate::tools::DelegateTool>>,
 }
 
@@ -746,7 +836,6 @@ pub struct AgentBuilder {
     config_generation: Option<ConfigGeneration>,
     #[cfg(any(test, feature = "test-util"))]
     turn_datetime: Option<Arc<dyn Fn() -> chrono::DateTime<chrono::Local> + Send + Sync>>,
-    #[cfg(test)]
     delegate_tool: Option<Arc<crate::tools::DelegateTool>>,
 }
 
@@ -810,7 +899,6 @@ impl AgentBuilder {
             supplied_capabilities: None,
             #[cfg(any(test, feature = "test-util"))]
             turn_datetime: None,
-            #[cfg(test)]
             delegate_tool: None,
         }
     }
@@ -1318,7 +1406,6 @@ impl AgentBuilder {
             channel_name: self.channel_name.unwrap_or_else(|| "agent".to_string()),
             #[cfg(any(test, feature = "test-util"))]
             turn_datetime: self.turn_datetime,
-            #[cfg(test)]
             delegate_tool: self.delegate_tool,
         })
     }
@@ -1397,14 +1484,6 @@ impl Agent {
         }
 
         chrono::Local::now()
-    }
-
-    /// Prefixes a user message with the current date/time in the labeled
-    /// shape both embedded Agent turn paths store in history, including the
-    /// streamed path used by RPC and ACP. `prompt::timestamp_user_message`
-    /// owns that shape.
-    fn enrich_user_message(&self, user_message: &str) -> String {
-        crate::agent::prompt::timestamp_user_message(&self.current_turn_datetime(), user_message)
     }
 
     pub fn set_channel_name(&mut self, name: String) {
@@ -1567,6 +1646,7 @@ impl Agent {
             (ConversationMessage::Chat(left), ConversationMessage::Chat(right)) => {
                 left.role == right.role
                     && left.content == right.content
+                    && left.timestamp == right.timestamp
                     && left.attachments == right.attachments
             }
             (
@@ -1841,10 +1921,10 @@ impl Agent {
             });
         }
 
-        let enriched = self.enrich_user_message(user_message);
-
         let user_msg = ConversationMessage::Chat(
-            ChatMessage::user(enriched).with_attachments(input.attachments.clone()),
+            ChatMessage::user(user_message)
+                .with_timestamp(self.current_turn_datetime().timestamp_millis())
+                .with_attachments(input.attachments.clone()),
         );
         new_msgs.push(user_msg.clone());
         self.history.push(user_msg);
@@ -2164,8 +2244,8 @@ impl Agent {
                 if !self.admit_steering_input(&input, turn_id) {
                     continue;
                 }
-                // Mirror the enrichment logic from append_streamed_user_message_to_history
-                // but route through the round's messages instead of self.history/new_msgs.
+                // Append the same structured user metadata through this round's
+                // messages instead of self.history/new_msgs.
                 if self.auto_save {
                     let store_start = std::time::Instant::now();
                     let store_result = self
@@ -2187,8 +2267,8 @@ impl Agent {
                         turn_id: Some(turn_id.to_string()),
                     });
                 }
-                let enriched = self.enrich_user_message(input.text());
-                let message = ChatMessage::user(enriched)
+                let message = ChatMessage::user(input.text())
+                    .with_timestamp(self.current_turn_datetime().timestamp_millis())
                     .with_attachments(input.message().attachments.clone());
                 prepared.push((input, message));
             }
@@ -2416,6 +2496,7 @@ impl Agent {
             None,
             None,
             None,
+            CapabilityBinding::ConfigBacked,
         )
         .await
     }
@@ -2680,7 +2761,6 @@ impl Agent {
             tui_env,
             sop_engine,
             sop_audit,
-            None,
             principal_allowed_tools,
             CapabilityBinding::ConfigBacked,
         )
@@ -2713,43 +2793,6 @@ impl Agent {
             tui_env,
             sop_engine,
             sop_audit,
-            None,
-            principal_allowed_tools,
-            CapabilityBinding::Supplied {
-                capabilities,
-                principal,
-            },
-        )
-        .await
-    }
-
-    /// Build a daemon-backed ACP TUI Agent with supplied capabilities,
-    /// resolving for `principal`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn from_live_config_with_tui_env_and_acp_sessions_and_capabilities(
-        live_config: zeroclaw_config::live::LiveConfigHandle,
-        agent_alias: &str,
-        session_cwd: Option<&Path>,
-        initialize_mcp: bool,
-        exclude_memory: bool,
-        tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
-        acp_session_store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
-        principal_allowed_tools: Option<Vec<String>>,
-        capabilities: crate::composition::RuntimeCapabilities,
-        principal: Option<zeroclaw_api::principal::PrincipalId>,
-    ) -> Result<Self> {
-        Self::from_live_config_bound(
-            live_config,
-            agent_alias,
-            session_cwd,
-            initialize_mcp,
-            exclude_memory,
-            tui_env,
-            sop_engine,
-            sop_audit,
-            Some(acp_session_store),
             principal_allowed_tools,
             CapabilityBinding::Supplied {
                 capabilities,
@@ -2771,7 +2814,6 @@ impl Agent {
         tui_env: Option<std::collections::HashMap<String, String>>,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         principal_allowed_tools: Option<Vec<String>>,
         binding: CapabilityBinding,
     ) -> Result<Self> {
@@ -2787,6 +2829,86 @@ impl Agent {
             sop_engine,
             sop_audit,
             principal_allowed_tools,
+            None,
+            binding,
+        )
+        .await
+    }
+
+    /// Compose an ACP backchannel agent from its session's capability sources.
+    /// The prepared memory belongs to this agent. Delegates inherit the capability
+    /// sources and resolve their target agent's memory at admission.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_acp_session_with_capabilities(
+        config: &Config,
+        agent_alias: &str,
+        workspace: &Path,
+        session_memory: Arc<dyn Memory>,
+        initialize_mcp: bool,
+        exclude_memory: bool,
+        capabilities: &crate::composition::RuntimeCapabilities,
+        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
+        sop_audit: Option<Arc<SopAuditLogger>>,
+        canvas: Option<tools::CanvasStore>,
+        live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+        execution: Option<AgentExecutionCapability>,
+    ) -> Result<Self> {
+        Self::build_with_capabilities(
+            config,
+            agent_alias,
+            capabilities,
+            Some(session_memory),
+            CapabilityOrigin::Adapter,
+            Some(workspace),
+            initialize_mcp,
+            true,
+            exclude_memory,
+            true,
+            None,
+            sop_engine,
+            sop_audit,
+            canvas,
+            live_config,
+            None,
+            None,
+            execution,
+        )
+        .await
+    }
+
+    /// Build an agent whose provider, memory, observer and supplied tools come
+    /// from `capabilities` rather than from config factories.
+    ///
+    /// Otherwise the same construction as [`Agent::from_config`]: the runtime
+    /// still resolves the agent's security policy, runtime adapter, model and
+    /// tool policy from `config`. The source's vector is authoritative unless
+    /// it explicitly selects native compatibility. `principal`
+    /// reaches the provider source with every provider request this agent
+    /// makes, including a later model switch.
+    pub async fn from_config_with_capabilities(
+        config: &Config,
+        agent_alias: &str,
+        capabilities: &crate::composition::RuntimeCapabilities,
+        principal: Option<&zeroclaw_api::principal::PrincipalId>,
+    ) -> Result<Self> {
+        Self::build_with_capabilities(
+            config,
+            agent_alias,
+            capabilities,
+            None,
+            CapabilityOrigin::Supplied { principal },
+            None,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
             None,
         )
         .await
@@ -2848,7 +2970,6 @@ impl Agent {
             sop_audit,
             principal_allowed_tools,
             execution_capability,
-            acp_session_store,
             CapabilityBinding::ConfigBacked,
         )
         .await
@@ -2867,7 +2988,6 @@ impl Agent {
         sop_audit: Option<Arc<SopAuditLogger>>,
         principal_allowed_tools: Option<Vec<String>>,
         execution_capability: Option<AgentExecutionCapability>,
-        acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         binding: CapabilityBinding,
     ) -> Result<Self> {
         // Keep deep Agent construction off the transport's default worker stack.
@@ -2967,7 +3087,6 @@ impl Agent {
             sop_engine,
             sop_audit,
             canvas_store,
-            acp_session_store,
             live_config,
             live_model_config,
             principal_allowed_tools,
@@ -2992,7 +3111,6 @@ impl Agent {
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
         canvas_store: Option<tools::CanvasStore>,
-        acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
         live_model_config: Option<zeroclaw_config::live::LiveConfigHandle>,
         // The caller principal's tool selector (RFC 7141 composition by
@@ -3114,37 +3232,30 @@ impl Agent {
             }
             supplied => supplied,
         };
-
         let tui_env = tui_env.map(Arc::new);
-        let all_tools_result = tools::all_tools_with_runtime_context(
-            Arc::new(config.clone()),
-            &security,
-            risk_profile,
-            agent_alias,
-            runtime.clone(),
-            memory.clone(),
-            composio_key,
-            composio_entity_id,
-            &config.browser,
-            &config.http_request,
-            &config.web_fetch,
-            &security.workspace_dir,
-            &config.agents,
-            agent_model_provider.and_then(|e| e.api_key.as_deref()),
-            config,
-            canvas_store,
-            false,
-            tui_env.clone(),
-            sop_engine,
-            sop_audit,
-            // Daemon-backed constructors supply the shared handle; tools that
-            // resolve config per call (plugin tools, `send_via` authority, and
-            // the A2A outbound client) must follow reloads rather than this
-            // call's `config` snapshot. `None` here would silently pin them to
-            // startup state for the Agent's whole lifetime. One-shot callers
-            // pass `None` and keep the documented snapshot fallback.
-            live_config.clone(),
-            execution_capability,
+        let all_tools_result = match selected_recipe {
+            Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
+                request: &tool_request,
+                workspace_dir: &security.workspace_dir,
+                canvas_store,
+                is_subagent_caller: false,
+                forwarded_environment: tui_env.clone(),
+                sop_engine,
+                sop_audit,
+                live_config: live_config.clone(),
+                execution_capability,
+            })?,
+            None => tools::supplied_registry_base()?,
+        };
+        let crate::composition::PreparedRegistry {
+            built: all_tools_result,
+            construction,
+            supplied_tail,
+        } = capabilities.prepare_registry(
+            all_tools_result,
+            construction,
+            &tool_request,
+            origin.principal(),
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
             crate::skills::load_skills_for_agent_from_config(config, agent_alias)
@@ -3238,15 +3349,19 @@ impl Agent {
         };
 
         let provider_ref = format!("{provider_name}.{provider_alias}");
-        let zeroclaw_providers::factory::SessionModelProvider {
-            provider: model_provider,
-            route_resolver: model_route_resolver,
-            ..
-        } = zeroclaw_providers::factory::build_session_model_provider(
+        let principal = origin.principal();
+        let model_provider = capabilities.model_provider(&crate::composition::ProviderRequest {
             config,
+            agent_alias,
+            provider_ref: None,
+            model: Some(&model_name),
+            principal,
+        })?;
+        let model_route_resolver = zeroclaw_providers::model_route_resolver(
             &provider_ref,
-            Some(&model_name),
-        )?;
+            &config.model_routes,
+            &model_name,
+        );
 
         let tool_dispatcher =
             tool_dispatcher_for_provider(agent_cfg, model_provider.as_ref(), &model_name);
@@ -3734,6 +3849,15 @@ impl Agent {
         Ok(())
     }
 
+    /// This agent's provider source for its vision route: the supplied
+    /// source and principal of a capability-built agent, or `None` for an
+    /// adapter-built agent, which keeps the config-built vision route.
+    fn vision_provider_source(&self) -> Option<crate::agent::turn::VisionProviderSource<'_>> {
+        self.supplied_capabilities.as_ref().map(|supplied| {
+            crate::agent::turn::VisionProviderSource::from_binding(supplied, &self.agent_alias)
+        })
+    }
+
     fn classify_model(&self, user_message: &str) -> Result<TurnModelSelection> {
         let resolved_agent = self
             .full_config()
@@ -4030,10 +4154,21 @@ impl Agent {
                 )));
         }
 
-        let model_selection = self.classify_model(user_message)?;
-        let effective_model = model_selection.selector;
-        let attempt_allowlist = model_selection.allowed_provider_refs;
-        let selected_route = self.model_route_resolver.resolve(&effective_model);
+        // Pin one config generation for this whole turn BEFORE resolving a
+        // route, so the provider this turn may rebuild and the limits it
+        // reports come from the same generation.
+        self.sync_config_generation();
+
+        let pacing = self.turn_pacing();
+        let repetition_guard =
+            std::sync::Mutex::new(super::turn::repetition::RepetitionGuard::default());
+
+        let ResolvedTurnRoute {
+            dispatch_model: effective_model,
+            selected_route,
+            allowed_provider_refs: attempt_allowlist,
+            provider: routed_provider,
+        } = self.resolve_turn_route(user_message)?;
         let context_limits =
             self.context_limits_for_route(&selected_route.provider_name, &selected_route.model);
 
@@ -4075,10 +4210,10 @@ impl Agent {
             });
         }
 
-        let enriched = self.enrich_user_message(user_message);
-
         self.history.push(ConversationMessage::Chat(
-            ChatMessage::user(enriched).with_attachments(input.attachments.clone()),
+            ChatMessage::user(user_message)
+                .with_timestamp(self.current_turn_datetime().timestamp_millis())
+                .with_attachments(input.attachments.clone()),
         ));
 
         let active_dispatcher = {
@@ -4622,6 +4757,13 @@ impl Agent {
         }
 
         let mut new_msgs: Vec<ConversationMessage> = Vec::new();
+        // Pin one config generation for this whole turn BEFORE resolving a
+        // route, so a mid-turn `model_switch` rebuilds the provider from the
+        // same generation the limits below are resolved from.
+        self.sync_config_generation();
+        let pacing = self.turn_pacing();
+        let repetition_guard =
+            std::sync::Mutex::new(super::turn::repetition::RepetitionGuard::default());
         // `effective_model` is `mut` so a `model_switch` requested mid-turn
         // (handled in the round loop's `ModelSwitchRequested` arm via
         // `try_apply_model_switch`) can rebind it for later rounds
@@ -6362,7 +6504,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .unwrap();
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
@@ -6586,6 +6727,7 @@ mod tests {
         let mut agent = Agent::builder()
             .model_provider(Box::new(MockModelProvider {
                 responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -6683,7 +6825,6 @@ mod tests {
             &config,
             None,
             false,
-            None,
             None,
             None,
             None,
@@ -16028,7 +16169,12 @@ mod tests {
             .rev()
             .find(|message| message.role == "user")
             .expect("provider request must contain a user message");
-        assert_eq!(provider_user.content, "hook-only provider request");
+        assert!(provider_user.content.starts_with("[CURRENT DATE & TIME: "));
+        assert!(
+            provider_user
+                .content
+                .ends_with("\n\nhook-only provider request")
+        );
         assert_eq!(seen_models.lock().as_slice(), ["hook-selected-model"]);
         let hook_inputs = hook_inputs.lock();
         let hook_user = hook_inputs[0]
@@ -17267,7 +17413,7 @@ mod tests {
         }
 
         // Frozen clock so both turns share a byte-identical bare transcript (the
-        // per-turn `[CURRENT DATE & TIME]` prefix is otherwise second-precision),
+        // provider-only timestamp rendering is otherwise second-precision),
         // which is what makes the two pre-injection cache keys collide.
         let fixed = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00+00:00")
             .unwrap()
@@ -17830,24 +17976,14 @@ mod tests {
                 .any(|(role, content)| { *role == "user" && content.contains("second") }),
             "accepted steering must be retained as its own user turn"
         );
-        // The steering turn must reach history in the SAME canonical
-        // labeled envelope as the initial streamed user message. A bare
-        // `[timestamp] text` prefix is the log/API-payload shape this
-        // change exists to remove, so assert the exact envelope rather
-        // than only that the text survived.
+        // Context retains literal input; provider dispatch renders time only
+        // on the temporary request copy below.
         let committed_steering = new_chat_messages
             .iter()
             .find(|(role, content)| *role == "user" && content.contains("second"))
             .expect("accepted steering must be retained as its own user turn")
             .1;
-        assert!(
-            committed_steering.starts_with("[CURRENT DATE & TIME: "),
-            "committed steering must carry the labeled envelope, got: {committed_steering}"
-        );
-        assert!(
-            committed_steering.ends_with("]\n\nsecond"),
-            "committed steering must end with the raw user text after the envelope, got: {committed_steering}"
-        );
+        assert_eq!(committed_steering, "second");
 
         let seen = seen_messages.lock();
         assert_eq!(seen.len(), 2);
@@ -23513,7 +23649,7 @@ model_provider = "custom.only"
     }
 
     #[tokio::test]
-    async fn streamed_history_uses_labeled_shape_not_bare_timestamp() {
+    async fn streamed_history_keeps_literal_body_and_structured_time() {
         let fixed = chrono::Local
             .with_ymd_and_hms(2026, 3, 14, 9, 30, 0)
             .single()
@@ -23529,22 +23665,15 @@ model_provider = "custom.only"
             .await;
 
         let stored = stored_user_message(&agent);
-        assert!(
-            stored.starts_with("[CURRENT DATE & TIME: 2026-03-14 09:30:00"),
-            "streamed history must use the labeled shape, got: {stored}"
-        );
-        assert!(
-            stored.contains("hello there"),
-            "stored message must retain the original text: {stored}"
-        );
-        assert!(
-            !stored.starts_with("[2026-03-14 09:30:00"),
-            "streamed history must not fall back to the bare `[{{ts}}] {{msg}}` shape: {stored}"
-        );
+        assert_eq!(stored, "hello there");
+        let ConversationMessage::Chat(message) = new_msgs.last().unwrap() else {
+            panic!("expected user chat");
+        };
+        assert_eq!(message.timestamp, Some(fixed.timestamp_millis()));
     }
 
     #[tokio::test]
-    async fn streamed_and_non_streamed_enrichment_match_for_same_clock_and_message() {
+    async fn streamed_and_non_streamed_history_keep_same_body_and_time() {
         let fixed = chrono::Local
             .with_ymd_and_hms(2026, 3, 14, 9, 30, 0)
             .single()
@@ -23576,8 +23705,20 @@ model_provider = "custom.only"
 
         assert_eq!(
             streamed_content, non_streamed_content,
-            "streamed and non-streamed enrichment must be byte-identical for the same clock and message"
+            "streamed and non-streamed history must retain identical literal text"
         );
+        assert_eq!(streamed_content, "same message");
+        for agent in [&streamed_agent, &non_streamed_agent] {
+            let message = agent
+                .history()
+                .iter()
+                .find_map(|message| match message {
+                    ConversationMessage::Chat(chat) if chat.role == "user" => Some(chat),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(message.timestamp, Some(fixed.timestamp_millis()));
+        }
     }
 }
 
@@ -25144,7 +25285,7 @@ mod capability_construction_tests {
     #[tokio::test]
     async fn an_image_turn_asks_the_supplied_source_for_the_vision_route() {
         use crate::composition::test_support::{
-            IMAGE_TURN, VISION_REFUSAL, VisionRouteProviders, capabilities_with_providers,
+            VISION_REFUSAL, VisionRouteProviders, capabilities_with_providers, image_turn,
         };
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -25161,7 +25302,7 @@ mod capability_construction_tests {
         .expect("agent builds from supplied capabilities");
 
         let error = agent
-            .turn(IMAGE_TURN)
+            .turn(image_turn())
             .await
             .expect_err("the source refuses the vision route");
         assert!(
@@ -25191,7 +25332,7 @@ mod capability_construction_tests {
     #[tokio::test]
     async fn an_image_turn_is_served_by_the_supplied_vision_route() {
         use crate::composition::test_support::{
-            IMAGE_TURN, VISION_REPLY, VisionRouteProviders, capabilities_with_providers,
+            VISION_REPLY, VisionRouteProviders, capabilities_with_providers, image_turn,
         };
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -25208,7 +25349,7 @@ mod capability_construction_tests {
         .expect("agent builds from supplied capabilities");
 
         let reply = agent
-            .turn(IMAGE_TURN)
+            .turn(image_turn())
             .await
             .expect("the supplied vision route serves the turn");
         assert!(reply.contains(VISION_REPLY), "unexpected reply: {reply}");
@@ -25282,10 +25423,15 @@ mod capability_construction_tests {
             assert_eq!(agent.model_provider_name, "ollama");
             assert_eq!(
                 agent.model_route_resolver.resolve("hint:fast"),
-                config_switch_provider(&config, "test-agent", "ollama", "tinyllama")
-                    .expect("the shared switch recipe builds")
-                    .1
-                    .resolve("hint:fast"),
+                zeroclaw_providers::factory::build_switched_model_provider(
+                    &config,
+                    "test-agent",
+                    "ollama",
+                    "tinyllama"
+                )
+                .expect("the shared switch recipe builds")
+                .route_resolver
+                .resolve("hint:fast"),
                 "both agents carry the switch recipe's route resolver"
             );
         }

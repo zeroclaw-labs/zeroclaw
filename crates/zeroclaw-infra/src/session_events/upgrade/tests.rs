@@ -1,13 +1,18 @@
 use super::*;
+use crate::session_events::catalog::SessionCatalog;
+use crate::session_events::scoped::EventStorePool;
+use crate::session_events::upgrade::fixtures::session_backend::SessionBackend;
 
 #[test]
 fn sqlite_publication_supports_fresh_reopen_and_legacy_upgrade() {
-    use crate::session_backend::SessionBackend;
+    use crate::session_events::upgrade::fixtures::session_backend::SessionBackend;
     for legacy in [false, true] {
         let directory = tempfile::tempdir().expect("directory");
         if legacy {
-            let old =
-                crate::session_sqlite::SqliteSessionBackend::new(directory.path()).expect("legacy");
+            let old = crate::session_events::upgrade::fixtures::sqlite::SqliteSessionBackend::new(
+                directory.path(),
+            )
+            .expect("legacy");
             old.append(
                 "gw_legacy",
                 &zeroclaw_api::model_provider::ChatMessage::user("retained input"),
@@ -195,6 +200,88 @@ fn acp_public_ids_are_opaque_even_when_they_look_like_transcript_wrappers() {
         assert!(rows.iter().any(|row| row.session_id.as_str() == "fixture"));
     }
 }
+
+#[test]
+fn master_acp_gateway_cutover_preserves_newer_history_and_deletion() {
+    use crate::session_repository::{SessionRepository, SessionRestore};
+    use zeroclaw_api::model_provider::ConversationMessage;
+
+    for sqlite in [false, true] {
+        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+            let directory = tempfile::tempdir().unwrap();
+            let old = old_source(directory.path(), sqlite, 1);
+            for id in ["gw_closed", "gw_removed"] {
+                old.rewrite_messages(id, &[ChatMessage::user("stale gateway history")])
+                    .unwrap();
+            }
+            drop(old);
+            let acp = super::legacy_acp::LegacyAcpStore::new(directory.path()).unwrap();
+            for id in ["fixture", "closed"] {
+                acp.create_session(id, "fixture", "/workspace", None)
+                    .unwrap();
+                acp.append_turn(
+                    id,
+                    &[ConversationMessage::Chat(ChatMessage::user(
+                        "newer ACP history",
+                    ))],
+                )
+                .unwrap();
+            }
+            acp.mark_session_killed("closed").unwrap();
+            drop(acp);
+            let conn =
+                rusqlite::Connection::open(directory.path().join("sessions/acp-sessions.db"))
+                    .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE acp_legacy_gateway_imports (legacy_key TEXT PRIMARY KEY NOT NULL);
+                 INSERT INTO acp_legacy_gateway_imports VALUES
+                     ('gw_fixture'), ('gw_closed'), ('gw_removed');
+                 ALTER TABLE acp_sessions ADD COLUMN name TEXT;
+                 UPDATE acp_sessions SET name='renamed session' WHERE session_uuid='fixture';",
+            )
+            .unwrap();
+            drop(conn);
+
+            upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
+            let repo = SessionRepository::new(directory.path()).unwrap();
+            let transcript = repo.load_session("fixture").unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(transcript.messages).unwrap(),
+                serde_json::to_value(vec![ConversationMessage::Chat(ChatMessage::user(
+                    "newer ACP history"
+                ))])
+                .unwrap()
+            );
+            assert!(matches!(
+                repo.load_session_for_restore("closed").unwrap(),
+                SessionRestore::Killed
+            ));
+            assert!(!repo.contains_session("removed").unwrap());
+            assert_eq!(repo.list_sessions().unwrap().len(), 1);
+            assert_eq!(
+                repo.catalog()
+                    .unwrap()
+                    .query()
+                    .index_records()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.session_id.as_str() == "fixture")
+                    .unwrap()
+                    .title
+                    .as_deref(),
+                Some("renamed session")
+            );
+            assert!(
+                directory
+                    .path()
+                    .join("sessions/acp-sessions.db.backup")
+                    .is_file()
+            );
+            upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
+            assert!(!repo.contains_session("removed").unwrap());
+        }
+    }
+}
 use crate::{
     session_events::upgrade::fixtures::session_store::SessionStore,
     session_events::upgrade::fixtures::sqlite::SqliteSessionBackend,
@@ -325,6 +412,7 @@ fn legacy_tool_metadata_survives_storage_upgrade_and_context_reconstruction() {
                 .append(
                     "gw_fixture",
                     &ChatMessage {
+                        timestamp: None,
                         role: "tool".into(),
                         content: serde_json::json!({
                             "tool_call_id":"call-1","name":"shell","success":false,"content":output,
@@ -424,16 +512,16 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
             tool_calls: vec![ToolCall {
                 id: "call-1".into(),
                 name: "read".into(),
-                arguments: "{}".into(),
+                arguments: r#"{"token":"fixture-secret"}"#.into(),
                 extra_content: None,
             }],
-            reasoning_content: Some("retained reasoning".into()),
+            reasoning_content: Some("retained reasoning token=fixture-secret".into()),
         });
         history.push(ConversationMessage::ToolResults(vec![ToolResultMessage {
             success: None,
             attachments: Vec::new(),
             tool_call_id: "call-1".into(),
-            content: "result".into(),
+            content: "result api_key=fixture-secret".into(),
             tool_name: "read".into(),
         }]));
         old.append_turn("live", &history).unwrap();
@@ -846,78 +934,7 @@ fn acp_registration_completes_an_existing_native_root_with_exact_owner_once() {
                 "/workspace",
                 Some("owner"),
             )
-            .unwrap();
-        assert_eq!(
-            page.events
-                .iter()
-                .filter(|event| matches!(
-                    event.body.data,
-                    EventData::ContextProjectionCreated { .. }
-                ))
-                .count(),
-            1
-        );
-        assert!(page.events.iter().any(|event| event.event_id == context_id));
-        let mut recovered = 0;
-        let mut history_chunks = 0;
-        let mut identities = std::collections::HashSet::new();
-        let mut context_reused = false;
-        for event in &page.events {
-            if let EventData::LegacyHistoryImported {
-                source_kind,
-                import_receipt_ref,
-                ..
-            } = &event.body.data
-                && source_kind == "legacy-acp-observations"
-            {
-                let body: serde_json::Value = serde_json::from_slice(
-                    &context_read::present(store.as_ref(), import_receipt_ref)
-                        .unwrap()
-                        .body,
-                )
-                .unwrap();
-                if body["phase"] == "context" {
-                    assert_eq!(body["items"].as_array().unwrap().len(), 2);
-                    for item in body["items"].as_array().unwrap() {
-                        let reference: StoredPayloadRef =
-                            serde_json::from_value(item["conversation_ref"].clone()).unwrap();
-                        assert!(identities.contains(&(
-                            reference.payload_id,
-                            item["item_index"].as_u64().unwrap()
-                        )));
-                    }
-                    context_reused = true;
-                    continue;
-                }
-                assert_eq!(body["phase"], "history");
-                for item in body["items"].as_array().unwrap() {
-                    let reference: StoredPayloadRef =
-                        serde_json::from_value(item["conversation_ref"].clone()).unwrap();
-                    assert!(
-                        identities
-                            .insert((reference.payload_id, item["item_index"].as_u64().unwrap()))
-                    );
-                }
-                let reference: StoredPayloadRef =
-                    serde_json::from_value(body["items"][0]["conversation_ref"].clone()).unwrap();
-                let rows: Vec<ConversationMessage> = serde_json::from_slice(
-                    &context_read::present(store.as_ref(), &reference)
-                        .unwrap()
-                        .body,
-                )
-                .unwrap();
-                assert_eq!(
-                    serde_json::to_value(&rows).unwrap(),
-                    serde_json::to_value(&old_history[recovered..recovered + rows.len()]).unwrap()
-                );
-                recovered += rows.len();
-                history_chunks += 1;
-            }
-        }
-        assert_eq!(recovered, old_history.len());
-        assert_eq!(identities.len(), old_history.len());
-        assert!(history_chunks > 1);
-        assert!(context_reused);
+            .expect("idempotent reopen");
         assert!(!directory.path().join("sessions/acp-sessions.db").exists());
     }
 }

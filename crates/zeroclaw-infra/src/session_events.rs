@@ -34,7 +34,7 @@ pub mod catalog;
 pub mod index;
 pub mod search;
 
-type SqlitePayloadRow = (String, String, Option<Vec<u8>>, Option<u64>);
+type SqlitePayloadRow = (String, String, Option<Vec<u8>>);
 
 fn content_leaf_sql_list() -> String {
     zeroclaw_api::session_events::payloads::content_leaf_codecs()
@@ -51,12 +51,8 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn validate_page_limits(max_events: usize, max_bytes: usize) -> Result<(), ReadError> {
-    if max_events == 0
-        || max_events > MAX_PAGE_EVENTS
-        || max_bytes == 0
-        || max_bytes > MAX_PAGE_BYTES
-    {
+fn validate_page_limits(max_events: usize) -> Result<(), ReadError> {
+    if max_events == 0 || max_events > MAX_PAGE_EVENTS {
         return Err(ReadError::TooLarge);
     }
     Ok(())
@@ -135,23 +131,7 @@ fn event_page(
     }
     let mut events = Vec::with_capacity(rows.len().min(max_events));
     let mut raw_events = Vec::with_capacity(rows.len().min(max_events));
-    let mut used = 0usize;
     for (raw, event) in rows.into_iter().take(max_events) {
-        let size = raw.len();
-        if events.is_empty() && size > max_bytes {
-            return Err(ReadError::TooLarge);
-        }
-        if used.saturating_add(size) > max_bytes {
-            return Ok(EventPage {
-                stream_id,
-                after,
-                through,
-                events,
-                raw_events,
-                has_more: true,
-            });
-        }
-        used += size;
         raw_events.push(raw);
         events.push(event);
     }
@@ -702,7 +682,6 @@ impl SessionEventStore for SqliteEventStore {
                     "event index disagrees with envelope".into(),
                 ));
             }
-            used += size;
             rows.push((raw, event));
         }
         event_page(
@@ -787,13 +766,13 @@ impl SessionEventStore for SqliteEventStore {
         let conn = connection.transaction().map_err(read_error)?;
         let row: Option<SqlitePayloadRow> = conn
             .query_row(
-                "SELECT payload_id, codec, CASE WHEN length(body)<=?2 THEN body ELSE NULL END, length(body) FROM event_payloads WHERE payload_id=?1",
-                params![payload_id.as_str(), max_bytes as u64],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                "SELECT payload_id, codec, body FROM event_payloads WHERE payload_id=?1",
+                params![payload_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(read_error)?;
-        let Some((id, codec, body, content_size)) = row else {
+        let Some((id, codec, body)) = row else {
             return Err(ReadError::PayloadMissing(payload_id.to_string()));
         };
         let history = Self::verified_history(&conn)?;
@@ -802,9 +781,6 @@ impl SessionEventStore for SqliteEventStore {
             PayloadDisposition::ErasurePending => return Ok(PayloadRead::ErasurePending),
             PayloadDisposition::Redacted => return Ok(PayloadRead::Redacted),
             PayloadDisposition::Present => {}
-        }
-        if content_size.is_some_and(|size| size > max_bytes as u64) {
-            return Err(ReadError::TooLarge);
         }
         let body = body.ok_or_else(|| {
             ReadError::Corrupt("body missing without erasure evidence".to_owned())

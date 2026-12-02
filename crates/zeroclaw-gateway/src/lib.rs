@@ -140,7 +140,6 @@ use uuid::Uuid;
 ))]
 use zeroclaw_api::channel::Channel;
 use zeroclaw_api::memory_traits::MemoryStrategy;
-use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_api::tool::ToolSpec;
 #[cfg(feature = "channel-email")]
 use zeroclaw_channels::gmail_push::GmailPushChannel;
@@ -1440,21 +1439,35 @@ pub async fn run_gateway_with_plugin_webhooks(
         sop_driver_handles,
         dashboard_ingress,
     } = supervision;
-    let (shared_pairing, shared_inbound_auth, shared_config, shared_history) =
+    let (shared_pairing, shared_inbound_auth, shared_config, shared_history, shared_cert_audit) =
         match daemon_authority {
             Some(authority) => (
                 Some(authority.pairing),
                 Some(authority.inbound_auth),
                 Some(authority.config),
                 authority.native_sessions,
+                authority.cert_audit,
             ),
-            None => (None, None, None, None),
+            None => (None, None, None, None, None),
         };
     let mut native_sessions = config
         .gateway
         .session_persistence
         .then(|| injected_history.or(shared_history))
         .flatten();
+    // The in-process RPC seam: dial the daemon's dispatcher when a
+    // supervised run provides its connector, and hand the handle to every
+    // request as an extension so routes can migrate onto RPC one at a time.
+    // The gateway has no credential of its own yet, so the dial is refused
+    // and the seam stays idle until that credential exists; it never rides
+    // the daemon's anonymous compatibility path.
+    let core_rpc = core_rpc::CoreRpc::default();
+    if let Some(connector) = reload_controls
+        .as_ref()
+        .and_then(|controls| controls.inproc.clone())
+    {
+        core_rpc.attach_inproc(connector, zeroclaw_rpc_client::ConnectOptions::default());
+    }
     // ── Security: warn on public bind without tunnel or explicit opt-in ──
     if is_public_bind(host)
         && config.tunnel.tunnel_provider == "none"
@@ -4310,6 +4323,7 @@ async fn handle_webhook(
                 message,
                 session_id.as_deref(),
                 agent_override,
+                webhook_body.continue_on_disconnect,
                 started_at,
             ),
         )
@@ -4615,6 +4629,7 @@ async fn run_gateway_chat_streaming_response(
     // Register under the process-local cancellation key so the existing abort
     // endpoint (and the shared cancellation registry) can cancel the
     // in-flight turn without collapsing distinct display ids.
+    let session_id_was_explicit = session_id.is_some();
     let session_id = session_id
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -4639,6 +4654,7 @@ async fn run_gateway_chat_streaming_response(
     } else {
         None
     };
+    let dashboard_admission = dashboard_session::history_admission();
     zeroclaw_spawn::spawn!(async move {
         // Scope and task wrappers must not embed the full agent dispatch
         // future: their nested poll frames otherwise exhaust a worker stack.
@@ -4652,7 +4668,11 @@ async fn run_gateway_chat_streaming_response(
             &session_id_for_turn,
         ));
         let outcome = if let Some(proof) = proof {
-            session_history::scope_ingress(proof, turn).await
+            dashboard_session::scope_history(
+                dashboard_admission,
+                session_history::scope_ingress(proof, turn),
+            )
+            .await
         } else {
             turn.await
         };
@@ -4662,11 +4682,10 @@ async fn run_gateway_chat_streaming_response(
     let session_id_for_frames = session_id.clone();
     let state_for_frames = state.clone();
     let cancel_key_for_frames = cancel_key.clone();
-    let session_key_for_frames = session_key.clone();
     // Only an opted-in turn with a session outlives its body: it stays
     // abortable through the registered token. Every other stream owns its
     // turn, so dropping it cancels.
-    let viewer_owns_turn = session_id.is_none() || !continue_on_disconnect;
+    let viewer_owns_turn = !session_id_was_explicit || !continue_on_disconnect;
     let token_for_body = Arc::clone(&cancel_token);
     zeroclaw_spawn::spawn!(async move {
         let mut terminal_tx = Some(terminal_tx);
@@ -4692,7 +4711,7 @@ async fn run_gateway_chat_streaming_response(
                     INFO,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_attrs(::serde_json::json!({
-                            "session_key": session_key_for_frames,
+                            "session_id": cancel_key_for_frames,
                             "transport": "sse",
                         })),
                     "SSE client detached mid-turn; turn continues unattended"
@@ -4710,17 +4729,40 @@ async fn run_gateway_chat_streaming_response(
                         match send_sse_frame(&frame_tx, sse_token_frame(&cumulative), &cancel_token)
                             .await
                         {
-                            // Wait for the execution owner to settle before
-                            // recording any terminal delivery observation.
-                            cancel_token.cancel();
-                            break;
+                            SseSend::Sent => {}
+                            SseSend::ViewerGone if !viewer_owns_turn => detach(&mut viewer_attached),
+                            SseSend::ViewerGone | SseSend::Cancelled => {
+                                if viewer_owns_turn {
+                                    cancel_token.cancel();
+                                }
+                                // The bounded token queue may be full, so a
+                                // cancellation-aware send can return without
+                                // delivering the terminal frame through it.
+                                send_sse_terminal_error(&mut terminal_tx, &interrupted());
+                                remove_cancel_token_if_current(
+                                    &state_for_frames.cancel_tokens,
+                                    &cancel_key_for_frames,
+                                    &cancel_token,
+                                );
+                                return;
+                            }
                         }
                     }
                     Some(_) => {}
                     None => break,
                 },
                 _ = cancel_token.cancelled() => {
-                    break;
+                    // A server-side abort can leave the HTTP connection open.
+                    // Emit one sanitized terminal frame before ending the
+                    // stream; a client that is already gone makes this send
+                    // fail and is handled by the same path without more work.
+                    send_sse_terminal_error(&mut terminal_tx, &interrupted());
+                    remove_cancel_token_if_current(
+                        &state_for_frames.cancel_tokens,
+                        &cancel_key_for_frames,
+                        &cancel_token,
+                    );
+                    return;
                 }
             }
         }
@@ -12559,8 +12601,10 @@ data: [DONE]\n\n";
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock poisoned")
-                .contains_key("sse-drop"),
-            "dropping the SSE body must remove its cancellation token"
+                let _ = event_tx
+                    .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: response.clone() })
+                    .await;
+                Ok(GatewayChatOutcome {response,delivery:None})
         );
         assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -12996,11 +13040,14 @@ data: [DONE]\n\n";
         let (mut state, _) =
             production_sse_state(&tmp, "http://127.0.0.1:9/v1/chat/completions", 1.0, false);
         let session_directory = state.config.read().data_dir.clone();
-        let backend: std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
-            std::sync::Arc::new(
-                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&session_directory)
-                    .expect("sqlite session backend"),
-            );
+        let backend: std::sync::Arc<
+            dyn zeroclaw_infra::session_events::upgrade::fixtures::session_backend::SessionBackend,
+        > = std::sync::Arc::new(
+            zeroclaw_infra::session_events::upgrade::fixtures::sqlite::SqliteSessionBackend::new(
+                &session_directory,
+            )
+            .expect("sqlite session backend"),
+        );
         // Seed the transcript under the legacy raw gateway key: dot-bearing
         // display ids persisted this exact key before cancellation keys were
         // normalized, so a reconnect must resume it unchanged.

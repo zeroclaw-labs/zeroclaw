@@ -805,6 +805,7 @@ async fn ttl_expiry_reopens_same_family_with_history() {
         let port = hub
             .open(
                 "gw_expired".into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -816,10 +817,14 @@ async fn ttl_expiry_reopens_same_family_with_history() {
             .await
             .expect("old session");
         drop(port);
-        assert_eq!(hub.archive_stale("gw_", i64::MAX).await.expect("expire"), 1);
+        assert_eq!(
+            hub.archive_stale("test", i64::MAX).await.expect("expire"),
+            1
+        );
         let resumed = hub
             .open(
                 "gw_expired".into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -839,7 +844,7 @@ async fn ttl_expiry_reopens_same_family_with_history() {
             matches!(&restored.messages[0], ConversationMessage::Chat(chat) if chat.content == "old history")
         );
         assert_eq!(
-            hub.families().await.expect("one logical family"),
+            hub.sessions().await.expect("one logical family"),
             vec!["gw_expired"]
         );
         drop(resumed);
@@ -852,6 +857,7 @@ async fn ttl_expiry_reopens_same_family_with_history() {
         let resumed = reopened
             .open(
                 "gw_expired".into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -871,6 +877,7 @@ async fn ttl_expiry_reopens_same_family_with_history() {
             reopened
                 .open(
                     "gw_expired".into(),
+                    "test",
                     "fixture".into(),
                     PrincipalId::shared_operator(),
                     authority.clone(),
@@ -882,6 +889,7 @@ async fn ttl_expiry_reopens_same_family_with_history() {
         let ordinary = reopened
             .open(
                 "gw_resume-project".into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -1065,6 +1073,7 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
         let continuation = hub
             .open(
                 successor.clone(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -1135,14 +1144,14 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
             .await
             .expect("active owner");
         assert_eq!(
-            hub.archive_stale("gw_active", i64::MAX)
+            hub.archive_stale("test", i64::MAX)
                 .await
                 .expect("active owner skipped"),
             0
         );
         drop(port);
         assert_eq!(
-            hub.archive_stale("gw_active", i64::MAX)
+            hub.archive_stale("test", i64::MAX)
                 .await
                 .expect("idle owner released"),
             1

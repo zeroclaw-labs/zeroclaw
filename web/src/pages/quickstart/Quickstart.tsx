@@ -102,7 +102,6 @@ export default function Quickstart() {
   const navigate = useNavigate();
   const [form, setForm] = useState<FormState>(DEFAULT_FORM);
   const [busy, setBusy] = useState(false);
-  const [applyFailed, setApplyFailed] = useState(false);
   const [errors, setErrors] = useState<QuickstartError[]>([]);
   const [state, setState] = useState<QuickstartState | null>(null);
   const runIdRef = useRef<string>(
@@ -161,9 +160,8 @@ export default function Quickstart() {
     const runtimeProfile = runtimeValueForSubmit(form.runtime);
     if (!runtimeProfile) return;
     setBusy(true);
-    setApplyFailed(false);
     setErrors([]);
-    const submission = {
+    const res = await quickstartApply({
       model_provider: { mode: "fresh", value: form.provider! },
       risk_profile: { mode: "fresh", value: form.risk!.preset_name },
       runtime_profile: {
@@ -190,20 +188,14 @@ export default function Quickstart() {
         personality_file: null,
         personality_files: form.personalityFiles,
       },
-    };
-    try {
-      const res = await quickstartApply(submission);
-      if (res.kind === "errors") {
-        setErrors(res.errors);
-        return;
-      }
-      submittedRef.current = true;
-      navigate(`/agent/${encodeURIComponent(res.agent.alias)}`);
-    } catch {
-      setApplyFailed(true);
-    } finally {
-      setBusy(false);
+    });
+    setBusy(false);
+    if (res.kind === "errors") {
+      setErrors(res.errors);
+      return;
     }
+    submittedRef.current = true;
+    navigate(`/agent/${encodeURIComponent(res.agent.alias)}`);
   };
 
   const providerDone = form.provider !== null;
@@ -457,14 +449,6 @@ export default function Quickstart() {
         />
       </Section>
 
-      {applyFailed && (
-        <p
-          role="alert"
-          className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 text-sm text-status-error"
-        >
-          {t("quickstart.create_failed")}
-        </p>
-      )}
       {errors.length > 0 && (
         <ul className="rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 p-4 space-y-1 text-sm text-status-error">
           {errors.map((e, i) => (

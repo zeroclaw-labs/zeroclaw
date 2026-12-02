@@ -47,6 +47,8 @@ uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 [dev-dependencies]
 zeroclaw-kernel.workspace = true
 zeroclaw-infra.workspace = true
+toml = "1.0"
+wiremock = "0.6"
 tokio = { version = "1.50", features = ["test-util"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 hyper = { version = "1", features = ["http1", "server"] }

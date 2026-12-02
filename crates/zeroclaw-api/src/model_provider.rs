@@ -51,6 +51,11 @@ impl ThinkingDisplay {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Observed message time in Unix milliseconds. Context retains this value;
+    /// only provider request projection renders it as a textual prefix.
+    /// Absent for undated messages, including unparsed legacy body timestamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
     /// Deliberate media inputs owned by this message. Text never grants an
     /// attachment: callers supply references through this field explicitly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -160,6 +165,7 @@ impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".into(),
+            timestamp: None,
             content: content.into(),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
@@ -171,6 +177,7 @@ impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: "user".into(),
+            timestamp: None,
             content: content.into(),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
@@ -182,6 +189,7 @@ impl ChatMessage {
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: "assistant".into(),
+            timestamp: None,
             content: content.into(),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
@@ -205,6 +213,7 @@ impl ChatMessage {
     pub fn tool_result(result: ToolResultMessage) -> Self {
         Self {
             role: "tool".into(),
+            timestamp: None,
             content: result.content,
             tool_result: Some(ToolResultMetadata {
                 tool_call_id: result.tool_call_id,
@@ -252,6 +261,9 @@ impl ChatMessage {
     /// Text population used by context budgeting, including typed tool fields.
     pub fn context_text_bytes(&self) -> usize {
         self.content.len()
+            // Reserve an approximate provider-rendered date envelope while
+            // keeping its text out of durable context.
+            + if self.role == "user" && self.timestamp.is_some() { 64 } else { 0 }
             + self.reasoning_content.as_ref().map_or(0, String::len)
             + self
                 .tool_calls
@@ -273,6 +285,11 @@ impl ChatMessage {
 
     pub fn with_attachments(mut self, attachments: Vec<crate::media::AttachmentReference>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    pub fn with_timestamp(mut self, timestamp: i64) -> Self {
+        self.timestamp = Some(timestamp);
         self
     }
 
@@ -774,9 +791,9 @@ impl StreamChunk {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     /// Protocol position of the immediately following semantic segment.
-    /// Offsets are assigned after credential classification by capture.
+    /// Offsets refer to the original content observed by capture.
     ContentPosition(ProviderContentPosition),
-    /// A complete classified non-text/opaque content block. Text and tool
+    /// A complete non-text/opaque content block. Text and tool
     /// deltas retain their existing streaming variants; this is never flattened.
     OutputBlock(ProviderOutputBlock),
     /// Text delta from the assistant.
@@ -831,13 +848,6 @@ impl StreamEvent {
             Self::TextDelta(chunk)
         }
     }
-}
-
-/// Native protocol coordinates, distinct from final response array indices.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ProviderContentPosition {
-    pub output_index: u64,
-    pub content_index: Option<u64>,
 }
 
 /// Options for streaming chat requests.
@@ -1077,6 +1087,114 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
     /// ProviderDispatch boundaries. Capture admission belongs to those leaves.
     fn is_dispatch_composite(&self) -> bool {
         false
+    }
+
+    /// Preserve candidate-specific sampling while applying a per-call native
+    /// tool-round policy. Composite providers forward both controls together.
+    async fn chat_with_sampling_and_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        policy: ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(request, model, sampling.resolve_for(None), policy)
+            .await
+    }
+
+    fn stream_chat_with_sampling_and_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+        policy: ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            sampling.resolve_for(None),
+            options,
+            policy,
+        )
+    }
+
+    async fn chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<String> {
+        self.chat_with_system(system_prompt, message, model, sampling.resolve_for(None))
+            .await
+    }
+
+    async fn chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<String> {
+        self.chat_with_history(messages, model, sampling.resolve_for(None))
+            .await
+    }
+
+    async fn chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat(request, model, sampling.resolve_for(None)).await
+    }
+
+    async fn chat_with_tools_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tools(messages, tools, model, sampling.resolve_for(None))
+            .await
+    }
+
+    fn stream_chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        self.stream_chat_with_system(
+            system_prompt,
+            message,
+            model,
+            sampling.resolve_for(None),
+            options,
+        )
+    }
+
+    fn stream_chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        self.stream_chat_with_history(messages, model, sampling.resolve_for(None), options)
+    }
+
+    fn stream_chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat(request, model, sampling.resolve_for(None), options)
     }
 
     /// Whether repeated requests for `model` are dispatched to one stable
@@ -1498,6 +1616,91 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
         self.as_ref().is_dispatch_composite()
     }
 
+    async fn chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<String> {
+        self.as_ref()
+            .chat_with_system_with_sampling(system_prompt, message, model, sampling)
+            .await
+    }
+
+    async fn chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<String> {
+        self.as_ref()
+            .chat_with_history_with_sampling(messages, model, sampling)
+            .await
+    }
+
+    async fn chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_sampling(request, model, sampling)
+            .await
+    }
+
+    async fn chat_with_tools_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_tools_with_sampling(messages, tools, model, sampling)
+            .await
+    }
+
+    fn stream_chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        self.as_ref().stream_chat_with_system_with_sampling(
+            system_prompt,
+            message,
+            model,
+            sampling,
+            options,
+        )
+    }
+
+    fn stream_chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        self.as_ref()
+            .stream_chat_with_history_with_sampling(messages, model, sampling, options)
+    }
+
+    fn stream_chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.as_ref()
+            .stream_chat_with_sampling(request, model, sampling, options)
+    }
+
     fn has_stable_request_identity(&self, model: &str) -> bool {
         self.as_ref().has_stable_request_identity(model)
     }
@@ -1778,6 +1981,8 @@ mod sampling_input_tests {
             sampling: CallSampling,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
+
                 text: Some(format!("{:?}", sampling.resolve_for(Some("backup")))),
                 tool_calls: Vec::new(),
                 usage: None,

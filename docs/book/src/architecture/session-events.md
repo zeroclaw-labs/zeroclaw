@@ -340,12 +340,11 @@ of the second commit can leave the context cleared; it does not acknowledge
 success or clear the uncommitted in-memory thinking selection.
 
 Model provider identity currently uses its configured `<family>.<alias>`.
-Native RPC and HTTP configuration reject model provider alias renames because
-configuration publication cannot atomically migrate references in session
-history and frozen branches. The offline CLI also rejects the rename when
-native or migrating history exists, under configuration ownership and the
-installation format guard. Keep the existing alias. This restriction does not apply
-to non-model provider aliases.
+Provider aliases can be renamed or deleted under the existing configuration
+reference and ownership rules. These operations leave recorded model selections
+in session history and frozen branches unchanged. If a historical provider
+reference no longer resolves, the user must manually select an available model;
+history does not impose an additional restriction on configuration edits.
 
 Authenticated RPC `session/compact` accepts the owning `session_id` for chat
 and ACP sessions. It takes the foreground execution lane, records a maintenance
@@ -426,6 +425,11 @@ uses the same kernel settlement rule.
 
 ## Storage
 
+The event envelope exposes `kind` alongside the session, turn and sequence
+coordinates. The body contains `codec_version` and event-specific `fields`.
+SQLite indexes the outer kind for latest-event lookup; typed `EventData`
+remains the sole source of the kind in memory.
+
 Unknown event types and unsupported body codecs retain the original type,
 fields and body extensions when decoded and serialized again. Readers skip
 their semantics; they cannot be authored through the typed append interface.
@@ -442,8 +446,10 @@ and codec. Manual changes outside the program are not a tamper-detection surface
 
 Both backends apply the shared 64 MiB batch budget to payloads and the final
 committed event encoding, including assigned sequence fields and JSONL
-framing. An oversized batch publishes neither history nor a receipt. Successful
-append cannot create an event larger than the bounded reader can consume.
+framing. An oversized batch publishes neither history nor a receipt.
+Reads have no byte budget or total-history count cap. Event pages retain their
+per-request limit of 1 through 10,000 events, and message/search pages retain
+their own per-page limits. Payload reads return the complete stored body.
 
 JSONL publishes immutable batch segments and commits through an atomic root
 manifest. Files and directories are synchronized before returning a receipt.
@@ -492,19 +498,39 @@ stores the logical ID for discovery and authorization grouping. The immutable
 `creation_source` metadata only records the first entrance protocol. Channel
 entrances record their actual protocol name. Legacy SQLite/JSONL imports record `legacy` when
 the original entrance is unknown; ACP and CLI imports retain their known
-protocol. Session ID prefixes never supply the source.
+protocol. During master-format transcript import only, the upgrader removes
+one `gw_` or `rpc_` storage wrapper and records `gateway` or `rpc` as the
+creation source. Thus the browser's public ID resumes the imported history
+directly. ACP and CLI public IDs are opaque and are not prefix-decoded.
+Normal execution never derives the source from a session ID. Distinct old
+keys that map to one new ID fail the upgrade without archiving the sources.
 
 Legacy writers, including read-side repairs of old ACP derived columns,
 share the installation publication lock and are fenced before import starts.
 Stable import identities and bounded batches allow restart at
 the last committed receipt. Only after every import completes are old history
 files renamed with a `.backup` suffix and the ready state published. Sources
-are not deleted or reopened for writes. Conflicting source histories fail
+are not deleted or reopened for writes. SQLite/JSONL import reads the master
+format directly without initializing a legacy backend, adding schema columns,
+or maintaining its FTS indexes. Old-schema writers exist only in the explicit
+test fixtures under `session_events::upgrade::fixtures`; the old root backend
+APIs and the JSONL-to-legacy-SQLite migration path have been removed.
+Conflicting source histories fail
 explicitly. Migration preserves original payload content without credential
 filtering. Configuration credentials retain their existing encryption.
 SQLite message timestamps are retained in imported context entries; native
 message history uses each content event's observation time. Sources without
 message timestamps remain unknown rather than acquiring the migration time.
+New runtime context messages retain literal text and an optional `timestamp`
+in Unix milliseconds. Agent turns, CLI loops, child agents and channel history
+never store generated date prefixes in message bodies. Heartbeat decision
+prompts and child system prompts also omit generated current-date text.
+Provider dispatch renders the
+`[CURRENT DATE & TIME: ...]` prefix on a temporary request copy at the physical
+adapter boundary, including streaming and retry paths. Context persistence,
+restoration and provider intent capture keep the structured representation.
+Legacy SQLite and JSONL body text is neither parsed for timestamps nor stripped;
+only independently recorded time fields are used.
 Channel and sender attribution are derived from accepted ingress in the common
 session projection. Later legacy imports cannot replace these native facts.
 Channel-specific room and thread details remain in the original reply route;
@@ -552,6 +578,32 @@ RPC and authenticated dashboard execution bindings also record a nonsecret
 provider alias, trust domain and verified MFA status. It contains no tokens,
 cookies, raw claims, grants or credential lifetimes. This is historical audit
 evidence; current entrance policy remains the only authorization authority.
+
+| Identity fact | Durable location | Canonical source |
+| --- | --- | --- |
+| Session owner | Root `owner_principal_id`, projected into the session index | Resolved principal admitted at creation |
+| Caller for an operation | Event `actor.principal_id` | Current authenticated entrance; resuming as an administrator keeps the original owner |
+| Human or service actor | Execution binding `authentication.actor_kind` | Resolved `Principal.actor` |
+| Authentication mechanism | `authentication.auth_method` | Resolved `Principal.auth_method` |
+| Provider attribution | `authentication.auth_provider_alias` | Provider alias observed for that operation, never a session identity component |
+| Issuer or local trust domain | `authentication.trust_domain` | Resolved `Principal.trust_domain` |
+| Verified MFA | `authentication.mfa_verified` | Resolved `Principal.mfa_verified` |
+
+OIDC human identities use the canonical issuer-and-subject principal, and service
+identities use the canonical issuer-and-client principal. Both use the shared
+principal constructors; storage never prepends another `oidc:` or protocol
+prefix, reparses a JWT, or derives identity from an alias. Certificate issuance
+keeps its separate audit ledger and records that same canonical principal.
+Raw IdP claims, certificate credentials, token expiry/revalidation deadlines and
+the proposed ADR-017 refresh grants remain with their authentication owners.
+Adding IdP-specific verification rules does not require another history identity
+or copying credential state into SQLite, JSONL or the session index.
+
+Channel tool-elicitation hints are projected onto prepared provider requests;
+they never modify the original user event or the retained context. Provider
+request evidence records the hint actually sent. Iterations and model-switch
+retries reuse the admitted prescan decision, without accumulating hints in
+history or rescanning enriched text.
 
 ACP, RPC and CLI use the same API `Session` model. `SessionCatalog` exposes
 query and command capabilities over the configured event store; the old ACP
@@ -615,9 +667,9 @@ Gateway TTL retention ends an idle execution window without closing the logical
 session. A later request using the same session id restores the persisted context
 and continues in the same stream. Historical TTL close observations remain audit
 evidence but do not make the logical session terminal. Explicit closure and
-deletion remain terminal. No successor family or locator is created.
+deletion remain terminal. No successor source or locator is created.
 
-CLI and session-host startup share kernel family recovery. After the host proves
+CLI and session-host startup share kernel session recovery. After the host proves
 exclusive ownership, recovery settles descendants before their parent, including
 child requests committed before child stream creation. It preserves uncertain
 outcomes and never replays provider or tool execution.

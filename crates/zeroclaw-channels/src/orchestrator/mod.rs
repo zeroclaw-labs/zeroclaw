@@ -85,7 +85,6 @@ pub use crate::matrix::MatrixChannel;
 pub use crate::telegram::TelegramChannel;
 #[cfg(feature = "whatsapp-web")]
 pub use crate::whatsapp_web::WhatsAppWebChannel;
-pub use zeroclaw_api::session_backend::SessionBackend;
 pub use zeroclaw_infra::debounce::MessageDebouncer;
 pub use zeroclaw_infra::stall_watchdog::StallWatchdog;
 
@@ -2199,7 +2198,7 @@ fn build_channel_system_prompt_for_message(
 /// recall. Provider-side prompt caching keys on this prefix, so any
 /// per-turn data here invalidates the cache for every turn.
 ///
-/// The volatile per-turn data (datetime, reply_target, sender, message_id,
+/// The volatile per-turn data (reply_target, sender, message_id,
 /// cron_add delivery hint, and bot_mention for the current turn only)
 /// lives in [`build_channel_turn_context_preamble`] and is prepended to
 /// the outgoing user turn by the caller.
@@ -2210,8 +2209,8 @@ fn build_channel_system_prompt(
 ) -> String {
     let mut prompt = base_prompt.to_string();
 
-    // Strip volatile date sections: the per-turn
-    // [turn-context] preamble already carries time/date/weekday/tz, and a
+    // Strip volatile date sections: provider dispatch renders message time,
+    // including the weekday, from structured metadata, and a
     // ## Current Date value that changes at midnight busts the prompt cache
     // for every live channel session.
     strip_channel_prompt_volatile_date_sections(&mut prompt);
@@ -2388,7 +2387,7 @@ fn find_latest_date_heading_before(prompt: &str, before: usize) -> Option<(usize
 /// `reply_target` / `sender` / delivery hint; this helper removes that
 /// regression.)
 ///
-/// Carries: channel/reply_target/sender/message_id, the wall-clock datetime,
+/// Carries: channel/reply_target/sender/message_id,
 /// the `cron_add` delivery hint (with the webhook `delivery.thread_id`
 /// contract preserved), and (if set) the bot_mention handle.
 fn build_channel_turn_context_preamble(
@@ -2401,7 +2400,6 @@ fn build_channel_turn_context_preamble(
         return String::new();
     }
 
-    let now = chrono::Local::now();
     let channel_name = msg.channel.as_str();
     let reply_target = msg.reply_target.as_str();
     let sender = msg.sender.as_str();
@@ -2424,8 +2422,7 @@ fn build_channel_turn_context_preamble(
     };
 
     let mut preamble = format!(
-        "[turn-context] time={time} date={date} weekday={weekday} tz={tz} \
-         channel={channel} reply_target={reply_target} sender={sender} \
+        "[turn-context] channel={channel} reply_target={reply_target} sender={sender} \
          message_id={message_id}. The sender field is the platform-specific \
          user ID of the person who sent this message. Use it to distinguish \
          between different users. The message_id field identifies this \
@@ -2433,10 +2430,6 @@ fn build_channel_turn_context_preamble(
          the `reaction` tool. When scheduling delayed messages or reminders \
          via cron_add for this conversation, use {delivery_hint} so the \
          message reaches the user.\n\n",
-        time = now.format("%H:%M:%S"),
-        date = now.format("%Y-%m-%d"),
-        weekday = now.format("%A"),
-        tz = now.format("%Z"),
         channel = channel_name,
         reply_target = reply_target,
         sender = sender,
@@ -2466,11 +2459,6 @@ fn compose_outgoing_user_turn_with_context(preamble: &str, raw_user_content: &st
     }
     parts.push(raw_user_content);
     parts.join("\n\n")
-}
-
-fn timestamp_channel_user_content(content: &str) -> String {
-    let now = chrono::Local::now();
-    format!("[{}] {}", now.format("%Y-%m-%d %H:%M:%S %Z"), content)
 }
 
 fn format_whatsapp_group_history_turn(label: &str, sender: &str, content: &str) -> String {
@@ -2523,12 +2511,20 @@ fn attributed_channel_user_turn(
     content.to_string()
 }
 
-fn timestamped_channel_user_history_content(
+fn channel_user_history_content(
     msg: &zeroclaw_api::channel::ChannelMessage,
     label: &str,
 ) -> String {
-    let timestamped_content = timestamp_channel_user_content(&msg.content);
-    attributed_channel_user_turn(msg, label, &timestamped_content)
+    attributed_channel_user_turn(msg, label, &msg.content)
+}
+
+fn channel_user_history_message(msg: &ChannelMessage, label: &str) -> ChatMessage {
+    let mut message = ChatMessage::user(channel_user_history_content(msg, label))
+        .with_attachments(media_pipeline::attachment_references(&msg.attachments));
+    message.timestamp = i64::try_from(msg.timestamp)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1_000));
+    message
 }
 
 fn normalize_cached_channel_turns(turns: Vec<ChatMessage>) -> Vec<ChatMessage> {
@@ -4022,6 +4018,12 @@ impl ChannelConversationOwner {
         if self.owner_by_channel_key.get(&binding.route) != Some(self.ctx.agent_alias.as_ref()) {
             anyhow::bail!("this agent is not serving the conversation's channel");
         }
+        // The synchronous legacy owner cannot acquire native execution
+        // admission. Refuse rather than acknowledge a cache-only exchange
+        // that the event store and the next native turn would never observe.
+        if self.ctx.native_sessions.is_some() {
+            anyhow::bail!("bound conversation access requires the session execution port");
+        }
         Ok(&binding.key)
     }
 }
@@ -4124,7 +4126,9 @@ fn turns_appended_after<'a>(
             known_prefix[known_prefix.len() - n..]
                 .iter()
                 .zip(&live[..n])
-                .all(|(a, b)| a.role == b.role && a.content == b.content)
+                .all(|(a, b)| {
+                    a.role == b.role && a.content == b.content && a.timestamp == b.timestamp
+                })
         })
         .unwrap_or(0);
     &live[overlap..]
@@ -4269,7 +4273,7 @@ fn extract_current_turn_tool_messages(history: &[ChatMessage]) -> Vec<ChatMessag
 fn rollback_orphan_user_turn(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
-    expected_content: &str,
+    expected: &ChatMessage,
 ) -> bool {
     // Serialize per-sender persistence to prevent interleaving across concurrent
     // workers that share the same conversation_history_key
@@ -4284,9 +4288,12 @@ fn rollback_orphan_user_turn(
         return false;
     };
 
-    let should_pop = turns
-        .last()
-        .is_some_and(|turn| turn.role == "user" && turn.content == expected_content);
+    let should_pop = turns.last().is_some_and(|turn| {
+        turn.role == "user"
+            && turn.content == expected.content
+            && turn.timestamp == expected.timestamp
+            && turn.attachments == expected.attachments
+    });
     if !should_pop {
         return false;
     }
@@ -5438,8 +5445,11 @@ async fn handle_runtime_command_for_delivery(
             }
         }
     }
-    if let Err(err) =
-        session_history::send(channel.as_ref(), &SendMessage::reply_to(msg, response)).await
+    if let Err(err) = session_history::send(
+        channel.as_ref(),
+        &SendMessage::reply_to(msg, response).suppress_voice(),
+    )
+    .await
     {
         ::zeroclaw_log::record!(
             WARN,
@@ -8989,13 +8999,10 @@ async fn reconcile_early_ack(
 }
 
 fn record_passive_context(ctx: &ChannelRuntimeContext, msg: &ChannelMessage, history_key: &str) {
-    let timestamped_content =
-        timestamped_channel_user_history_content(msg, WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL);
     append_sender_turn(
         ctx,
         history_key,
-        ChatMessage::user(&timestamped_content)
-            .with_attachments(media_pipeline::attachment_references(&msg.attachments)),
+        channel_user_history_message(msg, WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL),
     );
     ::zeroclaw_log::record!(
         INFO,
@@ -9320,10 +9327,8 @@ async fn process_channel_message_body_inner(
     }
     if msg.passive_context {
         if let Some(native) = &native_history {
-            let context_text = timestamped_channel_user_history_content(
-                &msg,
-                WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL,
-            );
+            let context_text =
+                channel_user_history_content(&msg, WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL);
             let captured = async {
                 let defaults = runtime_defaults_snapshot(ctx.as_ref());
                 let route = get_route_selection(ctx.as_ref(), &msg, &history_key, &defaults);
@@ -9713,11 +9718,8 @@ async fn process_channel_message_body_inner(
             .is_some_and(|turns| !turns.is_empty())
     };
 
-    // Preserve the dated user turn verbatim before the LLM call so interrupted
-    // requests keep the same temporal context as CLI turns. History stores the
-    // full content for every marker type so a later turn can re-load it.
-    let timestamped_content =
-        timestamped_channel_user_history_content(&msg, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+    // Keep time as metadata so interrupted turns retain temporal context
+    // without storing provider-only textual envelopes in message bodies.
     // The returned snapshot is exactly what this turn's own append produced
     // (including any race with a concurrent same-sender worker still in
     // flight), taken under the same lock as the append itself. A separate,
@@ -9725,12 +9727,9 @@ async fn process_channel_message_body_inner(
     // write that landed in between and silently shifting what "this turn's
     // own prefix" means once the post-loop resync tries to reconcile against
     // it (see `turns_appended_after`).
-    let known_prefix = append_sender_turn(
-        ctx.as_ref(),
-        &history_key,
-        ChatMessage::user(&timestamped_content)
-            .with_attachments(media_pipeline::attachment_references(&msg.attachments)),
-    );
+    let current_user_turn =
+        channel_user_history_message(&msg, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+    let known_prefix = append_sender_turn(ctx.as_ref(), &history_key, current_user_turn.clone());
 
     // Build history from per-sender conversation cache.
     let prior_turns = provider_ready_cached_turns(known_prefix.clone());
@@ -10462,6 +10461,28 @@ async fn process_channel_message_body_inner(
     }
     let turn_id = zeroclaw_api::session_events::capture::current_engine_turn_id()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // This frame owns the turn id and the model-switch retry below, so it
+    // backstops the turn's elicitation hint record: a switch handoff whose
+    // provider resolution or construction fails never re-enters the loop,
+    // and the record must not outlive the turn.
+    let _hint_scope = zeroclaw_runtime::agent::loop_::TurnHintScope::new(&turn_id);
+    // The elicitation decision is made HERE, once per logical turn, against
+    // the immutable inbound text — before the provider-visible turn is
+    // composed with the channel preamble (whose channel names real tool
+    // triggers contain) and before any memory enrichment a retry would
+    // otherwise rescan. The engine only consumes the recorded decision.
+    //
+    // It scans under the same exclusion list the turn executes under, so a
+    // tool this sender cannot run is never hinted.
+    zeroclaw_runtime::agent::loop_::prescan_inbound_for_elicitation(
+        Some(ctx.prompt_config.as_ref()),
+        Some(ctx.agent_alias.as_str()),
+        &turn_id,
+        &inbound_content,
+        ctx.tools_registry.as_ref(),
+        ctx.activated_tools.as_ref(),
+        per_turn_excluded_tools,
+    );
     // Bracket the channel turn so lifecycle events
     // reach observers (and, via the broadcast hook, /api/events and
     // /api/events/history) for channel-originated turns — mirroring the CLI
@@ -11084,24 +11105,10 @@ async fn process_channel_message_body_inner(
                 model_notice,
             );
 
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Outbound)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                    .with_duration(
-                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    )
-                    .with_attrs(::serde_json::json!({
-                        "model_provider": route.model_provider,
-                        "model": route.model,
-                        "sender": msg.sender,
-                        "response": scrub_credentials(&delivered_response),
-                    })),
-                "channel_message_outbound"
-            );
-
-            // Retain intermediate tool messages in the working context. The
-            // append-only native trace retains them independently of this cap.
+            // Persist intermediate tool-call/result messages from this turn
+            // so the model retains concrete "I used tools" examples in
+            // context. The append-only native trace retains them independently
+            // of this working-context cap.
             let keep_tool_turns = ctx.agent_cfg.resolved.keep_tool_context_turns;
             if keep_tool_turns > 0 {
                 // Find tool messages for the current turn: everything after
@@ -11264,7 +11271,7 @@ async fn process_channel_message_body_inner(
                         channel.send_final(&send_msg),
                     )
                     .await
-                    .is_ok()
+                    .map(|()| ReplyDelivery::Complete)
                 } else if let Some(ref draft_id) = draft_message_id {
                     // Same channel with draft. For force-voice routing: cancel the
                     // draft placeholder and deliver via send_final() so force_voice
@@ -11299,7 +11306,7 @@ async fn process_channel_message_body_inner(
                             channel.send_final(&message),
                         )
                         .await
-                        .is_ok()
+                        .map(|()| ReplyDelivery::Complete)
                     } else if let Some(route) = turn_route.as_ref().filter(|route| {
                         !route.attachments.is_empty() || !route.locations.is_empty()
                     }) {
@@ -11323,7 +11330,7 @@ async fn process_channel_message_body_inner(
                             channel.send_final(&message),
                         )
                         .await
-                        .is_ok()
+                        .map(|()| ReplyDelivery::Complete)
                     } else {
                         let suppress = suppress_voice_override.unwrap_or(false);
                         let draft_final_response = if channel.supports_multi_message_streaming() {
@@ -11412,7 +11419,7 @@ async fn process_channel_message_body_inner(
                                         .with_attrs(::serde_json::json!({"error": e.to_string()})),
                                     "Native draft delivery unresolved"
                                 );
-                                false
+                                Err(e)
                             }
                             Err(e) => {
                                 ::zeroclaw_log::record!(
@@ -11429,7 +11436,16 @@ async fn process_channel_message_body_inner(
                                 if suppress {
                                     fallback = fallback.suppress_voice();
                                 }
-                                session_history::deliver(native_history.as_ref(),&native_turn_id,channel.name(),&delivery_recipient,&delivered_response,channel.send_final(&fallback)).await.is_ok()
+                                session_history::deliver(
+                                    native_history.as_ref(),
+                                    &native_turn_id,
+                                    channel.name(),
+                                    &delivery_recipient,
+                                    &delivered_response,
+                                    channel.send_final(&fallback),
+                                )
+                                .await
+                                .map(|()| ReplyDelivery::Complete)
                             }
                         }
                     }
@@ -11461,7 +11477,7 @@ async fn process_channel_message_body_inner(
                     )
                     .await
                     {
-                        Ok(()) => true,
+                        Ok(()) => Ok(ReplyDelivery::Complete),
                         Err(e) => {
                             ::zeroclaw_log::record!(
                                 ERROR,
@@ -11708,7 +11724,7 @@ async fn process_channel_message_body_inner(
                 let should_rollback_user_turn =
                     context_window_exceeded.is_none() && should_rollback_failed_user_turn(&e);
                 let rolled_back = should_rollback_user_turn
-                    && rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+                    && rollback_orphan_user_turn(ctx.as_ref(), &history_key, &current_user_turn);
 
                 if !rolled_back {
                     // Close the orphan user turn so subsequent messages don't
@@ -17153,7 +17169,7 @@ pub async fn start_channels_with_history(
                 config_arc.clone(),
             ))
         });
-        source.families().await?;
+        source.sessions().await?;
         Some(source)
     } else {
         None
@@ -19133,6 +19149,82 @@ pub(crate) mod tests {
         })
     }
 
+    #[test]
+    fn non_native_channel_prompt_keeps_send_via_routing_without_faking_a_turn() {
+        let workspace = make_workspace();
+        let tool = zeroclaw_runtime::tools::SendViaTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            Arc::new(HashMap::new),
+        );
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(tool)];
+        let names: HashSet<&str> = tools.iter().map(|tool| tool.name()).collect();
+        let before = tools[0].parameters_schema();
+        assert_eq!(before["required"], serde_json::json!(["target", "body"]));
+        let owned: Vec<_> = tools
+            .iter()
+            .map(|tool| channel_prompt_tool_spec(tool.as_ref()))
+            .collect();
+        let mut descriptions: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|spec| (spec.name.as_str(), spec.description.as_str()))
+            .collect();
+        let mut deferred = String::new();
+        assert!(apply_text_tool_prompt_policy(
+            false,
+            false,
+            &mut descriptions,
+            &mut deferred
+        ));
+        let mut prompt = build_system_prompt_with_mode_and_autonomy(
+            workspace.path(),
+            "fixture-model",
+            &descriptions,
+            &[],
+            None,
+            None,
+            None,
+            false,
+            zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            false,
+            0,
+            false,
+            false,
+            None,
+        );
+        prompt.push_str(&build_channel_text_tool_instructions(&tools, &names));
+        assert!(prompt.contains("Without `body`"));
+        assert!(prompt.contains("routing instruction"));
+        assert!(!prompt.contains("this task has no active channel"));
+        let parameters = prompt
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Parameters: `")
+                    .and_then(|s| s.strip_suffix('`'))
+            })
+            .expect("rendered parameters");
+        let schema: serde_json::Value = serde_json::from_str(parameters).expect("valid schema");
+        assert!(
+            schema.get("required").is_none(),
+            "channel routing can omit body"
+        );
+        // Static projection must not alter shared tool metadata or install a
+        // routing owner. Gateway WebSocket/background builders stay headless.
+        assert_eq!(tools[0].parameters_schema(), before);
+        let background =
+            zeroclaw_runtime::agent::loop_::build_tool_instructions_for_names(&tools, &names);
+        assert!(background.contains("this task has no active channel"));
+        assert_eq!(
+            tools[0].parameters_schema()["required"],
+            serde_json::json!(["target", "body"])
+        );
+        assert!(
+            !zeroclaw_runtime::tools::TURN_ROUTING
+                .try_with(|handle| handle.is_some())
+                .unwrap_or(false)
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn ingress_task_tracker_reaps_completed_tasks_before_spawning() {
         let tracker = IngressTaskTracker::new();
@@ -19167,7 +19259,7 @@ pub(crate) mod tests {
             ..ChannelMessage::new("1", "alice", "-100200300", "I'll deploy", "telegram", 0)
         };
 
-        let rendered = timestamped_channel_user_history_content(&msg, "Observed group message");
+        let rendered = channel_user_history_content(&msg, "Observed group message");
 
         assert!(
             rendered.contains("alice"),
@@ -23123,20 +23215,29 @@ api_key = "anthropic-key"
         assert!(normalized[0].content.contains("summarize this"));
     }
 
-    // A tool result's content is a structured envelope. A follow-up turn must be
-    // kept as its own turn instead of being appended to it: the appended prose
-    // makes the envelope unparseable, and the OpenAI-compatible adapter then
-    // sends `role=tool` without `tool_call_id`, which strict providers (e.g.
-    // DeepSeek) reject for the whole request.
+    // A follow-up user turn keeps its own role and cannot rewrite tool evidence.
     #[test]
-    fn normalize_cached_channel_turns_keeps_tool_envelope_when_user_follows_tool() {
-        let envelope = r#"{"content":"sync output","tool_call_id":"call_1","attachments":[]}"#;
+    fn normalize_cached_channel_turns_keeps_tool_result_when_user_follows_tool() {
         let turns = vec![
             ChatMessage::user("upgrade the host packages"),
-            ChatMessage::assistant(
-                r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{}"}]}"#,
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    extra_content: None,
+
+                    id: ("call_1").into(),
+                    name: ("shell").into(),
+                    arguments: ("{}").into(),
+                }],
+                None,
             ),
-            ChatMessage::tool(envelope),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: ("call_1").into(),
+                tool_name: ("").into(),
+                success: None,
+                content: ("sync output").into(),
+                attachments: vec![],
+            }),
             ChatMessage::user("upgrade the host packages"),
         ];
 
@@ -23148,14 +23249,12 @@ api_key = "anthropic-key"
             "the follow-up user turn must survive as its own turn: {normalized:?}"
         );
         assert_eq!(normalized[2].role, "tool");
-        assert_eq!(
-            normalized[2].content, envelope,
-            "a tool envelope must never be rewritten by turn normalization"
-        );
+        assert_eq!(normalized[2].content, "sync output");
         assert_eq!(normalized[3].role, "user");
-        let parsed: serde_json::Value = serde_json::from_str(&normalized[2].content)
-            .expect("the tool envelope must stay valid JSON");
-        assert_eq!(parsed["tool_call_id"], "call_1");
+        assert_eq!(
+            normalized[2].tool_result.as_ref().unwrap().tool_call_id,
+            "call_1"
+        );
     }
 
     #[test]
@@ -23437,17 +23536,11 @@ api_key = "anthropic-key"
     }
 
     #[test]
-    fn timestamp_channel_user_content_adds_wall_clock_prefix() {
-        let stamped = timestamp_channel_user_content("hello");
-
-        assert!(
-            stamped.starts_with('['),
-            "timestamped content should start with a bracketed timestamp: {stamped}"
-        );
-        assert!(
-            stamped.contains("] hello"),
-            "timestamped content should preserve the user message after the timestamp: {stamped}"
-        );
+    fn channel_history_keeps_body_and_platform_time_separate() {
+        let msg = ChannelMessage::new("1", "alice", "room", "hello", "telegram", 42);
+        let message = channel_user_history_message(&msg, "Observed");
+        assert_eq!(message.content, "hello");
+        assert_eq!(message.timestamp, Some(42_000));
     }
 
     #[test]
@@ -23549,7 +23642,16 @@ api_key = "anthropic-key"
             sop_driver_sink: None,
         };
 
-        assert!(rollback_orphan_user_turn(&ctx, &sender, "pending"));
+        assert!(!rollback_orphan_user_turn(
+            &ctx,
+            &sender,
+            &ChatMessage::user("pending").with_timestamp(42)
+        ));
+        assert!(rollback_orphan_user_turn(
+            &ctx,
+            &sender,
+            &ChatMessage::user("pending")
+        ));
 
         let locked_histories = ctx
             .conversation_histories
@@ -24856,7 +24958,7 @@ api_key = "anthropic-key"
     /// lifecycle test focused on the real post-tool transition rather than an
     /// approval-path short circuit.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn test_runtime_ctx_with_observer_and_tools(
+    fn test_runtime_ctx_with_observer_and_tools(
         channel: Arc<dyn Channel>,
         model_provider: Arc<dyn ModelProvider>,
         prompt_config: zeroclaw_config::schema::Config,
@@ -25119,6 +25221,7 @@ api_key = "anthropic-key"
                 .unwrap()
                 .extend(request.messages.iter().map(|m| m.content.clone()));
             Ok(zeroclaw_api::model_provider::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -31470,6 +31573,8 @@ api_key = "other-key"
                 Vec::new()
             };
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
+
                 text: Some(String::new()),
                 tool_calls,
                 usage: None,
@@ -39728,10 +39833,8 @@ api_key = "other-key"
         let alice = shared_topic_message("alice", "m1", "the budget file is v3");
         let bob = shared_topic_message("bob", "m2", "use v4 instead");
 
-        let alice_turn =
-            timestamped_channel_user_history_content(&alice, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
-        let bob_turn =
-            timestamped_channel_user_history_content(&bob, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+        let alice_turn = channel_user_history_content(&alice, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+        let bob_turn = channel_user_history_content(&bob, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
 
         assert!(
             alice_turn.starts_with("[Message from alice]\n"),
@@ -39748,8 +39851,7 @@ api_key = "other-key"
         // change when per_user_session = true).
         let mut solo = shared_topic_message("alice", "m3", "just me here");
         solo.conversation_scope = zeroclaw_api::channel::ChannelConversationScope::Sender;
-        let solo_turn =
-            timestamped_channel_user_history_content(&solo, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+        let solo_turn = channel_user_history_content(&solo, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
         assert!(
             !solo_turn.contains("[Message from"),
             "sender-scoped turns must stay unlabelled: {solo_turn}"
@@ -39760,8 +39862,7 @@ api_key = "other-key"
         wa.channel = "whatsapp".into();
         wa.reply_target = "12036302@g.us".into();
         wa.conversation_scope = zeroclaw_api::channel::ChannelConversationScope::Sender;
-        let wa_turn =
-            timestamped_channel_user_history_content(&wa, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+        let wa_turn = channel_user_history_content(&wa, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
         assert!(
             wa_turn.starts_with("[Current WhatsApp group message from carol]\n"),
             "whatsapp group label must be unchanged: {wa_turn}"
@@ -39777,8 +39878,7 @@ api_key = "other-key"
         dm.channel = "wecom_ws".into();
         dm.reply_target = "user--user-1".into();
         dm.thread_ts = None;
-        let dm_turn =
-            timestamped_channel_user_history_content(&dm, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+        let dm_turn = channel_user_history_content(&dm, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
         assert!(
             !dm_turn.contains("[Message from"),
             "a single-party WeCom chat must not gain attribution: {dm_turn}"
@@ -39789,8 +39889,7 @@ api_key = "other-key"
         group.channel = "wecom_ws".into();
         group.reply_target = "group--room-9".into();
         group.thread_ts = None;
-        let group_turn =
-            timestamped_channel_user_history_content(&group, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
+        let group_turn = channel_user_history_content(&group, WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL);
         assert!(
             group_turn.starts_with("[Message from user-1]\n"),
             "a WeCom group room must keep speaker attribution: {group_turn}"
@@ -47398,8 +47497,8 @@ api_key = "other-key"
         assert!(!calls[0][0].1.contains("\"other-room\""));
         assert!(!calls[0][0].1.contains("\"other-agent\""));
         assert_eq!(calls[0][1].0, "user");
-        // User turn now carries the volatile preamble (turn-context, memory
-        // context) followed by the timestamped user content.
+        // User turn carries the volatile preamble and literal content; its
+        // timestamp is a separate structured field.
         assert!(calls[0][1].1.contains("[turn-context]"));
         assert!(
             calls[0][1].1.contains(MEMORY_CONTEXT_OPEN),
@@ -47421,15 +47520,11 @@ api_key = "other-key"
             .peek("test-channel_chat-ctx_alice")
             .expect("history should be stored for sender");
         assert_eq!(turns[0].role, "user");
-        // Cached history must be the raw timestamped user content with NO
+        // Cached history must be the raw user content with NO
         // [turn-context] preamble and NO memory context — those only live on
         // the outgoing LLM call, not in the persisted session log.
-        assert!(turns[0].content.starts_with('['));
-        assert!(
-            turns[0].content.contains("] hello"),
-            "stored channel user turn should be timestamped: {}",
-            turns[0].content
-        );
+        assert_eq!(turns[0].content, "hello");
+        assert!(turns[0].timestamp.is_some());
         assert!(
             !turns[0].content.contains("[turn-context]"),
             "cached history must not include the runtime preamble (would accumulate): {}",
@@ -52507,11 +52602,8 @@ This is an example JSON object for profile settings."#;
             .expect("history should exist for sender");
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].role, "user");
-        assert!(
-            turns[0].content.contains("] What is WAL?"),
-            "follow-up user turn should be timestamped: {}",
-            turns[0].content
-        );
+        assert_eq!(turns[0].content, "What is WAL?");
+        assert!(turns[0].timestamp.is_some());
         assert_eq!(turns[1].role, "assistant");
         assert_eq!(turns[1].content, "ok");
         assert!(
@@ -52681,11 +52773,8 @@ This is an example JSON object for profile settings."#;
             .expect("history should exist for sender");
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].role, "user");
-        assert!(
-            turns[0].content.contains("] What is WAL?"),
-            "follow-up user turn should be timestamped: {}",
-            turns[0].content
-        );
+        assert_eq!(turns[0].content, "What is WAL?");
+        assert!(turns[0].timestamp.is_some());
         assert_eq!(turns[1].role, "assistant");
         assert_eq!(turns[1].content, "ok");
         assert!(
@@ -57725,8 +57814,8 @@ Done."#;
             "preamble must carry sender (for disambiguation): {preamble}"
         );
         assert!(
-            preamble.contains("weekday="),
-            "preamble must carry the weekday (pins the fix/channels weekday field): {preamble}"
+            !preamble.contains("weekday=") && !preamble.contains("time="),
+            "provider dispatch owns temporal rendering: {preamble}"
         );
         assert!(
             preamble.contains("message_id=msg-xyz789"),

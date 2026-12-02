@@ -15,7 +15,53 @@ pub(crate) struct ResolvedVisionProvider {
     pub(crate) model: String,
 }
 
-/// The exact `file_read` read ledger for one image-reference path: the
+/// The provider source a turn was built from, for resolving its vision route.
+///
+/// A turn that holds one asks this source for the configured vision route,
+/// with the turn's principal, instead of building the route from config; a
+/// refusal ends routing. A turn without one (a configless test agent) keeps
+/// the direct factory.
+#[derive(Clone, Copy)]
+pub(crate) struct VisionProviderSource<'a> {
+    pub(crate) source: &'a dyn crate::composition::ProviderSource,
+    pub(crate) agent_alias: &'a str,
+    pub(crate) principal: Option<&'a zeroclaw_api::principal::PrincipalId>,
+}
+
+impl<'a> VisionProviderSource<'a> {
+    /// The vision source for a turn bound to `binding` as `agent_alias`.
+    pub(crate) fn from_binding(
+        binding: &'a crate::composition::BoundCapabilities,
+        agent_alias: &'a str,
+    ) -> Self {
+        Self {
+            source: binding.capabilities.providers.as_ref(),
+            agent_alias,
+            principal: binding.principal.as_ref(),
+        }
+    }
+}
+
+/// The model a configured `<family>.<alias>` entry names, as the alias-aware
+/// vision factory reports it: `None` for a bare family, a colon ref, an alias
+/// with no configured entry, or an entry without a model.
+fn configured_route_model(config: &Config, provider_ref: &str) -> Option<String> {
+    let (family, alias) = provider_ref.split_once('.')?;
+    if family.contains(':') {
+        return None;
+    }
+    config
+        .providers
+        .models
+        .find(family, alias)?
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(ToString::to_string)
+}
+
+/// The exact `file_read` read ledger for one image-marker path: the
 /// string-level `is_path_allowed` check first (no filesystem access for a
 /// path it rejects), then the same symlink-aware readability check
 /// `file_read` applies (`resolve_tool_path` + `is_resolved_path_readable`).
@@ -1808,5 +1854,117 @@ model = "vision-model"
             "multimodal.vision_model must override the provider alias model"
         );
         server.abort();
+    }
+    /// DECISIVE, no-vision route: a tool-result carrier with one declared
+    /// attachment and marker-looking body text. The degrade strips exactly
+    /// the declared attachment; the body — including its literal marker —
+    /// survives byte for byte, so a model reading source that mentions the
+    /// marker syntax still sees what the tool printed.
+    #[tokio::test]
+    async fn no_vision_degrade_strips_carrier_attachments_not_bodies() {
+        struct NonVisionPrimary;
+        #[async_trait::async_trait]
+        impl ModelProvider for NonVisionPrimary {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+            fn capabilities_for_model(
+                &self,
+                _model: &str,
+            ) -> zeroclaw_api::model_provider::ProviderCapabilities {
+                zeroclaw_api::model_provider::ProviderCapabilities {
+                    vision: false,
+                    ..Default::default()
+                }
+            }
+        }
+        impl zeroclaw_api::attribution::Attributable for NonVisionPrimary {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "NonVisionPrimary"
+            }
+        }
+
+        let body = "the source contains [IMAGE:/tmp/example.png] as literal text";
+        let carrier =
+            tool_result(body).with_attachments(vec![zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "/tmp/real.png".into(),
+            }]);
+        let history = vec![
+            ChatMessage::user("read the multimodal source".to_string()),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "call-test".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            carrier,
+        ];
+
+        let (vision, degrade) = resolve_vision_provider(
+            None,
+            &NonVisionPrimary,
+            &history,
+            &MultimodalConfig::default(),
+            "primary",
+            "primary-model",
+            "primary-model",
+            None,
+            None,
+        )
+        .await
+        .expect("no capability error on a plain degrade");
+        assert!(vision.is_none());
+        assert!(degrade, "the declared attachment must trigger the degrade");
+
+        let prepared =
+            prepare_messages_for_iteration(&history, &MultimodalConfig::default(), true, None)
+                .await
+                .expect("degrade preparation succeeds");
+        assert!(prepared.messages[2].attachments.is_empty());
+        assert_eq!(
+            prepared.messages[2].content,
+            format!("{body}\n\n(media attachment omitted)")
+        );
+
+        // A carrier whose body only LOOKS like it carries images never
+        // triggers the vision machinery at all: its count is zero.
+        let text_only = tool_result(body);
+        let history = vec![
+            ChatMessage::user("read the source again".to_string()),
+            text_only.clone(),
+        ];
+        assert_eq!(multimodal::count_image_attachments(&history), 0);
+        let (_, degrade) = resolve_vision_provider(
+            None,
+            &NonVisionPrimary,
+            &history,
+            &MultimodalConfig::default(),
+            "primary",
+            "primary-model",
+            "primary-model",
+            None,
+            None,
+        )
+        .await
+        .expect("no capability error");
+        assert!(!degrade, "body markers alone must not degrade anything");
     }
 }

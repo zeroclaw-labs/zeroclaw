@@ -494,17 +494,12 @@ impl JsonlEventStore {
     ) -> Result<Vec<u8>, AppendError> {
         let mut raw = Vec::new();
         filesystem::reader(&self.path(directory, &reference.id, extension)?)
-            .and_then(|file| file.take(MAX_PAGE_BYTES as u64 + 1).read_to_end(&mut raw))
+            .and_then(|mut file| file.read_to_end(&mut raw))
             .map_err(|error| {
                 AppendError::Corrupt(format!(
                     "committed {directory} file missing or unreadable: {error}"
                 ))
             })?;
-        if raw.len() > MAX_PAGE_BYTES {
-            return Err(AppendError::Corrupt(
-                "committed file exceeds size limit".into(),
-            ));
-        }
         Ok(raw)
     }
     fn write_file(
@@ -702,14 +697,7 @@ impl JsonlEventStore {
                     let mut file = filesystem::reader(&self.payload_path(&payload.payload_id)?)
                         .map_err(storage)?;
                     let mut bytes = Vec::new();
-                    file.take(MAX_PAGE_BYTES as u64 + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(storage)?;
-                    if bytes.len() > MAX_PAGE_BYTES {
-                        return Err(AppendError::Corrupt(
-                            "structural payload exceeds size limit".into(),
-                        ));
-                    }
+                    file.read_to_end(&mut bytes).map_err(storage)?;
                     Some(bytes)
                 };
                 committed_payloads.push(zeroclaw_api::session_events::payloads::StoredPayload {
@@ -1156,8 +1144,8 @@ impl SessionEventStore for JsonlEventStore {
             PayloadDisposition::Redacted => return Ok(PayloadRead::Redacted),
             PayloadDisposition::Present => {}
         }
-        let file = filesystem::reader(&self.payload_path(payload_id).map_err(as_read)?).map_err(
-            |error| {
+        let mut file = filesystem::reader(&self.payload_path(payload_id).map_err(as_read)?)
+            .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     ReadError::PayloadMissing(payload_id.to_string())
                 } else {

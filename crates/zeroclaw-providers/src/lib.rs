@@ -18,6 +18,9 @@ pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
 mod output;
+pub mod transcription;
+pub mod tts;
+pub mod turn_accounting;
 // glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
 pub mod kilocli;
@@ -92,6 +95,7 @@ pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&trait
             })
         })
 }
+mod message_time;
 mod request_payload;
 
 #[cfg(test)]
@@ -770,6 +774,8 @@ pub struct ModelProviderRuntimeOptions {
     /// instead of silently reverting to defaults and re-trimming history a
     /// configured request had legitimately accepted.
     pub multimodal: zeroclaw_config::schema::MultimodalConfig,
+    /// Installation-level translation rules for standalone provider image fetches.
+    pub nat64_prefixes: Vec<String>,
     /// How compatible chat-completions providers handle images a structured
     /// role=`tool` result declares in its `attachments` array; results without
     /// attachments pass their text verbatim under both settings.

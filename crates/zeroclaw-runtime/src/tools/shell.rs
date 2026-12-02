@@ -462,13 +462,30 @@ impl Tool for ShellTool {
                     append_truncation_marker(&mut stderr, "\n... [stderr truncated at 1MB]");
                 }
 
+                let success = status.success();
+                // On failure, put the exit status plus stderr (or stdout if
+                // stderr is empty) into `error`. Leaving `error` empty made
+                // run logs show `"error":""` and hid the command's diagnostic
+                // from the model. When stdout is used as the failure detail,
+                // clear `output` so the dispatcher does not fold a duplicate
+                // copy into the model-visible text.
+                let used_stdout_as_error =
+                    !success && stderr.trim_end().is_empty() && !stdout.trim_end().is_empty();
                 ToolResult {
-                    success: status.success(),
-                    output: stdout.into(),
-                    error: if stderr.is_empty() {
-                        None
+                    success,
+                    output: if used_stdout_as_error {
+                        ToolOutput::default()
                     } else {
-                        Some(stderr)
+                        stdout.clone().into()
+                    },
+                    error: if success {
+                        if stderr.is_empty() {
+                            None
+                        } else {
+                            Some(stderr)
+                        }
+                    } else {
+                        Some(format_shell_failure_error(status, &stderr, &stdout))
                     },
                 }
             }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ChevronDown, ChevronUp, Pause, Play, Plus, RefreshCw, X } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import type { LogEvent, LogsQueryParams, LogsResponse } from '@/lib/api';
@@ -151,7 +151,6 @@ function fetchLogs(params: LogsQueryParams): Promise<LogsResponse> {
 
 export default function Logs() {
   const [filter, setFilter] = useState<FilterState>(DEFAULT_FILTER);
-  const [loadedFilter, setLoadedFilter] = useState<FilterState | null>(null);
   const [events, setEvents] = useState<LogEvent[]>([]);
   const [daemonStartedAt, setDaemonStartedAt] = useState('');
   const [attributionKeys, setAttributionKeys] = useState<string[]>([]);
@@ -189,8 +188,10 @@ export default function Logs() {
   daemonStartedAtRef.current = daemonStartedAt;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
-  // A new initial load invalidates pending pages and polls, including a
-  // manual refresh of the same filter.
+  // Monotonic request-id for initialLoad. Changing the filter quickly can let
+  // an older fetch resolve last; we stamp each call and only apply its results
+  // if it's still the latest, so a superseded request can't clobber the list
+  // (or cursor/atEnd/error) with rows that don't match the current filter.
   const loadSeqRef = useRef(0);
 
   const mergeNewer = useCallback((incoming: LogEvent[]) => {
@@ -210,19 +211,17 @@ export default function Logs() {
 
   const initialLoad = useCallback(async () => {
     const seq = ++loadSeqRef.current;
-    const requestedFilter = filterRef.current;
-    const isCurrent = () => seq === loadSeqRef.current && requestedFilter === filterRef.current;
     setLoading(true);
-    setLoadingOlder(false);
     setError(null);
     try {
-      const sinceTs = requestedFilter.sinceDaemonStart
+      const sinceTs = filterRef.current.sinceDaemonStart
         ? daemonStartedAtRef.current || undefined
         : undefined;
-      const response = await fetchLogs(buildQueryParams(requestedFilter, { sinceTs }));
-      if (!isCurrent()) return;
+      const response = await fetchLogs(buildQueryParams(filterRef.current, { sinceTs }));
+      // Superseded by a newer load (e.g. filter changed mid-flight): drop the
+      // result entirely so we never overwrite the list with stale rows.
+      if (seq !== loadSeqRef.current) return;
       setEvents(response.events);
-      setLoadedFilter(requestedFilter);
       // Normalize omitted vs explicit-null: older daemons omit the
       // field entirely (JSON.parse → `undefined`), newer daemons emit
       // explicit `null`. `loadOlder`'s `!== null` check must treat both
@@ -236,9 +235,12 @@ export default function Logs() {
       setAttributionKeys(response.attribution_keys ?? []);
       setDaemonStartedAt(response.daemon_started_at);
     } catch (err) {
-      if (isCurrent()) setError(err instanceof Error ? err.message : String(err));
+      if (seq !== loadSeqRef.current) return;
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (isCurrent()) setLoading(false);
+      // Only the latest request owns the loading flag; a superseded request
+      // clearing it would falsely signal completion while a newer one runs.
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -256,18 +258,15 @@ export default function Logs() {
   const tickRef = useRef<() => Promise<void>>(async () => {});
   const tick = useCallback(
     async (isStale: () => boolean = () => false) => {
-      const requestedFilter = filterRef.current;
-      if (loading || loadedFilter !== requestedFilter) return;
-      const seq = loadSeqRef.current;
       const newest = eventsRef.current[0];
       const sinceTs = newest
         ? newest['@timestamp']
         : daemonStartedAtRef.current || undefined;
       try {
         const response = await fetchLogs(
-          buildQueryParams(requestedFilter, { sinceTs }),
+          buildQueryParams(filterRef.current, { sinceTs }),
         );
-        if (isStale() || seq !== loadSeqRef.current || requestedFilter !== filterRef.current) return;
+        if (isStale()) return;
         if (response.events.length > 0) mergeNewer(response.events);
         setHistoryIncomplete((prev) => prev || (response.incomplete ?? false));
         if (response.daemon_started_at) setDaemonStartedAt(response.daemon_started_at);
@@ -277,7 +276,7 @@ export default function Logs() {
         // Refresh surfaces errors prominently.
       }
     },
-    [loadedFilter, loading, mergeNewer],
+    [mergeNewer],
   );
   // Keep the manual Resume entry point pointed at the latest tick. Resume
   // clears pausedRef and calls this directly to close the pause gap inline.
@@ -295,10 +294,6 @@ export default function Logs() {
   );
 
   const loadOlder = useCallback(async () => {
-    const requestedFilter = filterRef.current;
-    if (loading || loadedFilter !== requestedFilter) return;
-    const seq = loadSeqRef.current;
-    const isCurrent = () => seq === loadSeqRef.current && requestedFilter === filterRef.current;
     // Prefer the segment cursor: it is the only cursor that can advance once
     // the oldest event on a page lives in a rotated archive (the daemon sets
     // `next_cursor_line_offset` to null in that case). Fall back to the plain
@@ -312,7 +307,7 @@ export default function Logs() {
     setLoadingOlder(true);
     setError(null);
     try {
-      const params = buildQueryParams(requestedFilter);
+      const params = buildQueryParams(filterRef.current, {});
       if (hasSegmentCursor) {
         params.until_segment_cursor = cursorOlderSegment!;
       } else if (hasOffsetCursor) {
@@ -322,7 +317,6 @@ export default function Logs() {
         params.until_id = cursorOlderLegacy![1];
       }
       const response = await fetchLogs(params);
-      if (!isCurrent()) return;
       setEvents((prev) => {
         const byId = new Map<string, LogEvent>();
         for (const event of prev) byId.set(event.id, event);
@@ -340,16 +334,14 @@ export default function Logs() {
       setAtEnd(response.at_end);
       setHistoryIncomplete((prev) => prev || (response.incomplete ?? false));
     } catch (err) {
-      if (isCurrent()) setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (isCurrent()) setLoadingOlder(false);
+      setLoadingOlder(false);
     }
-  }, [
-    atEnd, cursorOlderSegment, cursorOlderOffset, cursorOlderLegacy,
-    loadedFilter, loading, loadingOlder,
-  ]);
+  }, [atEnd, cursorOlderSegment, cursorOlderOffset, cursorOlderLegacy, loadingOlder]);
 
   // Filter changes invalidate the ring — re-base from the new constraints.
+  const filterKey = useMemo(() => JSON.stringify(filter), [filter]);
   const skipFirstFilterRefetch = useRef(true);
   useEffect(() => {
     if (skipFirstFilterRefetch.current) {
@@ -358,7 +350,7 @@ export default function Logs() {
     }
     const timer = window.setTimeout(() => void initialLoad(), 200);
     return () => window.clearTimeout(timer);
-  }, [filter, initialLoad]);
+  }, [filterKey, initialLoad]);
 
   const setFieldEq = useCallback((key: string, value: string) => {
     setFilter((prev) => {
@@ -632,10 +624,7 @@ export default function Logs() {
               variant="ghost"
               size="sm"
               onClick={() => void loadOlder()}
-              disabled={
-                loading || loadedFilter !== filter || loadingOlder ||
-                (cursorOlderOffset === null && cursorOlderLegacy === null)
-              }
+              disabled={loadingOlder || (cursorOlderOffset === null && cursorOlderLegacy === null)}
             >
               {loadingOlder ? t('common.loading') : t('logs.load_older')}
             </Button>

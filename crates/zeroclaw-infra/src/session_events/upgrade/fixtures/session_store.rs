@@ -6,7 +6,6 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_api::session_backend::SessionBackend;
 pub use zeroclaw_api::session_keys::sanitize_session_key;
 
 type MutationLock = parking_lot::Mutex<()>;
@@ -445,27 +444,6 @@ impl SessionBackend for SessionStore {
         self.append(session_key, message)
     }
 
-    fn append_authorized(
-        &self,
-        session_key: &str,
-        message: &ChatMessage,
-        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
-        committed: &mut dyn FnMut(),
-    ) -> std::io::Result<usize> {
-        let _guard = self.mutation_guard()?;
-        if !is_regular_jsonl_session_file(&self.session_path(session_key)) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Session not found",
-            ));
-        }
-        let _authority = authorize(None)?;
-        let count = self.try_load(session_key)?.len() + 1;
-        self.append_unlocked(session_key, message)?;
-        committed();
-        Ok(count)
-    }
-
     fn remove_last(&self, session_key: &str) -> std::io::Result<bool> {
         self.remove_last(session_key)
     }
@@ -562,29 +540,6 @@ impl SessionBackend for SessionStore {
 
     fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {
         self.clear_messages(session_key)
-    }
-
-    fn with_session_owner(
-        &self,
-        _session_key: &str,
-        effect: &mut dyn FnMut(Option<&str>) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        let _guard = self.mutation_guard()?;
-        effect(None)
-    }
-
-    fn delete_session_authorized(
-        &self,
-        session_key: &str,
-        expected_owner: Option<&str>,
-        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
-    ) -> std::io::Result<bool> {
-        let _guard = self.mutation_guard()?;
-        let _authority = authorize(None)?;
-        if expected_owner.is_some() {
-            return Ok(false);
-        }
-        self.delete_session_unlocked(session_key)
     }
 
     fn delete_session(&self, session_key: &str) -> std::io::Result<bool> {

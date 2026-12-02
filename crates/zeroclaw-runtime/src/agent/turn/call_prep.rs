@@ -33,6 +33,15 @@ pub(crate) struct PreparationAborted {
     pub(crate) ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
 }
 
+impl From<anyhow::Error> for PreparationAborted {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            ordered_results: Vec::new(),
+        }
+    }
+}
+
 impl std::fmt::Debug for PreparationAborted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparationAborted")
@@ -494,7 +503,7 @@ pub(crate) async fn prepare_tool_calls(
                     }
                     abandon_prepared_context(ctx, &hook_context, &tool_name).await;
                     invalidate_prepared_batch(&capture_handles, "tool_preparation_failed").await?;
-                    return Err(error);
+                    return Err(error.into());
                 }
             }
         } else {
@@ -532,7 +541,7 @@ pub(crate) async fn prepare_tool_calls(
                 if let Some(port) = &capture {
                     port.invalidate("tool_preparation_failed").await?;
                 }
-                return Err(error);
+                return Err(error.into());
             }
             ApprovalGateOutcome::Cancelled => {
                 // Preparation aborts before execution takes ownership of
@@ -545,7 +554,10 @@ pub(crate) async fn prepare_tool_calls(
                 if let Some(port) = &capture {
                     port.invalidate("tool_preparation_cancelled").await?;
                 }
-                return Err(ToolLoopCancelled.into());
+                return Err(PreparationAborted {
+                    error: ToolLoopCancelled.into(),
+                    ordered_results,
+                });
             }
         };
         // An approved call is not an approval loop: drop its signature from

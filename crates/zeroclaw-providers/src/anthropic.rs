@@ -369,6 +369,61 @@ pub(crate) fn anthropic_thinking_style(model: &str) -> AnthropicThinkingStyle {
     }
 }
 
+/// Whether `model` runs Anthropic's prefix check on replayed thinking blocks
+/// ("preserved thinking"), the check `thinking.block_binding` controls.
+/// Anthropic lists Fable and Mythos 5.1 and 5.2, and Opus, Sonnet and Haiku
+/// 5.5; later versions in those families are taken to run it too. Opus 4.7
+/// and 4.8 and the 5.0 models (Opus 5, Sonnet 5, Fable 5, Mythos 5) don't,
+/// and neither do IDs with no such version. Every model that runs the check
+/// thinks adaptively when a request omits `thinking`.
+pub(crate) fn anthropic_has_preserved_thinking(model: &str) -> bool {
+    match claude_model_family_version(model) {
+        Some(("fable" | "mythos", version)) => version >= (5, 1),
+        Some(("opus" | "sonnet" | "haiku", version)) => version >= (5, 5),
+        _ => false,
+    }
+}
+
+/// `(major, minor)` of the first `claude-<family>-<major>[-<minor>]` token
+/// in a model ID. A missing minor is `0`.
+fn claude_model_version(model: &str) -> Option<(u32, u32)> {
+    claude_model_family_version(model).map(|(_, version)| version)
+}
+
+/// The family and `(major, minor)` of the first
+/// `claude-<family>-<major>[-<minor>]` token in a model ID.
+fn claude_model_family_version(model: &str) -> Option<(&'static str, (u32, u32))> {
+    const FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
+    model.match_indices("claude-").find_map(|(at, token)| {
+        let rest = &model[at + token.len()..];
+        let family = FAMILIES
+            .iter()
+            .copied()
+            .find(|family| rest.starts_with(family))?;
+        let rest = rest[family.len()..].strip_prefix('-')?;
+        let (major, rest) = leading_version_number(rest)?;
+        // A minor is one or two digits after `-` or `.`. An eight-digit
+        // snapshot date is not a minor, and neither is a later component
+        // such as the `2` in `claude-opus-4-5-2`.
+        let minor = rest
+            .strip_prefix('-')
+            .or_else(|| rest.strip_prefix('.'))
+            .and_then(leading_version_number)
+            .map_or(0, |(minor, _)| minor);
+        Some((family, (major, minor)))
+    })
+}
+
+/// Splits a leading run of one or two ASCII digits off `s`. A longer run is
+/// a date or build number, not a version component.
+fn leading_version_number(s: &str) -> Option<(u32, &str)> {
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&digits) {
+        return None;
+    }
+    Some((s[..digits].parse().ok()?, &s[digits..]))
+}
+
 #[derive(Debug, Serialize)]
 struct NativeMessage {
     role: String,
@@ -4924,6 +4979,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     fn should_cache_conversation_short() {
         let messages = vec![
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -4932,6 +4988,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: "System prompt".to_string(),
             },
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -4949,6 +5006,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn should_cache_conversation_long() {
         let mut messages = vec![ChatMessage {
+            timestamp: None,
             tool_calls: Vec::new(),
             tool_result: None,
             reasoning_content: None,
@@ -4959,6 +5017,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Add 3 non-system messages
         for i in 0..3 {
             messages.push(ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -4974,6 +5033,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn should_cache_conversation_boundary() {
         let messages = vec![ChatMessage {
+            timestamp: None,
             tool_calls: Vec::new(),
             tool_result: None,
             reasoning_content: None,
@@ -4989,6 +5049,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Add one more to cross boundary (>1)
         let messages = vec![
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -4997,6 +5058,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: "Hello".to_string(),
             },
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -5452,6 +5514,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_small_system_prompt_uses_blocks_with_cache() {
         let messages = vec![ChatMessage {
+            timestamp: None,
             tool_calls: Vec::new(),
             tool_result: None,
             reasoning_content: None,
@@ -5482,6 +5545,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     fn convert_messages_large_system_prompt() {
         let large_content = "a".repeat(3073);
         let messages = vec![ChatMessage {
+            timestamp: None,
             tool_calls: Vec::new(),
             tool_result: None,
             reasoning_content: None,
@@ -5578,6 +5642,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     fn convert_messages_preserves_multi_turn_history() {
         let messages = vec![
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -5586,6 +5651,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: "You are helpful.".to_string(),
             },
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -5594,6 +5660,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: "gen a 2 sum in golang".to_string(),
             },
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -5602,6 +5669,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: "```go\nfunc twoSum(nums []int) {}\n```".to_string(),
             },
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -5621,6 +5689,138 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(native_msgs[0].role, "user");
         assert_eq!(native_msgs[1].role, "assistant");
         assert_eq!(native_msgs[2].role, "user");
+    }
+
+    #[test]
+    fn convert_messages_leaves_out_thinking_that_has_no_signature() {
+        // A stream cut off by max_tokens mid-thinking stores the text with an
+        // empty signature; reasoning from another provider has none at all.
+        let reasoning = [
+            r#"{"thinking":"cut off","signature":""}"#,
+            r#"{"thinking":"from elsewhere"}"#,
+            r#"{"thinking":"kept","signature":"sig_ok"}"#,
+        ]
+        .join("\n");
+        let messages = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ProviderToolCall {
+                    id: "toolu_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                Some(reasoning),
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: "done".into(),
+                tool_call_id: "toolu_1".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments: vec![],
+            }),
+        ];
+        let (_, native_msgs) =
+            AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+        let assistant = native_msgs
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message survives conversion");
+        let thinking: Vec<_> = assistant
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                NativeContentOut::Thinking {
+                    thinking,
+                    signature,
+                } => Some((thinking.as_str(), signature.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, [("kept", Some("sig_ok"))]);
+        assert!(
+            assistant
+                .content
+                .iter()
+                .any(|block| matches!(block, NativeContentOut::ToolUse { .. })),
+            "the tool call itself is still replayed"
+        );
+    }
+
+    // Omitting a typed image must leave signed thinking and literal body text
+    // intact. Only actual attachment fields carry media semantics.
+    #[test]
+    fn convert_messages_replays_typed_thinking_and_signature_byte_for_byte() {
+        let marker = format!("[{}:{}]", "IMAGE", "/tmp/shot.png");
+        let thinking_text = format!("look at {marker} first");
+        let reasoning = format!(r#"{{"thinking":"{thinking_text}","signature":"sig_abc"}}"#);
+        let messages = vec![
+            ChatMessage::user("describe the screenshot"),
+            ChatMessage::assistant_tool_calls(
+                format!("saved {marker}"),
+                vec![ProviderToolCall {
+                    id: "toolu_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: Some(
+                        serde_json::json!({"google": {"thought_signature": "sig_gemini"}}),
+                    ),
+                }],
+                Some(reasoning),
+            )
+            .with_attachments(vec![zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "/tmp/typed-shot.png".into(),
+            }]),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: "done".into(),
+                tool_call_id: "toolu_1".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments: vec![],
+            }),
+        ];
+        let sanitized: Vec<_> = messages
+            .iter()
+            .map(crate::multimodal::omit_image_attachments)
+            .collect();
+        let (_, native_msgs) =
+            AnthropicModelProvider::convert_messages(&sanitized, CacheTtl::default());
+        let assistant = native_msgs
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message survives conversion");
+        match &assistant.content[0] {
+            NativeContentOut::Thinking {
+                thinking,
+                signature,
+            } => {
+                assert_eq!(
+                    thinking, &thinking_text,
+                    "thinking text must replay byte-for-byte, marker included"
+                );
+                assert_eq!(
+                    signature,
+                    &Some("sig_abc".to_string()),
+                    "the thinking signature must round-trip unchanged"
+                );
+            }
+            other => panic!("expected a leading thinking block, got {other:?}"),
+        }
+        match &assistant.content[1] {
+            NativeContentOut::Text { text, .. } => {
+                assert!(
+                    text.contains(crate::multimodal::MEDIA_PLACEHOLDER),
+                    "the typed image is omitted with a placeholder: {text}"
+                );
+                assert!(
+                    text.contains(&marker) && !text.contains("/tmp/typed-shot.png"),
+                    "literal text survives, while the typed image path is omitted: {text}"
+                );
+            }
+            other => panic!("expected a text block after the thinking block, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -5903,6 +6103,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_with_image_attachment_data_uri() {
         let messages = vec![ChatMessage {
+            timestamp: None,
             tool_calls: Vec::new(),
             tool_result: None,
             reasoning_content: None,
@@ -5951,6 +6152,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         // this fixture used before is not a multiple of four, so it is not
         // canonical base64 and Anthropic's decoder would reject it.
         let messages = vec![ChatMessage {
+            timestamp: None,
             tool_calls: Vec::new(),
             tool_result: None,
             reasoning_content: None,
@@ -5988,6 +6190,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_without_image_marker() {
         let messages = vec![ChatMessage {
+            timestamp: None,
             tool_calls: Vec::new(),
             tool_result: None,
             reasoning_content: None,
@@ -6037,6 +6240,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         // followed by two separate tool result messages.
         let messages = vec![
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -6045,6 +6249,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: "You are helpful.".to_string(),
             },
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -6109,6 +6314,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         // synthesize a stub tool_result so the history stays well-formed.
         let messages = vec![
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -6125,6 +6331,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 None,
             ),
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -6171,6 +6378,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         // following message at all. A tool_result message must be appended.
         let messages = vec![
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -6208,6 +6416,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         // same role, regardless of input ordering.
         let messages = vec![
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,
@@ -6231,6 +6440,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 attachments: Vec::new(),
             }),
             ChatMessage {
+                timestamp: None,
                 tool_calls: Vec::new(),
                 tool_result: None,
                 reasoning_content: None,

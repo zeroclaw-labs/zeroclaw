@@ -43,12 +43,6 @@ const markdownComponents: Components = {
 };
 
 /** Format token count with commas (e.g., 12345 -> "12,345"). */
-/** Grow the message box to fit its text, up to the height at which it scrolls. */
-function fitComposerHeight(field: HTMLTextAreaElement): void {
-  field.style.height = 'auto';
-  field.style.height = `${Math.min(field.scrollHeight, 200)}px`;
-}
-
 function fmtTokens(n: number): string {
   return n.toLocaleString();
 }
@@ -192,18 +186,13 @@ export interface AgentChatStatus {
  * `onStatus` lets the host (the workspace) observe live typing / message-count
  * changes per pane without itself subscribing to the agent context — used to
  * drive the streaming and unread indicators in the tab bar.
- *
- * `takeUrlPrompt` is given to the one pane a `?q=` link opened. It returns the
- * link's prompt the first time it is called and null after that.
  */
 export function AgentChatInner({
   agentAlias,
   onStatus,
-  takeUrlPrompt,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
-  takeUrlPrompt?: () => string | null;
 }) {
   const {
     messages,
@@ -245,9 +234,6 @@ export function AgentChatInner({
   // With one conversation per socket, no socket is open between
   // conversations, and a message is what opens the next one.
   const canSend = connected || startsConversationOnSend;
-  // Nothing can be typed while the conversation is connecting, still loading,
-  // or mid-turn.
-  const composerDisabled = !canSend || typing || !hydrated;
 
   // Keyed by conversation, not just alias: with the same agent open in two
   // panes an alias-only key would make both share one draft, so typing in one
@@ -341,43 +327,13 @@ export function AgentChatInner({
     writeInput(draft);
   }, [draftKey, draft, writeInput]);
 
-  // Text that reaches the composer from outside it goes ahead of anything
-  // typed since, and is kept as the conversation's draft like a keystroke.
-  const prependToComposer = useCallback((text: string) => {
-    applyInput((typed) => (typed ? `${text}\n${typed}` : text));
-  }, [applyInput]);
-
-  // A message that never reached a conversation comes back to the composer.
+  // A message that never reached a conversation comes back to the composer,
+  // ahead of anything typed since.
   useEffect(() => {
     if (unsentMessage === null) return;
-    prependToComposer(unsentMessage);
+    applyInput((typed) => (typed ? `${unsentMessage}\n${typed}` : unsentMessage));
     takeUnsentMessage();
-  }, [unsentMessage, prependToComposer, takeUnsentMessage]);
-
-  // A prompt the page URL carried (`?q=`) is put in the composer and left
-  // there: a link can fill the box, and only the operator's Enter sends it.
-  const [focusComposerWhenReady, setFocusComposerWhenReady] = useState(false);
-  useEffect(() => {
-    const prompt = takeUrlPrompt?.();
-    if (!prompt) return;
-    prependToComposer(prompt);
-    setFocusComposerWhenReady(true);
-  }, [takeUrlPrompt, prependToComposer]);
-
-  // A disabled field cannot take focus, so the caret goes to the end of the
-  // prompt once the conversation has loaded and the composer can be typed in.
-  // The box grows to the prompt as it does for typed text, so a prompt of
-  // several lines is in view before it can be sent.
-  useEffect(() => {
-    if (!focusComposerWhenReady || composerDisabled) return;
-    const field = inputRef.current;
-    if (field) {
-      fitComposerHeight(field);
-      field.focus();
-      field.setSelectionRange(field.value.length, field.value.length);
-    }
-    setFocusComposerWhenReady(false);
-  }, [focusComposerWhenReady, composerDisabled]);
+  }, [unsentMessage, applyInput, takeUnsentMessage]);
 
   // Report live status (typing + message count) up to the host workspace so it
   // can render streaming / unread indicators in the tab bar. Fires on every
@@ -551,6 +507,12 @@ export function AgentChatInner({
     if (uploading) return;
     const trimmed = input.trim();
     if (!trimmed && pendingAttachments.length === 0) return;
+    const command = isSlashCommand(trimmed);
+    if (!command && !canSend) return;
+    cancelVoiceCapture.current?.();
+
+    // Sending is an explicit return to the live end of the conversation.
+    followTailRef.current = true;
 
     // Slash commands are dispatched BEFORE the connectivity check so purely
     // local commands like /help still work during transient disconnects.
@@ -675,7 +637,8 @@ export function AgentChatInner({
     // the token no longer matches any command.
     const showHint = /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0;
     setShowCommandHint(showHint);
-    fitComposerHeight(e.target);
+    e.target.style.height = 'auto';
+    e.target.style.height = `${Math.min(e.target.scrollHeight, 200)}px`;
   };
 
   // Apply a command from the autocomplete popover: fill the input with the
@@ -1135,7 +1098,7 @@ export function AgentChatInner({
                 : typing
                   ? t('agent.running')
                   : t('agent.type_message')}
-            disabled={composerDisabled}
+            disabled={!canSend || typing || !hydrated}
             className="flex-1 px-4 text-sm resize-none rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-muted transition-colors focus:outline-none focus:border-pc-accent focus:ring-2 focus:ring-pc-accent/30 disabled:opacity-40"
             style={{ minHeight: '40px', maxHeight: '200px', paddingTop: '9px', paddingBottom: '9px' }}
           />
@@ -1155,7 +1118,7 @@ export function AgentChatInner({
               variant="primary"
               size="md"
               onClick={handleSend}
-              disabled={!connected || !hydrated || uploading || (!input.trim() && pendingAttachments.length === 0)}
+              disabled={!canSend || !hydrated || uploading || (!input.trim() && pendingAttachments.length === 0)}
               className="flex-shrink-0 w-10 px-0"
               aria-label={t('agent.send')}
             >

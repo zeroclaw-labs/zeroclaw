@@ -303,9 +303,6 @@ impl NativeSessionHub {
                 .with_source(Arc::new(self.clone())),
         ))
     }
-    pub fn session_id(session_id: &str) -> Result<SessionId, ContractError> {
-        zeroclaw_infra::session_events::upgrade::session_id(session_id)
-    }
 
     async fn read_owner(
         &self,

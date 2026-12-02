@@ -940,7 +940,7 @@ impl DiscordChannel {
                 &self.pending_approvals,
                 &token,
                 crate::util::ApprovalReply::authenticated(response, self, responder),
-                self.is_user_allowed(responder),
+                !responder_is_bot && self.is_user_allowed(responder),
                 &Self::canonical_approval_destination(destination),
             )
             .await?,
@@ -3510,7 +3510,7 @@ impl Channel for DiscordChannel {
 
                     // Intercept approval replies before forwarding to the agent.
                     if let Some(resolution) = self
-                        .resolve_approval_reply(&final_content, author_id, &channel_id)
+                        .resolve_approval_reply(&final_content, author_id, author_is_bot, &channel_id)
                         .await?
                         && !matches!(
                             resolution,
@@ -8325,13 +8325,15 @@ mod tests {
         );
 
         assert_eq!(
-            ch.resolve_approval_reply("tok123 yes", "intruder", "c1")
+            ch.resolve_approval_reply("tok123 yes", "intruder", false, "c1")
                 .await
                 .unwrap(),
             Some(crate::util::PendingApprovalResolution::Rejected)
         );
+        // An allowlisted peer bot may talk to the agent but must not answer
+        // its approvals, even in the prompt's own destination.
         assert_eq!(
-            ch.resolve_approval_reply("tok123 yes", "u1", "c2")
+            ch.resolve_approval_reply("tok123 yes", "u1", false, "c2")
                 .await
                 .unwrap(),
             Some(crate::util::PendingApprovalResolution::Rejected)
@@ -8340,7 +8342,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         assert_eq!(
-            ch.resolve_approval_reply("tok123 yes", "u1", "c1:thread")
+            ch.resolve_approval_reply("tok123 yes", "u1", false, "c1:thread")
                 .await
                 .unwrap(),
             Some(crate::util::PendingApprovalResolution::Resolved)
@@ -8350,7 +8352,7 @@ mod tests {
             ChannelApprovalResponse::Approve
         );
         assert_eq!(
-            ch.resolve_approval_reply("tok123 no", "u1", "c1")
+            ch.resolve_approval_reply("tok123 no", "u1", false, "c1")
                 .await
                 .unwrap(),
             Some(crate::util::PendingApprovalResolution::NotFound)

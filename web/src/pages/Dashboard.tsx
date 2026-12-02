@@ -1867,7 +1867,6 @@ export default function Dashboard() {
           setCost(c.cost);
           setCostBudget(c.budget);
           setTuis(t);
-          setError(null);
         })
         .catch((err) => {
           if (!isStale()) setError(err.message);

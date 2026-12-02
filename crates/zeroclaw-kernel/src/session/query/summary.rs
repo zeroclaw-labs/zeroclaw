@@ -64,7 +64,6 @@ impl SessionQuery {
                                 event_sequence: event.sequence,
                                 reference_path: vec![reference_index],
                             },
-                            64 * 1024 * 1024,
                         )
                         .await?
                     else {

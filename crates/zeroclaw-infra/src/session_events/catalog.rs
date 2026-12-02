@@ -765,8 +765,8 @@ impl SessionQuery<'_> {
                 } else {
                     None
                 };
-                reducer.apply(event, seed_count)?;
-                if let EventData::TurnAccepted { ingress_ref, .. } = &event.body.data {
+                reducer.apply_scoped(event, seed_count, include)?;
+                if include && let EventData::TurnAccepted { ingress_ref, .. } = &event.body.data {
                     let value = self.metadata_value(ingress_ref)?;
                     reducer.observe_ingress(&value)?;
                 }

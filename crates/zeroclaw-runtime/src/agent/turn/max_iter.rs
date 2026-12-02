@@ -97,8 +97,7 @@ pub(crate) async fn finish_after_max_iterations(
     reported_usage: Option<super::ReportedRequestUsage>,
     observer: &dyn crate::observability::Observer,
     vision_source: Option<super::VisionProviderSource<'_>>,
-    // The summary request leaves out older turns' tool rows, as every ordinary
-    // request does; it is prepared from that view, before and after each trim.
+    // Match the ordinary request's view without changing durable history.
     tool_context: super::ToolContextRetention<'_>,
 ) -> Result<String> {
     let exhaustion = limit.explanation();
@@ -188,8 +187,6 @@ pub(crate) async fn finish_after_max_iterations(
     // final-summary billed work. Declared outside the call block so the
     // match arms below can read it after the future completes.
     let mut summary_attempts = Vec::new();
-    // Estimate of the request actually dispatched (the collapsed view plus the
-    // summary prompt), for the display-only fallback below.
     let mut dispatched_estimate = 0u64;
     let summary_call = {
         // Preparation and hooks belong to the same timeout/cancellation scope
@@ -224,10 +221,9 @@ pub(crate) async fn finish_after_max_iterations(
                 &selected_model,
             );
             let suffix_only = messages.len() >= pre_hook_messages.len()
-                && messages
-                    .iter()
-                    .zip(&pre_hook_messages)
-                    .all(|(a, b)| a.role == b.role && a.content == b.content);
+                && messages.iter().zip(&pre_hook_messages).all(|(a, b)| {
+                    a.role == b.role && a.content == b.content && a.timestamp == b.timestamp
+                });
             let hook_suffix = if suffix_only {
                 messages[pre_hook_messages.len()..].to_vec()
             } else {
@@ -708,7 +704,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
         )
         .await
     }
@@ -1089,7 +1085,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
-                crate::agent::turn::ToolContextRetention::keep_all(),
+                super::super::ToolContextRetention::keep_all(),
             )
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1245,7 +1241,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
-                crate::agent::turn::ToolContextRetention::keep_all(),
+                super::super::ToolContextRetention::keep_all(),
             )
             .await
             .expect("graceful summary succeeds");
@@ -1321,7 +1317,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
-                crate::agent::turn::ToolContextRetention::keep_all(),
+                super::super::ToolContextRetention::keep_all(),
             )
             .await
             .expect_err("summary prompt must be included in the floor decision");
@@ -1354,46 +1350,41 @@ mod graceful_summary_metering_tests {
         }
     }
 
-    // A structured tool result can contain literal old marker syntax and JSON
-    // examples. Only its declared attachments grant media inputs.
+    // Internal requests carry audio as an attachment until the provider adapter
+    // renders its wire protocol; the tool's text remains unchanged.
     #[tokio::test]
-    async fn graceful_summary_does_not_promote_legacy_tool_body_markers() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let png_path = temp.path().join("shot.png");
-        std::fs::write(&png_path, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
-            .expect("write png signature");
-        let marker = format!("[{}:{}]", "IMAGE", png_path.display());
-
+    async fn graceful_summary_preserves_structured_audio_attachment() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = CapturingProvider {
             seen: Arc::clone(&seen),
-            vision: true,
+            vision: false,
             ..Default::default()
         };
-        let tool_content = serde_json::json!({
-            "content": format!("saw {marker} in output"),
-            "tool_call_id": "toolu_legacy",
-        })
-        .to_string();
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
+            target: "/tmp/clip.wav".to_string(),
+            kind: zeroclaw_api::media::AttachmentKind::Audio,
+        }];
+        let tool_content =
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: ("recorded 3:00 PM").to_string(),
+                tool_call_id: "toolu_1".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments,
+            });
         let mut history = vec![
-            ChatMessage::user("call the tool and describe the screenshot"),
+            ChatMessage::user("call the tool and tell me what you hear"),
             ChatMessage::assistant_tool_calls(
-                String::new(),
+                "",
                 vec![zeroclaw_api::model_provider::ToolCall {
-                    id: "toolu_legacy".into(),
-                    name: "".into(),
+                    id: "toolu_1".into(),
+                    name: "shell".into(),
                     arguments: "{}".into(),
                     extra_content: None,
                 }],
                 None,
             ),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "toolu_legacy".into(),
-                tool_name: "screenshot".into(),
-                content: tool_content.clone(),
-                success: Some(true),
-                attachments: Vec::new(),
-            }),
+            tool_content,
         ];
         let pacing = PacingConfig::default();
         let knobs = LoopKnobs::default();
@@ -1411,7 +1402,7 @@ mod graceful_summary_metering_tests {
             None,
             CompletionLimit::LocalIterations(2),
             String::new(),
-            "trace-req-img-legacy",
+            "trace-req-audio",
             &knobs,
             None,
             None,
@@ -1426,6 +1417,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            super::super::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1433,21 +1426,315 @@ mod graceful_summary_metering_tests {
         assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
         let captured = seen.lock().unwrap().join("\n");
         assert!(
+            captured.contains("/tmp/clip.wav"),
+            "the provider must receive the declared audio attachment: {captured}"
+        );
+        assert!(
+            captured.contains("recorded 3:00 PM"),
+            "the declared audio attachment must preserve tool text: {captured}"
+        );
+    }
+
+    // The summary request is prepared like an in-loop request, so an image a
+    // tool DECLARED whose file is not an interpretable image is dropped by
+    // the normalizer with a model-facing note: the raw path never reaches
+    // the provider, and the model is told the attachment could not be loaded
+    // rather than being handed a path to hallucinate over.
+    #[tokio::test]
+    async fn graceful_summary_drops_unloadable_tool_image_marker() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let bogus_image = temp.path().join("shot.txt");
+        std::fs::write(&bogus_image, b"not an image").expect("write text bytes");
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
+            target: bogus_image.display().to_string(),
+            kind: zeroclaw_api::media::AttachmentKind::Image,
+        }];
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            vision: true,
+            ..Default::default()
+        };
+        // A properly paired assistant tool_call + declared native tool-result
+        // envelope, so the orphan sweep keeps the exchange intact and the
+        // declared attachment reaches the summary preparation as a
+        // latest-run tool result.
+        let tool_content =
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: ("shot").to_string(),
+                tool_call_id: "toolu_img".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments,
+            });
+        let mut history = vec![
+            ChatMessage::user("call the tool and describe the screenshot"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_img".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            tool_content,
+        ];
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+
+        let out = finish_after_max_iterations(
+            &mut None,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-req-img-drop",
+            &knobs,
+            None,
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut false,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            super::super::ToolContextRetention::keep_all(),
+        )
+        .await
+        .expect("graceful summary should succeed");
+
+        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
+        let captured = seen.lock().unwrap().join("\n");
+        assert!(
+            !captured.contains(&bogus_image.display().to_string()),
+            "raw image path reached the provider on the max-iteration path: {captured}"
+        );
+        assert!(
             !captured.contains("data:image"),
-            "a legacy body marker must not be promoted to an image: {captured}"
+            "the unloadable declared attachment must yield no image: {captured}"
         );
         assert!(
-            !captured.contains("could not be loaded"),
-            "nothing is loaded for a legacy body, so no note is appended: {captured}"
+            captured.contains("could not be loaded"),
+            "the normalizer's skipped-image note must reach the model: {captured}"
         );
-        // The structured result body reaches the provider verbatim as text.
+    }
+
+    // A loadable local image and an already-inline data URI, both DECLARED
+    // as attachments, reach the summary request as validated inline data
+    // URIs: the file is read, MIME-checked and inlined by the normalizer,
+    // and the inline attachment passes through byte-identical, so both
+    // arrive as the same payload. This pins the normalize decision for the
+    // summary path: the summary may see the turn's images.
+    #[tokio::test]
+    async fn graceful_summary_normalizes_local_and_inline_tool_attachments() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let temp = tempfile::tempdir().expect("temp dir");
+        let png_path = temp.path().join("shot.png");
+        std::fs::write(
+            &png_path,
+            STANDARD.decode(PNG_B64).expect("valid PNG fixture"),
+        )
+        .expect("write PNG fixture");
+        let inline_uri = format!("data:image/png;base64,{PNG_B64}");
+        let attachments = vec![
+            zeroclaw_api::media::AttachmentReference {
+                target: png_path.display().to_string(),
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+            },
+            zeroclaw_api::media::AttachmentReference {
+                target: inline_uri.to_string(),
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+            },
+        ];
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            vision: true,
+            ..Default::default()
+        };
+        let tool_content =
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: ("both shots").to_string(),
+                tool_call_id: "toolu_two".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments,
+            });
+        let mut history = vec![
+            ChatMessage::user("call the tool and describe both screenshots"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_two".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            tool_content,
+        ];
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+
+        let out = finish_after_max_iterations(
+            &mut None,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-req-img-inline",
+            &knobs,
+            None,
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut false,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            super::super::ToolContextRetention::keep_all(),
+        )
+        .await
+        .expect("graceful summary should succeed");
+
+        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
+        let captured = seen.lock().unwrap().join("\n");
         assert!(
-            captured.contains(&tool_content),
-            "the structured body is delivered verbatim: {captured}"
+            !captured.contains(&png_path.display().to_string()),
+            "the local path must be inlined, not forwarded: {captured}"
+        );
+        assert!(
+            captured.contains("both shots"),
+            "the declared body is delivered verbatim: {captured}"
+        );
+        assert_eq!(
+            captured.matches(&inline_uri).count(),
+            2,
+            "both declared images must arrive inlined as the same payload: {captured}"
+        );
+    }
+
+    // A declared count-zero tool result whose body quotes a path marker: the
+    // body is text under the attachment-identity contract, and the one-shot
+    // dispatch seam behind the graceful summary must deliver it byte for
+    // byte instead of replacing the quoted reference with a placeholder.
+    // Both carrier shapes are covered: the native envelope and the prompt
+    // carrier.
+    #[tokio::test]
+    async fn graceful_summary_keeps_declared_zero_tool_body_verbatim() {
+        let marker = format!("[{}:{}]", "IMAGE", "/tmp/example.png");
+        let body = format!("source: {marker} end");
+
+        // Native shape: a properly paired assistant tool_call plus a
+        // declared envelope with an empty attachments array, so the orphan
+        // sweep keeps the exchange intact.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            vision: true,
+            ..Default::default()
+        };
+        let native_content =
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                content: (body).to_string(),
+                tool_call_id: "toolu_quote".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            });
+        let mut history = vec![
+            ChatMessage::user("call the tool and read the file"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "toolu_quote".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            native_content.clone(),
+        ];
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+
+        let out = finish_after_max_iterations(
+            &mut None,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-req-img-quote",
+            &knobs,
+            None,
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut false,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            super::super::ToolContextRetention::keep_all(),
+        )
+        .await
+        .expect("graceful summary should succeed");
+
+        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
+        let captured = seen.lock().unwrap().join("\n");
+        assert!(
+            captured.contains(&native_content.content),
+            "the declared count-zero native body must arrive byte for byte: {captured}"
         );
         assert!(
             !captured.contains(zeroclaw_providers::multimodal::MEDIA_PLACEHOLDER),
-            "no seam rewrites a legacy carrier's body: {captured}"
+            "no placeholder may be substituted at the seam: {captured}"
         );
     }
 
@@ -1522,7 +1809,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1618,7 +1905,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
-            crate::agent::turn::ToolContextRetention::keep_all(),
+            super::super::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");

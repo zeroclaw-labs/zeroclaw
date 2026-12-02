@@ -44,6 +44,11 @@ pub async fn maybe_run_skill_review(
     context_token_budget: usize,
     cancellation_token: Option<&CancellationToken>,
     agent_alias: Option<&str>,
+    // The capabilities and principal of the turn under review. The review
+    // loop reuses that turn's provider and history, so a provider change it
+    // makes itself (the vision route for an image in the history) must ask
+    // the same source.
+    capability_binding: Option<&crate::composition::BoundCapabilities>,
 ) -> anyhow::Result<String> {
     if !config.enabled {
         return Ok(String::new());
@@ -384,6 +389,7 @@ mod tests {
 
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
+            timestamp: None,
             tool_calls: Vec::new(),
             tool_result: None,
             reasoning_content: None,

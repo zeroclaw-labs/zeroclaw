@@ -28,7 +28,7 @@ pub trait ExecutionLossVerifier: Send + Sync {
 
 impl SessionCoordinator {
     /// Recover a whole session family without replaying any external effect.
-    pub async fn recover_family(
+    pub async fn recover_session(
         self: &Arc<Self>,
         stream: SessionStreamId,
         verifier: Arc<dyn StreamExecutionLossVerifier>,
@@ -54,13 +54,9 @@ impl SessionCoordinator {
                 let limit = through;
                 let page = self
                     .blocking(move || {
-                        Ok(owner.store.read_page(
-                            &scope,
-                            &cursor,
-                            limit.as_ref(),
-                            256,
-                            4 * 1024 * 1024,
-                        )?)
+                        Ok(owner
+                            .store
+                            .read_page(&scope, &cursor, limit.as_ref(), 256)?)
                     })
                     .await?;
                 through = Some(page.through);

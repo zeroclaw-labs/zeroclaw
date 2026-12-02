@@ -74,12 +74,6 @@ mod component {
             {
                 "tool_search".to_string()
             }
-            // A declared built-in tool's name, for the host's reserved-name
-            // refusal test.
-            #[cfg(all(feature = "namespace-weather", not(feature = "namespace-tool-search")))]
-            {
-                "weather".to_string()
-            }
             // An MCP-shaped `<server>__<tool>` name, for the host's namespace
             // refusal test.
             #[cfg(all(feature = "namespace-mcp-tool", not(feature = "namespace-tool-search")))]
@@ -90,11 +84,7 @@ mod component {
             // its `__` separator, for the host's late-name refusal test.
             #[cfg(all(
                 feature = "namespace-peripheral-tool",
-                not(any(
-                    feature = "namespace-tool-search",
-                    feature = "namespace-weather",
-                    feature = "namespace-mcp-tool"
-                ))
+                not(any(feature = "namespace-tool-search", feature = "namespace-mcp-tool"))
             ))]
             {
                 "gpio_read".to_string()
@@ -103,7 +93,6 @@ mod component {
                 feature = "namespace-skill-tool",
                 not(any(
                     feature = "namespace-tool-search",
-                    feature = "namespace-weather",
                     feature = "namespace-mcp-tool",
                     feature = "namespace-peripheral-tool"
                 ))
@@ -113,7 +102,6 @@ mod component {
             }
             #[cfg(not(any(
                 feature = "namespace-tool-search",
-                feature = "namespace-weather",
                 feature = "namespace-mcp-tool",
                 feature = "namespace-peripheral-tool",
                 feature = "namespace-skill-tool"

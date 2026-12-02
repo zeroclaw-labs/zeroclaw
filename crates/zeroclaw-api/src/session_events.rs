@@ -1,14 +1,38 @@
-//! Coordinates for reading a contiguous prefix of one durable session stream.
+//! Append-only session event contract.
+//!
+//! The event stream is the canonical history.  Message lists, turn status and
+//! timelines are projections and must not become a second writer.  This module
+//! deliberately contains no storage or runtime dependencies: SQLite and JSONL
+//! implementations live in `zeroclaw-infra` and the admission/coordinator
+//! lives in `zeroclaw-kernel`.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+pub mod capture;
+pub mod catalog;
+pub mod codec;
+pub mod context_read;
+mod index;
+pub mod lineage;
+pub mod management;
+pub mod payloads;
+pub mod projection;
+mod provider_observation;
+pub mod rules;
+pub mod search;
+pub mod transcript;
+pub mod views;
+pub use codec::*;
+pub use provider_observation::order_provider_segments;
+use sha2::{Digest as ShaDigest, Sha256};
+use std::fmt;
 use uuid::Uuid;
 
-/// A root agent and its derived agents have separate ordering domains, even
-/// when their streams belong to the same logical conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[serde(transparent)]
-pub struct SessionStreamId(pub Uuid);
+macro_rules! opaque_id {
+    ($name:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
 
         impl $name {
             #[must_use]
@@ -155,8 +179,6 @@ pub enum CursorError {
         expected: SessionStreamId,
         received: SessionStreamId,
     },
-    /// A received sequence at or below the previous one repeats an already
-    /// consumed position. A larger, nonadjacent sequence leaves a gap.
     #[error("event sequence {received} does not follow {previous}")]
     Discontinuous { previous: u64, received: u64 },
 }
@@ -1173,15 +1195,11 @@ mod tests {
                     sequence,
                     ..original
                 }),
-                Err(CursorError::Discontinuous {
-                    previous: 2,
-                    received: sequence
-                })
-            );
+                Err(CursorError::Discontinuous { .. }),
+            ));
             assert_eq!(cursor, original);
         }
-        let mut cursor = original;
-        assert_eq!(
+        assert!(matches!(
             cursor.advance(EventCursor {
                 stream_id: SessionStreamId::new(),
                 sequence: 2,
@@ -1247,8 +1265,19 @@ mod tests {
             &Principal::from_identity(&identity),
         ))
         .unwrap();
-        assert!(last.advance(EventCursor::beginning(stream_id)).is_err());
-        assert_eq!(last.sequence, u64::MAX);
+        assert_eq!(value["auth_provider_alias"], "test-provider");
+        assert_eq!(value["mfa_verified"], true);
+        assert_eq!(value.as_object().unwrap().len(), 5);
+        for excluded in [
+            "claims",
+            "expires_at",
+            "revalidate_by",
+            "grants",
+            "token",
+            "id",
+        ] {
+            assert!(value.get(excluded).is_none());
+        }
     }
 
     #[test]

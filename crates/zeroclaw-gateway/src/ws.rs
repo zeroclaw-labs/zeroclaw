@@ -55,6 +55,16 @@ const WS_APPROVAL_TIMEOUT_SECS: u64 = 120;
 /// or, worse, tools route to an arbitrary seeded channel.
 const WS_CHANNEL_KEY: &str = "wss";
 
+/// Write the latest effective context trim into a WebSocket done frame.
+pub(crate) fn add_trim_to_done(display: &ContextDisplay, done: &mut serde_json::Value) {
+    if let Some((input, source)) = display.trimmed_input() {
+        done["context_input_tokens"] = input.into();
+        if let Some(source) = source {
+            done["context_input_tokens_source"] = source.into();
+        }
+    }
+}
+
 fn gateway_steering_input(content: zeroclaw_api::model_provider::ChatMessage) -> SteeringInput {
     SteeringInput::new(content).with_ingress(IngressContext {
         message_id: None,
@@ -278,15 +288,22 @@ pub async fn handle_ws_chat(
         approval_subject: auth_subject,
         session: session_watch,
     };
+    let history = caller
+        .session
+        .as_ref()
+        .map(|watch| watch.history_admission());
     ws.on_upgrade(move |socket| {
-        handle_socket(
-            socket,
-            state,
-            agent_alias,
-            session_id,
-            session_name,
-            session_cwd,
-            caller,
+        crate::dashboard_session::scope_history(
+            history,
+            Box::pin(handle_socket(
+                socket,
+                state,
+                agent_alias,
+                session_id,
+                session_name,
+                session_cwd,
+                caller,
+            )),
         )
     })
     .into_response()
@@ -375,6 +392,30 @@ pub(crate) async fn close_with<S, R>(
         }
     })
     .await;
+}
+
+/// A history refusal during setup may mean the signed-in caller lost access
+/// while initialization awaited. Preserve the sign-in protocol's close code.
+async fn refuse_history_restore<S, R>(
+    state: &AppState,
+    session: &mut Option<crate::dashboard_session::SessionWatch>,
+    sender: &mut S,
+    receiver: &mut R,
+    error: &anyhow::Error,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
+    if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
+        close_with(sender, receiver, code, "dashboard session ended").await;
+        return;
+    }
+    let frame = serde_json::json!({
+        "type": "error",
+        "code": "SESSION_RESTORE_UNAVAILABLE",
+        "message": zeroclaw_runtime::agent::Agent::session_execution_diagnostic(error),
+    });
+    let _ = sender.send(Message::Text(frame.to_string().into())).await;
 }
 
 /// What became of a frame sent while the socket's dashboard session may end.
@@ -479,41 +520,6 @@ async fn resolve_ws_memory_handle(
     zeroclaw_memory::create_memory_for_agent(config, agent_alias, api_key.as_deref())
         .await
         .map(Some)
-}
-
-/// Provider, model, and temperature for the turn-end WS memory
-/// consolidation, resolved from the live provider reference the agent
-/// reports after the turn. A mid-session model switch replaces the agent's
-/// active provider and model together without touching the agent's
-/// configured default, so the consolidation must be built from that live
-/// pair — resolving from the configured default and overriding only the
-/// model would pair one entry's provider with another entry's model. The
-/// live model wins when non-empty; otherwise the entry's configured model
-/// is used. Returns `None` when the reference no longer resolves (e.g. the
-/// entry was removed by a config reload, or the reference is not a dotted
-/// `<family>.<alias>`), in which case consolidation is skipped rather than
-/// silently rerouted to an unrelated entry.
-fn ws_consolidation_model(
-    config: &zeroclaw_config::schema::Config,
-    provider_ref: &str,
-    model: &str,
-) -> Option<(
-    Box<dyn zeroclaw_api::model_provider::ModelProvider>,
-    String,
-    Option<f64>,
-)> {
-    let (provider_type, provider_alias) = provider_ref.split_once('.')?;
-    let entry = config
-        .providers
-        .models
-        .find(provider_type, provider_alias)?;
-    let binding = zeroclaw_providers::factory::build_session_model_provider(
-        config,
-        provider_ref,
-        Some(model),
-    )
-    .ok()?;
-    Some((binding.provider, binding.model, entry.temperature))
 }
 
 async fn handle_ws_sop_frame<S>(
@@ -687,8 +693,14 @@ async fn handle_socket(
         }
         .await;
         if let Err(error) = restored {
-            let err = serde_json::json!({"type":"error","code":"SESSION_RESTORE_UNAVAILABLE","message":zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error)});
-            let _ = sender.send(Message::Text(err.to_string().into())).await;
+            refuse_history_restore(
+                &state,
+                &mut session_watch,
+                &mut sender,
+                &mut receiver,
+                &error,
+            )
+            .await;
             return;
         }
     }
@@ -871,8 +883,14 @@ async fn handle_socket(
     {
         Ok(port) => port,
         Err(error) => {
-            let err = serde_json::json!({"type":"error","code":"SESSION_RESTORE_UNAVAILABLE","message":zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error)});
-            let _ = sender.send(Message::Text(err.to_string().into())).await;
+            refuse_history_restore(
+                &state,
+                &mut session_watch,
+                &mut sender,
+                &mut receiver,
+                &error,
+            )
+            .await;
             return;
         }
     };
@@ -886,8 +904,14 @@ async fn handle_socket(
         }
         .await;
         if let Err(error) = restore {
-            let err = serde_json::json!({"type":"error","code":"SESSION_RESTORE_UNAVAILABLE","message":zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error)});
-            let _ = sender.send(Message::Text(err.to_string().into())).await;
+            refuse_history_restore(
+                &state,
+                &mut session_watch,
+                &mut sender,
+                &mut receiver,
+                &error,
+            )
+            .await;
             return;
         }
     }
@@ -959,24 +983,69 @@ async fn handle_socket(
                                 None
                             }
                         };
-                        let client_gone = process_chat_message(
-                            &state,
-                            &mut agent,
-                            &mut sender,
-                            &mut receiver,
-                            &mut approval_event_rx,
-                            &pending_approvals,
-                            &mut ping_interval,
-                            &ws_memory,
-                            &content,
-                            &session_key,
-                            &session_id,
-                            auth_subject.as_deref(),
-                            native.clone(),
-                        )
-                        .await;
-                        if client_gone {
-                            return;
+                        if let Some(_turn_lease) = turn_lease {
+                            let acquired =
+                                match acquire_turn_permit(&state, &session_key, &mut session_watch)
+                                    .await
+                                {
+                                    Ok(acquired) => acquired,
+                                    Err(code) => {
+                                        close_with(
+                                            &mut sender,
+                                            &mut receiver,
+                                            code,
+                                            "dashboard session ended",
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                };
+                            let _session_guard = match acquired {
+                                Ok(guard) => guard,
+                                Err(e) => {
+                                    let err = serde_json::json!({
+                                        "type": "error",
+                                        "message": e.to_string(),
+                                        "code": session_queue_ws_error_code(&e)
+                                    });
+                                    let _ =
+                                        sender.send(Message::Text(err.to_string().into())).await;
+                                    return;
+                                }
+                            };
+                            // The wait for the permit is unbounded, so the agent
+                            // can be disabled while this prompt is parked. Judge
+                            // it again now, with nothing awaited in between.
+                            if !live_agent_takes_turns(&state, &agent_alias) {
+                                let _ = sender
+                                    .send(Message::Text(
+                                        agent_not_dispatchable_frame(&agent_alias)
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                return;
+                            }
+                            let client_gone = process_chat_message(
+                                &state,
+                                &mut agent,
+                                &mut sender,
+                                &mut receiver,
+                                &mut approval_event_rx,
+                                &pending_approvals,
+                                &mut ping_interval,
+                                &ws_memory,
+                                &content,
+                                &session_key,
+                                &session_id,
+                                auth_subject.as_deref(),
+                                native.clone(),
+                                &mut session_watch,
+                            )
+                            .await;
+                            if client_gone {
+                                return;
+                            }
                         }
                     }
                 }
@@ -1182,6 +1251,14 @@ async fn handle_socket(
                 }
 
                 let content = match content { Ok(content) => content, Err(_) => continue };
+                if !live_agent_takes_turns(&state, &agent_alias) {
+                    let _ = sender
+                        .send(Message::Text(
+                            agent_not_dispatchable_frame(&agent_alias).to_string().into(),
+                        ))
+                        .await;
+                    continue;
+                }
 
                 let _turn_lease = match state
                     .reserve_agent_turn_at(agent_alias.clone(), turn_generation)
@@ -1247,6 +1324,7 @@ async fn handle_socket(
                     &session_id,
                     auth_subject.as_deref(),
                     native.clone(),
+                    &mut session_watch,
                 )
                 .await;
                 if client_gone {
@@ -1452,7 +1530,7 @@ fn detach_mid_turn(session_key: &str, turn_id: &str, pending_approvals: &Pending
     drop(parked);
 }
 
-fn history_trimmed_ws_frame(
+pub(crate) fn history_trimmed_ws_frame(
     dropped_messages: usize,
     dropped_turns: usize,
     kept_turns: usize,
@@ -1536,7 +1614,9 @@ fn needs_onboarding_ws_error(
     }))
 }
 
-fn first_chat_message_content(text: &str) -> Option<zeroclaw_api::model_provider::ChatMessage> {
+pub(crate) fn first_chat_message_content(
+    text: &str,
+) -> Option<zeroclaw_api::model_provider::ChatMessage> {
     let parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
     (parsed["type"].as_str() == Some("message"))
         .then(|| chat_message_content(&parsed).ok())
@@ -1658,6 +1738,8 @@ async fn process_chat_message(
     // mid-turn SOP approval frame carries the same identity as the top-level path.
     auth_subject: Option<&str>,
     audit_port: Option<Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>>,
+    // The dashboard session that opened the socket, if one did.
+    session: &mut Option<crate::dashboard_session::SessionWatch>,
 ) -> bool {
     use futures_util::StreamExt as _;
     use zeroclaw_runtime::agent::TurnEvent;
@@ -3073,9 +3155,37 @@ data: {{\"type\":\"message_stop\"}}\n\n"
 
     impl ParkedTurnFixture {
         async fn spawn() -> Self {
-            Self::spawn_with_native(None).await
+            Self::spawn_with(None, None, None, |_| {}).await
         }
         async fn spawn_with_native(native: Option<(&str, &str)>) -> Self {
+            Self::spawn_with(native, None, None, |_| {}).await
+        }
+
+        async fn spawn_with_context(context: Option<(u64, usize, usize)>) -> Self {
+            Self::spawn_with(None, None, context, |_| {}).await
+        }
+
+        /// The same gateway with dashboard sign-in offering `corp` at
+        /// `issuer`, under the session layer, with `/auth/sign-out` served.
+        async fn spawn_signed_in(issuer: &str) -> Self {
+            Self::spawn_with(None, Some(issuer), None, |_| {}).await
+        }
+
+        /// A signed-in fixture whose config `adjust` changes before the
+        /// gateway starts.
+        async fn spawn_signed_in_with(
+            issuer: &str,
+            adjust: impl FnOnce(&mut zeroclaw_config::schema::Config),
+        ) -> Self {
+            Self::spawn_with(None, Some(issuer), None, adjust).await
+        }
+
+        async fn spawn_with(
+            native: Option<(&str, &str)>,
+            sign_in: Option<&str>,
+            context: Option<(u64, usize, usize)>,
+            adjust: impl FnOnce(&mut zeroclaw_config::schema::Config),
+        ) -> Self {
             let (request_seen_tx, request_seen) =
                 tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
             let (released, released_rx) = tokio::sync::watch::channel(0usize);
@@ -3193,16 +3303,86 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                 },
             );
 
-            let mut state = crate::api::tests::test_state(config);
-            if let Some((backend, family)) = native {
+            if let Some((_, budget, window)) = context {
+                config
+                    .runtime_profiles
+                    .get_mut("fixture")
+                    .expect("fixture runtime")
+                    .max_context_tokens = Some(budget);
+                config
+                    .providers
+                    .models
+                    .anthropic
+                    .get_mut("fixture")
+                    .expect("fixture provider")
+                    .base
+                    .context_window = Some(window);
+            }
+            if let Some(issuer) = sign_in {
+                crate::dashboard_session::test_support::add_sign_in(&mut config, issuer);
+                config
+                    .gateway
+                    .paired_tokens
+                    .push("zc_fixture_history_reader".into());
+            }
+            adjust(&mut config);
+            let mut state = crate::api::tests::test_state(config.clone());
+            if let Some((backend, session_id)) = native {
                 state.native_sessions = Some(crate::session_history::tests::Source::new(
-                    &workspace, backend, family,
+                    &workspace, backend, session_id,
                 ));
             } else {
                 state.native_sessions = Some(Arc::new(
                     zeroclaw_session_host::NativeSessionHub::new(state.config.clone()),
                 ));
             }
+            if sign_in.is_none() {
+                let gateway_app = Router::new()
+                    .route("/ws/chat", get(handle_ws_chat))
+                    .with_state(state.clone());
+                let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind local WebSocket gateway");
+                let gateway_addr = gateway_listener.local_addr().expect("gateway address");
+                let gateway_server = zeroclaw_spawn::spawn!(async move {
+                    axum::serve(gateway_listener, gateway_app)
+                        .await
+                        .expect("local WebSocket gateway serves");
+                });
+                return Self {
+                    state,
+                    gateway_addr,
+                    request_seen,
+                    released,
+                    scripted_tails: Arc::clone(&scripted_tails),
+                    servers: vec![mock_server, gateway_server],
+                    signed_in: None,
+                    _tmp: tmp,
+                };
+            }
+
+            let pairing = Arc::new(zeroclaw_config::pairing::PairingGuard::new(
+                config.gateway.require_pairing,
+                &config.gateway.paired_tokens,
+                zeroclaw_config::pairing::PairingCodePolicy::default(),
+            ));
+            let rpc_auth = Arc::new(
+                zeroclaw_runtime::rpc::auth::RpcInboundAuth::from_config(
+                    &config,
+                    Arc::clone(&pairing),
+                )
+                .expect("inbound auth builds"),
+            );
+            state.pairing = pairing;
+            let dashboard = Arc::new(
+                crate::dashboard_session::DashboardAuth::new(
+                    Arc::new(crate::dashboard_session::DashboardSessions::default()),
+                    Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+                        Arc::clone(&rpc_auth),
+                    )),
+                )
+                .for_generation(&state),
+            );
             let gateway_app = Router::new()
                 .route("/ws/chat", get(handle_ws_chat))
                 .merge(crate::api_oidc::routes())
@@ -3364,10 +3544,15 @@ data: {\"type\":\"message_stop\"}\n\n",
         }
 
         async fn transcript(&self, session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
-            let native = crate::session_history::query(&self.state, session_key, None)
-                .await
-                .expect("history")
-                .expect("session");
+            let subject = self
+                .state
+                .pairing
+                .authenticate_and_hash("zc_fixture_history_reader");
+            let native =
+                crate::session_history::query(&self.state, session_key, subject.as_deref())
+                    .await
+                    .expect("history")
+                    .expect("session");
             native
                 .query
                 .messages(native.stream)
@@ -3375,6 +3560,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .expect("messages")
                 .into_iter()
                 .map(|message| zeroclaw_providers::ChatMessage {
+                    timestamp: None,
                     tool_calls: Vec::new(),
                     tool_result: None,
                     reasoning_content: None,
@@ -3385,9 +3571,14 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .collect()
         }
         async fn session_state(&self, session_key: &str) -> Option<String> {
-            let native = crate::session_history::query(&self.state, session_key, None)
-                .await
-                .expect("history")?;
+            let subject = self
+                .state
+                .pairing
+                .authenticate_and_hash("zc_fixture_history_reader");
+            let native =
+                crate::session_history::query(&self.state, session_key, subject.as_deref())
+                    .await
+                    .expect("history")?;
             let summary = native.query.summary(native.stream).await.expect("summary");
             Some(if summary.running { "running" } else { "idle" }.into())
         }
@@ -3844,7 +4035,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
         let (cookie, csrf) = fixture.sign_in(3600).await;
         let session_id = "signin-signout-mid-turn";
-        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let session_key = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "hold this turn")
@@ -3907,7 +4098,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
         let (cookie, _) = fixture.sign_in(2).await;
         let session_id = "signin-expiry-mid-turn";
-        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let session_key = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "hold this turn")
@@ -3944,7 +4135,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
         let (cookie, _) = fixture.sign_in(3600).await;
         let session_id = "signin-admin-removed-mid-turn";
-        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let session_key = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "hold this turn")
@@ -4044,7 +4235,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         fixture.script_tool_call(1, "file_read", serde_json::json!({"path": "note.txt"}));
         let (cookie, csrf) = fixture.sign_in(3600).await;
         let session_id = "signin-approval-after-signout";
-        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let session_key = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "read the note")
@@ -4084,18 +4275,9 @@ data: {\"type\":\"message_stop\"}\n\n",
             "the socket closes as soon as the session ends"
         );
 
-        // The turn runs on unattended, and its prompt resolves as a refusal.
-        let follow_up = fixture.next_provider_request().await.to_string();
-        fixture.release_next();
-        fixture.wait_for_turn_to_settle(&session_key).await;
-        assert!(
-            !follow_up.contains(APPROVED_READ),
-            "an approval sent after sign-out was honored"
-        );
-        assert!(
-            !follow_up.contains("steer after sign-out"),
-            "steering sent after sign-out reached the model"
-        );
+        fixture
+            .assert_revoked_turn_settles(&session_key, "steer after sign-out")
+            .await;
         fixture.shutdown();
     }
 
@@ -4112,7 +4294,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
         let (cookie, csrf) = fixture.sign_in(3600).await;
         let session_id = "signin-permit-wait";
-        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let session_key = session_id.to_owned();
         // A first viewer's turn holds the session's permit and runs on after
         // the viewer leaves.
         let (mut first, _) = fixture.connect_signed_in(session_id, &cookie).await;
@@ -4242,7 +4424,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             SlowCheckEnd::Expiry => "signin-slow-check-expiry",
             SlowCheckEnd::GenerationStop => "signin-slow-check-stop",
         };
-        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let session_key = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "read the note")
@@ -4293,17 +4475,9 @@ data: {\"type\":\"message_stop\"}\n\n",
             "{end:?}: the socket closes at the end"
         );
 
-        let follow_up = fixture.next_provider_request().await.to_string();
-        fixture.release_next();
-        fixture.wait_for_turn_to_settle(&session_key).await;
-        assert!(
-            !follow_up.contains(APPROVED_READ),
-            "{end:?}: an approval checked past the end was honored"
-        );
-        assert!(
-            !follow_up.contains("steer after the end"),
-            "{end:?}: steering checked past the end reached the model"
-        );
+        fixture
+            .assert_revoked_turn_settles(&session_key, "steer after the end")
+            .await;
         fixture.shutdown();
     }
 
@@ -4349,7 +4523,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let dashboard = Arc::clone(&fixture.signed_in().dashboard);
         let baseline = Arc::strong_count(&dashboard);
         let session_id = "signin-release-watch";
-        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let session_key = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "hold this turn")
@@ -4413,7 +4587,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let dashboard = Arc::clone(&fixture.signed_in().dashboard);
         let baseline = Arc::strong_count(&dashboard);
         let session_id = "signin-stalled-viewer";
-        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let session_key = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture.start_parked_turn(&mut client, "write a lot").await;
         // From here on the viewer reads nothing.
@@ -4449,93 +4623,6 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
         drop(client);
         fixture.shutdown();
-    }
-
-    #[test]
-    fn websocket_terminal_trim_survives_done_without_changing_usage_or_next_turn() {
-        run_ws_regression("ws-terminal-context-trim", || async {
-            // The initial estimate fits. A deliberately larger measured usage
-            // calibrates the terminal retained-history trim after the reply.
-            let mut fixture =
-                ParkedTurnFixture::spawn_with_context(Some((180_000, 100_000, 200_000))).await;
-            let session_id = "terminal-context-trim";
-            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
-            fixture
-                .backend
-                .replace_conversation_state(
-                    &session_key,
-                    &[
-                        zeroclaw_providers::ChatMessage::user("old request ".repeat(2_000)),
-                        zeroclaw_providers::ChatMessage::assistant("old reply ".repeat(2_000)),
-                    ],
-                    false,
-                )
-                .expect("seed prior turn");
-            let (mut client, _) = fixture.connect(session_id).await;
-            let request = fixture
-                .start_parked_turn(&mut client, "give a short final answer")
-                .await;
-            assert!(
-                provider_messages(&request)
-                    .iter()
-                    .any(|(_, text)| text.contains("old request")),
-                "old turn must reach the provider before the terminal trim"
-            );
-            fixture.release_next();
-            let mut trims = Vec::new();
-            let done = loop {
-                let frame = next_text_frame(&mut client).await;
-                match frame["type"].as_str() {
-                    Some("history_trimmed") => trims.push(frame),
-                    Some("done") => break frame,
-                    Some("error") => panic!("unexpected turn error: {frame}"),
-                    _ => {}
-                }
-            };
-            let trim = trims.last().expect("real terminal trim reaches socket");
-            assert!(trim["dropped_messages"].as_u64().expect("dropped count") > 0);
-            assert_eq!(trim["tokens_after_source"], "calibrated");
-            assert_eq!(done["context_input_tokens"], trim["tokens_after"]);
-            assert_eq!(done["context_input_tokens_source"], "calibrated");
-            assert_eq!(done["last_input_tokens"], 180_000);
-            assert_eq!(done["input_tokens"], 180_000);
-            assert_eq!(done["usage_by_provider"][0]["input_tokens"], 180_000);
-            assert_eq!(done["max_context_tokens"], 100_000);
-            assert_eq!(done["model_context_window"], 200_000);
-            assert_ne!(done["context_input_tokens"], done["last_input_tokens"]);
-            // Optional validation artifact for replay through the actual web
-            // page. No production setting or default test-side file write.
-            if let Some(path) = std::env::var_os("ZEROCLAW_CONTEXT_METER_TEST_FRAMES_PATH") {
-                trims.push(done.clone());
-                std::fs::write(
-                    path,
-                    serde_json::to_vec_pretty(&trims).expect("serialize WS capture"),
-                )
-                .expect("write WS capture");
-            }
-            fixture.wait_for_turn_to_settle(&session_key).await;
-
-            // A fresh turn on the same socket must not inherit the override.
-            fixture
-                .start_parked_turn(&mut client, "one more short answer")
-                .await;
-            fixture.release_next();
-            let next_done = loop {
-                let frame = next_text_frame(&mut client).await;
-                match frame["type"].as_str() {
-                    Some("done") => break frame,
-                    Some("history_trimmed" | "error") => {
-                        panic!("unexpected next-turn frame: {frame}")
-                    }
-                    _ => {}
-                }
-            };
-            assert_eq!(next_done["last_input_tokens"], 1);
-            assert!(next_done.get("context_input_tokens").is_none());
-            assert!(next_done.get("context_input_tokens_source").is_none());
-            fixture.wait_for_turn_to_settle(&session_key).await;
-            fixture.shutdown();
-        });
     }
 
     #[test]
@@ -4810,6 +4897,101 @@ data: {\"type\":\"message_stop\"}\n\n",
             );
             fixture.shutdown();
         }
+    }
+
+    #[test]
+    fn websocket_terminal_trim_survives_done_without_changing_usage_or_next_turn() {
+        run_ws_regression("ws-terminal-context-trim", || async {
+            // The initial estimate fits. A deliberately larger measured usage
+            // calibrates the terminal retained-history trim after the reply.
+            let mut fixture =
+                ParkedTurnFixture::spawn_with_context(Some((180_000, 100_000, 200_000))).await;
+            let session_id = "terminal-context-trim";
+            let session_key = session_id.to_owned();
+            let port = crate::session_history::open(&fixture.state, &session_key, "web", None)
+                .await
+                .expect("native history")
+                .expect("persistence enabled");
+            port.replace_context(
+                zeroclaw_kernel::session::engine::ContextSnapshot {
+                    messages: vec![
+                        zeroclaw_providers::ChatMessage::user("old request ".repeat(2_000)),
+                        zeroclaw_providers::ChatMessage::assistant("old reply ".repeat(2_000)),
+                    ]
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                    history_has_trim_breadcrumb: Some(false),
+                },
+                "fixture_seed",
+            )
+            .await
+            .expect("seed prior turn");
+            let (mut client, _) = fixture.connect(session_id).await;
+            let request = fixture
+                .start_parked_turn(&mut client, "give a short final answer")
+                .await;
+            assert!(
+                provider_messages(&request)
+                    .iter()
+                    .any(|(_, text)| text.contains("old request")),
+                "old turn must reach the provider before the terminal trim"
+            );
+            fixture.release_next();
+            let mut trims = Vec::new();
+            let done = loop {
+                let frame = next_text_frame(&mut client).await;
+                match frame["type"].as_str() {
+                    Some("history_trimmed") => trims.push(frame),
+                    Some("done") => break frame,
+                    Some("error") => panic!("unexpected turn error: {frame}"),
+                    _ => {}
+                }
+            };
+            let trim = trims.last().expect("real terminal trim reaches socket");
+            assert!(trim["dropped_messages"].as_u64().expect("dropped count") > 0);
+            assert_eq!(trim["tokens_after_source"], "calibrated");
+            assert_eq!(done["context_input_tokens"], trim["tokens_after"]);
+            assert_eq!(done["context_input_tokens_source"], "calibrated");
+            assert_eq!(done["last_input_tokens"], 180_000);
+            assert_eq!(done["input_tokens"], 180_000);
+            assert_eq!(done["usage_by_provider"][0]["input_tokens"], 180_000);
+            assert_eq!(done["max_context_tokens"], 100_000);
+            assert_eq!(done["model_context_window"], 200_000);
+            assert_ne!(done["context_input_tokens"], done["last_input_tokens"]);
+            // Optional validation artifact for replay through the actual web
+            // page. No production setting or default test-side file write.
+            if let Some(path) = std::env::var_os("ZEROCLAW_CONTEXT_METER_TEST_FRAMES_PATH") {
+                trims.push(done.clone());
+                std::fs::write(
+                    path,
+                    serde_json::to_vec_pretty(&trims).expect("serialize WS capture"),
+                )
+                .expect("write WS capture");
+            }
+            fixture.wait_for_turn_to_settle(&session_key).await;
+
+            // A fresh turn on the same socket must not inherit the override.
+            fixture
+                .start_parked_turn(&mut client, "one more short answer")
+                .await;
+            fixture.release_next();
+            let next_done = loop {
+                let frame = next_text_frame(&mut client).await;
+                match frame["type"].as_str() {
+                    Some("done") => break frame,
+                    Some("history_trimmed" | "error") => {
+                        panic!("unexpected next-turn frame: {frame}")
+                    }
+                    _ => {}
+                }
+            };
+            assert_eq!(next_done["last_input_tokens"], 1);
+            assert!(next_done.get("context_input_tokens").is_none());
+            assert!(next_done.get("context_input_tokens_source").is_none());
+            fixture.wait_for_turn_to_settle(&session_key).await;
+            fixture.shutdown();
+        });
     }
 
     #[test]

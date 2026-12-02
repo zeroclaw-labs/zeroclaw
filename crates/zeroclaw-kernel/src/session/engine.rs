@@ -28,7 +28,6 @@ pub trait EngineSessionAuthority: SessionAccessPolicy + PermissionResolver {
 /// current authority; kernel never constructs a physical backend.
 #[async_trait::async_trait]
 pub trait EngineSessionSource: Send + Sync {
-    async fn stream_id(&self, family: &str) -> Result<SessionStreamId, ContractError>;
     /// Routing metadata for the trusted authorization resolver. A transport
     /// must authorize before disclosing this descriptor to a caller.
     async fn describe(&self, stream_id: String) -> anyhow::Result<Option<SessionDescriptor>>;

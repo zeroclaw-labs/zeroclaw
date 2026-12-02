@@ -8,6 +8,36 @@ use std::io::{BufRead, Read};
 use std::path::Path;
 use zeroclaw_api::model_provider::ChatMessage;
 
+/// Master's ACP cutover marks gateway keys even when an existing ACP row
+/// wins or the imported destination is later deleted. Those old transcripts
+/// must not be imported again by the standard-store upgrade.
+pub(super) fn imported_gateway_keys(
+    directory: &Path,
+) -> Result<std::collections::BTreeSet<String>> {
+    let path = directory.join("acp-sessions.db");
+    match super::super::filesystem::reader(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Default::default());
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let has_imports: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_legacy_gateway_imports')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_imports {
+        return Ok(Default::default());
+    }
+    let mut statement = conn.prepare("SELECT legacy_key FROM acp_legacy_gateway_imports")?;
+    Ok(statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub(super) struct SessionMetadata {
     pub title: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -67,6 +97,7 @@ impl LegacySqliteReader {
             let raw: Option<String> = row.get(2)?;
             Ok(TimestampedMessage {
                 message: ChatMessage {
+                    timestamp: None,
                     tool_calls: Vec::new(),
                     tool_result: None,
                     reasoning_content: None,

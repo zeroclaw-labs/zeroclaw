@@ -170,7 +170,6 @@ export default function AgentWorkspaceExplorer() {
   const [viewer, setViewer] = useState<AgentWorkspaceFileRead | null>(null);
   const [viewerLoading, setViewerLoading] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
-  const previewRequest = useRef(0);
   const [busy, setBusy] = useState<string | null>(null);
   // Path queued for deletion (opens the confirm dialog); kind tells the copy.
   const [pendingDelete, setPendingDelete] = useState<{ name: string; kind: 'dir' | 'file' } | null>(null);
@@ -208,18 +207,17 @@ export default function AgentWorkspaceExplorer() {
 
   const openFile = async (name: string) => {
     const full = cwd ? `${cwd}/${name}` : name;
-    const request = ++previewRequest.current;
     setSelected(full);
     setViewer(null);
     setViewerLoading(true);
     setViewerError(null);
     try {
       const r = await readAgentWorkspaceFile(alias, full);
-      if (request === previewRequest.current) setViewer(r);
+      setViewer(r);
     } catch (e) {
-      if (request === previewRequest.current) setViewerError(describeError(e));
+      setViewerError(describeError(e));
     } finally {
-      if (request === previewRequest.current) setViewerLoading(false);
+      setViewerLoading(false);
     }
   };
 

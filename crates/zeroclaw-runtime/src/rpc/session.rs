@@ -174,9 +174,9 @@ pub struct RpcSession {
     /// check.
     pending_generation: Option<Arc<tokio::sync::Notify>>,
 
-    /// Owning principal for session isolation. `None` for sessions created
-    /// by unscoped connections (shared operator, admin): such sessions are
-    /// visible to unscoped connections and invisible to scoped principals.
+    /// Durable owning principal, including an authenticated administrator.
+    /// Legacy and unscoped-creator sessions retain `None`; they are invisible
+    /// to scoped principals. Current grants determine the caller's access.
     pub owner_principal_id: Option<String>,
 }
 
@@ -185,10 +185,9 @@ pub struct RpcSession {
 /// never search again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DurableSession {
-    /// A chat-backend row under this exact storage key (`rpc_<id>`,
-    /// `gw_<id>`, or the raw id for channel sessions).
+    /// A standard session under its exact ID, independent of protocol source.
     Chat { key: String },
-    /// The ACP family namespace in the standard session repository.
+    /// A session using ACP metadata in the standard session repository.
     Acp,
 }
 
@@ -206,6 +205,20 @@ pub struct SessionRecord {
     pub durable: Option<DurableSession>,
     /// The owning principal; `None` for legacy / unscoped-creator records.
     pub owner: Option<String>,
+}
+
+/// Holds the canonical incarnation stable across an asynchronous native
+/// history commit. Acquire an Agent guard first; do not recursively call the
+/// live session store while this guard is held.
+pub(crate) struct SessionEffectGuard<'a> {
+    sessions: tokio::sync::MutexGuard<'a, HashMap<String, RpcSession>>,
+    id: &'a str,
+}
+
+impl SessionEffectGuard<'_> {
+    pub(crate) fn current(&self) -> Option<&RpcSession> {
+        self.sessions.get(self.id)
+    }
 }
 
 /// Canonical live-session data returned when `session/new` reattaches to an
@@ -1107,8 +1120,15 @@ impl SessionStore {
         id: &str,
         effect: impl FnOnce(Option<&mut RpcSession>) -> R,
     ) -> R {
-        let mut sessions = self.sessions.lock().await;
-        effect(sessions.get_mut(id))
+        let mut guard = self.hold_session_effect(id).await;
+        effect(guard.sessions.get_mut(id))
+    }
+
+    pub(crate) async fn hold_session_effect<'a>(&'a self, id: &'a str) -> SessionEffectGuard<'a> {
+        SessionEffectGuard {
+            sessions: self.sessions.lock().await,
+            id,
+        }
     }
 
     pub async fn get_generation(&self, id: &str) -> Option<u64> {

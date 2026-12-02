@@ -407,29 +407,66 @@ impl Tool for SpawnSubagentTool {
         } else {
             Ok(None)
         };
+        let bound = self.capabilities.get().cloned();
+        let config = (*config).clone();
+        let timeout_secs = resolve_subagent_timeout_secs(&config, &self.parent_alias);
         let engine = Box::pin(scope!(
             agent_alias: parent_alias,
             session_key: run_id,
             =>
-            crate::agent::run(
-                (*config).clone(),
-                &self.parent_alias,
-                Some(prompt.clone()),
-                None,
-                None,
-                temperature,
-                vec![],
-                false,
-                Some(session_path),
-                None,
-                zeroclaw_api::ingress::TurnOrigin::SubTurn,
-                run_overrides,
-            )
+            async {
+                match bound {
+                    Some(bound) => {
+                        crate::agent::run_with_capabilities(
+                            config,
+                            bound.capabilities,
+                            bound.principal,
+                            &self.parent_alias,
+                            Some(prompt),
+                            None,
+                            None,
+                            temperature,
+                            vec![],
+                            false,
+                            Some(session_path),
+                            None,
+                            zeroclaw_api::ingress::TurnOrigin::SubTurn,
+                            run_overrides,
+                        )
+                        .await
+                    }
+                    None => {
+                        crate::agent::run(
+                            config,
+                            &self.parent_alias,
+                            Some(prompt),
+                            None,
+                            None,
+                            temperature,
+                            vec![],
+                            false,
+                            Some(session_path),
+                            None,
+                            zeroclaw_api::ingress::TurnOrigin::SubTurn,
+                            run_overrides,
+                        )
+                        .await
+                    }
+                }
+            }
         ));
 
         let run_result = match child {
-            Ok(Some(child)) => child.execute(engine).await,
-            Ok(None) => engine.await,
+            Ok(Some(child)) => {
+                child
+                    .execute(run_with_subagent_timeout(
+                        engine,
+                        &self.parent_alias,
+                        timeout_secs,
+                    ))
+                    .await
+            }
+            Ok(None) => run_with_subagent_timeout(engine, &self.parent_alias, timeout_secs).await,
             Err(error) => Err(error),
         };
 

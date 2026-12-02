@@ -393,6 +393,7 @@ impl Tool for SendMessageToPeerTool {
             let history_source = zeroclaw_kernel::session::engine::current_engine_session_source();
             let history_admission = admission.clone();
             let history_channel = channel.clone();
+            let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
             zeroclaw_spawn::spawn!(async move {
                 let native = async {
                     match history_source {
@@ -421,6 +422,7 @@ impl Tool for SendMessageToPeerTool {
                     Some(zeroclaw_api::ingress::InternalPrincipal::PeerAgent {
                         sender_alias: sender.clone(),
                     });
+                let internal_principal = ingress.internal_principal.clone();
                 let input = zeroclaw_api::session_events::capture::EngineTurnInput {
                     execution_workspace: None,
                     reply_route: None,
@@ -435,20 +437,17 @@ impl Tool for SendMessageToPeerTool {
                     model: String::new(),
                 };
                 // Keep the admitted recipient turn out of the cost-scope wrappers.
-                let turn: Pin<Box<dyn Future<Output = Result<String>> + Send + '_>> = Box::pin(
-                    crate::agent::loop_::process_message_shared_with_live_config_and_admission_and_principal(
-                        cfg,
-                        live_config,
-                        &turn_recipient_alias,
-                        &body,
-                        None,
-                        zeroclaw_api::ingress::TurnOrigin::AgentDirect,
-                        admission,
-                        Some(zeroclaw_api::ingress::InternalPrincipal::PeerAgent {
-                            sender_alias: sender.clone(),
-                        }),
-                    ),
-                );
+                let turn: Pin<Box<dyn Future<Output = Result<String>> + Send + '_>> = match bound {
+                    Some(bound) => Box::pin(crate::agent::loop_::process_message_shared_with_capabilities(
+                        cfg, live_config, bound.capabilities, bound.principal,
+                        &turn_recipient_alias, &body, None,
+                        zeroclaw_api::ingress::TurnOrigin::AgentDirect, admission, internal_principal,
+                    )),
+                    None => Box::pin(crate::agent::loop_::process_message_shared_with_live_config_and_admission_and_principal(
+                        cfg, live_config, &turn_recipient_alias, &body, None,
+                        zeroclaw_api::ingress::TurnOrigin::AgentDirect, admission, internal_principal,
+                    )),
+                };
                 let turn = Box::pin(async {
                     match native {
                         Ok(Some(port)) => port.execute(input, turn).await,
@@ -456,7 +455,11 @@ impl Tool for SendMessageToPeerTool {
                         Err(error) => Err(error),
                     }
                 });
-                let result = run_peer_turn_with_panic_recovery(cost_ctx, turn_usage, turn).await;
+                let result = crate::sop::active_scope::with_inherited_headless_step_scope(
+                    parent_step_scope,
+                    run_peer_turn_with_panic_recovery(cost_ctx, turn_usage, turn),
+                )
+                .await;
                 if let Err(error) = settle_peer_inbox_task(
                     task_store.as_ref(),
                     &PeerInboxTask {

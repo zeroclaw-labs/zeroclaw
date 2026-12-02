@@ -23,18 +23,6 @@ use zeroclaw_log::{Action, EventOutcome};
 use crate::session_repository::SessionKillTransition as AcpSessionKillTransition;
 use crate::session_repository::SessionTranscript as AcpSessionData;
 
-/// A session already owns the requested ACP session ID.
-#[derive(Debug)]
-pub struct AcpSessionIdConflict;
-
-impl std::fmt::Display for AcpSessionIdConflict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ACP session ID already exists")
-    }
-}
-
-impl std::error::Error for AcpSessionIdConflict {}
-
 /// Internal discriminator for `acp_tool_calls.event_kind`. The 'in' row
 /// records the call args; the 'out' row records the result. Two append-only
 /// rows per call, correlated by the provider-issued `tool_call_id`.
@@ -105,11 +93,26 @@ impl LegacyAcpStore {
         session_uuid: &str,
     ) -> Result<Vec<(String, serde_json::Value)>> {
         let conn = self.legacy_connection()?;
+        let has_name: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('acp_sessions') WHERE name='name')",
+            [],
+            |row| row.get(0),
+        )?;
+        let title: Option<String> = if has_name {
+            conn.query_row(
+                "SELECT name FROM acp_sessions WHERE session_uuid=?1",
+                params![session_uuid],
+                |row| row.get(0),
+            )?
+        } else {
+            None
+        };
         let (workspace, surface, tokens, plan): (String, Option<String>, i64, Option<String>) = conn.query_row(
             "SELECT workspace_dir, interaction_surface, token_count, plan_json FROM acp_sessions WHERE session_uuid=?1",
             params![session_uuid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         let mut fields = vec![
+            ("title".into(), serde_json::json!(title)),
             ("workspace_dir".into(), serde_json::json!(workspace)),
             ("interaction_surface".into(), serde_json::json!(surface)),
             (
@@ -208,7 +211,6 @@ impl LegacyAcpStore {
                  session_uuid  TEXT NOT NULL UNIQUE,
                  agent_alias   TEXT NOT NULL,
                  workspace_dir TEXT NOT NULL,
-                 name          TEXT,
                  interaction_surface TEXT,
                  token_count   INTEGER NOT NULL DEFAULT 0,
                  killed_at     TEXT,
@@ -219,10 +221,6 @@ impl LegacyAcpStore {
              );
              CREATE INDEX IF NOT EXISTS idx_acp_sessions_uuid  ON acp_sessions(session_uuid);
              CREATE INDEX IF NOT EXISTS idx_acp_sessions_alias ON acp_sessions(agent_alias);
-
-             CREATE TABLE IF NOT EXISTS acp_legacy_gateway_imports (
-                 legacy_key TEXT PRIMARY KEY NOT NULL
-             );
 
              CREATE TABLE IF NOT EXISTS acp_messages (
                  id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -282,7 +280,6 @@ impl LegacyAcpStore {
 
         Self::ensure_interaction_surface_column(&conn)
             .context("Failed to migrate ACP session interaction surface")?;
-        Self::ensure_name_column(&conn).context("Failed to migrate ACP session name")?;
 
         Self::ensure_projected_message_count_columns(&conn)
             .context("Failed to migrate ACP session projected message count")?;
@@ -459,29 +456,6 @@ impl LegacyAcpStore {
                 Ok(())
             }
             Err(e) => Err(e).context("Failed to add ACP session plan column"),
-        }
-    }
-
-    fn ensure_name_column(conn: &Connection) -> Result<()> {
-        if conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('acp_sessions') WHERE name = 'name'",
-                [],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some()
-        {
-            return Ok(());
-        }
-        match conn.execute("ALTER TABLE acp_sessions ADD COLUMN name TEXT", []) {
-            Ok(_) => Ok(()),
-            Err(rusqlite::Error::SqliteFailure(_, Some(ref message)))
-                if message == "duplicate column name: name" =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
         }
     }
 
@@ -764,8 +738,7 @@ impl LegacyAcpStore {
         conn.execute(
             "INSERT INTO acp_sessions
                (session_uuid, agent_alias, workspace_dir, interaction_surface, token_count, created_at, last_activity, trim_breadcrumb, principal_id)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, 0, ?6)
-             ON CONFLICT(session_uuid) DO NOTHING",
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, 0, ?6)",
             params![
                 session_uuid,
                 agent_alias,
@@ -776,7 +749,6 @@ impl LegacyAcpStore {
             ],
         )
         .context("Failed to create ACP session")?;
-        anyhow::ensure!(inserted != 0, AcpSessionIdConflict);
         Ok(conn.last_insert_rowid())
     }
 
@@ -974,6 +946,7 @@ impl LegacyAcpStore {
             // result once, so the reload must present the same entries.
             if ins.is_empty() {
                 out.push(ConversationMessage::Chat(ChatMessage {
+                    timestamp: None,
                     role,
                     content,
                     attachments,
@@ -1334,10 +1307,8 @@ impl LegacyAcpStore {
         let mut conn = self.legacy_connection()?;
         let session_id = Self::session_id(&conn, session_uuid)?;
         let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .transaction()
             .context("Failed to begin ACP turn checkpoint transaction")?;
-        let owner = Self::effect_owner(&tx, session_uuid)?;
-        let _authority = authorize(owner.as_deref())?;
         tx.execute(
             "INSERT INTO acp_turn_checkpoints (session_id, turn_id) VALUES (?1, ?2)",
             params![session_id, turn_id],
@@ -1536,8 +1507,6 @@ impl LegacyAcpStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("Failed to begin ACP session kill transition")?;
-        let owner = Self::effect_owner(&tx, session_uuid)?;
-        let _authority = authorize(owner.as_deref())?;
         let rows = tx
             .execute(
                 "UPDATE acp_sessions

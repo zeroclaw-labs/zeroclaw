@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
-use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::{SecurityPolicy, ToolOperation};
 
@@ -85,8 +84,9 @@ fn session_not_found(session_id: &str) -> ToolResult {
     ToolResult {
         success: false,
         output: ToolOutput::default(),
-        error: Some(format!(
-            "Session '{session_id}' not found. Use sessions_list or sessions_current to choose an existing session. Gateway dashboard sessions are stored as 'gw_<session_id>'."
+        error: Some(tool_msg_with_args(
+            "tool-sessions-not-found",
+            &[("session_id", session_id)],
         )),
     }
 }

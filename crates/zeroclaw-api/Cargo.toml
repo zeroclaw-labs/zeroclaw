@@ -12,7 +12,6 @@ publish = true
 sha2 = "0.10"
 uuid = { version = "1.22", default-features = false, features = ["v4", "std", "serde"] }
 anyhow = "1.0"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
 getrandom = "0.4"
@@ -26,7 +25,6 @@ thiserror = "2.0"
 tokio = { version = "1.50", default-features = false, features = ["sync", "process", "macros", "rt", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-uuid = { version = "1.22", default-features = false, features = ["serde"] }
 
 [features]
 default = ["schema-export"]

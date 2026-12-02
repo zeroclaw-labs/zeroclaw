@@ -8,7 +8,13 @@ import {
   type ReactTestInstance,
   type ReactTestRenderer,
 } from 'react-test-renderer';
-import type { ApprovalDecision, AttachmentReference, SessionMessagesResponse, WsMessage } from '../types/api.ts';
+import type {
+  ApprovalDecision,
+  AttachmentReference,
+  SessionMessagesResponse,
+  SessionStateResponse,
+  WsMessage,
+} from '../types/api.ts';
 import type {
   AgentContextValue,
   AgentSessionRuntime,
@@ -85,6 +91,23 @@ let missingSessions = new Set<string>();
 let deleteFailures = new Set<string>();
 let configPutHandler: ((request: ConfigPutRequest) => Promise<Response>) | null = null;
 let uploadResponder: (() => Promise<{ attachment: AttachmentReference }>) | null = null;
+// Config entries the mocked `/api/config/list` returns; the model picker
+// derives its choices from `providers.models.<family>.<alias>.model` paths.
+let configListEntries: Array<{ path: string }> = [];
+// The element whose node mock last received `focus()`. Read it through
+// `focusedNode()` so TypeScript doesn't narrow it after a reset.
+let lastFocused: { type: unknown; props: Record<string, unknown> } | null = null;
+const focusedNode = () => lastFocused;
+// Nodes a test treats as inside a mounted element: every node mock's
+// `contains()` answers from this set, so it shows a containment check ran,
+// not which element it ran on.
+const containedNodes = new Set<unknown>();
+
+// The `status` the abort route answers with; unset, it answers 404.
+let abortReply: string | null = null;
+
+// Every request URL, for tests that check what was (not) asked of the gateway.
+const requestedUrls: string[] = [];
 
 globalThis.fetch = async (input, init) => {
   const url = typeof input === 'string'
@@ -420,6 +443,11 @@ beforeEach(() => {
   deleteFailures = new Set();
   configPutHandler = null;
   uploadResponder = null;
+  configListEntries = [];
+  lastFocused = null;
+  documentListeners.clear();
+  delete fakeDocument.activeElement;
+  containedNodes.clear();
   sessionsResponder = null;
   abortReply = null;
   storage.setItem('zeroclaw_active_session.ops', 'A');
@@ -2180,50 +2208,6 @@ test('F5 after the detached turn committed shows the prompt once, with its answe
   // `Array.prototype.at` is ES2022; web/tsconfig.app.json:6 has lib ES2020.
   assert.equal(contents[contents.length - 1], 'finished');
   await unmount(second.renderer);
-});
-
-test('a chat rebuilt from the stored transcript shows the typed prompt and stored times', async () => {
-  const runtime = new FakeSessionRuntime();
-  runtime.queueMessages('A', () => Promise.resolve({
-    session_id: 'A',
-    session_persistence: true,
-    messages: [
-      {
-        role: 'user',
-        content: '[CURRENT DATE & TIME: 2026-10-01 10:00:00 UTC]\n\nfirst prompt',
-        created_at: '2001-01-01T00:00:07+00:00',
-      },
-      { role: 'assistant', content: 'first reply', created_at: '2001-01-01T00:00:09+00:00' },
-      // A backend without per-row times still gets a synthetic time.
-      { role: 'user', content: 'second prompt', created_at: null },
-      // A datetime the user typed at the start survives the prefix strip.
-      {
-        role: 'user',
-        content: '[CURRENT DATE & TIME: 2026-10-01 10:01:00 UTC]\n\n[2026-01-01 00:00:00 UTC] kept',
-        created_at: null,
-      },
-      // An agent reply quoting the envelope is shown as is.
-      { role: 'assistant', content: '[CURRENT DATE & TIME: quoted]\n\nreply', created_at: null },
-    ],
-  }));
-  const mounted = await mountChat(runtime, true);
-  await openSocket(runtime, 0);
-  await settle();
-
-  const [first, reply, synthetic] = mounted.context().messages.map((m) => m.timestamp.getTime());
-  assert.deepEqual(
-    [first, reply],
-    [Date.parse('2001-01-01T00:00:07Z'), Date.parse('2001-01-01T00:00:09Z')],
-    'hydrated bubbles must take the rows\' created_at',
-  );
-  assert.ok((synthetic ?? 0) > (reply ?? 0), 'a row without created_at keeps a synthetic time');
-
-  const rendered = nodeText(mounted.renderer.root);
-  assert.ok(rendered.includes('first prompt'), rendered);
-  assert.ok(rendered.includes('[2026-01-01 00:00:00 UTC] kept'), rendered);
-  assert.ok(!rendered.includes('2026-10-01 10:0'), `the runtime's date prefix must not be displayed: ${rendered}`);
-  assert.ok(rendered.includes('[CURRENT DATE & TIME: quoted]'), rendered);
-  await unmount(mounted.renderer);
 });
 
 test('an uncommitted prompt does not follow the operator into another conversation', async () => {

@@ -91,6 +91,9 @@ pub struct DaemonInboundAuthority {
     pub config: zeroclaw_config::live::LiveConfigHandle,
     /// Generation-scoped history implementation, shared by all entrances.
     pub native_sessions: Option<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>>,
+    /// The generation's single certificate-audit writer, shared with device
+    /// enrollment and RPC renewal. The gateway must never open a second writer.
+    pub cert_audit: Option<Arc<crate::security::audit::AuditLogger>>,
 }
 
 pub type GatewayStarter = Box<

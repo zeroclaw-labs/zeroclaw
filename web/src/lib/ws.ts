@@ -1,5 +1,5 @@
 import type { ApprovalDecision, AttachmentReference, WsMessage } from '../types/api';
-import { getToken } from './auth';
+import { AUTH_EVENTS, getToken, isReauthPending } from './auth';
 import { apiOrigin, basePath } from './basePath';
 import { isTauri } from './tauri';
 

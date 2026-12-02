@@ -21,7 +21,6 @@ flowchart TB
 
     subgraph Core["Core"]
         RT["zeroclaw-runtime<br/>agent loop · security · SOP · cron · subagents"]
-        K["zeroclaw-kernel<br/>approval policy · decision state"]
         MEM["zeroclaw-memory<br/>SQLite · embeddings · consolidation"]
         CFG["zeroclaw-config<br/>schema · autonomy · secrets"]
     end
@@ -34,8 +33,6 @@ flowchart TB
     RT --> TL
     RT --> MEM
     RT --> CFG
-    RT --> K
-    K --> CFG
     PR --> LLM
     TL --> FS
 ```
@@ -44,7 +41,6 @@ flowchart TB
 
 | Crate | Role |
 |---|---|
-| `zeroclaw-kernel` | Extracted execution policy: approval requirements, allowlists, and decision state; no runtime or transport dependency |
 | `zeroclaw-runtime` | Agent loop, security policy enforcement, SOP engine, cron scheduler, SubAgents, RPC layer for zerocode |
 | `zeroclaw-config` | TOML schema, secrets encryption, autonomy levels, workspace resolution |
 | `zeroclaw-api` | Public traits: `ModelProvider`, `Channel`, `Tool`, `Memory`, `Observer`, `RuntimeAdapter`, and `Peripheral`. The kernel ABI |

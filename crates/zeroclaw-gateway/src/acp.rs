@@ -102,6 +102,8 @@ async fn handle_socket(
         )
         .with_canvas_store(canvas_store)
         .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
+        .with_cost_tracker(state.cost_tracker.clone())
+        .with_allow_webchat_policy(true)
         .with_connection_default_agent(default_agent)
     } else {
         AcpServer::new_with_live_config_and_writer(
@@ -112,6 +114,8 @@ async fn handle_socket(
         )
         .with_canvas_store(canvas_store)
         .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
+        .with_cost_tracker(state.cost_tracker.clone())
+        .with_allow_webchat_policy(true)
         .with_connection_default_agent(default_agent)
     };
     let server = if let Some(source) = state.native_sessions.clone() {

@@ -429,43 +429,17 @@ impl CollapsedToolContext {
     }
 }
 
-/// Whether an assistant row is a tool-call carrier the runtime issued, as
-/// opposed to an ordinary reply whose JSON merely contains a `tool_calls`
-/// array. Flat provider JSON cannot tell the two apart by shape, so the rule
-/// is what the loop itself applies when it parses a response: a call is
-/// executed only when it names a tool the loop can execute. A row naming one
-/// is a carrier, answered or not (an unanswered one is an interrupted
-/// exchange); a row naming none executed nothing and is the turn's reply.
+/// Whether an assistant row contains structured calls to executable tools.
+/// Literal JSON in visible text never creates a call.
 /// `known_tools` holds the lower-cased names of the loop's registered tools.
 fn is_tool_call_carrier(message: &ChatMessage, known_tools: &HashSet<String>) -> bool {
     message.role == "assistant"
-        && crate::agent::history_pruner::extract_assistant_tool_call_ids(&message.content).is_some()
-        && assistant_tool_call_names(&message.content)
+        && crate::agent::history_pruner::extract_assistant_tool_call_ids(message).is_some()
+        && message
+            .tool_calls
             .iter()
+            .map(|call| call.name.as_str())
             .any(|name| known_tools.contains(&name.to_ascii_lowercase()))
-}
-
-/// The tool names an assistant row's `tool_calls` array carries, in either
-/// the flat (`name`) or the OpenAI (`function.name`) layout.
-fn assistant_tool_call_names(content: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
-    value
-        .get("tool_calls")
-        .and_then(serde_json::Value::as_array)
-        .map(|calls| {
-            calls
-                .iter()
-                .filter_map(|call| {
-                    call.get("name")
-                        .or_else(|| call.get("function").and_then(|f| f.get("name")))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// A closing reply is a turn's last assistant row when it is not a tool-call
@@ -478,19 +452,14 @@ fn count_tool_calls(rows: &[ChatMessage], known_tools: &HashSet<String>) -> usiz
     let from_carriers: usize = rows
         .iter()
         .filter(|m| is_tool_call_carrier(m, known_tools))
-        .filter_map(|m| crate::agent::history_pruner::extract_assistant_tool_call_ids(&m.content))
+        .filter_map(crate::agent::history_pruner::extract_assistant_tool_call_ids)
         .map(|ids| ids.len())
         .sum();
     if from_carriers > 0 {
         return from_carriers;
     }
     rows.iter()
-        .filter(|m| {
-            m.role == "tool"
-                || (m.role == "user"
-                    && m.content
-                        .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX))
-        })
+        .filter(|m| m.role == "tool" || (m.role == "user" && m.tool_result.is_some()))
         .count()
         .max(1)
 }
@@ -1826,17 +1795,30 @@ mod collapse_tests {
     fn asst(c: &str) -> ChatMessage {
         ChatMessage::assistant(c)
     }
-    fn tool(c: &str) -> ChatMessage {
-        ChatMessage::tool(c)
+    fn tool(id: &str, content: &str) -> ChatMessage {
+        ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "shell".into(),
+            success: Some(true),
+            content: content.into(),
+            attachments: vec![],
+        })
     }
     /// A runtime-issued carrier: every call names the `shell` tool the loop
     /// can execute, as the runtime's own serialization does.
     fn carrier(ids: &[&str]) -> ChatMessage {
-        let calls: Vec<String> = ids
-            .iter()
-            .map(|id| format!("{{\"id\":\"{id}\",\"name\":\"shell\",\"arguments\":\"{{}}\"}}"))
-            .collect();
-        asst(&format!("{{\"tool_calls\":[{}]}}", calls.join(",")))
+        ChatMessage::assistant_tool_calls(
+            "",
+            ids.iter()
+                .map(|id| zeroclaw_api::model_provider::ToolCall {
+                    id: (*id).into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                })
+                .collect(),
+            None,
+        )
     }
 
     /// The tools the loop can execute in these tests.
@@ -1849,9 +1831,7 @@ mod collapse_tests {
         vec![
             user(&format!("request {n}")),
             carrier(&[&format!("call_{n}")]),
-            tool(&format!(
-                "{{\"tool_call_id\":\"call_{n}\",\"content\":\"result {n}\"}}"
-            )),
+            tool(&format!("call_{n}"), &format!("result {n}")),
             asst(&format!("answer {n}")),
         ]
     }
@@ -1976,7 +1956,7 @@ mod collapse_tests {
         let mut h = vec![
             user("request 1"),
             carrier(&["call_1"]),
-            tool("{\"tool_call_id\":\"call_1\",\"content\":\"done\"}"),
+            tool("call_1", "done"),
             carrier(&["call_2", "call_3"]),
         ];
         h.extend(native_turn(2));
@@ -2039,7 +2019,7 @@ mod collapse_tests {
         let mut h = vec![
             user("request 1"),
             carrier(&["call_1"]),
-            tool("{\"tool_call_id\":\"call_1\",\"content\":\"result 1\"}"),
+            tool("call_1", "result 1"),
             asst(json_reply),
         ];
         h.extend(native_turn(2));
@@ -2084,9 +2064,7 @@ mod collapse_tests {
         let mut h = native_turn(1);
         h.push(user("request 2"));
         h.push(carrier(&["call_2"]));
-        h.push(tool(
-            "{\"tool_call_id\":\"call_2\",\"content\":\"result 2\"}",
-        ));
+        h.push(tool("call_2", "result 2"));
         for step in 1..=3 {
             h.push(user(&format!(
                 "[SOP: Deploy (run r1) — Step {step} of 3]\n\nCurrent step: **do it**\nWhen done, report your result.\n"

@@ -887,6 +887,7 @@ async fn execute_job_with_retry(
         job,
         runtime,
         approved,
+        capabilities,
         execution_admission,
         &CronOccurrence::Manual {
             invocation_id: uuid::Uuid::new_v4().to_string(),
@@ -917,6 +918,7 @@ async fn execute_job_with_retry_for_occurrence(
     job: &CronJob,
     runtime: Option<&dyn RuntimeAdapter>,
     approved: bool,
+    capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
     occurrence: &CronOccurrence,
 ) -> Option<(bool, String)> {
@@ -990,26 +992,6 @@ async fn execute_job_with_retry_for_occurrence(
     }
 
     Some((false, last_output))
-}
-
-/// Erase the recursive tool/agent future at the existing job boundary so its
-/// `Send` proof does not grow with the scheduler or registered tool future.
-fn agent_job_turn<'a>(
-    config: &'a Config,
-    capabilities: Option<&'a crate::composition::RuntimeCapabilities>,
-    security: &'a SecurityPolicy,
-    agent_alias: &'a str,
-    job: &'a CronJob,
-    execution_admission: Option<AgentExecutionAdmission>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = (bool, String)> + Send + 'a>> {
-    Box::pin(run_agent_job_inner(
-        config,
-        capabilities,
-        security,
-        agent_alias,
-        job,
-        execution_admission,
-    ))
 }
 
 fn claim_due_jobs(config: &Config, jobs: Vec<CronJob>) -> Vec<CronJob> {
@@ -1352,7 +1334,6 @@ async fn prepare_cron_history_input(
 #[cfg(test)]
 async fn run_agent_job(
     config: &Config,
-    capabilities: Option<&crate::composition::RuntimeCapabilities>,
     security: &SecurityPolicy,
     agent_alias: &str,
     job: &CronJob,
@@ -1360,6 +1341,7 @@ async fn run_agent_job(
 ) -> (bool, String) {
     run_agent_job_for_occurrence(
         config,
+        None,
         security,
         agent_alias,
         job,
@@ -1374,6 +1356,7 @@ async fn run_agent_job(
 
 async fn run_agent_job_for_occurrence(
     config: &Config,
+    capabilities: Option<&crate::composition::RuntimeCapabilities>,
     security: &SecurityPolicy,
     agent_alias: &str,
     job: &CronJob,
@@ -1536,22 +1519,46 @@ async fn run_agent_job_for_occurrence(
     let run_result = match job.session_target {
         SessionTarget::Main | SessionTarget::Isolated => {
             let engine = Box::pin(
-                crate::agent::run(
-                    config.clone(),
-                    agent_alias,
-                    Some(prefixed_prompt),
-                    provider_override,
-                    model_override,
-                    config
-                        .model_provider_for_agent(agent_alias)
-                        .and_then(|e| e.temperature),
-                    vec![],
-                    false,
-                    Some(session_path.clone()),
-                    job.allowed_tools.clone(),
-                    zeroclaw_api::ingress::TurnOrigin::Cron,
-                    run_overrides,
-                )
+                async {
+                    match capabilities {
+                        Some(capabilities) => {
+                            Box::pin(crate::agent::run_with_capabilities(
+                                config.clone(),
+                                capabilities.clone(),
+                                None,
+                                agent_alias,
+                                Some(prefixed_prompt),
+                                provider_override,
+                                model_override,
+                                temperature,
+                                vec![],
+                                false,
+                                Some(session_path.clone()),
+                                job.allowed_tools.clone(),
+                                zeroclaw_api::ingress::TurnOrigin::Cron,
+                                run_overrides,
+                            ))
+                            .await
+                        }
+                        None => {
+                            Box::pin(crate::agent::run(
+                                config.clone(),
+                                agent_alias,
+                                Some(prefixed_prompt),
+                                provider_override,
+                                model_override,
+                                temperature,
+                                vec![],
+                                false,
+                                Some(session_path.clone()),
+                                job.allowed_tools.clone(),
+                                zeroclaw_api::ingress::TurnOrigin::Cron,
+                                run_overrides,
+                            ))
+                            .await
+                        }
+                    }
+                }
                 .instrument(subagent_span),
             );
             if let (Some(history), Some(input)) = (history, engine_input) {
@@ -3587,6 +3594,7 @@ mod tests {
             source.clone(),
             Box::pin(run_agent_job_for_occurrence(
                 &config,
+                None,
                 &security,
                 TEST_AGENT,
                 &renamed,
@@ -3617,6 +3625,7 @@ mod tests {
             source,
             Box::pin(run_agent_job_for_occurrence(
                 &config,
+                None,
                 &security,
                 TEST_AGENT,
                 &second,
@@ -3707,6 +3716,7 @@ mod tests {
                     &job,
                     None,
                     false,
+                    None,
                     Some(admission),
                 )),
             )

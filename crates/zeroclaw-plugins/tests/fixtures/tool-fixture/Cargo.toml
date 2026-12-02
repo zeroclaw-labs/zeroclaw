@@ -13,7 +13,6 @@ test = false
 
 [features]
 namespace-tool-search = []
-namespace-weather = []
 namespace-mcp-tool = []
 namespace-peripheral-tool = []
 namespace-skill-tool = []

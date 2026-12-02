@@ -567,9 +567,10 @@ pub enum DashboardCaller {
 
 tokio::task_local! {
     /// The classification of the request being served, for checks that
-    /// see only the request headers (`require_auth`). Set by [`layer`]
-    /// alone, around the rest of the request.
-    static DASHBOARD_CALLER: DashboardCaller;
+    /// see only the request headers (`require_auth`). Authenticated by [`layer`];
+    /// upgrades and spawned turns carry a non-owning policy reference instead.
+    static DASHBOARD_CALLER: (DashboardCaller, Arc<DashboardAuth>);
+    static HISTORY_ADMISSION: HistoryAdmission;
 }
 
 /// The current request's classification, when it carried a session cookie
@@ -1561,6 +1562,13 @@ impl SessionWatch {
         self.session.principal().id.as_str()
     }
 
+    pub(crate) fn history_admission(&self) -> HistoryAdmission {
+        HistoryAdmission {
+            key: self.session.key,
+            auth: Arc::downgrade(&self.auth),
+        }
+    }
+
     /// The ends a stream can see by itself, without waiting for the task
     /// that watches it: the session's own cancellation (sign-out, eviction,
     /// revocation) and its generation's stop. Neither holds anything of the
@@ -1891,7 +1899,9 @@ pub async fn layer(
     // nothing and holds no token, and keeping it lets the browser's other
     // tabs and later requests hear why ("expired") instead of the answer for
     // no credential at all. Sign-out clears it; a new sign-in replaces it.
-    DASHBOARD_CALLER.scope(caller, next.run(request)).await
+    DASHBOARD_CALLER
+        .scope((caller, Arc::clone(&layer.auth)), next.run(request))
+        .await
 }
 
 /// A rejected session's answer as a full response, for routes that answer
@@ -3823,8 +3833,11 @@ mod tests {
     #[tokio::test]
     async fn native_history_admission_tracks_sign_out_and_current_admin_grants() {
         for backend in ["sqlite", "jsonl"] {
+            let directory = tempfile::tempdir().unwrap();
             let server = idp(&["admins"], "gw").await;
             let mut config = sign_in_config(&server.uri());
+            config.data_dir = directory.path().to_owned();
+            config.channels.session_backend = backend.into();
             config.agents.insert("web".into(), Default::default());
             let pairing = Arc::new(PairingGuard::new(
                 true,
@@ -3850,13 +3863,10 @@ mod tests {
                 observation,
                 zeroclaw_api::session_events::AuthenticationObservation::from(session.principal())
             );
-            let directory = tempfile::tempdir().unwrap();
             let mut state = fixture.state.clone();
-            state.native_sessions = Some(crate::session_history::tests::Source::new(
-                directory.path(),
-                backend,
-                "signed-history",
-            ));
+            state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state.config.clone(),
+            )));
             let port = scope_history(Some(admission.clone()), async {
                 assert_eq!(
                     crate::session_history::header_subject(&state, &HeaderMap::new()).unwrap(),

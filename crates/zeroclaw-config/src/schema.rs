@@ -641,7 +641,7 @@ pub struct Config {
     #[group = "Agent"]
     pub hooks: HooksConfig,
 
-    /// Hardware configuration (physical world setup).
+    /// Hardware configuration (wizard-driven physical world setup).
     #[serde(default)]
     #[nested]
     pub hardware: HardwareConfig,
@@ -5918,7 +5918,7 @@ where
     Ok(value.filter(|s| !s.trim().is_empty()))
 }
 
-// ── Hardware Config ─────────────────────────────
+// ── Hardware Config (wizard-driven) ─────────────────────────────
 
 /// Hardware transport mode.
 #[derive(
@@ -5944,7 +5944,7 @@ impl std::fmt::Display for HardwareTransport {
     }
 }
 
-/// Hardware configuration for physical world interaction.
+/// Wizard-driven hardware configuration for physical world interaction.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "hardware"]
@@ -5975,6 +5975,13 @@ pub struct HardwareConfig {
 
 fn default_baud_rate() -> u32 {
     115_200
+}
+
+impl HardwareConfig {
+    /// Return the active transport mode.
+    pub fn transport_mode(&self) -> HardwareTransport {
+        self.transport.clone()
+    }
 }
 
 impl Default for HardwareConfig {
@@ -11868,39 +11875,23 @@ impl ProxyConfig {
         builder
     }
 
-    /// # Safety
-    /// Mutates the process environment (`std::env::set_var` / `remove_var`), which is
-    /// undefined behavior in Rust 2024 if called concurrently with any other thread reading
-    /// environment variables. Callers must ensure single-threaded startup before spawning
-    /// background threads or the async runtime.
-    pub unsafe fn apply_to_process_env(&self) {
-        // SAFETY: caller upholds the single-threaded precondition.
-        unsafe {
-            set_proxy_env_pair("HTTP_PROXY", self.http_proxy.as_deref());
-            set_proxy_env_pair("HTTPS_PROXY", self.https_proxy.as_deref());
-            set_proxy_env_pair("ALL_PROXY", self.all_proxy.as_deref());
+    pub fn apply_to_process_env(&self) {
+        set_proxy_env_pair("HTTP_PROXY", self.http_proxy.as_deref());
+        set_proxy_env_pair("HTTPS_PROXY", self.https_proxy.as_deref());
+        set_proxy_env_pair("ALL_PROXY", self.all_proxy.as_deref());
 
-            let no_proxy_joined = {
-                let list = self.normalized_no_proxy();
-                (!list.is_empty()).then(|| list.join(","))
-            };
-            set_proxy_env_pair("NO_PROXY", no_proxy_joined.as_deref());
-        }
+        let no_proxy_joined = {
+            let list = self.normalized_no_proxy();
+            (!list.is_empty()).then(|| list.join(","))
+        };
+        set_proxy_env_pair("NO_PROXY", no_proxy_joined.as_deref());
     }
 
-    /// # Safety
-    /// Mutates the process environment (`std::env::remove_var`), which is undefined
-    /// behavior in Rust 2024 if called concurrently with any other thread reading
-    /// environment variables. Callers must ensure single-threaded startup before
-    /// spawning background threads or the async runtime.
-    pub unsafe fn clear_process_env() {
-        // SAFETY: caller upholds the single-threaded precondition.
-        unsafe {
-            clear_proxy_env_pair("HTTP_PROXY");
-            clear_proxy_env_pair("HTTPS_PROXY");
-            clear_proxy_env_pair("ALL_PROXY");
-            clear_proxy_env_pair("NO_PROXY");
-        }
+    pub fn clear_process_env() {
+        clear_proxy_env_pair("HTTP_PROXY");
+        clear_proxy_env_pair("HTTPS_PROXY");
+        clear_proxy_env_pair("ALL_PROXY");
+        clear_proxy_env_pair("NO_PROXY");
     }
 
     fn no_proxy_value(&self) -> Option<reqwest::NoProxy> {
@@ -12238,16 +12229,16 @@ pub(crate) fn validate_required_field(
     Ok(())
 }
 
-unsafe fn set_proxy_env_pair(key: &str, value: Option<&str>) {
+fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     let lowercase_key = key.to_ascii_lowercase();
     if let Some(value) = value.and_then(|candidate| normalize_proxy_url_option(Some(candidate))) {
-        // SAFETY: caller guarantees no other threads are concurrently reading process env.
+        // SAFETY: called during single-threaded config init before async runtime starts.
         unsafe {
             std::env::set_var(key, &value);
             std::env::set_var(lowercase_key, value);
         }
     } else {
-        // SAFETY: caller guarantees no other threads are concurrently reading process env.
+        // SAFETY: called during single-threaded config init before async runtime starts.
         unsafe {
             std::env::remove_var(key);
             std::env::remove_var(lowercase_key);
@@ -12255,8 +12246,8 @@ unsafe fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     }
 }
 
-unsafe fn clear_proxy_env_pair(key: &str) {
-    // SAFETY: caller guarantees no other threads are concurrently reading process env.
+fn clear_proxy_env_pair(key: &str) {
+    // SAFETY: called during single-threaded config init before async runtime starts.
     unsafe {
         std::env::remove_var(key);
         std::env::remove_var(key.to_ascii_lowercase());
@@ -12440,6 +12431,8 @@ fn runtime_proxy_cached_client(cache_key: &str) -> Option<reqwest::Client> {
 }
 
 fn set_runtime_proxy_cached_client(cache_key: String, generation: u64, client: reqwest::Client) {
+    // A pooled client's dispatcher belongs to the Tokio runtime that first
+    // uses it. Never hand that client to another runtime after its owner exits.
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -20948,9 +20941,7 @@ pub struct OtpConfig {
     #[serde(default = "default_otp_token_ttl_secs")]
     pub token_ttl_secs: u64,
 
-    /// Minimum in-memory replay-rejection window (in seconds) for recently used
-    /// OTP codes. Retained under the legacy field name for config compatibility;
-    /// each TOTP code is strictly one-time use per validator instance.
+    /// Reuse window for recently validated OTP codes.
     #[serde(default = "default_otp_cache_valid_secs")]
     pub cache_valid_secs: u64,
 
@@ -27687,11 +27678,14 @@ impl Config {
         let zeroclaw_dir = config_path
             .parent()
             .context("Config path must have a parent directory")?;
+        let store = crate::secrets::SecretStore::new(zeroclaw_dir, self.secrets.encrypt);
 
         // Restore env-overridden paths to their pre-override snapshots before
-        // constructing SecretStore or encrypting, so a transient
-        // `ZEROCLAW_secrets__encrypt=false` override never causes secrets to be
-        // written in plaintext while the persisted config declares `encrypt = true`.
+        // encryption, so values supplied via `ZEROCLAW_*` env vars never reach
+        // disk. Snapshots were captured at apply time from the post-decrypt
+        // in-memory state, so secrets carry the original plaintext that
+        // `encrypt_secrets()` will re-encrypt to fresh ciphertext that
+        // decrypts back to the same value.
         if !self.pre_override_snapshots.is_empty() {
             crate::env_overrides::mask_env_overrides_for_save(
                 &mut config_to_save,
@@ -27703,7 +27697,6 @@ impl Config {
             &self.onepassword_reference_snapshots,
             &self.dirty_paths,
         )?;
-        let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
 
         // Encrypt all #[secret]-annotated fields via Configurable derive
         config_to_save.encrypt_secrets(&store)?;
@@ -27842,6 +27835,7 @@ impl Config {
         let zeroclaw_dir = config_path
             .parent()
             .context("Config path must have a parent directory")?;
+        let store = crate::secrets::SecretStore::new(zeroclaw_dir, self.secrets.encrypt);
 
         if !self.pre_override_snapshots.is_empty() {
             crate::env_overrides::mask_env_overrides_for_save(
@@ -27854,7 +27848,6 @@ impl Config {
             &self.onepassword_reference_snapshots,
             &self.dirty_paths,
         )?;
-        let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
         config_to_save.encrypt_secrets(&store)?;
 
         let full_table: toml::Table = toml::Value::try_from(&config_to_save)
@@ -28120,20 +28113,6 @@ enum PostReplaceSync {
     Real,
     #[cfg(any(test, feature = "test-helpers"))]
     FailForTest,
-    #[cfg(test)]
-    FailBackupDirForTest,
-}
-
-async fn sync_backup_directory(parent_dir: &Path, mode: PostReplaceSync) -> Result<()> {
-    match mode {
-        PostReplaceSync::Real => sync_directory(parent_dir).await,
-        #[cfg(any(test, feature = "test-helpers"))]
-        PostReplaceSync::FailForTest => sync_directory(parent_dir).await,
-        #[cfg(test)]
-        PostReplaceSync::FailBackupDirForTest => {
-            anyhow::bail!("injected backup-directory sync failure")
-        }
-    }
 }
 
 /// Test-only fault injection: when armed for a specific config path, the
@@ -28224,16 +28203,17 @@ async fn write_config_atomically_with_sync(
     let temp_path = parent_dir.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
     let backup_path = parent_dir.join(format!("{file_name}.bak"));
 
-    let mut temp_opts = OpenOptions::new();
-    temp_opts.create_new(true).write(true);
-    #[cfg(unix)]
-    temp_opts.mode(0o600);
-    let mut temp_file = temp_opts.open(&temp_path).await.with_context(|| {
-        format!(
-            "Failed to create temporary config file: {}",
-            temp_path.display()
-        )
-    })?;
+    let mut temp_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp_path)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to create temporary config file: {}",
+                temp_path.display()
+            )
+        })?;
     temp_file
         .write_all(toml_str.as_bytes())
         .await
@@ -28246,25 +28226,42 @@ async fn write_config_atomically_with_sync(
 
     let had_existing_config = config_path.exists();
     if had_existing_config {
-        let source = config_path.to_owned();
-        let backup = backup_path.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::migration::replace_private_backup(&source, &backup)
-        })
-        .await
-        .context("Config backup task failed")?
-        .with_context(|| {
+        fs::copy(config_path, &backup_path).await.with_context(|| {
             format!(
                 "Failed to create config backup before atomic replace: {}",
                 backup_path.display()
             )
         })?;
-        // Preserve the Windows-aware directory durability check after publishing
-        // the backup entry and before replacing the canonical config file.
-        if let Err(err) = sync_backup_directory(parent_dir, post_replace_sync).await {
-            let _ = fs::remove_file(&temp_path).await;
-            return Err(err);
-        }
+        // The post-rename uncertainty path retains this copy as recovery
+        // material, so make that promise durable before the replacement can
+        // become visible. `copy` alone only establishes an immediately
+        // readable file; syncing both its contents and the parent directory
+        // pins the backup data and directory entry across a crash. Any failure
+        // here is still pre-commit and therefore returns with `config.toml`
+        // unchanged.
+        // The handle must carry write access: on Windows `sync_all` reaches
+        // `FlushFileBuffers`, which rejects a handle opened without
+        // `GENERIC_WRITE`. `write(true)` without `truncate`/`create_new`
+        // keeps the freshly copied bytes intact and only widens the access
+        // rights, so the fsync below is portable rather than Unix-only.
+        let backup_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&backup_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to open config backup for fsync: {}",
+                    backup_path.display()
+                )
+            })?;
+        backup_file
+            .sync_all()
+            .await
+            .with_context(|| format!("Failed to fsync config backup: {}", backup_path.display()))?;
+        sync_directory(parent_dir)
+            .await
+            .context("Failed to fsync config backup directory entry before atomic replace")?;
     }
 
     if let Err(e) = fs::rename(&temp_path, config_path).await {
@@ -28310,8 +28307,6 @@ async fn write_config_atomically_with_sync(
         PostReplaceSync::FailForTest => Err(anyhow::Error::msg(
             "injected post-replace directory sync failure",
         )),
-        #[cfg(test)]
-        PostReplaceSync::FailBackupDirForTest => sync_directory(parent_dir).await,
     };
     if let Err(err) = post_replace_sync_result {
         // The rename is already visible and the replacement file itself was
@@ -33848,6 +33843,64 @@ open_skills_enabled = false
         ));
     }
 
+    #[tokio::test]
+    async fn v4_upgrade_preserves_session_storage_selection_and_existing_history() {
+        let _env_guard = env_override_lock().await;
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+        let _data_guard = EnvValueGuard::remove("ZEROCLAW_DATA_DIR");
+        for backend in ["sqlite", "jsonl"] {
+            let dir = TempDir::new().unwrap();
+            let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+            let path = dir.path().join("config.toml");
+            let raw = format!(
+                "schema_version = 3\n\n[channels]\nsession_backend = \"{backend}\"\n\
+                 session_persistence = false\nsession_ttl_hours = 4\n\n\
+                 [agents.writer]\ncompact_context = true\n"
+            );
+            fs::write(&path, &raw).await.unwrap();
+            let history = dir.path().join("workspace/sessions/existing.jsonl");
+            fs::create_dir_all(history.parent().unwrap()).await.unwrap();
+            let recorded = "{\"role\":\"user\",\"content\":\"existing history\"}\n";
+            fs::write(&history, recorded).await.unwrap();
+
+            let config = Box::pin(Config::load_or_init()).await.unwrap();
+            assert_eq!(
+                config.schema_version,
+                crate::migration::CURRENT_SCHEMA_VERSION
+            );
+            assert_eq!(config.channels.session_backend, backend);
+            assert!(!config.channels.session_persistence);
+            assert_eq!(config.channels.session_ttl_hours, 4);
+            assert!(config.agents.contains_key("writer"));
+            assert!(!config.agents.contains_key("default"));
+            assert!(config.migration_notices.iter().any(|notice| matches!(
+                notice,
+                crate::migration::MigrationNotice::Removed { path, .. }
+                    if path == "agents.writer.compact_context"
+            )));
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+            config.save().await.unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("config.toml.v3.backup"))
+                    .await
+                    .unwrap(),
+                raw
+            );
+            // Full saves omit values equal to defaults (including SQLite).
+            // Verify the effective selection after loading those defaults.
+            let reloaded = Box::pin(Config::load_or_init()).await.unwrap();
+            assert_eq!(reloaded.channels.session_backend, backend);
+            assert!(!reloaded.channels.session_persistence);
+            assert_eq!(reloaded.channels.session_ttl_hours, 4);
+            assert_eq!(fs::read_to_string(&history).await.unwrap(), recorded);
+            assert!(
+                !dir.path()
+                    .join("agents/default/workspace/sessions")
+                    .exists()
+            );
+        }
+    }
+
     #[test]
     async fn runtime_profile_deferred_builtin_tools_is_opt_in() {
         assert!(!RuntimeProfileConfig::default().deferred_builtin_tools);
@@ -37502,14 +37555,6 @@ default_temperature = 0.7
             .await
             .unwrap();
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644))
-                .await
-                .unwrap();
-        }
-
         let result = write_config_atomically_with_sync(
             &config_path,
             "schema_version = 2\n",
@@ -37531,20 +37576,6 @@ default_temperature = 0.7
             "schema_version = 1\n",
             "durability uncertainty must retain the pre-replace backup"
         );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&backup_path)
-                    .await
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
 
         let _ = fs::remove_dir_all(&dir).await;
     }
@@ -37590,44 +37621,6 @@ default_temperature = 0.7
         assert!(
             !backup_path.exists(),
             "a fully durable save consumes the backup rather than leaving it behind"
-        );
-
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn backup_directory_sync_failure_propagates_before_replacing_config() {
-        let dir = std::env::temp_dir().join(format!(
-            "zeroclaw_test_backup_dir_sync_fail_{}",
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir_all(&dir).await.unwrap();
-        let config_path = dir.join("config.toml");
-        let backup_path = dir.join("config.toml.bak");
-        fs::write(&config_path, "schema_version = 1\n")
-            .await
-            .unwrap();
-
-        let err = write_config_atomically_with_sync(
-            &config_path,
-            "schema_version = 2\n",
-            PostReplaceSync::FailBackupDirForTest,
-        )
-        .await
-        .expect_err("directory sync failure after backup rename must propagate");
-        assert!(
-            err.to_string().contains("backup-directory sync failure"),
-            "unexpected error: {err}"
-        );
-        // The canonical config must remain untouched because the error propagated
-        // before the second rename.
-        assert_eq!(
-            fs::read_to_string(&config_path).await.unwrap(),
-            "schema_version = 1\n"
-        );
-        assert_eq!(
-            fs::read_to_string(&backup_path).await.unwrap(),
-            "schema_version = 1\n"
         );
 
         let _ = fs::remove_dir_all(&dir).await;
@@ -42731,15 +42724,16 @@ api_token = "tok"
             listener.local_addr().expect("fixture address")
         );
         let server = zeroclaw_spawn::spawn!(async move {
-            let mut connection_id = 0;
             loop {
                 let (socket, _) = listener.accept().await.expect("HTTP fixture connection");
-                let body = connection_id.to_string();
-                connection_id += 1;
                 zeroclaw_spawn::spawn!(async move {
                     let mut socket = BufReader::new(socket);
                     let mut line = String::new();
+                    // Pool checkout can race a speculative connection. Bind a
+                    // socket to its first request's runtime, not an accept ID.
+                    let mut connection_runtime = None;
                     loop {
+                        let mut request_runtime = None;
                         loop {
                             line.clear();
                             if socket.read_line(&mut line).await.expect("request header") == 0 {
@@ -42748,7 +42742,15 @@ api_token = "tok"
                             if line == "\r\n" {
                                 break;
                             }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("x-fixture-runtime")
+                            {
+                                request_runtime = Some(value.trim().to_owned());
+                            }
                         }
+                        let body = connection_runtime.get_or_insert(
+                            request_runtime.expect("request must identify its runtime"),
+                        );
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                             body.len()
@@ -42776,29 +42778,39 @@ api_token = "tok"
             let first = new_runtime();
             let second = new_runtime();
             let service_key = format!("model_provider.runtime_scope.{}", uuid::Uuid::new_v4());
-            let request = |runtime: &tokio::runtime::Runtime| {
+            let cache_key = runtime_proxy_cache_key(&service_key, Some(5), Some(5));
+            let request = |runtime: &tokio::runtime::Runtime, label: &str, cached: bool| {
                 runtime.block_on(async {
-                    build_runtime_proxy_client_with_timeouts(&service_key, 5, 5)
+                    assert_eq!(runtime_proxy_cache_contains(&cache_key), cached);
+                    let client = build_runtime_proxy_client_with_timeouts(&service_key, 5, 5);
+                    {
+                        let cache = runtime_proxy_client_cache().read().unwrap();
+                        let entry = cache.get(&cache_key).expect("cached client");
+                        assert_eq!(entry.runtime_id, runtime.handle().id());
+                        assert_eq!(entry.generation, runtime_proxy_current_generation());
+                    }
+                    client
                         .get(&url)
+                        .header("x-fixture-runtime", label)
                         .send()
                         .await
                         .expect("request must use a live runtime")
                         .text()
                         .await
-                        .expect("connection identity")
+                        .expect("connection runtime")
                 })
             };
-            assert_eq!(request(&first), "0");
-            assert_eq!(request(&first), "0", "same-runtime pooling must remain");
+            assert_eq!(request(&first, "first", false), "first");
+            assert_eq!(request(&first, "first", true), "first");
             assert_eq!(
-                request(&second),
-                "1",
+                request(&second, "second", false),
+                "second",
                 "another runtime cannot borrow the first runtime's connection"
             );
             drop(first);
             assert_eq!(
-                request(&second),
-                "1",
+                request(&second, "second", true),
+                "second",
                 "the second runtime's pool must survive the first runtime's shutdown"
             );
         })

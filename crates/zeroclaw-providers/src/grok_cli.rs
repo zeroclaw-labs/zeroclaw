@@ -81,24 +81,16 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
-use zeroclaw_api::model_provider::ChatMessage;
+use tokio::process::Command;
 
-// Keep classified protocol details available to capture without exposing child
-// free text through public error formatting, including the full source chain.
-pub(crate) fn protocol_failure<'a>(
-    error: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a crate::dispatch::ProviderProtocolFailure> {
-    error.downcast_ref::<acp::AcpError>()?.protocol_failure()
-}
+/// Public error label and stable log-key prefix for this provider.
+const FLAVOR: AcpCliFlavor = AcpCliFlavor {
+    label: "Grok",
+    key_prefix: "grok_cli",
+};
 
-#[cfg(windows)]
-use process_wrap::tokio::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
-#[cfg(not(windows))]
-use tokio::process::Child;
+/// Provider family name used in configuration errors.
+const FAMILY: &str = "grok_cli";
 
 /// Default `grok` binary name (resolved via `PATH`).
 const DEFAULT_GROK_CLI_BINARY: &str = "grok";
@@ -212,7 +204,7 @@ pub struct GrokCliModelProvider {
     max_acp_stdout_bytes: usize,
     /// Wall-clock timeout for the ACP request.
     timeout: Duration,
-    /// When true, serialize image attachments as ACP `image` blocks and report
+    /// When true, serialize image markers as ACP `image` blocks and report
     /// vision capability. Does **not** rewrite Grok's `promptCapabilities.image`
     /// advertise (still false through 0.2.118); only ZeroClaw's send path.
     /// Live probes: protocol accepts the blocks, model does not reliably use
@@ -586,11 +578,10 @@ impl GrokCliModelProvider {
     async fn invoke_acp(
         &self,
         system: Option<&str>,
-        message: impl Into<ChatMessage>,
+        message: &str,
         model: &str,
     ) -> anyhow::Result<String> {
-        let message = message.into();
-        let prompt = self.acp_prompt_content(system, &message);
+        let prompt = self.acp_prompt_content(system, message);
         let args = Self::build_cli_args(model, &self.extra_args);
         let permission_policy = Self::acp_permission_policy(&self.extra_args);
         let mut cmd = Command::new(&self.binary_path);
@@ -643,60 +634,29 @@ impl GrokCliModelProvider {
                     self.binary_path.display()
                 )))
             }
-        };
-
-        let mut process_tree = ProcessTreeGuard::new(child.id());
-        let Some(mut stdin) = take_child_stdin(&mut child) else {
-            return Err(anyhow::Error::msg("Failed to open Grok ACP stdin"));
-        };
-        let Some(stdout) = take_child_stdout(&mut child) else {
-            return Err(anyhow::Error::msg("Failed to open Grok ACP stdout"));
-        };
-        let Some(stderr) = take_child_stderr(&mut child) else {
-            return Err(anyhow::Error::msg("Failed to open Grok ACP stderr"));
-        };
-        let stderr_drain = StderrDrain::start(stderr);
-
-        let request_result = acp::scope_deadline(
-            self.timeout,
-            acp::run_oneshot_prompt(
-                &mut stdin,
-                stdout,
-                &prompt,
-                &self.working_directory,
-                xai_api_key_available,
-                permission_policy,
-                self.max_acp_stdout_bytes,
-            ),
-        )
-        .await;
-
-        // Closing stdin tells a cooperative ACP server it can stop. We still
-        // terminate the complete tree because a completed turn may have left
-        // tool descendants running.
-        let _ = timeout(STDIN_SHUTDOWN_TIMEOUT, stdin.shutdown()).await;
-        drop(stdin);
-        let reaped = terminate_child_tree(&mut child, &mut process_tree).await;
-        let stderr_summary = stderr_drain.finish().await;
-
-        match request_result {
-            Ok(text) if reaped => Ok(text),
-            Ok(_) => {
-                log_acp_failure("reap", "grok_cli_reap_failed", stderr_summary);
+            Err(AcpSubprocessError::Pipe(stream)) => Err(anyhow::Error::msg(format!(
+                "Failed to open Grok ACP {stream}"
+            ))),
+            Err(AcpSubprocessError::Reap) => {
+                log_acp_failure(FLAVOR, "reap", "grok_cli_reap_failed", outcome.stderr);
                 Err(anyhow::Error::msg(
                     "Grok Build CLI ACP process could not be reaped after completion",
                 ))
             }
-            Err(error @ acp::AcpError::Timeout { .. }) => {
-                log_acp_failure("timeout", "grok_cli_timeout", stderr_summary);
-                Err(anyhow::Error::new(error).context(format!(
+            Err(AcpSubprocessError::Protocol(error)) => {
+                let error = LabeledAcpError {
+                    flavor: FLAVOR,
+                    error,
+                };
+                log_acp_failure(FLAVOR, "protocol", &error.error_key(), outcome.stderr);
+                Err(anyhow::Error::new(error))
+            }
+            Err(AcpSubprocessError::Timeout) => {
+                log_acp_failure(FLAVOR, "timeout", "grok_cli_timeout", outcome.stderr);
+                Err(anyhow::Error::msg(format!(
                     "Grok Build CLI ACP request timed out after {}s",
                     self.timeout.as_secs()
                 )))
-            }
-            Err(error) => {
-                log_acp_failure("protocol", error.error_key(), stderr_summary);
-                Err(anyhow::Error::new(error))
             }
         }
     }
@@ -704,17 +664,13 @@ impl GrokCliModelProvider {
     fn acp_prompt_content(
         &self,
         system: Option<&str>,
-        message: &ChatMessage,
+        message: &str,
     ) -> Vec<acp::AcpPromptContent> {
-        let projected =
-            crate::multimodal::project_attachment_metadata(std::slice::from_ref(message));
-        let message = &projected[0];
-        let content = message.content.as_str();
         let system_text = system.filter(|system| !system.is_empty());
         if !self.vision_enabled {
             return vec![acp::AcpPromptContent::Text(joined_prompt_text(
                 system_text,
-                content,
+                message,
             ))];
         }
 
@@ -726,16 +682,17 @@ impl GrokCliModelProvider {
         // true *and* a live recognition smoke passes; then prefer following
         // the advertise bit instead of a local override.
         //
-        // Attachments are explicit fields. Prepending the system text cannot
-        // turn quoted text in the body into an image.
-        let (text, image_refs) = (
-            message.content.clone(),
-            crate::multimodal::message_image_refs(message),
-        );
+        // The user content is parsed BEFORE the system prompt is prepended: a
+        // prompt-mode carrier is only recognizable while the string still
+        // starts with the carrier prefix. Flattening first destroyed that
+        // prefix and dropped the helper onto its whole-string marker-scan
+        // fallback, which lifted a data URI quoted in a carrier body as an
+        // image block and removed it from the text.
+        let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(message);
         if image_refs.is_empty() {
             return vec![acp::AcpPromptContent::Text(joined_prompt_text(
                 system_text,
-                content,
+                message,
             ))];
         }
 
@@ -749,7 +706,7 @@ impl GrokCliModelProvider {
             // rather than silently dropping an image reference we cannot send.
             return vec![acp::AcpPromptContent::Text(joined_prompt_text(
                 system_text,
-                content,
+                message,
             ))];
         };
 
@@ -850,32 +807,9 @@ impl ModelProvider for GrokCliModelProvider {
             Self::validate_temperature(temperature)?;
         }
 
-        // Keep system text separate until the ACP prompt is assembled.
+        // The system prompt rides separately: `acp_prompt_content` must parse
+        // the user content before any prefix flattens it (see its comment).
         self.invoke_acp(system_prompt, message, model).await
-    }
-
-    async fn chat_with_history(
-        &self,
-        messages: &[ChatMessage],
-        model: &str,
-        temperature: Option<f64>,
-    ) -> anyhow::Result<String> {
-        if let Some(temperature) = temperature {
-            Self::validate_temperature(temperature)?;
-        }
-        let mut messages = messages.to_vec();
-        crate::tool_protocol::render_text_tool_protocol(&mut messages)?;
-        let system = messages
-            .iter()
-            .find(|message| message.role == "system")
-            .map(|message| message.content.as_str());
-        let message = messages
-            .iter()
-            .rev()
-            .find(|message| message.role == "user")
-            .cloned()
-            .unwrap_or_else(|| ChatMessage::user(""));
-        self.invoke_acp(system, message, model).await
     }
 
     async fn chat(
@@ -887,18 +821,15 @@ impl ModelProvider for GrokCliModelProvider {
         let text = self
             .chat_with_history(request.messages, model, temperature)
             .await?;
-        let response = ChatResponse {
+        Ok(ChatResponse {
             output_blocks: Vec::new(),
+
             text: Some(text),
             tool_calls: Vec::new(),
             // ACP one-shot path does not surface reliable token accounting.
             usage: None,
             reasoning_content: None,
-        };
-        // ACP frames were captured while reading. Mark this projection as
-        // observed so dispatch does not append the final display text again.
-        crate::dispatch::capture::observe_adapter_response(&response, true).await?;
-        Ok(response)
+        })
     }
 }
 
@@ -1287,15 +1218,7 @@ mod tests {
 
         assert!(model_provider.capabilities().vision);
         assert_eq!(
-            model_provider.acp_prompt_content(
-                None,
-                &ChatMessage::user("Describe").with_attachments(vec![
-                    zeroclaw_api::media::AttachmentReference {
-                        kind: zeroclaw_api::media::AttachmentKind::Image,
-                        target: "data:image/png;base64,cG5n".to_string()
-                    }
-                ])
-            ),
+            model_provider.acp_prompt_content(None, "Describe [IMAGE:data:image/png;base64,cG5n]"),
             vec![
                 acp::AcpPromptContent::Text("Describe".to_string()),
                 acp::AcpPromptContent::Image {
@@ -1313,7 +1236,7 @@ mod tests {
         let message = "Describe [IMAGE:data:image/png;base64,cG5n]";
 
         assert_eq!(
-            model_provider.acp_prompt_content(None, &ChatMessage::user(message)),
+            model_provider.acp_prompt_content(None, message),
             vec![acp::AcpPromptContent::Text(message.to_string())]
         );
     }
@@ -2166,12 +2089,7 @@ while IFS= read -r line; do :; done
             let reply = model_provider
                 .invoke_acp(
                     None,
-                    ChatMessage::user("Describe").with_attachments(vec![
-                        zeroclaw_api::media::AttachmentReference {
-                            kind: zeroclaw_api::media::AttachmentKind::Image,
-                            target: "data:image/png;base64,cG5n".into(),
-                        },
-                    ]),
+                    "Describe [IMAGE:data:image/png;base64,cG5n]",
                     "default",
                 )
                 .await

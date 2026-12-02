@@ -12,6 +12,7 @@ mod acp;
 pub mod fixtures;
 pub(crate) mod legacy_acp;
 pub(super) mod legacy_media;
+pub(crate) mod readers;
 
 pub fn upgrade_installation(
     data_dir: &Path,
@@ -49,7 +50,7 @@ pub fn upgrade_installation(
         let source = LegacySqliteReader::open(&directory).map_err(storage)?;
         for family in source.upgrade_keys().map_err(storage)? {
             sqlite_keys.insert(family.clone());
-            if existing.contains_key(&family) && !import_pending(store.as_ref(), &family)? {
+            if imported_gateway_keys.contains(&family) {
                 continue;
             }
             let metadata = source.upgrade_metadata(&family).map_err(storage)?;
@@ -178,7 +179,7 @@ pub fn upgrade_installation(
                     "divergent SQLite and JSONL legacy history".into(),
                 ));
             }
-        } else if !existing.contains_key(family) || import_pending(store.as_ref(), family)? {
+        } else if !imported_gateway_keys.contains(family) {
             import_one(
                 store.as_ref(),
                 family,
@@ -188,14 +189,15 @@ pub fn upgrade_installation(
                 LegacySnapshot {
                     messages: messages
                         .into_iter()
-                        .map(|message| crate::session_backend::TimestampedMessage {
+                        .map(|message| TimestampedMessage {
                             message,
                             created_at: None,
                         })
                         .collect(),
-                    history_has_trim_breadcrumb: jsonl_source
-                        .get_trim_breadcrumb(family)
-                        .map_err(storage)?,
+                    history_has_trim_breadcrumb: read_trim_breadcrumb(
+                        &path.with_extension("trim_breadcrumb"),
+                    )
+                    .map_err(storage)?,
                     metadata: vec![("last_activity".into(), serde_json::json!(modified_at))],
                 },
             )?;
@@ -207,6 +209,7 @@ pub fn upgrade_installation(
     }
     acp::import_all(&guard, store.as_ref())?;
     crate::cost_ledger::CostLedger::open_for_backend(data_dir, target)
+        .and_then(|ledger| ledger.migrate_legacy())
         .map_err(|error| AppendError::StorageUnavailable(error.to_string()))?;
     #[cfg(test)]
     super::crash_tests::crash_boundary("installation_imported");
@@ -254,7 +257,7 @@ fn import_one(
         store,
         LegacyImport {
             family,
-            creation_source: "legacy",
+            creation_source: &source,
             owning_agent: alias,
             target,
             branch: BranchId::parse(format!("branch-{stream}"))?,
@@ -272,16 +275,16 @@ fn import_one(
     Ok(())
 }
 
-fn import_pending(store: &dyn SessionEventStore, family: &str) -> Result<bool, AppendError> {
-    let id = session_id(family)?;
-    Ok(store
-        .lookup_receipt(&id, &format!("legacy-import-root:{id}"))
-        .map_err(storage)?
-        .is_some()
-        && store
-            .lookup_receipt(&id, &format!("legacy-family-import:{id}"))
-            .map_err(storage)?
-            .is_none())
+/// Only master transcript storage added these wrappers. Strip one wrapper:
+/// the remaining ID is opaque and may itself begin with the same text.
+fn legacy_identity(key: &str) -> (&str, &'static str) {
+    if let Some(id) = key.strip_prefix("gw_") {
+        (id, "gateway")
+    } else if let Some(id) = key.strip_prefix("rpc_") {
+        (id, "rpc")
+    } else {
+        (key, "legacy")
+    }
 }
 
 pub fn stream_id(family: &str) -> Result<SessionStreamId, ContractError> {
@@ -296,7 +299,7 @@ pub(super) fn opaque_session_id(id: &str) -> Result<SessionStreamId, ContractErr
     SessionStreamId::from_key(id.to_owned()).or_else(|_| {
         SessionStreamId::from_key(format!(
             "legacy-{}",
-            Digest::from_bytes(family.as_bytes()).as_str()
+            Digest::from_bytes(id.as_bytes()).as_str()
         ))
     })
 }

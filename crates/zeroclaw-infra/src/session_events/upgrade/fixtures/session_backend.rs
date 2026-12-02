@@ -1,8 +1,4 @@
-//! Compatibility re-exports for the session persistence contract.
-//!
-//! The contract lives in `zeroclaw-api`; concrete backends remain in this
-//! crate. Keeping this module preserves the existing public import path while
-//! making the dependency direction explicit.
+//! Trait abstraction for session persistence backends.
 
 use chrono::{DateTime, Utc};
 use zeroclaw_api::model_provider::ChatMessage;

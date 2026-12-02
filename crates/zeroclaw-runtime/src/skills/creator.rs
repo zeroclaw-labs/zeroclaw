@@ -157,22 +157,15 @@ impl SkillCreator {
             return Ok(None);
         }
 
-        let skills_dir = self.skills_dir();
-        tokio::fs::create_dir_all(&skills_dir).await?;
-        let skill_dir = skills_dir.join(&slug);
-        // A workspace can already contain an operator-installed skill with this name.
-        match tokio::fs::create_dir(&skill_dir).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("Failed to create {}", skill_dir.display()));
-            }
-        }
-        if let Err(err) = self.enforce_lru_limit().await {
-            tokio::fs::remove_dir(&skill_dir).await?;
-            return Err(err);
-        }
+        // Enforce LRU limit before writing a new skill.
+        self.enforce_lru_limit().await?;
+
+        let skill_dir = self.skills_dir().join(&slug);
+        tokio::fs::create_dir_all(&skill_dir)
+            .await
+            .with_context(|| {
+                format!("Failed to create skill directory: {}", skill_dir.display())
+            })?;
 
         Ok(Some((slug, skill_dir)))
     }
@@ -448,16 +441,10 @@ impl SkillCreator {
             };
 
             let content = tokio::fs::read_to_string(&manifest).await?;
-            let author = if manifest.extension().and_then(|ext| ext.to_str()) == Some("md") {
-                SkillDocument::parse(&content)
-                    .ok()
-                    .and_then(|doc| doc.frontmatter.author)
-            } else {
-                toml::from_str::<super::SkillManifest>(&content)
-                    .ok()
-                    .and_then(|doc| doc.skill.author)
-            };
-            if author.as_deref() == Some("zeroclaw-auto") {
+            // The auto marker appears as `author = "zeroclaw-auto"` in TOML and
+            // `author: zeroclaw-auto` in reflected `SKILL.md`; match the bare
+            // token so both formats are evicted.
+            if content.contains("zeroclaw-auto") || content.contains("auto-generated") {
                 let modified = tokio::fs::metadata(&manifest)
                     .await?
                     .modified()
@@ -1031,42 +1018,6 @@ tags = ["auto-generated"]
     }
 
     #[tokio::test]
-    async fn workspace_creation_preserves_installed_skills() {
-        let tmp = tempfile::tempdir().unwrap();
-        let creator = SkillCreator::new(
-            tmp.path().to_owned(),
-            SkillCreationConfig {
-                enabled: true,
-                max_skills: 1,
-                ..Default::default()
-            },
-        );
-        let installed = tmp.path().join("skills").join("installed");
-        tokio::fs::create_dir_all(&installed).await.unwrap();
-        let manifest = installed.join("SKILL.md");
-        let text =
-            "---\nname: installed\ndescription: Manage auto-generated files\n---\nInstructions.\n";
-        tokio::fs::write(&manifest, text).await.unwrap();
-        assert_eq!(
-            creator
-                .create_from_execution("installed", &two_calls(), None)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            creator
-                .create_from_execution("new skill", &two_calls(), None)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("new-skill")
-        );
-        assert_eq!(tokio::fs::read_to_string(&manifest).await.unwrap(), text);
-        assert!(!installed.join("SKILL.toml").exists());
-    }
-
-    #[tokio::test]
     async fn create_from_execution_with_dedup() {
         let dir = tempfile::tempdir().unwrap();
         let config = SkillCreationConfig {
@@ -1113,26 +1064,6 @@ tags = ["auto-generated"]
     }
 
     // ── Tool call extraction from history ────────────────────────
-
-    #[test]
-    fn extracts_flat_and_wrapped_calls_without_reinterpreting_json_as_xml() {
-        let history = [ChatMessage::assistant(
-            serde_json::json!({
-                "content": "<example>{\"count\": 3}</example>",
-                "tool_calls": [
-                    {"name": "first", "arguments": "{\"count\":1}"},
-                    {"function": {"name": "second", "arguments": "{\"count\":2}"}}
-                ]
-            })
-            .to_string(),
-        )];
-        let calls = extract_tool_calls_from_history(&history);
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].name, "first");
-        assert_eq!(calls[0].args["count"], 1);
-        assert_eq!(calls[1].name, "second");
-        assert_eq!(calls[1].args["count"], 2);
-    }
 
     #[test]
     fn extract_from_empty_history() {

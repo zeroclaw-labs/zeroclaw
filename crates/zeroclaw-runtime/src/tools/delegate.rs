@@ -1650,12 +1650,21 @@ impl DelegateTool {
         credential: Option<&str>,
     ) -> anyhow::Result<(Box<dyn ModelProvider>, String, String)> {
         if let Some(config) = config.or(self.root_config.as_deref()) {
-            let binding = zeroclaw_providers::factory::build_session_model_provider(
+            let binding = self.target_binding();
+            let zeroclaw_providers::factory::SessionModelProvider {
+                provider,
+                provider_ref: provider_name,
+                model: model_name,
+                ..
+            } = crate::agent::agent::build_session_model_provider_with_capabilities(
+                &binding.capabilities,
                 config,
+                agent_name,
                 model_provider,
                 None,
+                binding.principal.as_ref(),
             )?;
-            return Ok((binding.provider, binding.provider_ref, binding.model));
+            return Ok((provider, provider_name, model_name));
         }
         // A delegate bound to supplied capabilities resolves targets only
         // through them, and that needs the root config. Refuse rather than
@@ -1911,7 +1920,6 @@ impl DelegateTool {
                 sop_audit: None,
                 live_config: self.live_config.clone(),
                 execution_capability: self.execution_capability.clone(),
-                acp_sessions: None,
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
@@ -3520,15 +3528,13 @@ impl DelegateTool {
             }
         };
 
-        // Build the message. The sub-agent starts a fresh transcript, so the
-        // timestamp line is its only source for the time of day.
-        let task = if context.is_empty() {
+        // Keep the task body unchanged. Its structured timestamp is rendered
+        // by provider dispatch, including for a fresh sub-agent transcript.
+        let full_prompt = if context.is_empty() {
             prompt.to_string()
         } else {
             format!("[Context]\n{context}\n\n[Task]\n{prompt}")
         };
-        let full_prompt =
-            crate::agent::prompt::timestamp_user_message(&chrono::Local::now(), &task);
 
         // Agentic mode: run full tool-call loop with allowlisted tools.
         if agentic {
@@ -3585,6 +3591,13 @@ impl DelegateTool {
                 })
             });
         let dispatcher = ProviderDispatch::from_ref(&*model_provider);
+        let mut messages = Vec::new();
+        if let Some(system) = system_prompt_ref {
+            messages.push(ChatMessage::system(system));
+        }
+        messages.push(
+            ChatMessage::user(&full_prompt).with_timestamp(chrono::Utc::now().timestamp_millis()),
+        );
         // A single-call background delegate has no tool loop to observe, so
         // its one model request and the reply are recorded here.
         if let Some(sink) = self.progress.as_deref() {
@@ -3593,7 +3606,7 @@ impl DelegateTool {
         }
         let result = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            dispatcher.chat_with_system(system_prompt_ref, &full_prompt, &model, temperature),
+            dispatcher.chat_with_history(&messages, &model, temperature),
         )
         .await;
         if let Some(sink) = self.progress.as_deref() {
@@ -5364,8 +5377,7 @@ impl DelegateTool {
             .add_section(Box::new(crate::agent::prompt::ShellSection))
             .add_section(Box::new(crate::agent::prompt::SkillsSection))
             .add_section(Box::new(crate::agent::prompt::WorkspaceSection))
-            .add_section(Box::new(crate::agent::prompt::RuntimeSection))
-            .add_section(Box::new(crate::agent::prompt::DateTimeSection));
+            .add_section(Box::new(crate::agent::prompt::RuntimeSection));
 
         let mut enriched = builder
             .build_with_approval_policy(&ctx, &always_ask_values)
@@ -5403,7 +5415,7 @@ impl DelegateTool {
         provider_type: &str,
         model: &str,
         model_provider: &dyn ModelProvider,
-        full_prompt: &str,
+        full_prompt: impl Into<ChatMessage>,
         temperature: Option<f64>,
     ) -> anyhow::Result<ToolResult> {
         self.execute_agentic_with_admission(
@@ -5427,7 +5439,7 @@ impl DelegateTool {
         provider_type: &str,
         model: &str,
         model_provider: &dyn ModelProvider,
-        full_prompt: &str,
+        full_prompt: impl Into<ChatMessage>,
         temperature: Option<f64>,
         admission: DelegateAdmission,
         target_config: Option<&Config>,
@@ -5456,7 +5468,7 @@ impl DelegateTool {
         provider_type: &str,
         model: &str,
         model_provider: &dyn ModelProvider,
-        full_prompt: &str,
+        full_prompt: impl Into<ChatMessage>,
         temperature: Option<f64>,
         admission: DelegateAdmission,
         approval_context: DelegateApprovalContext<'_>,
@@ -5864,7 +5876,7 @@ impl DelegateTool {
             })
         });
 
-        // Build enriched system prompt with tools, skills, workspace, datetime context.
+        // Build stable system context; message time is provider-request metadata.
         // Independent delegation builds it from the TARGET's workspace (`sub_workspace`), so
         // the skill prompt content matches the target's skill tools; bounded delegation
         // keeps the caller's `self.workspace_dir`.
@@ -5927,7 +5939,11 @@ impl DelegateTool {
         if let Some(system_prompt) = enriched_system_prompt.as_ref() {
             history.push(ChatMessage::system(system_prompt.clone()));
         }
-        history.push(ChatMessage::user(full_prompt.to_string()));
+        let mut message = full_prompt.into();
+        if message.timestamp.is_none() {
+            message.timestamp = Some(chrono::Utc::now().timestamp_millis());
+        }
+        history.push(message);
 
         let noop_observer = NoopObserver;
 
@@ -8768,6 +8784,7 @@ mod tests {
                 None
             };
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: call.is_none().then(|| format!("{} completed", self.alias)),
                 tool_calls: call
                     .into_iter()
@@ -10145,7 +10162,6 @@ mod tests {
                 sop_audit: None,
                 live_config: None,
                 execution_capability: None,
-                acp_sessions: None,
             },
         )
         .unwrap();
@@ -10350,13 +10366,23 @@ mod tests {
                     usage: None,
                     reasoning_content: None,
                 }),
-                _ => Ok(ChatResponse {
-                    output_blocks: Vec::new(),
-                    text: Some("memory workflow done".to_string()),
-                    tool_calls: Vec::new(),
-                    usage: None,
-                    reasoning_content: None,
-                }),
+                _ => {
+                    if let Some(observed) = &self.observed_recall {
+                        *observed.lock().unwrap() = request
+                            .messages
+                            .iter()
+                            .rfind(|message| message.role == "tool")
+                            .map(|message| message.content.clone())
+                            .unwrap_or_default();
+                    }
+                    Ok(ChatResponse {
+                        output_blocks: Vec::new(),
+                        text: Some("memory workflow done".to_string()),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                        reasoning_content: None,
+                    })
+                }
             }
         }
     }
@@ -10954,8 +10980,8 @@ mod tests {
     #[tokio::test]
     async fn an_agentic_delegate_asks_the_owners_source_for_the_vision_route() {
         use crate::composition::test_support::{
-            IMAGE_TURN, StubProvider, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,
-            capabilities_with_providers,
+            StubProvider, VISION_REFUSAL, VISION_REPLY, VisionRouteProviders,
+            capabilities_with_providers, image_turn,
         };
 
         let principal =
@@ -11009,7 +11035,7 @@ mod tests {
                         "custom",
                         "delegate-test-model",
                         &StubProvider,
-                        IMAGE_TURN,
+                        image_turn(),
                         None,
                     )
                     .await;
@@ -15774,7 +15800,7 @@ target = "memory_recall"
     }
 
     #[test]
-    fn enriched_prompt_includes_tools_workspace_date() {
+    fn enriched_prompt_includes_tools_workspace_without_generated_date() {
         let config = AliasedAgentConfig {
             model_provider: "openrouter.test".into(),
             ..Default::default()
@@ -15814,8 +15840,8 @@ target = "memory_recall"
             "should contain workspace path"
         );
         assert!(
-            prompt.contains("## CRITICAL CONTEXT: CURRENT DATE"),
-            "should contain date section"
+            !prompt.contains("## CRITICAL CONTEXT: CURRENT DATE"),
+            "system context must not contain a generated date"
         );
         assert!(!prompt.contains("CURRENT DATE & TIME"));
         assert!(!prompt.contains("Time:"));
