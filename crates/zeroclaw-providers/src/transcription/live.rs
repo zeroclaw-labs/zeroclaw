@@ -79,7 +79,7 @@ impl LiveTranscription {
         );
         let mut request = uri
             .into_client_request()
-            .map_err(|_| anyhow::anyhow!("live_transcription_invalid_url"))?;
+            .map_err(|_| anyhow::Error::msg("live_transcription_invalid_url"))?;
         if let Some(token) = config
             .bearer_token
             .as_deref()
@@ -103,7 +103,7 @@ impl LiveTranscription {
         )
         .await
         .context("live_transcription_connect_timeout")?
-        .map_err(|_| anyhow::anyhow!("live_transcription_connect_failed"))?;
+        .map_err(|_| anyhow::Error::msg("live_transcription_connect_failed"))?;
         let ready = tokio::time::timeout(std::time::Duration::from_secs(15), socket.next())
             .await
             .context("live_transcription_ready_timeout")?
