@@ -1,0 +1,34 @@
+name: Native macOS verification for PR 12150
+on:
+  push:
+    branches: [codex/verify-12150-macos]
+permissions: {}
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.0
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Fetch the proposed merge without credentials
+        run: |
+          set -euo pipefail
+          git init -q
+          git -c credential.helper= fetch --no-tags --depth=2 https://github.com/zeroclaw-labs/zeroclaw.git refs/pull/12150/merge
+          test "$(git rev-parse FETCH_HEAD)" = 845f98c60e92a72834331a0907c947cd2811abd6
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD^1)" = cdb3e93e26fe1fb7bc7d9f5d15809623c804170b
+          test "$(git rev-parse HEAD^2)" = 72cb46b60fab6c719d3a8b8bee75bc0b7b41c356
+          git show -s --format='%H %P %T'
+          rustup toolchain install 1.98.0 --profile minimal --component clippy --no-self-update
+          rustc -vV
+          mkdir -p web/dist
+      - name: Run the native runtime tests
+        id: native
+        run: cargo test --locked -p zeroclaw-runtime --lib security::seatbelt -- --test-threads=1
+      - name: Check runtime warnings on macOS
+        if: ${{ !cancelled() && steps.native.outcome != 'skipped' }}
+        run: cargo clippy --locked -p zeroclaw-runtime --all-targets -- -D warnings
