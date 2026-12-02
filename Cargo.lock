@@ -1051,7 +1051,7 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
  "cpufeatures 0.3.0",
 ]
 
@@ -1845,6 +1845,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2397,9 +2406,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -9146,6 +9155,7 @@ dependencies = [
  "schemars_derive 1.2.2",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -11258,9 +11268,9 @@ dependencies = [
 
 [[package]]
 name = "typed-path"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typeid"
@@ -14026,6 +14036,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures-util",
+ "getrandom 0.4.3",
+ "hex",
  "parking_lot",
  "schemars 1.2.2",
  "serde",
@@ -14036,6 +14048,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -14078,6 +14091,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cap-std",
  "cbc 0.1.2",
  "chrono",
  "cpal",
@@ -14171,6 +14185,7 @@ dependencies = [
  "chrono",
  "clap",
  "directories",
+ "glob",
  "hex",
  "hmac 0.12.1",
  "hostname",
@@ -14282,6 +14297,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.2",
  "rcgen",
+ "reqwest 0.12.28",
  "rusqlite",
  "rustls",
  "schemars 1.2.2",
@@ -14325,27 +14341,16 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "cap-fs-ext",
- "cap-std",
- "console",
- "dialoguer",
- "directories",
- "glob",
  "nusb",
  "portable-atomic",
  "probe-rs",
- "reqwest 0.12.28",
  "rppal",
- "same-file",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.20",
  "tokio",
  "tokio-serial",
- "toml 1.1.2+spec-1.1.0",
  "tracing-subscriber",
- "uuid",
  "zeroclaw-api",
  "zeroclaw-config",
  "zeroclaw-log",
@@ -14488,6 +14493,7 @@ dependencies = [
  "webpki-roots 1.0.10",
  "windows",
  "winx",
+ "wit-parser 0.254.2",
  "zeroclaw-api",
  "zeroclaw-config",
  "zeroclaw-infra",
@@ -14534,8 +14540,10 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+ "wiremock",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-spawn",
 ]
@@ -14719,6 +14727,14 @@ dependencies = [
  "serde_json",
  "zeroclaw-api",
  "zeroclaw-log",
+]
+
+[[package]]
+name = "zeroclaw-tool-dispatch-plugin-fixture"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "wit-bindgen 0.51.0",
 ]
 
 [[package]]
@@ -15021,16 +15037,21 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.0.5"
+version = "9.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
+checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
 dependencies = [
+ "constant_time_eq 0.6.2",
  "crc32fast",
  "flate2",
+ "getrandom 0.4.3",
  "indexmap 2.14.2",
+ "libc",
  "memchr",
- "nix 0.31.3",
+ "nix 0.30.1",
  "typed-path",
+ "windows-sys 0.60.2",
+ "zeroize",
 ]
 
 [[package]]
