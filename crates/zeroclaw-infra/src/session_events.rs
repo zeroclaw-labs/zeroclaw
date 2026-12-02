@@ -1043,6 +1043,16 @@ mod tests {
     }
 
     #[test]
+    fn native_factory_does_not_fallback_for_unknown_backend() {
+        let directory = TempDir::new().expect("temp");
+        assert!(matches!(
+            open_event_store(directory.path(), "unknown"),
+            Err(AppendError::StorageUnavailable(message))
+                if message.contains("unsupported event backend")
+        ));
+    }
+
+    #[test]
     fn latest_event_lookup_preserves_stream_branch_and_turn_scope() {
         use zeroclaw_api::session_events::*;
         for &backend in TEST_BACKENDS {
