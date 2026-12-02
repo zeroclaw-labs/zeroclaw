@@ -105,10 +105,8 @@ async fn audio_keeps_flowing_during_barge_in_and_final_waits_for_playback_stop()
             .unwrap()
             .unwrap();
         let audio = session.audio();
-        let runner = zeroclaw_spawn::spawn!({
-            let call = call.clone();
-            async move { session.run(call.as_ref()).await }
-        });
+        let runner_call = call.clone();
+        let runner = zeroclaw_spawn::spawn!(async move { session.run(runner_call.as_ref()).await });
         audio.send_pcm(vec![1, 0]).await.unwrap();
         call.stopping.notified().await;
         assert!(call.playing.load(Ordering::Relaxed));
