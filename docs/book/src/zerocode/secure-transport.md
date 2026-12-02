@@ -898,18 +898,27 @@ rather than half-migrated, and the error names the file. No operator action is
 required, and enrolled devices do not need to re-enroll.
 
 Schema version 3 adds the `refresh_grants` table, which holds device sign-in
-refresh tokens encrypted with the secrets key. A daemon older than the ledger it
-opens refuses to start rather than misread it. To go back to a release that
-expects schema version 2, stop the daemon and run:
+refresh tokens encrypted with the secrets key. Schema version 4 adds the
+attempt state on that table: a grant identity, a version, an in-flight marker,
+and an uncertain flag. The marker and token rotation commits survive a daemon
+process crash. With the ledger's SQLite WAL `synchronous=NORMAL` setting they
+are not guaranteed to survive power loss. Refresh ownership is enforced by an
+OS lock on `tls/ledger.db.refresh.lock`; do not remove or replace this file
+while a daemon is running. Certificate reads and revocations do not take that
+lock.
+
+A daemon older than the ledger it opens refuses to start rather than misread it.
+To go back from v4 to a release that expects schema version 2 or 3, stop the
+daemon and run:
 
 ```bash
 sqlite3 <data_dir>/tls/ledger.db \
   "DROP TABLE refresh_grants; PRAGMA user_version = 2;"
 ```
 
-Dropping the table only
-ends device sign-in refresh: those devices sign in again once their access token
-expires. Every certificate and revocation is kept.
+A v3 build recreates an empty refresh-grant table on open. Dropping the table
+only ends device sign-in refresh: those devices sign in again once their access
+token expires. Every certificate and revocation is kept.
 
 ### Undelivered certificates
 

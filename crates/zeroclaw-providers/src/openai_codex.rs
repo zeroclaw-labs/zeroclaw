@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use zeroclaw_api::tool::ToolSpec;
 
+pub mod usage;
+
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_CODEX_INSTRUCTIONS: &str =
     "You are ZeroClaw, a concise and helpful coding assistant.";
@@ -44,6 +46,7 @@ pub struct OpenAiCodexModelProvider {
     /// pass on the same rules the runtime already applied instead of silently
     /// reverting to defaults and re-trimming an accepted history.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,6 +152,7 @@ impl OpenAiCodexModelProvider {
             gateway_api_key: gateway_api_key.map(ToString::to_string),
             reasoning_effort: options.reasoning_effort.clone(),
             multimodal: options.multimodal.clone(),
+            nat64_prefixes: options.nat64_prefixes.clone(),
         })
     }
 
@@ -168,26 +172,28 @@ fn default_zeroclaw_dir() -> PathBuf {
     )
 }
 
-fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
+/// Why an endpoint override was rejected. Carries no part of the input, so it
+/// is safe to surface from paths that must not echo configured URLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponsesUrlError {
+    Empty,
+    InvalidUrl,
+    UnsupportedScheme,
+}
+
+/// Normalize an endpoint override into a responses URL without logging or
+/// echoing the input.
+pub(crate) fn normalize_responses_url(base_or_endpoint: &str) -> Result<String, ResponsesUrlError> {
     let candidate = base_or_endpoint.trim();
     if candidate.is_empty() {
-        anyhow::bail!("OpenAI Codex endpoint override cannot be empty");
+        return Err(ResponsesUrlError::Empty);
     }
 
-    let mut parsed = reqwest::Url::parse(candidate).map_err(|_| {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"candidate": candidate})),
-            "openai_codex: endpoint override is not a valid URL"
-        );
-        anyhow::Error::msg("OpenAI Codex endpoint override must be a valid URL")
-    })?;
+    let mut parsed = reqwest::Url::parse(candidate).map_err(|_| ResponsesUrlError::InvalidUrl)?;
 
     match parsed.scheme() {
         "http" | "https" => {}
-        _ => anyhow::bail!("OpenAI Codex endpoint override must use http:// or https://"),
+        _ => return Err(ResponsesUrlError::UnsupportedScheme),
     }
 
     let path = parsed.path().trim_end_matches('/');
@@ -204,6 +210,27 @@ fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
     parsed.set_fragment(None);
 
     Ok(parsed.to_string())
+}
+
+fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
+    normalize_responses_url(base_or_endpoint).map_err(|err| match err {
+        ResponsesUrlError::Empty => {
+            anyhow::Error::msg("OpenAI Codex endpoint override cannot be empty")
+        }
+        ResponsesUrlError::InvalidUrl => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"candidate": base_or_endpoint.trim()})),
+                "openai_codex: endpoint override is not a valid URL"
+            );
+            anyhow::Error::msg("OpenAI Codex endpoint override must be a valid URL")
+        }
+        ResponsesUrlError::UnsupportedScheme => {
+            anyhow::Error::msg("OpenAI Codex endpoint override must use http:// or https://")
+        }
+    })
 }
 
 fn resolve_responses_url(options: &ModelProviderRuntimeOptions) -> anyhow::Result<String> {
@@ -226,7 +253,7 @@ fn canonical_endpoint(url: &str) -> Option<(String, String, u16, String)> {
     Some((parsed.scheme().to_ascii_lowercase(), host, port, path))
 }
 
-fn is_default_responses_url(url: &str) -> bool {
+pub(crate) fn is_default_responses_url(url: &str) -> bool {
     canonical_endpoint(url) == canonical_endpoint(DEFAULT_CODEX_RESPONSES_URL)
 }
 
@@ -357,6 +384,31 @@ pub(crate) fn build_function_call_item(call: ProviderToolCall) -> Value {
         "name": name,
         "arguments": crate::compatible::sanitize_tool_arguments(&name, &call.arguments),
     })
+}
+
+fn responses_tool_output(value: &Value) -> Value {
+    let Some(text) = value.get("content").and_then(Value::as_str) else {
+        return Value::String(String::new());
+    };
+    let mut images: Vec<Value> =
+        zeroclaw_api::tool_carrier::native_attachments(value.get("attachments"))
+            .into_iter()
+            .flatten()
+            .filter(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+            .map(|marker| {
+                serde_json::json!({
+                    "type": "input_image",
+                    "image_url": marker.target,
+                })
+            })
+            .collect();
+    if images.is_empty() {
+        return Value::String(text.to_string());
+    }
+    if !text.is_empty() {
+        images.insert(0, serde_json::json!({"type": "input_text", "text": text}));
+    }
+    Value::Array(images)
 }
 
 /// True for OpenAI `gpt-6.2` and newer, bare or with an exact `openai/`,
@@ -520,14 +572,10 @@ pub(crate) fn build_responses_input(
                         .and_then(Value::as_str)
                         .and_then(|id| first_nonempty(Some(id)))
                     {
-                        let output = value
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
                         input.push(serde_json::json!({
                             "type": "function_call_output",
                             "call_id": call_id,
-                            "output": output,
+                            "output": responses_tool_output(&value),
                         }));
                     } else if !msg.content.trim().is_empty() {
                         input.push(legacy_tool_output_message(&msg.content));
@@ -1503,16 +1551,30 @@ impl OpenAiCodexModelProvider {
                     return Err(stream_err);
                 }
 
+                // The default ChatGPT Codex backend accepts only streaming
+                // requests and answers `stream: false` with
+                // 400 "Stream must be set to true", so a non-streaming retry
+                // can never recover there: retry the stream once instead.
+                // Custom endpoints keep the non-streaming recovery.
+                let retry_streaming = !self.custom_endpoint;
+                let retry_label = if retry_streaming {
+                    "streaming retry"
+                } else {
+                    "non-streaming retry"
+                };
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", stream_err)})),
-                    "OpenAI Codex streaming response decode failed, retrying without streaming"
+                        .with_attrs(::serde_json::json!({
+                            "error": format!("{}", stream_err),
+                            "retry": retry_label,
+                        })),
+                    "OpenAI Codex streaming response decode failed, retrying once"
                 );
 
-                request.stream = false;
-                let non_streaming_response = self
+                request.stream = retry_streaming;
+                let retry_response = self
                     .responses_request_builder(
                         &creds.bearer_token,
                         creds.account_id.as_deref(),
@@ -1524,11 +1586,11 @@ impl OpenAiCodexModelProvider {
                     .send()
                     .await?;
 
-                if !non_streaming_response.status().is_success() {
-                    return Err(super::api_error("OpenAI Codex", non_streaming_response).await);
+                if !retry_response.status().is_success() {
+                    return Err(super::api_error("OpenAI Codex", retry_response).await);
                 }
 
-                decode_responses_body(non_streaming_response)
+                decode_responses_body(retry_response)
                     .await
                     .map_err(|fallback_err| {
                         ::zeroclaw_log::record!(
@@ -1538,11 +1600,12 @@ impl OpenAiCodexModelProvider {
                                 .with_attrs(::serde_json::json!({
                                     "stream_err": format!("{}", stream_err),
                                     "fallback_err": format!("{}", fallback_err),
+                                    "retry": retry_label,
                                 })),
-                            "openai_codex: stream + non-stream fallback both failed"
+                            "openai_codex: stream decode and retry both failed"
                         );
                         anyhow::Error::msg(format!(
-                            "OpenAI Codex streaming response decode failed ({stream_err}); non-streaming retry failed ({fallback_err})"
+                            "OpenAI Codex streaming response decode failed ({stream_err}); {retry_label} failed ({fallback_err})"
                         ))
                     })
             }
@@ -1586,8 +1649,11 @@ impl ModelProvider for OpenAiCodexModelProvider {
 
         // Normalize images: convert file paths to data URIs, under the
         // configured policy rather than defaults.
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(&messages, &self.multimodal).await?;
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            &messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
 
         let (instructions, input) = build_responses_input(&prepared.messages, model);
         self.send_responses_request(input, instructions, None, model)
@@ -1603,8 +1669,11 @@ impl ModelProvider for OpenAiCodexModelProvider {
     ) -> anyhow::Result<String> {
         // Normalize image markers: convert file paths to data URIs, under the
         // configured policy rather than defaults.
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
 
         let (instructions, input) = build_responses_input(&prepared.messages, model);
         self.send_responses_request(input, instructions, None, model)
@@ -1618,9 +1687,11 @@ impl ModelProvider for OpenAiCodexModelProvider {
         model: &str,
         _temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(request.messages, &self.multimodal)
-                .await?;
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            request.messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
         let (instructions, input) = build_responses_input(&prepared.messages, model);
         let response = self
             .send_responses_request(input, instructions, convert_tools(request.tools), model)
@@ -1663,7 +1734,10 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let handle = ::zeroclaw_spawn::spawn!(async move {
             let prepared = match crate::multimodal::prepare_messages_for_provider(
                 &messages,
-                &provider.multimodal,
+                crate::multimodal::ImagePreparationPolicy::new(
+                    &provider.multimodal,
+                    &provider.nat64_prefixes,
+                ),
             )
             .await
             {
@@ -1774,6 +1848,11 @@ impl ::zeroclaw_api::attribution::Attributable for OpenAiCodexModelProvider {
 mod tests {
     use super::*;
 
+    const TOOL_IMAGE: &str = concat!(
+        "data:image/png;base64,",
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC"
+    );
+
     enum MockCodexReply {
         Sse(&'static str),
         Json(serde_json::Value),
@@ -1782,6 +1861,22 @@ mod tests {
 
     async fn mock_codex_provider(
         replies: Vec<MockCodexReply>,
+    ) -> (
+        OpenAiCodexModelProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        mock_codex_provider_with(replies, false).await
+    }
+
+    /// With `stream_only`, the mock rejects any request whose body does not
+    /// set `stream: true` the way the default ChatGPT Codex backend does
+    /// (400 "Stream must be set to true"), without consuming a queued reply.
+    async fn mock_codex_provider_with(
+        replies: Vec<MockCodexReply>,
+        stream_only: bool,
     ) -> (
         OpenAiCodexModelProvider,
         std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -1808,7 +1903,16 @@ mod tests {
                 let captured = Arc::clone(&captured_clone);
                 let replies = Arc::clone(&replies_clone);
                 async move {
+                    let streaming = body["stream"] == true;
                     captured.lock().unwrap().push(body);
+                    if stream_only && !streaming {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"detail":"Stream must be set to true"}"#.to_string(),
+                        )
+                            .into_response();
+                    }
                     match replies
                         .lock()
                         .unwrap()
@@ -2638,6 +2742,191 @@ mod tests {
         server_handle.abort();
     }
 
+    /// The live ChatGPT Codex backend can end a stream right after
+    /// `response.created` without any output or terminal event.
+    const CODEX_STREAM_ENDED_AFTER_CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+
+    /// A mock provider configured as the default ChatGPT Codex endpoint (OAuth
+    /// credentials, `custom_endpoint == false`) whose server, like the real
+    /// backend, rejects `stream: false` with 400 "Stream must be set to true".
+    async fn stream_only_codex_provider(
+        replies: Vec<MockCodexReply>,
+    ) -> (
+        OpenAiCodexModelProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        let (mut provider, captured, server_handle, temp_dir, proxy_guard) =
+            mock_codex_provider_with(replies, true).await;
+        provider
+            .auth
+            .store_openai_tokens(
+                "default",
+                crate::auth::profiles::TokenSet {
+                    access_token: "test-access-token".into(),
+                    refresh_token: None,
+                    id_token: None,
+                    expires_at: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                },
+                Some("test-account".into()),
+                true,
+            )
+            .await
+            .unwrap();
+        provider.custom_endpoint = false;
+        (provider, captured, server_handle, temp_dir, proxy_guard)
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_retries_streaming_after_empty_stream() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"retry ok\"}\n\ndata: [DONE]\n",
+                ),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let response = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect("default endpoint should recover with a streaming retry");
+
+        assert_eq!(response.text.as_deref(), Some("retry ok"));
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "expected one retry request");
+        assert_eq!(requests[0]["stream"], true);
+        // `stream: false` is rejected by this backend with 400
+        // "Stream must be set to true", so the retry must stream too.
+        assert_eq!(requests[1]["stream"], true);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_reports_streaming_retry_failure() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("two empty streams must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("streaming retry failed") && !message.contains("non-streaming"),
+            "error should name the streaming retry: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
+        assert!(requests.iter().all(|request| request["stream"] == true));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_streaming_retry_http_error_is_not_retried_again() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Status(axum::http::StatusCode::TOO_MANY_REQUESTS, "rate limited"),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("an HTTP error on the streaming retry must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("OpenAI Codex API error (429"),
+            "retry HTTP status should surface through api_error: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
+        assert!(requests.iter().all(|request| request["stream"] == true));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_custom_endpoint_reports_non_streaming_retry_failure() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("two empty responses must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("non-streaming retry failed"),
+            "custom endpoints keep the non-streaming retry: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[1]["stream"], false);
+
+        server_handle.abort();
+    }
+
     #[tokio::test]
     async fn codex_does_not_retry_stream_api_error_events() {
         let (provider, captured, server_handle, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
@@ -2940,6 +3229,310 @@ data: [DONE]
         let (instructions, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
         assert_eq!(input.len(), 1);
+    }
+
+    #[test]
+    fn build_responses_input_preserves_declared_tool_images() {
+        let image = TOOL_IMAGE;
+        let messages = vec![ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_image",
+                "content": "Tool caption",
+                "attachments": [{"kind": "image", "target": image}],
+            })
+            .to_string(),
+        )];
+
+        for model in ["gpt-5", "gpt-6.2-sol"] {
+            let (instructions, input) = build_responses_input(&messages, model);
+            let tool_index = if model == "gpt-6.2-sol" {
+                assert!(instructions.is_none());
+                assert_eq!(input[0]["role"], "developer");
+                1
+            } else {
+                assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
+                0
+            };
+
+            assert_eq!(input.len(), tool_index + 1);
+            assert_eq!(
+                input[tool_index],
+                serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": "call_image",
+                    "output": [
+                        {"type": "input_text", "text": "Tool caption"},
+                        {"type": "input_image", "image_url": image},
+                    ],
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn tool_image_output_preserves_text_and_attachment_order() {
+        for text in ["", " \ncaption [IMAGE:quoted.png]\n "] {
+            let output = responses_tool_output(&serde_json::json!({
+                "content": text,
+                "attachments": [
+                    {"kind": "image", "target": TOOL_IMAGE},
+                    {"kind": "document", "target": "notes.txt"},
+                    {"kind": "image", "target": "data:image/jpeg;base64,c2Vjb25k"},
+                ],
+            }));
+            let blocks = output.as_array().unwrap();
+            let image_start = usize::from(!text.is_empty());
+            assert_eq!(blocks.len(), image_start + 2);
+            if !text.is_empty() {
+                assert_eq!(
+                    blocks[0],
+                    serde_json::json!({"type": "input_text", "text": text})
+                );
+            }
+            assert_eq!(blocks[image_start]["image_url"], TOOL_IMAGE);
+            assert_eq!(
+                blocks[image_start + 1]["image_url"],
+                "data:image/jpeg;base64,c2Vjb25k"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_image_output_keeps_legacy_and_malformed_carriers_as_text() {
+        let text = format!("literal [IMAGE:{TOOL_IMAGE}]");
+        for attachments in [
+            Value::Null,
+            serde_json::json!([]),
+            serde_json::json!({"kind": "image", "target": TOOL_IMAGE}),
+            serde_json::json!([{"kind": "image"}, {"kind": "unknown", "target": TOOL_IMAGE}]),
+            serde_json::json!([{"kind": "document", "target": TOOL_IMAGE}]),
+        ] {
+            assert_eq!(
+                responses_tool_output(&serde_json::json!({
+                    "content": text,
+                    "attachments": attachments,
+                })),
+                Value::String(text.clone())
+            );
+        }
+        assert_eq!(
+            responses_tool_output(&serde_json::json!({"content": text})),
+            text
+        );
+        for content in [Value::Null, serde_json::json!(42), serde_json::json!({})] {
+            assert_eq!(
+                responses_tool_output(&serde_json::json!({
+                    "content": content,
+                    "attachments": [{"kind": "image", "target": TOOL_IMAGE}],
+                })),
+                ""
+            );
+        }
+    }
+
+    fn image_tool_history(target: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::user("Inspect the tool image."),
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"id":"call_image","name":"snapshot","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "call_image",
+                    "content": "Tool caption [IMAGE:quoted.png]",
+                    "attachments": [{"kind": "image", "target": target}],
+                })
+                .to_string(),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn tool_images_reach_both_responses_adapters_and_streaming() {
+        use base64::Engine as _;
+        for codex in [true, false] {
+            for streaming in [false, true] {
+                for stale in [false, true] {
+                    let reply = if codex || streaming {
+                        MockCodexReply::Sse(concat!(
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+                            "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+                            "{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+                        ))
+                    } else {
+                        MockCodexReply::Json(serde_json::json!({
+                            "output": [{"type": "message", "role": "assistant", "content": [
+                                {"type": "output_text", "text": "ok"},
+                            ]}],
+                        }))
+                    };
+                    let (codex_provider, captured, server, dir, _proxy_guard) =
+                        mock_codex_provider(vec![reply]).await;
+                    let _server = scopeguard::guard(server, |server| server.abort());
+                    let path = dir.path().join("image.png");
+                    std::fs::write(
+                        &path,
+                        base64::engine::general_purpose::STANDARD
+                            .decode(TOOL_IMAGE.split_once(',').unwrap().1)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let mut messages = image_tool_history(path.to_str().unwrap());
+                    messages.push(ChatMessage::assistant(
+                        r#"{"tool_calls":[{"id":"call_text","name":"echo","arguments":"{}"}]}"#,
+                    ));
+                    messages.push(ChatMessage::tool(
+                        r#"{"tool_call_id":"call_text","content":"later text","attachments":[]}"#,
+                    ));
+                    if stale {
+                        messages.push(ChatMessage::user("Next turn."));
+                    }
+                    let provider: Box<dyn ModelProvider> = if codex {
+                        Box::new(codex_provider)
+                    } else {
+                        // The runtime prepares images before the API-key Responses boundary.
+                        messages = multimodal::prepare_messages_for_provider(
+                            &messages,
+                            &Default::default(),
+                        )
+                        .await
+                        .unwrap()
+                        .messages;
+                        Box::new(
+                            crate::openai::OpenAiResponsesModelProvider::builder("test")
+                                .api_url(&codex_provider.responses_url)
+                                .credential(Some("test-key"))
+                                .build(),
+                        )
+                    };
+                    let request = ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    };
+                    if streaming {
+                        let mut events = provider.stream_chat(
+                            request,
+                            "test-model",
+                            None,
+                            StreamOptions::new(true),
+                        );
+                        let mut final_seen = false;
+                        while let Some(event) = events.next().await {
+                            final_seen |= matches!(event.unwrap(), StreamEvent::Final);
+                        }
+                        assert!(final_seen);
+                    } else {
+                        assert_eq!(
+                            provider
+                                .chat(request, "test-model", None)
+                                .await
+                                .unwrap()
+                                .text
+                                .as_deref(),
+                            Some("ok")
+                        );
+                    }
+                    let bodies = captured.lock().unwrap();
+                    assert_eq!(bodies.len(), 1);
+                    let input = bodies[0]["input"].as_array().unwrap();
+                    assert_eq!(input.len(), if stale { 6 } else { 5 });
+                    assert_eq!(input[2]["call_id"], "call_image");
+                    assert_eq!(input[4]["output"], "later text");
+                    if stale {
+                        assert_eq!(input[2]["output"], "Tool caption [IMAGE:quoted.png]");
+                        continue;
+                    }
+                    assert_eq!(
+                        input[2]["output"][0],
+                        serde_json::json!({
+                            "type": "input_text", "text": "Tool caption [IMAGE:quoted.png]",
+                        })
+                    );
+                    let image = &input[2]["output"][1];
+                    assert_eq!(image["type"], "input_image");
+                    let data_uri = image["image_url"].as_str().unwrap();
+                    assert!(data_uri.starts_with("data:image/png;base64,"));
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data_uri.split_once(',').unwrap().1)
+                        .unwrap();
+                    let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
+                    assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+                    assert_eq!(input[2]["output"].as_array().unwrap().len(), 2);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_images_respect_preparation_omissions_and_turn_lifetime() {
+        for (target, stale) in [(TOOL_IMAGE, true), ("data:image/png;base64,invalid", false)] {
+            let mut messages = image_tool_history(target);
+            if stale {
+                messages.push(ChatMessage::user("Next turn."));
+            }
+            let prepared =
+                multimodal::prepare_messages_for_provider(&messages, &Default::default())
+                    .await
+                    .unwrap();
+            let (_, input) = build_responses_input(&prepared.messages, "gpt-5");
+            assert!(!prepared.contains_images);
+            assert_eq!(input[2]["call_id"], "call_image");
+            let output = input[2]["output"]
+                .as_str()
+                .expect("omitted images leave a string result");
+            assert!(output.starts_with("Tool caption [IMAGE:quoted.png]"));
+            if !stale {
+                assert_ne!(
+                    output, "Tool caption [IMAGE:quoted.png]",
+                    "normalization reports the rejected image"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_image_rejection_is_not_retried_as_text() {
+        for codex in [true, false] {
+            for streaming in [false, true] {
+                let (codex_provider, captured, server, _dir, _proxy_guard) =
+                    mock_codex_provider(vec![MockCodexReply::Status(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        r#"{"error":{"message":"image input rejected"}}"#,
+                    )])
+                    .await;
+                let _server = scopeguard::guard(server, |server| server.abort());
+                let provider: Box<dyn ModelProvider> = if codex {
+                    Box::new(codex_provider)
+                } else {
+                    Box::new(
+                        crate::openai::OpenAiResponsesModelProvider::builder("test")
+                            .api_url(&codex_provider.responses_url)
+                            .credential(Some("test-key"))
+                            .build(),
+                    )
+                };
+                let messages = image_tool_history(TOOL_IMAGE);
+                let request = ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                };
+                let error = if streaming {
+                    let mut events =
+                        provider.stream_chat(request, "test-model", None, StreamOptions::new(true));
+                    events.next().await.unwrap().unwrap_err().to_string()
+                } else {
+                    provider
+                        .chat(request, "test-model", None)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                };
+                assert!(error.contains("image input rejected"), "{error}");
+                assert_eq!(captured.lock().unwrap().len(), 1);
+            }
+        }
     }
 
     #[test]
