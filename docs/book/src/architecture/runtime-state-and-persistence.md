@@ -89,6 +89,40 @@ that moment, the attempt is logged and not repeated until the next process
 start. Only the SQLite backend tracks run state, and its store is settled
 whenever it exists, whichever backend is configured.
 
+## Native event contract (not yet connected)
+
+`zeroclaw-api::session_events` defines the additive contract for the replacement
+history store. Existing JSONL, SQLite, ACP, and runtime entry points still use
+the message backend described above. Declaring these types does not enable
+native capture, select a backend, or run a migration.
+
+The proposed canonical record is an immutable `SessionEvent` envelope with an
+event ID, stream-scoped sequence, branch/turn/invocation references, observed and
+committed timestamps, actor attribution, and an outer `kind` tag. Typed bodies
+cover content, provider attempts and reasoning, context transforms, tools,
+approvals, model selection, child execution, interruption, and payload erasure.
+Message and payload IDs reference their original records; neither content
+hashes nor a hash chain define their identity. Batch commitments distinguish
+idempotent retries and are not a tamper-detection policy.
+
+Unknown event tags and future body codecs remain readable with their original
+type and raw JSON fields. New writers accept only the body version they can
+validate. Payload availability distinguishes present, erasure pending, and
+redacted content without deleting event identity. Authentication observations
+record attribution only: current principal authorization remains authoritative,
+and persisted audit fields never grant access or retain tokens or claims.
+
+The published UUID `SessionStreamId` and `EventCursor` wire shape remains
+unchanged: zero is the empty prefix, one is the first event, and a cursor rejects
+gaps, repeats, wraparound, or a different stream. A logical session can contain
+separate root and child ordering domains; source protocols do not form IDs.
+
+Concrete backends, admission/recovery rules, caller wiring, and one-way legacy
+migration are separate follow-up layers. Native capture and migration must
+preserve current session isolation and erasure contracts and remain subject to
+the #10526 plaintext-first amendment and Core boundary decisions tracked in
+#12712. This contract alone does not establish crash recovery or enable replay.
+
 ## Session backend migration
 
 Selecting the SQLite session backend imports legacy `data/sessions/*.jsonl` files when a backend handle is constructed. The importer moves each source to a private `.jsonl.importing` generation while holding the process-local JSONL mutation lock, writes the messages, metadata, and a source-bound import receipt in one SQLite transaction, then retains the source as `.jsonl.migrated` for rollback.
