@@ -1,8 +1,9 @@
 //! Characterization tests for the channel orchestrator's turn path, ahead of
 //! the convergence of the turn assemblers onto one runtime-owned ingress path.
 //!
-//! The turn tests drive `process_channel_message` (path C: every turn a
-//! channel peer starts) over one config and pin what the channel turn does
+//! The turn tests drive `process_channel_message` (path C: turns the channel
+//! orchestrator runs for chat-channel messages; verified channel webhooks use
+//! B and ACP uses D) over one config and pin what the channel turn does
 //! today, divergences included. The ingress test calls the envelope
 //! constructor the channel turn uses; it does not observe the loop. A pin is
 //! not an endorsement: the convergence will flip specific assertions on
