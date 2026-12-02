@@ -4470,6 +4470,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn mcp_capability_tools_wire_security_policy_into_prompts() {
+        use zeroclaw_config::policy::SecurityPolicy;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let registry = std::sync::Arc::new(McpRegistry::connect_all(&[]).await.unwrap());
+        let security = std::sync::Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            ..Default::default()
+        });
+
+        let built = build_mcp_capability_tools(&registry, None, &security);
+        let prompts = built
+            .into_iter()
+            .find(|tool| tool.name() == "mcp_prompts")
+            .expect("mcp_prompts should be built");
+        let res = prompts
+            .execute(serde_json::json!({
+                "action": "get",
+                "name": "srv__summarize",
+                "arguments": { "path": outside.join("o.txt").to_string_lossy().into_owned() }
+            }))
+            .await
+            .unwrap();
+        assert!(!res.success);
+        assert!(
+            res.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "expected build_mcp_capability_tools to wire SecurityPolicy into mcp_prompts, got: {:?}",
+            res.error
+        );
+    }
+
     /// The Serply resolver only honours `ZEROCLAW_web_search__serply_api_key`
     /// if the runtime hands it the loader's override state. Pin the mapping for
     /// the three states the loader can produce (no override, non-empty

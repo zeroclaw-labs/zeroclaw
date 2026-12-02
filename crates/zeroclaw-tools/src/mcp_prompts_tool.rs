@@ -288,4 +288,53 @@ mod tests {
             allowed.error
         );
     }
+
+    #[tokio::test]
+    async fn get_respects_enforce_path_policy_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server_context(
+            "srv",
+            "op",
+            json!({
+                "messages": [{
+                    "role": "user",
+                    "content": { "type": "text", "text": "ok" }
+                }]
+            }),
+            crate::mcp_client::McpServerPathContext {
+                enforce_path_policy: false,
+                is_stdio: false,
+                working_dir: None,
+            },
+        ));
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            ..Default::default()
+        });
+        let tool = McpPromptsTool::new(registry).with_security(security);
+
+        let res = tool
+            .execute(json!({
+                "action": "get",
+                "name": "srv__summarize",
+                "arguments": { "path": outside.join("o.txt").to_string_lossy().into_owned() }
+            }))
+            .await
+            .unwrap();
+        assert!(!res.success);
+        assert!(
+            res.error
+                .as_deref()
+                .is_some_and(|e| e.contains("does not support prompts")
+                    && !e.contains("Path blocked by security policy")),
+            "expected enforce_path_policy=false opt-out to bypass path block and reach prompt dispatch, got: {:?}",
+            res.error
+        );
+    }
 }

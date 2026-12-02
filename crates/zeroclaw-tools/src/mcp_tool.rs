@@ -155,7 +155,8 @@ fn find_blocked_path_in_value(
     match value {
         serde_json::Value::Object(map) => {
             for (key, val) in map {
-                if let Some(blocked) = check_mcp_object_key(security, server_ctx, key) {
+                if let Some(blocked) = check_mcp_object_key(security, server_ctx, current_key, key)
+                {
                     return Some(blocked);
                 }
                 if let Some(blocked) =
@@ -179,6 +180,7 @@ fn find_blocked_path_in_value(
 fn check_mcp_object_key(
     security: &SecurityPolicy,
     server_ctx: Option<&crate::mcp_client::McpServerPathContext>,
+    current_key: Option<&str>,
     key: &str,
 ) -> Option<String> {
     let trimmed = key.trim();
@@ -194,9 +196,10 @@ fn check_mcp_object_key(
     if trimmed.contains("://") {
         return None;
     }
-    if !trimmed.contains('\n')
-        && !trimmed.contains('\r')
-        && looks_like_unkeyed_path_candidate(trimmed)
+    if current_key.is_some_and(is_path_key)
+        || (!trimmed.contains('\n')
+            && !trimmed.contains('\r')
+            && looks_like_unkeyed_path_candidate(trimmed))
     {
         return validate_mcp_path_candidate(security, server_ctx, trimmed);
     }
@@ -472,9 +475,7 @@ fn looks_like_unkeyed_path_candidate(candidate: &str) -> bool {
         || candidate.starts_with("../")
         || candidate.starts_with(".\\")
         || candidate.starts_with("..\\")
-        || candidate == "."
         || candidate == ".."
-        || candidate == "~"
         || candidate.starts_with("~/")
         || candidate.starts_with("~\\")
         || candidate.starts_with("\\\\")
@@ -493,9 +494,7 @@ fn looks_like_path_candidate(candidate: &str) -> bool {
         || candidate.starts_with("../")
         || candidate.starts_with(".\\")
         || candidate.starts_with("..\\")
-        || candidate == "."
         || candidate == ".."
-        || candidate == "~"
         || candidate.starts_with("~/")
         || candidate.starts_with("~\\")
         || (candidate.starts_with('~') && (candidate.contains('/') || candidate.contains('\\')))
@@ -1290,7 +1289,9 @@ done
             json!({ "thought": "Weigh option A/B before deciding" }),
             json!({ "entities": [{ "observations": ["ships via CI/CD"] }] }),
             json!({ "model": "openai/gpt-4o-mini", "prompt": "hi" }),
-            json!({ "files": { "ships via CI/CD": "ok" } }),
+            json!({ "notes": { "ships via CI/CD": "ok" } }),
+            json!({ "pattern": "." }),
+            json!({ "separator": "~" }),
         ] {
             let res = wrapper.execute(allowed_args.clone()).await.unwrap();
             assert!(
@@ -1306,8 +1307,11 @@ done
             json!({ "note": "../keys/id.txt" }),
             json!({ "note": "~/keys/id.txt" }),
             json!({ "query": "a/../b" }),
-            json!({ "files": { "./keys/id.txt": "hi" } }),
-            json!({ "files": { "a/../keys/id.txt": "hi" } }),
+            json!({ "files": { "keys/id.txt": "hi" } }),
+            json!({ "files": { "notes.txt": "hi" } }),
+            json!({ "paths": [{ "keys/id.txt": "hi" }] }),
+            json!({ "notes": { "./keys/id.txt": "hi" } }),
+            json!({ "notes": { "a/../keys/id.txt": "hi" } }),
         ] {
             let res = wrapper.execute(blocked_args.clone()).await.unwrap();
             assert!(
@@ -1361,9 +1365,16 @@ done
                 .trim_start_matches('/')
                 .replace('\\', "/")
         );
+        let inside_uri_path = format!(
+            "/{}",
+            inside_file
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .replace('\\', "/")
+        );
         for blocked_uri in [
             format!("file://otherhost{outside_uri_path}"),
-            "file://otherhost/work/inside.txt".to_string(),
+            format!("file://otherhost{inside_uri_path}"),
         ] {
             let res = wrapper
                 .execute(json!({ "uri": blocked_uri }))

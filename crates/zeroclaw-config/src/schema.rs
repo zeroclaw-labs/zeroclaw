@@ -6274,15 +6274,16 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_cert_path: Option<String>,
     /// Optional working directory for `stdio` transport child processes.
-    /// When unset, stdio servers inherit ZeroClaw's process working directory.
-    /// Ignored by HTTP/SSE transports.
+    /// Must be an existing absolute directory path (no `~` expansion or relative
+    /// paths). When unset, stdio servers inherit ZeroClaw's process working
+    /// directory. Ignored by HTTP/SSE transports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
-    /// Enforce `SecurityPolicy` filesystem and shell path checks on tool and
-    /// resource arguments routed to this server (default: `true`). Set to
-    /// `false` for non-filesystem servers (e.g., REST, browser, database, or
-    /// remote-shell integrations) whose arguments carry URL paths, XPaths, or
-    /// remote commands rather than local filesystem paths.
+    /// Enforce `SecurityPolicy` filesystem and shell path checks on tool,
+    /// resource, and prompt arguments routed to this server (default: `true`).
+    /// Set to `false` for non-filesystem servers (e.g., REST, browser,
+    /// database, or remote-shell integrations) whose arguments carry URL
+    /// paths, XPaths, or remote commands rather than local filesystem paths.
     #[serde(default = "default_mcp_enforce_path_policy")]
     pub enforce_path_policy: bool,
 }
