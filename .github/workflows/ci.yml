@@ -2214,6 +2214,9 @@ jobs:
         run: npm ci
       - name: Typecheck generated dashboard contract
         run: cargo web check
+      - name: Run dashboard logic tests
+        working-directory: web
+        run: npm run test:logic
       - name: Run permission and catalog regressions
         working-directory: web
         run: npm run test:permissions
