@@ -1146,7 +1146,7 @@ pub(crate) fn persist_relay_pin(path: &std::path::Path, pin: &str) {
 /// its leaf certificate fingerprint (it is not yet trusted/pinned), so the
 /// operator can confirm it interactively before it is remembered. Returns the
 /// SHA-256 pin the relay would be pinned to. The outer TLS is a metadata boundary;
-/// the inner mutual TLS to the daemon is unaffected (A2).
+/// the inner mutual TLS to the daemon is unaffected.
 ///
 /// The probe runs under the same absolute setup budget as a real dial: it is
 /// the FIRST thing an interactive relay session does, and an unreachable or
@@ -1254,7 +1254,7 @@ fn relay_outer_connector(
     // inner mTLS to the daemon). Precedence: insecure (dev) > configured CA > a
     // leaf pin (explicit, enrollment-delivered, or remembered) > opt-in TOFU >
     // the public roots (`None`). The outer TLS is a metadata boundary, not the
-    // RPC boundary (A2).
+    // RPC boundary.
     let builder = || {
         rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -4210,8 +4210,8 @@ impl StepFailure {
     }
 }
 
-/// Mirror of runtime `PlannedToolCall`; drift is caught by the
-/// `draft_wire_shape` tests on both sides.
+/// Mirror of runtime `PlannedToolCall`; the
+/// `step_calls_serialize_to_canonical_wire` test pins the client's expected wire shape.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlannedToolCall {
     pub tool: String,

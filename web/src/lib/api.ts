@@ -6,7 +6,9 @@ import type {
   Integration,
   DiagResult,
   MemoryEntry,
+  CostBudget,
   CostSummary,
+  OpenRouterCredits,
   CliTool,
   HealthSnapshot,
   Session,
@@ -394,7 +396,8 @@ export async function getAdminPairCode(): Promise<{
   // /pair/code reports whether pairing is required but never returns the code:
   // no HTTP caller can prove it is on the gateway host. The operator reads the
   // code from the gateway log or `zeroclaw gateway get-paircode` and types it in.
-  // The admin fallback only answers callers holding the gateway admin token.
+  // Keep the legacy admin probe under the same path prefix when the public
+  // route is unavailable; current gateways still refuse it without the admin token.
   const publicResp = await fetchThroughRestart(`${basePath}/pair/code`);
   if (publicResp.ok) {
     return publicResp.json() as Promise<{
@@ -403,7 +406,7 @@ export async function getAdminPairCode(): Promise<{
     }>;
   }
 
-  const response = await fetchThroughRestart("/admin/paircode");
+  const response = await fetchThroughRestart(`${basePath}/admin/paircode`);
   if (!response.ok) {
     throw new Error(`Failed to fetch pairing code (${response.status})`);
   }
@@ -411,46 +414,6 @@ export async function getAdminPairCode(): Promise<{
     pairing_code: string | null;
     pairing_required: boolean;
   }>;
-}
-
-/** Thrown when the localhost-only mint endpoint rejects a non-loopback caller. */
-export class PairCodeForbiddenError extends Error {
-  constructor() {
-    super('forbidden');
-    this.name = 'PairCodeForbiddenError';
-  }
-}
-
-/**
- * Mint a fresh pairing code on demand against the localhost-only
- * `POST /admin/paircode/new` endpoint (the "add another client" path — it does
- * not revoke existing tokens). This is the in-band recovery for #5266: an
- * already-paired gateway never mints a code on restart, so a new browser/device
- * (e.g. on an alternate port) would otherwise face the pairing prompt with no
- * code anywhere.
- *
- * The endpoint is restricted to loopback peers, so a remote/Docker dashboard
- * gets a 403 — surfaced as {@link PairCodeForbiddenError} so the caller can fall
- * back to showing the equivalent CLI command instead of a raw error.
- */
-export async function generatePairCode(): Promise<{
-  pairing_code: string | null;
-  pairing_required: boolean;
-  message?: string;
-}> {
-  const response = await fetchThroughRestart(`${basePath}/admin/paircode/new`, { method: 'POST' });
-  if (response.status === 403) {
-    throw new PairCodeForbiddenError();
-  }
-  const data = (await response.json().catch(() => null)) as {
-    pairing_code: string | null;
-    pairing_required: boolean;
-    message?: string;
-  } | null;
-  if (!response.ok || !data) {
-    throw new Error(data?.message || `Failed to generate pairing code (${response.status})`);
-  }
-  return data;
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +529,7 @@ export function getTuis(): Promise<TuiEntry[]> {
 }
 
 // ---------------------------------------------------------------------------
-// Config — per-property CRUD (issue #6175). Whole-file getConfig/putConfig
+// Config — per-property CRUD. Whole-file getConfig/putConfig
 // removed; the gateway no longer exposes those endpoints.
 // ---------------------------------------------------------------------------
 
@@ -615,9 +578,9 @@ export interface ListResponseEntry {
   enum_variants?: string[];
   /**
    * Alias namespace for `kind === 'alias-ref'` fields (drives the resolved
-   * picker). Emitted by the schema-driven `PropKind::AliasRef` backend from
-   * zeroclaw-labs/zeroclaw#7594; absent on backends that predate it, in which
-   * case FieldForm falls back to its per-section alias maps.
+   * picker). Optional on the wire: when it is absent, FieldForm derives the
+   * namespace from a recognized `<Type>Ref` type_hint, and falls back to its
+   * per-section alias maps when neither names one.
    */
   alias_source?: string;
   section?: string;
@@ -924,9 +887,9 @@ export interface SkillFrontmatter {
   version?: string | null;
   category?: string | null;
   /** Free-form skill tags. The `slash` tag opts the skill into Discord slash
-   *  commands (zeroclaw-labs/zeroclaw#7490); `open-skills` is loader-managed. */
+   *  commands; `open-skills` is loader-managed. */
   tags?: string[];
-  /** Typed slash-command options (zeroclaw-labs/zeroclaw#8021). Only meaningful
+  /** Typed slash-command options. Only meaningful
    *  with the `slash` tag; edited by the bespoke editor in SkillsBundleEditor.
    *  Omitted by the backend when empty. */
   slash_options?: SkillSlashOption[];
@@ -1351,7 +1314,7 @@ export function descriptionForPath(
     : null;
 }
 
-// ── Templates + map-key creation (issue #6175) ───────────────────────
+// ── Templates + map-key creation ─────────────────────────────────────
 
 /**
  * One addable shape — a HashMap<String, T> (Map) or Vec<T> (List) section
@@ -1648,11 +1611,12 @@ export interface ResolveAliasSourceResponse {
 }
 
 /**
- * Resolve the live alias values for a schema-declared `alias_source`
- * namespace. Backs the generic `kind === 'alias-ref'` picker introduced by
- * zeroclaw-labs/zeroclaw#7594. The endpoint only exists on backends that
- * declare `PropKind::AliasRef`; callers must gate on `entry.alias_source`
- * being present so this is never hit on older daemons.
+ * Resolve the live alias values for an alias namespace (`model_providers`,
+ * `risk_profiles`, ...). Backs the generic `kind === 'alias-ref'` picker and
+ * the chat model picker. The endpoint only exists on backends that declare
+ * `PropKind::AliasRef`: FieldForm only calls it for alias-ref fields whose
+ * namespace it can name, and the model picker falls back to a config scan
+ * when the call fails.
  */
 export function resolveAliasSource(
   source: string,
@@ -2208,14 +2172,28 @@ export function deleteMemory(key: string, agent?: string): Promise<void> {
 // Cost
 // ---------------------------------------------------------------------------
 
-export function getCost(from?: Date, to?: Date): Promise<CostSummary> {
+function costUrl(from?: Date, to?: Date): string {
   const params = new URLSearchParams();
   if (from) params.set("from", from.toISOString());
   if (to) params.set("to", to.toISOString());
   const qs = params.toString();
-  const url = qs ? `/api/cost?${qs}` : "/api/cost";
-  return apiFetch<CostSummary | { cost: CostSummary }>(url).then((data) =>
+  return qs ? `/api/cost?${qs}` : "/api/cost";
+}
+
+export function getCost(from?: Date, to?: Date): Promise<CostSummary> {
+  return apiFetch<CostSummary | { cost: CostSummary }>(costUrl(from, to)).then((data) =>
     unwrapField(data, "cost"),
+  );
+}
+
+/** {@link getCost} plus the spending limits the dashboard's cost bars are
+ * drawn against; `budget` is null when the gateway doesn't report them. */
+export function getCostOverview(
+  from?: Date,
+  to?: Date,
+): Promise<{ cost: CostSummary; budget: CostBudget | null }> {
+  return apiFetch<{ cost: CostSummary; budget?: CostBudget }>(costUrl(from, to)).then(
+    (data) => ({ cost: data.cost, budget: data.budget ?? null }),
   );
 }
 
@@ -2225,6 +2203,14 @@ export function getCostForAgent(alias: string): Promise<CostSummary> {
   const url = `/api/cost?agent=${encodeURIComponent(alias)}`;
   return apiFetch<CostSummary | { cost: CostSummary }>(url).then((data) =>
     unwrapField(data, "cost"),
+  );
+}
+
+/** Account-level OpenRouter credits. Returns null when the integration is not
+ * active, lacks a management key, or cannot currently reach the credits API. */
+export function getOpenRouterCredits(): Promise<OpenRouterCredits | null> {
+  return apiFetch<OpenRouterCredits | undefined>("/api/openrouter/credits").then(
+    (credits) => credits ?? null,
   );
 }
 

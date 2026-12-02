@@ -208,6 +208,16 @@ jobs:
 
       - name: Test CLI and hardware path-label ownership
         run: bash scripts/ci/path_labeler_matrix.test.sh
+      # Bespoke gate: see "Dead Path Rules" in the gate registry in README.md.
+      - name: Dead path rules gate (labeler globs and CODEOWNERS patterns match tracked files)
+        run: |
+          bash scripts/ci/dead_path_rules_gate.test.sh
+          bash scripts/ci/dead_path_rules_gate.sh
+      # Bespoke gate: see "Unused Dashboard i18n Keys" in the gate registry in README.md.
+      - name: Unused dashboard i18n keys gate
+        run: |
+          python3 scripts/ci/unused_i18n_keys_gate_test.py
+          python3 scripts/ci/unused_i18n_keys_gate.py
       - name: Test hardware feature test-lane contract
         run: bash scripts/ci/hardware_feature_test_lane.test.sh
 
@@ -336,6 +346,12 @@ jobs:
             --log-name cargo-clippy.log
         env:
           RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+      # Bespoke gate: see "Orphan Rust Sources" in the gate registry in README.md.
+      # It reads the dep-info the Clippy step above writes, so it must run after it.
+      - name: Orphan Rust sources gate (every tracked src/ file is compiled by the Clippy above)
+        run: |
+          python3 scripts/ci/orphan_rust_sources_gate_test.py
+          python3 scripts/ci/orphan_rust_sources_gate.py
       - name: Rustdoc warnings gate
         # Exclude zeroclaw-desktop: same surface as xtask build_api / docs-deploy.
         # Desktop pulls glib-sys on Linux; the lint runner does not install GTK libs.
@@ -864,7 +880,7 @@ jobs:
         run: cargo check --locked -p zeroclaw-plugins --no-default-features --features ${{ matrix.features }}
       - name: Run plugin component tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
-        run: cargo test --locked -p zeroclaw-plugins --features plugins-wasm-cranelift --test channel_plugin_e2e --test egress_plugin_e2e --test memory_plugin_e2e --test tool_plugin_timeout_e2e --test reference_plugin --test reference_plugin_e2e --test tool_plugin_e2e --test socket_plugin_e2e --test websocket_plugin_e2e
+        run: cargo test --locked -p zeroclaw-plugins --features plugins-wasm-cranelift --test channel_plugin_e2e --test egress_plugin_e2e --test memory_plugin_e2e --test tool_plugin_timeout_e2e --test reference_plugin --test reference_plugin_e2e --test tool_plugin_e2e --test socket_plugin_e2e --test websocket_plugin_e2e --test dispatch_plugin_e2e
       - name: Run plugins lib unit tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
         run: cargo test --locked -p zeroclaw-plugins --no-default-features --features plugins-wasm-cranelift --lib
@@ -880,6 +896,13 @@ jobs:
         # the receipt-bound late_tool_search tests ignore themselves without the
         # fixture receipt the next step prepares.
         run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib agent::plugin_live_config
+      - name: Run runtime plugin wake dispatch tests
+        if: steps.changed.outputs.run == 'true' && matrix.suite == 'runtime'
+        # Module filter: tools::plugin_wake holds the wake backend's grant,
+        # rate-limit, coalescing, hop-depth and cost regressions, the compiled
+        # dispatch-fixture end-to-end path, and the restricted-principal
+        # boundary. The default-feature Test job never compiles them.
+        run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib tools::plugin_wake
       # Feature-gated admission proofs. These only compile under plugins-wasm, so
       # the default-feature workspace Test job never runs them: the activation
       # plan (plugin_runtime), the shared instance ceiling, the auto_discover
@@ -1251,7 +1274,7 @@ jobs:
           inputs = ['Cargo.toml', 'Cargo.lock', 'crates/zeroclaw-plugins/tests/fixtures/tool-fixture/Cargo.toml',
                     'crates/zeroclaw-plugins/tests/fixtures/tool-fixture/src/lib.rs']
           inputs += [str(path.relative_to(workspace)) for path in sorted((workspace / 'wit/v0').iterdir()) if path.is_file()]
-          if len(inputs) != 17:
+          if len(inputs) != 19:
               raise RuntimeError('unexpected WIT input inventory')
           input_rows = [{'path': path, **digest(workspace / path, 4 * 1024 * 1024)} for path in inputs]
           components = {}
@@ -1580,7 +1603,9 @@ jobs:
       - name: Install test system dependencies
         run: bash scripts/ci/apt_install.sh mold expect python3
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run tests
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop
         env:
@@ -1675,7 +1700,9 @@ jobs:
       - name: Install test system dependencies
         run: bash scripts/ci/apt_install.sh mold expect python3
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run channel feature tests
         run: ${{ matrix.command }}
         env:
@@ -1711,7 +1738,9 @@ jobs:
       - name: Install test system dependencies
         run: bash scripts/ci/apt_install.sh mold expect python3
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run opt-in tool tests
         run: >-
           cargo nextest run --locked --no-fail-fast
@@ -1763,7 +1792,9 @@ jobs:
       - name: Install test system dependencies
         run: bash scripts/ci/apt_install.sh mold expect python3
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Resolve the CLI-only feature set
         id: features
         run: |
@@ -1814,7 +1845,9 @@ jobs:
       - name: Install mold linker
         run: bash scripts/ci/apt_install.sh mold
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run memory-postgres feature tests
         run: cargo nextest run --locked -p zeroclaw-memory --features memory-postgres
         env:
@@ -1925,7 +1958,9 @@ jobs:
       - name: Install mold linker
         run: bash scripts/ci/apt_install.sh mold
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run Landlock tests
         run: cargo nextest run --locked -p zeroclaw-runtime --features sandbox-landlock -- landlock
         env:
@@ -1950,8 +1985,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Install cargo-deny
         run: |
-          curl -LsSf https://github.com/EmbarkStudios/cargo-deny/releases/download/0.19.9/cargo-deny-0.19.9-x86_64-unknown-linux-musl.tar.gz \
-            | tar zxf - -C ~/.cargo/bin --strip-components=1
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.19.9/cargo-deny-0.19.9-x86_64-unknown-linux-musl.tar.gz
+          tar zxf "$RUNNER_TEMP/cargo-deny.tar.gz" -C ~/.cargo/bin --strip-components=1
       - name: Validate scoped lru advisory exception
         run: python3 scripts/ci/lru_advisory_scope_test.py
       - name: Check licenses, sources, and advisories
@@ -1980,8 +2016,9 @@ jobs:
         run: python3 -m unittest discover -s scripts/github -p '*_test.py'
       - name: Install cargo-audit
         run: |
-          curl -LsSf https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-gnu-v0.22.2.tgz \
-            | tar zxf - -C ~/.cargo/bin --strip-components=1
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-audit.tgz" \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-gnu-v0.22.2.tgz
+          tar zxf "$RUNNER_TEMP/cargo-audit.tgz" -C ~/.cargo/bin --strip-components=1
       - name: Run cargo audit (RustSec advisory database)
         run: cargo audit
 
@@ -2139,6 +2176,8 @@ jobs:
         run: bash scripts/ci/install_target_triple_test.sh
       - name: Test installer CLI package-version parsing
         run: bash scripts/ci/install_cli_package_version_test.sh
+      - name: Test installer gateway feature selection
+        run: bash scripts/ci/install_gateway_selection_test.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: 1.98.0
@@ -2209,6 +2248,15 @@ jobs:
       - name: Run dashboard sign-in regressions
         working-directory: web
         run: npm run test:auth
+      - name: Run mounted Canvas iframe and browser CSP regressions
+        working-directory: web
+        env:
+          REQUIRE_CHROMIUM: '1'
+        run: |
+          if ! command -v chromium >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
+          fi
+          npm run test:canvas
 
   # ── Required gate ─────────────────────────────────────────────────────────
   # Branch protection requires only this single job — internal structure
