@@ -37305,7 +37305,6 @@ mod tests {
     /// post-rename config, so dispatch and reported limits straddle
     /// generations and the override itself dangles at a removed alias.
     #[tokio::test]
-    #[tokio::test]
     async fn native_provider_alias_rename_and_delete_preserve_persisted_selection() {
         use zeroclaw_api::session_events::capture::{ModelOverrideSelection, ModelRouteMode};
         use zeroclaw_api::session_events::{EventCursor, SessionStreamId};
