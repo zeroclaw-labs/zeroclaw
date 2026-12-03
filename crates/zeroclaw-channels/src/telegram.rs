@@ -7089,7 +7089,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         {
             Ok(t) => t,
             Err(e) => {
-                if e.downcast_ref::<super::transcription::ProviderNotConfigured>()
+                if e.downcast_ref::<zeroclaw_providers::transcription::ProviderNotConfigured>()
                     .is_some()
                 {
                     // The resolved provider name is not registered — a
@@ -22735,7 +22735,7 @@ mod tests {
         // the missing name, and no retry of that name can succeed — the
         // update must skip permanently (releasing the Telegram offset) and
         // announce the drop, not stall the batch as a transient.
-        let manager = crate::transcription::TranscriptionManager::empty()
+        let manager = zeroclaw_providers::transcription::TranscriptionManager::empty()
             .with_default_provider(Some("deepgram.missing".to_string()));
         let ch = TelegramChannel::new(
             "token".into(),
