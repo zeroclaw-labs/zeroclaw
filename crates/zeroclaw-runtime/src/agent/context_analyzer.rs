@@ -70,7 +70,7 @@ mod tests {
     fn make_message(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
             role: role.to_string(),
-            content: content.to_string(),
+            ..ChatMessage::user(content.to_string())
         }
     }
 

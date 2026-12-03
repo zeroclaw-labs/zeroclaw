@@ -142,6 +142,9 @@ mod tests {
             tool_call_id: "1".into(),
             content: "done".into(),
             tool_name: String::new(),
+
+            success: None,
+            attachments: Vec::new(),
         }]);
         let json = serde_json::to_string(&tool_result).unwrap();
         assert!(json.contains("\"type\":\"ToolResults\""));

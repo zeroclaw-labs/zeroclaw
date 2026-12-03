@@ -5435,14 +5435,8 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn should_cache_conversation_short() {
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "System prompt".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
+            ChatMessage::system("System prompt".to_string()),
+            ChatMessage::user("Hello".to_string()),
         ];
         // Only 1 non-system message — should not cache
         assert!(!AnthropicModelProvider::should_cache_conversation(
@@ -5452,15 +5446,12 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn should_cache_conversation_long() {
-        let mut messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: "System prompt".to_string(),
-        }];
+        let mut messages = vec![ChatMessage::system("System prompt".to_string())];
         // Add 3 non-system messages
         for i in 0..3 {
             messages.push(ChatMessage {
                 role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
-                content: format!("Message {i}"),
+                ..ChatMessage::user(format!("Message {i}"))
             });
         }
         assert!(AnthropicModelProvider::should_cache_conversation(&messages));
@@ -5468,10 +5459,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn should_cache_conversation_boundary() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Hello".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("Hello".to_string())];
         // Exactly 1 non-system message — should not cache
         assert!(!AnthropicModelProvider::should_cache_conversation(
             &messages
@@ -5479,14 +5467,8 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         // Add one more to cross boundary (>1)
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Hi".to_string(),
-            },
+            ChatMessage::user("Hello".to_string()),
+            ChatMessage::assistant("Hi".to_string()),
         ];
         assert!(AnthropicModelProvider::should_cache_conversation(&messages));
     }
@@ -5932,10 +5914,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn convert_messages_small_system_prompt_uses_blocks_with_cache() {
-        let messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: "Short system prompt".to_string(),
-        }];
+        let messages = vec![ChatMessage::system("Short system prompt".to_string())];
 
         let (system_prompt, _) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -5958,10 +5937,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_large_system_prompt() {
         let large_content = "a".repeat(3073);
-        let messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: large_content.clone(),
-        }];
+        let messages = vec![ChatMessage::system(large_content.clone())];
 
         let (system_prompt, _) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6050,22 +6026,10 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_preserves_multi_turn_history() {
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "You are helpful.".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "gen a 2 sum in golang".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "```go\nfunc twoSum(nums []int) {}\n```".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "what's meaning of make here?".to_string(),
-            },
+            ChatMessage::system("You are helpful.".to_string()),
+            ChatMessage::user("gen a 2 sum in golang".to_string()),
+            ChatMessage::assistant("```go\nfunc twoSum(nums []int) {}\n```".to_string()),
+            ChatMessage::user("what's meaning of make here?".to_string()),
         ];
 
         let (system, native_msgs) =
@@ -6481,11 +6445,10 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn convert_messages_with_image_marker_data_uri() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Check this image: [IMAGE:data:image/jpeg;base64,/9j/4AAQ] What do you see?"
+        let messages = vec![ChatMessage::user(
+            "Check this image: [IMAGE:data:image/jpeg;base64,/9j/4AAQ] What do you see?"
                 .to_string(),
-        }];
+        )];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6524,10 +6487,9 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Payload is the canonical 1x1 PNG. The 11-character `iVBORw0KGgo`
         // this fixture used before is not a multiple of four, so it is not
         // canonical base64 and Anthropic's decoder would reject it.
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: format!("[IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"),
-        }];
+        let messages = vec![ChatMessage::user(format!(
+            "[IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"
+        ))];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6554,10 +6516,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn convert_messages_without_image_marker() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Hello, how are you?".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("Hello, how are you?".to_string())];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6599,17 +6558,10 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Simulate a multi-tool-call turn: assistant with two tool_use blocks
         // followed by two separate tool result messages.
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "You are helpful.".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do two things.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::system("You are helpful.".to_string()),
+            ChatMessage::user("Do two things.".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "",
                     "tool_calls": [
                         {"id": "call_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"},
@@ -6617,23 +6569,21 @@ data: {\"type\":\"message_stop\"}\n\n";
                     ]
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "tool".to_string(),
-                content: serde_json::json!({
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
                     "tool_call_id": "call_1",
                     "content": "file1.txt\nfile2.txt"
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "tool".to_string(),
-                content: serde_json::json!({
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
                     "tool_call_id": "call_2",
                     "content": "/home/user"
                 })
                 .to_string(),
-            },
+            ),
         ];
 
         let (system, native_msgs) =
@@ -6667,24 +6617,17 @@ data: {\"type\":\"message_stop\"}\n\n";
         // follows. Sending this raw is a hard 400. The converter must
         // synthesize a stub tool_result so the history stays well-formed.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do a thing.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::user("Do a thing.".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "",
                     "tool_calls": [
                         {"id": "orphan_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"}
                     ]
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Actually, never mind.".to_string(),
-            },
+            ),
+            ChatMessage::user("Actually, never mind.".to_string()),
         ];
 
         let (_, native_msgs) =
@@ -6723,20 +6666,16 @@ data: {\"type\":\"message_stop\"}\n\n";
         // The interrupted tool_use is the very last thing in history with no
         // following message at all. A tool_result message must be appended.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do a thing.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::user("Do a thing.".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "",
                     "tool_calls": [
                         {"id": "trailing_1", "name": "shell", "arguments": "{}"}
                     ]
                 })
                 .to_string(),
-            },
+            ),
         ];
 
         let (_, native_msgs) =
@@ -6758,32 +6697,24 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Verify that convert_messages never produces adjacent messages with the
         // same role, regardless of input ordering.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::user("Hello".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "I'll run a command",
                     "tool_calls": [
                         {"id": "tc1", "name": "shell", "arguments": "{\"command\":\"echo hi\"}"}
                     ]
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "tool".to_string(),
-                content: serde_json::json!({
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
                     "tool_call_id": "tc1",
                     "content": "hi"
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Thanks!".to_string(),
-            },
+            ),
+            ChatMessage::user("Thanks!".to_string()),
         ];
 
         let (_system, native_msgs) =

@@ -1693,6 +1693,9 @@ impl AcpSessionStore {
                         // stays provenance-aware for media-marker
                         // canonicalization
                         tool_name,
+
+                        success: None,
+                        attachments: Vec::new(),
                     }),
                     other => {
                         ::zeroclaw_log::record!(
@@ -1726,7 +1729,10 @@ impl AcpSessionStore {
             // scores the parent row once for its text and each unmatched
             // result once, so the reload must present the same entries.
             if ins.is_empty() {
-                out.push(ConversationMessage::Chat(ChatMessage { role, content }));
+                out.push(ConversationMessage::Chat(ChatMessage {
+                    role,
+                    ..ChatMessage::user(content)
+                }));
                 if !outs.is_empty() {
                     out.push(ConversationMessage::ToolResults(outs));
                 }
@@ -2140,7 +2146,7 @@ impl AcpSessionStore {
                 ConversationMessage::Chat(chat) if chat.role == "system" => {
                     ConversationMessage::Chat(ChatMessage {
                         role: SYNTHETIC_INTERRUPTION_ROLE.to_string(),
-                        content: chat.content.clone(),
+                        ..ChatMessage::user(chat.content.clone())
                     })
                 }
                 other => other.clone(),
@@ -3483,7 +3489,7 @@ impl ProjectedGroup {
                     } else {
                         self.role.clone()
                     },
-                    content: self.content.clone(),
+                    ..ChatMessage::user(self.content.clone())
                 }));
             }
             return Ok(messages);
@@ -3494,10 +3500,9 @@ impl ProjectedGroup {
         let mut selected_ids = std::collections::HashSet::new();
         let narration = usize::from(!self.content.is_empty());
         if range.start < narration && !self.content.is_empty() {
-            messages.push(ConversationMessage::Chat(ChatMessage {
-                role: "assistant".to_string(),
-                content: self.content.clone(),
-            }));
+            messages.push(ConversationMessage::Chat(ChatMessage::assistant(
+                self.content.clone(),
+            )));
         }
 
         let input_start = range.start.saturating_sub(narration);
@@ -3571,6 +3576,9 @@ impl ProjectedGroup {
                         tool_call_id,
                         content,
                         tool_name: output_name.unwrap_or_default(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     }]));
                 }
             }
@@ -3625,6 +3633,9 @@ impl ProjectedGroup {
                     tool_call_id,
                     content,
                     tool_name,
+
+                    success: None,
+                    attachments: Vec::new(),
                 }]));
             }
         }
@@ -3978,6 +3989,9 @@ mod tests {
                         tool_call_id: "retained-call".into(),
                         tool_name: "read".into(),
                         content: "result".into(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     }]),
                     ConversationMessage::Chat(ChatMessage::assistant("after snapshot")),
                 ],
@@ -4844,6 +4858,9 @@ mod tests {
             tool_call_id: "call-1".to_string(),
             tool_name: "shell".to_string(),
             content: "/tmp/workspace".to_string(),
+
+            success: None,
+            attachments: Vec::new(),
         }]);
         let cases = [
             Case {
@@ -5043,6 +5060,9 @@ mod tests {
             tool_call_id: "missing".to_string(),
             tool_name: "shell".to_string(),
             content: "orphan".to_string(),
+
+            success: None,
+            attachments: Vec::new(),
         }])];
         assert!(
             store
@@ -5126,11 +5146,17 @@ mod tests {
                 tool_call_id: "paired".to_string(),
                 tool_name: "shell".to_string(),
                 content: "first".to_string(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::ToolResults(vec![ToolResultMessage {
                 tool_call_id: "orphan".to_string(),
                 tool_name: "shell".to_string(),
                 content: "misplaced".to_string(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
         ];
 
@@ -5164,6 +5190,9 @@ mod tests {
             tool_call_id: id.into(),
             tool_name: "shell".into(),
             content: format!("output for {id}"),
+
+            success: None,
+            attachments: Vec::new(),
         };
         for (call_count, result_count) in [(2, 1), (2, 2), (1, 2)] {
             for keep_unique_peer in [false, true] {
@@ -5253,6 +5282,9 @@ mod tests {
                             tool_call_id: "call-1".into(),
                             tool_name: "probe".into(),
                             content: output,
+
+                            success: None,
+                            attachments: Vec::new(),
                         }]),
                     ],
                 )
@@ -5309,6 +5341,9 @@ mod tests {
                 tool_call_id: "call-1".to_string(),
                 tool_name: "shell".to_string(),
                 content: "x".repeat(MAX_PERSISTED_TOOL_OUTPUT_BYTES + 10),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
         ];
         let bounded = AcpSessionStore::bounded_transcript_messages(&messages);
@@ -5359,6 +5394,9 @@ mod tests {
                     tool_call_id: "call-1".into(),
                     content: "old result".into(),
                     tool_name: "old_tool".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ];
@@ -5415,6 +5453,9 @@ mod tests {
                             tool_call_id: "call-2".into(),
                             content: "new result".into(),
                             tool_name: "new_tool".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                     ]),
                 ],
@@ -5459,11 +5500,17 @@ mod tests {
                     tool_call_id: "c1".into(),
                     content: "ok".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "c2".into(),
                     content: "ok".into(),
                     tool_name: "read".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
             ConversationMessage::Chat(ChatMessage::user("orphan")),
@@ -5659,6 +5706,9 @@ mod tests {
                 tool_call_id: "tc-1".into(),
                 content: "file.txt\n".into(),
                 tool_name: String::new(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];
@@ -5938,10 +5988,7 @@ mod tests {
                 &[
                     ConversationMessage::Chat(ChatMessage::user("question")),
                     ConversationMessage::Chat(ChatMessage::assistant("answer")),
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "user".into(),
-                        content: String::new(),
-                    }),
+                    ConversationMessage::Chat(ChatMessage::user(String::new())),
                 ],
             )
             .unwrap();
@@ -5994,16 +6041,25 @@ mod tests {
                             tool_call_id: "two".into(),
                             content: "two-result".into(),
                             tool_name: "shell".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                         ToolResultMessage {
                             tool_call_id: "orphan".into(),
                             content: "orphan-result".into(),
                             tool_name: "shell".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                         ToolResultMessage {
                             tool_call_id: "one".into(),
                             content: "one-result".into(),
                             tool_name: "shell".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                     ]),
                 ],
@@ -6129,6 +6185,9 @@ mod tests {
                 tool_call_id: id.into(),
                 content: "ok".into(),
                 tool_name: "shell".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }])
         };
         store
@@ -6337,6 +6396,9 @@ mod tests {
                         tool_call_id: "tc-1".into(),
                         content: "ok".into(),
                         tool_name: String::new(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     }]),
                 ],
             )
@@ -6747,6 +6809,9 @@ mod tests {
             tool_call_id: id.to_string(),
             content: "out".into(),
             tool_name: "shell".into(),
+
+            success: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -7734,6 +7799,9 @@ mod tests {
                         tool_call_id: "tc-1".into(),
                         content: "done".into(),
                         tool_name: String::new(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     }]),
                 ],
             )

@@ -14282,6 +14282,9 @@ fn checkpoint_fragment_for_event(event: &TurnEvent) -> Option<ConversationMessag
                 tool_call_id: id.clone(),
                 content,
                 tool_name: name.clone(),
+
+                success: None,
+                attachments: Vec::new(),
             }]))
         }
         _ => None,
@@ -35527,11 +35530,17 @@ mod tests {
                     tool_call_id: "shared".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "shared".into(),
                     content: "duplicate result".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
             ConversationMessage::AssistantToolCalls {
@@ -35554,16 +35563,25 @@ mod tests {
                     tool_call_id: "solo".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "shared".into(),
                     content: "second fold".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ]
@@ -36859,6 +36877,9 @@ mod tests {
                 tool_call_id: "call-1".into(),
                 tool_name: "shell".into(),
                 content: "/tmp".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::system("turn-stream-interrupted")),
         ];
@@ -38136,16 +38157,25 @@ mod tests {
                     tool_call_id: "call-2".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "call-1".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ]);
@@ -38207,11 +38237,17 @@ mod tests {
                     tool_call_id: "duplicate".into(),
                     content: "first result".into(),
                     tool_name: "first".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "duplicate".into(),
                     content: "second result".into(),
                     tool_name: "second".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ]);
@@ -38243,6 +38279,9 @@ mod tests {
                 tool_call_id: "old-call".into(),
                 content: "/tmp".into(),
                 tool_name: "shell".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("old answer")),
             ConversationMessage::Chat(ChatMessage::user("new question")),
@@ -38311,10 +38350,7 @@ mod tests {
             .append_turn(
                 sid,
                 &[
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "user".into(),
-                        content: "hello from prior turn".into(),
-                    }),
+                    ConversationMessage::Chat(ChatMessage::user("hello from prior turn")),
                     ConversationMessage::AssistantToolCalls {
                         text: Some("let me check the logs".into()),
                         tool_calls: vec![ToolCall {
@@ -38329,6 +38365,9 @@ mod tests {
                         tool_call_id: "tc-1".into(),
                         content: "log contents".into(),
                         tool_name: String::new(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     }]),
                     ConversationMessage::AssistantToolCalls {
                         text: None,
@@ -38344,11 +38383,11 @@ mod tests {
                         tool_call_id: "tc-2".into(),
                         content: "no errors".into(),
                         tool_name: String::new(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     }]),
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "assistant".into(),
-                        content: "ack from prior turn".into(),
-                    }),
+                    ConversationMessage::Chat(ChatMessage::assistant("ack from prior turn")),
                 ],
             )
             .expect("append turn");
@@ -38890,16 +38929,25 @@ mod tests {
                             tool_call_id: "duplicate".into(),
                             content: "first result".into(),
                             tool_name: "first".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                         ToolResultMessage {
                             tool_call_id: "orphan".into(),
                             content: "orphan result".into(),
                             tool_name: "shell".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                         ToolResultMessage {
                             tool_call_id: "duplicate".into(),
                             content: "second result".into(),
                             tool_name: "second".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                     ]),
                 ],

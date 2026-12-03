@@ -1354,10 +1354,7 @@ mod tests {
         let model_provider = OpenRouterModelProvider::builder("test")
             .credential(None)
             .build();
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
         let request = ChatRequest {
             messages: &messages,
             tools: None,
@@ -1395,10 +1392,7 @@ mod tests {
         let model_provider = OpenRouterModelProvider::builder("test")
             .credential(Some("key"))
             .build();
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
         let request = ChatRequest {
             messages: &messages,
             tools: None,
@@ -1475,10 +1469,7 @@ data: [DONE]
             .timeout_secs(1)
             .test_base_url(&format!("http://{addr}"))
             .build();
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
         let request = crate::traits::ChatRequest {
             messages: &messages,
             tools: None,
@@ -1713,14 +1704,8 @@ data: [DONE]
             .credential(None)
             .build();
         let messages = vec![
-            ChatMessage {
-                role: "system".into(),
-                content: "be concise".into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "hello".into(),
-            },
+            ChatMessage::system("be concise"),
+            ChatMessage::user("hello"),
         ];
 
         let result = model_provider
@@ -1939,10 +1924,7 @@ data: [DONE]
         let model_provider = OpenRouterModelProvider::builder("test")
             .credential(None)
             .build();
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "What is the date?".into(),
-        }];
+        let messages = vec![ChatMessage::user("What is the date?")];
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -2036,11 +2018,9 @@ data: [DONE]
 
     #[test]
     fn convert_messages_parses_assistant_tool_call_payload() {
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"Using tool","tool_calls":[{"id":"call_abc","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"Using tool","tool_calls":[{"id":"call_abc","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
+        )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
         assert_eq!(converted.len(), 1);
@@ -2065,10 +2045,9 @@ data: [DONE]
 
     #[test]
     fn convert_messages_parses_tool_result_payload() {
-        let messages = vec![ChatMessage {
-            role: "tool".into(),
-            content: r#"{"tool_call_id":"call_xyz","content":"done"}"#.into(),
-        }];
+        let messages = vec![ChatMessage::tool(
+            r#"{"tool_call_id":"call_xyz","content":"done"}"#,
+        )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
         assert_eq!(converted.len(), 1);
@@ -2187,16 +2166,7 @@ data: [DONE]
 
     #[test]
     fn full_native_request_serializes_system_as_blocks_user_as_string() {
-        let messages = vec![
-            ChatMessage {
-                role: "system".into(),
-                content: "Be helpful".into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "Hi".into(),
-            },
-        ];
+        let messages = vec![ChatMessage::system("Be helpful"), ChatMessage::user("Hi")];
         let native = OpenRouterModelProvider::convert_messages(&messages);
         assert_eq!(native.len(), 2);
 
@@ -2374,10 +2344,7 @@ data: [DONE]
             "reasoning_content": "Let me think..."
         });
 
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: history_json.to_string(),
-        }];
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
         let native = OpenRouterModelProvider::convert_messages(&messages);
         assert_eq!(native.len(), 1);
         assert_eq!(
@@ -2397,10 +2364,7 @@ data: [DONE]
             }]
         });
 
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: history_json.to_string(),
-        }];
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
         let native = OpenRouterModelProvider::convert_messages(&messages);
         assert_eq!(native.len(), 1);
         assert!(native[0].reasoning_content.is_none());
@@ -2413,11 +2377,9 @@ data: [DONE]
         // 400 on strict upstreams. This test pins that the openrouter call site
         // of `sanitize_tool_arguments` is wired in; the helper contract itself
         // is covered in `compatible::tests::sanitize_tool_arguments_*`.
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#,
+        )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
         let tool_calls = converted[0].tool_calls.as_ref().unwrap();
@@ -2432,11 +2394,9 @@ data: [DONE]
         // Companion regression: valid JSON object must round-trip byte-for-byte
         // so the openrouter call site cannot accidentally re-encode or strip
         // good payloads.
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
+        )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
         let tool_calls = converted[0].tool_calls.as_ref().unwrap();
@@ -2448,11 +2408,9 @@ data: [DONE]
         // Strict providers (Cohere, OpenRouter auto-exacto) require a JSON
         // object for tool-call arguments. Null, arrays, strings, numbers, and
         // booleans are valid JSON but must not reach the upstream.
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"testing","tool_calls":[{"id":"c1","name":"f","arguments":"null"},{"id":"c2","name":"g","arguments":"[]"},{"id":"c3","name":"h","arguments":"42"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"testing","tool_calls":[{"id":"c1","name":"f","arguments":"null"},{"id":"c2","name":"g","arguments":"[]"},{"id":"c3","name":"h","arguments":"42"}]}"#,
+        )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
         let tool_calls = converted[0].tool_calls.as_ref().unwrap();
@@ -2750,10 +2708,7 @@ data: [DONE]
             .credential(Some("key"))
             .extra_body(serde_json::json!(["invalid"]))
             .build();
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
 
         let mut stream = model_provider.stream_chat(
             ChatRequest {

@@ -668,10 +668,7 @@ mod tests {
         let history = vec![
             ChatMessage::user("run it"),
             ChatMessage::assistant("{\"tool_calls\": [{\"name\": \"deploy.run\", \"args\": {}}]}"),
-            ChatMessage {
-                role: "tool".into(),
-                content: "Error: connection refused".into(),
-            },
+            ChatMessage::tool("Error: connection refused"),
         ];
         let executions = extract_skill_executions_from_history(&history);
         assert_eq!(executions, vec![("deploy".to_string(), false)]);

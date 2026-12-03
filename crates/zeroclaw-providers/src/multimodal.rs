@@ -1172,16 +1172,16 @@ pub fn strip_message_media(message: &ChatMessage) -> ChatMessage {
         if parts.declared {
             let emptied: Vec<RenderedMarker> = Vec::new();
             return ChatMessage {
-                role: message.role.clone(),
                 content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
+                ..message.clone()
             };
         }
         // Legacy carrier: the body is text; nothing to degrade.
         return message.clone();
     }
     ChatMessage {
-        role: message.role.clone(),
         content: strip_media_markers_model_visible(message),
+        ..message.clone()
     }
 }
 
@@ -1388,8 +1388,8 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                 if retained.len() != parts.attachments.len() {
                     stripped += parts.attachments.len() - retained.len();
                     return ChatMessage {
-                        role: m.role.clone(),
                         content: rebuild_carrier(&m.role, &m.content, &parts, &retained),
+                        ..m.clone()
                     };
                 }
                 return m.clone();
@@ -1397,8 +1397,8 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
             let (content, n) = rewrite_model_visible_text(m, strip_unplayable_audio_markers);
             stripped += n;
             ChatMessage {
-                role: m.role.clone(),
                 content,
+                ..m.clone()
             }
         })
         .collect();
@@ -1544,8 +1544,8 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                 if retained.len() != parts.attachments.len() {
                     stripped += parts.attachments.len() - retained.len();
                     return ChatMessage {
-                        role: m.role.clone(),
                         content: rebuild_carrier(&m.role, &m.content, &parts, &retained),
+                        ..m.clone()
                     };
                 }
                 return m.clone();
@@ -1557,8 +1557,8 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
             let (content, n) = rewrite_model_visible_text(m, strip_undeliverable_image_markers);
             stripped += n;
             ChatMessage {
-                role: m.role.clone(),
                 content,
+                ..m.clone()
             }
         })
         .collect();
@@ -1779,8 +1779,8 @@ fn strip_tool_result_image_markers(message: &ChatMessage) -> ChatMessage {
     };
     let emptied: Vec<RenderedMarker> = Vec::new();
     ChatMessage {
-        role: message.role.clone(),
         content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
+        ..message.clone()
     }
 }
 
@@ -1860,13 +1860,13 @@ async fn normalize_carrier_attachments(
     };
     Some((
         ChatMessage {
-            role: message.role.clone(),
             content: rebuild_carrier(
                 &message.role,
                 &message.content,
                 &rebuilt_parts,
                 &rebuilt_parts.attachments,
             ),
+            ..message.clone()
         },
         !normalized.data_uris.is_empty(),
     ))
@@ -2118,8 +2118,8 @@ async fn prepare_messages_inner(
                 cleaned_text
             };
             normalized_messages.push(ChatMessage {
-                role: message.role.clone(),
                 content,
+                ..message.clone()
             });
             continue;
         }
@@ -2144,8 +2144,8 @@ async fn prepare_messages_inner(
             refs.len(),
         );
         normalized_messages.push(ChatMessage {
-            role: message.role.clone(),
             content,
+            ..message.clone()
         });
     }
 
@@ -2259,14 +2259,14 @@ pub fn omit_provider_image_ids(
                     return message.clone();
                 }
                 return ChatMessage {
-                    role: message.role.clone(),
                     content: rebuild_carrier(&message.role, &message.content, &parts, &retained),
+                    ..message.clone()
                 };
             }
 
             ChatMessage {
-                role: message.role.clone(),
                 content: omit_provider_image_ids_from_content(&message.content, omitted),
+                ..message.clone()
             }
         })
         .collect()
@@ -2313,8 +2313,8 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
                     parsed.cleaned
                 };
                 ChatMessage {
-                    role: m.role.clone(),
                     content: text,
+                    ..m.clone()
                 }
             } else {
                 m.clone()
@@ -2487,8 +2487,8 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
             .cloned()
             .collect();
         return ChatMessage {
-            role: message.role.clone(),
             content: rebuild_carrier(&message.role, &message.content, &parts, &retained),
+            ..message.clone()
         };
     }
 
@@ -2500,14 +2500,14 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
         let trimmed = trim_image_markers(&inner, drop_here);
         obj.insert("content".to_string(), serde_json::Value::String(trimmed));
         return ChatMessage {
-            role: message.role.clone(),
             content: serde_json::Value::Object(obj).to_string(),
+            ..message.clone()
         };
     }
 
     ChatMessage {
-        role: message.role.clone(),
         content: trim_image_markers(&message.content, drop_here),
+        ..message.clone()
     }
 }
 
@@ -11155,10 +11155,7 @@ mod tests {
 
         let messages = vec![
             ChatMessage::tool(native_tool_content),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
+            ChatMessage::assistant("I generated the screenshot.".to_string()),
             ChatMessage::user("What happened next?".to_string()),
         ];
 
@@ -11204,10 +11201,7 @@ mod tests {
         let body = "<tool_result name=\"image_gen\">Generated</tool_result>";
         let messages = vec![
             ChatMessage::user(prompt_carrier(body, &[image_path.display().to_string()])),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
+            ChatMessage::assistant("I generated the screenshot.".to_string()),
             ChatMessage::user("Continue.".to_string()),
         ];
 
@@ -11389,10 +11383,7 @@ mod tests {
 
         let messages = vec![
             ChatMessage::tool(native_tool_content),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
+            ChatMessage::assistant("I generated the screenshot.".to_string()),
             ChatMessage::user(format!(
                 "Now inspect this [IMAGE:{}]",
                 fresh_path.display().to_string()
@@ -11709,15 +11700,9 @@ mod tests {
     fn trim_images_by_age_still_strips_real_user_images_past_the_limit() {
         let messages = vec![
             ChatMessage::user("[IMAGE:/old/user-image.png]".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Done.".to_string(),
-            },
+            ChatMessage::assistant("Done.".to_string()),
             ChatMessage::user("Next question".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Answered.".to_string(),
-            },
+            ChatMessage::assistant("Answered.".to_string()),
             ChatMessage::user("Follow-up".to_string()),
         ];
 
@@ -11734,18 +11719,12 @@ mod tests {
     fn trim_images_by_age_ignores_prompt_mode_carriers_when_counting() {
         let messages = vec![
             ChatMessage::user("Inspect this screenshot.".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "On it.".to_string(),
-            },
+            ChatMessage::assistant("On it.".to_string()),
             ChatMessage::user(prompt_carrier(
                 "<tool_result name=\"image_gen\">Generated</tool_result>",
                 &["/tmp/tool-image.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Checked.".to_string(),
-            },
+            ChatMessage::assistant("Checked.".to_string()),
             ChatMessage::user(prompt_carrier(
                 "<tool_result name=\"weather\">Sunny, 25C</tool_result>",
                 &[],
@@ -11767,10 +11746,7 @@ mod tests {
                 "Generated",
                 &["/tmp/stale-tool.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Done.".to_string(),
-            },
+            ChatMessage::assistant("Done.".to_string()),
             ChatMessage::user("Next question".to_string()),
         ];
 
@@ -11799,10 +11775,7 @@ mod tests {
                 "Generated",
                 &["/tmp/same-turn-tool.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Checking the weather next.".to_string(),
-            },
+            ChatMessage::assistant("Checking the weather next.".to_string()),
             ChatMessage::tool(native_carrier("tc2", "Sunny, 25C", &[])),
         ];
 
@@ -11818,10 +11791,7 @@ mod tests {
         // sent it; the vision router surfaces a capability error).
         let just_sent = vec![
             ChatMessage::user("hi".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "hello".to_string(),
-            },
+            ChatMessage::assistant("hello".to_string()),
             ChatMessage::user("look at this [IMAGE:/tmp/a.png]".to_string()),
         ];
         assert_eq!(count_latest_user_image_markers(&just_sent), 1);
@@ -12346,10 +12316,7 @@ mod tests {
     fn trim_old_images_skips_assistant_messages() {
         // Assistant messages with image markers should not be counted or stripped.
         let messages = vec![
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "[IMAGE:/tmp/assistant.png]\nAssistant generated".to_string(),
-            },
+            ChatMessage::assistant("[IMAGE:/tmp/assistant.png]\nAssistant generated".to_string()),
             ChatMessage::user("[IMAGE:/tmp/user1.png]\nFirst".to_string()),
             ChatMessage::user("[IMAGE:/tmp/user2.png]\nSecond".to_string()),
         ];
@@ -12429,15 +12396,9 @@ mod tests {
         // another image, etc. Only user messages should be candidates for trimming.
         let messages = vec![
             ChatMessage::user("[IMAGE:/tmp/1.png]\nLook at this".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I see a photo.".to_string(),
-            },
+            ChatMessage::assistant("I see a photo.".to_string()),
             ChatMessage::user("[IMAGE:/tmp/2.png]\nWhat about this?".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "That's a chart.".to_string(),
-            },
+            ChatMessage::assistant("That's a chart.".to_string()),
             ChatMessage::user("[IMAGE:/tmp/3.png]\nAnd this one".to_string()),
         ];
 

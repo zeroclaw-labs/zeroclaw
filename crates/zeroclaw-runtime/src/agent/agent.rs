@@ -4409,6 +4409,9 @@ impl Agent {
                                     .get(v.get("tool_call_id")?.as_str()?)
                                     .cloned()
                                     .unwrap_or_default(),
+
+                                success: None,
+                                attachments: Vec::new(),
                             })
                         })
                         .collect();
@@ -4435,6 +4438,9 @@ impl Agent {
                             .and_then(|id| tool_names.get(id))
                             .cloned()
                             .unwrap_or_default(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     };
                     push_tool_results(&mut replayed, vec![result]);
                     continue;
@@ -14292,6 +14298,9 @@ mod tests {
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];
@@ -14377,6 +14386,9 @@ mod tests {
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("new answer")),
         ]);
@@ -15481,6 +15493,9 @@ mod tests {
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]));
     }
 

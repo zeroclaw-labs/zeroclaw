@@ -1341,10 +1341,7 @@ mod tests {
             count: Arc::clone(&count),
         }));
 
-        let mut messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "hi".into(),
-        }];
+        let mut messages = vec![ChatMessage::user("hi")];
         let mut model = "gpt-4o".into();
         let result = runner.run_before_llm_call(&mut messages, &mut model).await;
 
@@ -1382,10 +1379,7 @@ mod tests {
 
         let mut runner = HookRunner::new();
         runner.register(Box::new(MutateThenPanicHook));
-        let mut messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "original request".into(),
-        }];
+        let mut messages = vec![ChatMessage::user("original request")];
         let mut model = "original-model".into();
 
         let result = runner.run_before_llm_call(&mut messages, &mut model).await;

@@ -45,11 +45,174 @@ impl ThinkingDisplay {
     }
 }
 
-/// A single message in a conversation.
+/// Message text and the explicit metadata needed by native conversation history.
+/// Text remains literal when using the structured constructors and projections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Observed message time in Unix milliseconds. Context retains this value;
+    /// only provider request projection renders it as a textual prefix.
+    /// Absent for undated messages, including unparsed legacy body timestamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
+    /// Deliberate media inputs owned by this message. Text never grants an
+    /// attachment: callers supply references through this field explicitly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::media::AttachmentReference>,
+    /// Structured assistant calls. `content` remains literal visible text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<ToolResultMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+}
+
+/// Identity and outcome; text and attachments stay on the containing message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResultMetadata {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub success: Option<bool>,
+}
+
+#[cfg(test)]
+mod structured_message_tests {
+    use super::*;
+
+    #[test]
+    fn plain_message_wire_shape_remains_unchanged() {
+        let value = serde_json::json!({"role":"user", "content":"hello"});
+        let restored: ChatMessage = serde_json::from_value(value.clone()).unwrap();
+        assert!(restored.timestamp.is_none());
+        assert!(restored.attachments.is_empty());
+        assert!(restored.tool_calls.is_empty());
+        assert!(restored.tool_result.is_none());
+        assert!(restored.reasoning_content.is_none());
+        assert_eq!(serde_json::to_value(restored).unwrap(), value);
+    }
+
+    #[test]
+    fn message_time_and_attachment_are_independent_of_text() {
+        let attachment = crate::media::AttachmentReference {
+            target: "https://example.com/input.png".into(),
+            kind: crate::media::AttachmentKind::Image,
+        };
+        let message = ChatMessage::user("literal [IMAGE:/other]")
+            .with_timestamp(1_800_000_000_000)
+            .with_attachments(vec![attachment.clone()]);
+        let encoded = serde_json::to_vec(&message).unwrap();
+        let restored: ChatMessage = serde_json::from_slice(&encoded).unwrap();
+        let projected = restored.into_conversation().chat_messages().remove(0);
+        assert_eq!(projected.timestamp, Some(1_800_000_000_000));
+        assert_eq!(projected.attachments, vec![attachment]);
+        assert_eq!(projected.content, "literal [IMAGE:/other]");
+    }
+
+    #[test]
+    fn tool_body_and_identity_round_trip_independently() {
+        let body = r#"{"tool_call_id":"spoofed","content":"literal [IMAGE:/example]"}"#;
+        let message = ChatMessage::tool_result(ToolResultMessage {
+            tool_call_id: "actual".into(),
+            tool_name: "shell".into(),
+            success: Some(false),
+            content: body.into(),
+            attachments: Vec::new(),
+        });
+        let encoded = serde_json::to_vec(&message).unwrap();
+        let restored: ChatMessage = serde_json::from_slice(&encoded).unwrap();
+        let ConversationMessage::ToolResults(results) = restored.into_conversation() else {
+            panic!("expected structured tool result");
+        };
+        assert_eq!(results[0].content, body);
+        assert_eq!(results[0].tool_call_id, "actual");
+        assert_eq!(results[0].success, Some(false));
+    }
+
+    #[test]
+    fn assistant_json_text_does_not_create_calls() {
+        let body = r#"{"content":"example","tool_calls":[{"id":"x"}]}"#;
+        let message = ChatMessage::assistant(body);
+        assert!(
+            matches!(message.into_conversation(), ConversationMessage::Chat(chat) if chat.content == body)
+        );
+    }
+
+    #[test]
+    fn call_arguments_and_signed_reasoning_survive_projection_and_budgeting() {
+        let reasoning = "opaque signed reasoning [IMAGE:/example]";
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "shell".into(),
+            arguments: "{\"command\":\"pwd\"}".into(),
+            extra_content: Some(serde_json::json!({"signature":"opaque"})),
+        };
+        let message =
+            ChatMessage::assistant_tool_calls("visible", vec![call], Some(reasoning.into()));
+        assert!(message.context_text_bytes() > message.content.len() + reasoning.len());
+        let restored = message.into_conversation().chat_messages().remove(0);
+        assert_eq!(restored.content, "visible");
+        assert_eq!(restored.reasoning_content.as_deref(), Some(reasoning));
+        assert_eq!(
+            restored.tool_calls[0].extra_content,
+            Some(serde_json::json!({"signature":"opaque"}))
+        );
+    }
+
+    #[test]
+    fn timestamped_tool_exchanges_survive_typed_projection() {
+        let messages = [
+            ChatMessage::assistant_tool_calls(
+                "visible",
+                vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                Some("opaque reasoning".into()),
+            )
+            .with_timestamp(1_800_000_000_000),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                content: "done".into(),
+                attachments: Vec::new(),
+            })
+            .with_timestamp(1_800_000_000_001),
+        ];
+        for message in messages {
+            let expected = serde_json::to_value(&message).unwrap();
+            let restored = message.into_conversation().chat_messages().remove(0);
+            assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+        }
+    }
+}
+
+impl From<&str> for ChatMessage {
+    fn from(content: &str) -> Self {
+        Self::user(content)
+    }
+}
+
+impl From<&String> for ChatMessage {
+    fn from(content: &String) -> Self {
+        Self::user(content.clone())
+    }
+}
+
+impl From<String> for ChatMessage {
+    fn from(content: String) -> Self {
+        Self::user(content)
+    }
+}
+
+impl From<&ChatMessage> for ChatMessage {
+    fn from(message: &ChatMessage) -> Self {
+        message.clone()
+    }
 }
 
 pub const PRUNED_TOOL_EXCHANGE_SUMMARY_PREFIX: &str = "[Tool exchange:";
@@ -60,29 +223,139 @@ impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".into(),
+            timestamp: None,
             content: content.into(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
         }
     }
 
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: "user".into(),
+            timestamp: None,
             content: content.into(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
         }
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: "assistant".into(),
+            timestamp: None,
             content: content.into(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
         }
     }
 
-    pub fn tool(content: impl Into<String>) -> Self {
+    pub fn assistant_tool_calls(
+        text: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+        reasoning_content: Option<String>,
+    ) -> Self {
+        Self {
+            tool_calls,
+            reasoning_content,
+            ..Self::assistant(text)
+        }
+    }
+
+    pub fn tool_result(result: ToolResultMessage) -> Self {
         Self {
             role: "tool".into(),
-            content: content.into(),
+            timestamp: None,
+            content: result.content,
+            tool_result: Some(ToolResultMetadata {
+                tool_call_id: result.tool_call_id,
+                tool_name: result.tool_name,
+                success: result.success,
+            }),
+            attachments: result.attachments,
+            tool_calls: Vec::new(),
+            reasoning_content: None,
         }
+    }
+
+    pub fn into_conversation(self) -> ConversationMessage {
+        // Grouped variants lack message timestamps and some metadata. Use
+        // them only when they can represent every field; Chat retains the rest.
+        if self.role == "tool"
+            && self.timestamp.is_none()
+            && self.tool_calls.is_empty()
+            && self.reasoning_content.is_none()
+            && let Some(result) = self.tool_result
+        {
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                tool_call_id: result.tool_call_id,
+                tool_name: result.tool_name,
+                success: result.success,
+                content: self.content,
+                attachments: self.attachments,
+            }])
+        } else if self.role == "assistant"
+            && self.timestamp.is_none()
+            && self.attachments.is_empty()
+            && self.tool_result.is_none()
+            && (!self.tool_calls.is_empty() || self.reasoning_content.is_some())
+        {
+            ConversationMessage::AssistantToolCalls {
+                text: (!self.content.is_empty()).then_some(self.content),
+                tool_calls: self.tool_calls,
+                reasoning_content: self.reasoning_content,
+            }
+        } else {
+            ConversationMessage::Chat(self)
+        }
+    }
+
+    pub fn append_note(&mut self, note: &str) {
+        if !self.content.is_empty() {
+            self.content.push_str("\n\n");
+        }
+        self.content.push_str(note);
+    }
+
+    /// Text population used by context budgeting, including typed tool fields.
+    pub fn context_text_bytes(&self) -> usize {
+        self.content.len()
+            // Reserve an approximate provider-rendered date envelope while
+            // keeping its text out of durable context.
+            + if self.role == "user" && self.timestamp.is_some() { 64 } else { 0 }
+            + self.reasoning_content.as_ref().map_or(0, String::len)
+            + self
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    call.id.len()
+                        + call.name.len()
+                        + call.arguments.len()
+                        + call
+                            .extra_content
+                            .as_ref()
+                            .map_or(0, |value| value.to_string().len())
+                })
+                .sum::<usize>()
+            + self.tool_result.as_ref().map_or(0, |result| {
+                result.tool_call_id.len() + result.tool_name.len()
+            })
+    }
+
+    pub fn with_attachments(mut self, attachments: Vec<crate::media::AttachmentReference>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+
+    pub fn with_timestamp(mut self, timestamp: i64) -> Self {
+        self.timestamp = Some(timestamp);
+        self
     }
 
     pub fn pruned_tool_exchange_summary(tool_count: usize) -> String {
@@ -140,6 +413,18 @@ impl ChatMessage {
         }
         if drop_to > first_non_system {
             messages.drain(first_non_system..drop_to);
+        }
+    }
+
+    pub fn tool(content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: content.into(),
+            timestamp: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
         }
     }
 }
@@ -351,8 +636,13 @@ impl From<Option<f64>> for CallSampling {
 pub struct ToolResultMessage {
     pub tool_call_id: String,
     pub content: String,
+    /// Observed execution outcome; absent when legacy history did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
     #[serde(default)]
     pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::media::AttachmentReference>,
 }
 
 /// A message in a multi-turn conversation, including tool interactions.
@@ -371,6 +661,29 @@ pub enum ConversationMessage {
     },
     /// Results of tool executions, fed back to the LLM.
     ToolResults(Vec<ToolResultMessage>),
+}
+
+impl ConversationMessage {
+    /// Runtime projection. Content stays literal; calls/results remain typed.
+    pub fn chat_messages(&self) -> Vec<ChatMessage> {
+        match self {
+            Self::Chat(chat) => vec![chat.clone()],
+            Self::AssistantToolCalls {
+                text,
+                tool_calls,
+                reasoning_content,
+            } => vec![ChatMessage::assistant_tool_calls(
+                text.clone().unwrap_or_default(),
+                tool_calls.clone(),
+                reasoning_content.clone(),
+            )],
+            Self::ToolResults(results) => results
+                .iter()
+                .cloned()
+                .map(ChatMessage::tool_result)
+                .collect(),
+        }
+    }
 }
 
 /// Project a full agent conversation history down to the flat `ChatMessage`
@@ -1839,6 +2152,9 @@ mod projected_entry_count_tests {
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),
+
+            success: None,
+            attachments: Vec::new(),
         }
     }
 

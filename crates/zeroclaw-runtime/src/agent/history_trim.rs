@@ -695,6 +695,9 @@ mod tests {
             tool_call_id: id,
             content: format!("result {index}"),
             tool_name: "shell".into(),
+
+            success: None,
+            attachments: Vec::new(),
         }]));
     }
 

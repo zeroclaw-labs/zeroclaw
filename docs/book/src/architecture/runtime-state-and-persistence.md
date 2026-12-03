@@ -160,6 +160,24 @@ preserve current session isolation and erasure contracts and remain subject to
 the #10526 plaintext-first amendment and Core boundary decisions tracked in
 #12712. This contract alone does not establish crash recovery or enable replay.
 
+## Structured message contract (consumer transition pending)
+
+`ChatMessage` keeps its literal text in `content`. Explicit fields hold the
+observed `timestamp`, attachment references, assistant tool calls, tool-result
+identity and outcome, and opaque `reasoning_content`. A tool result owns its text
+and attachments once; its metadata refers to the call rather than duplicating
+the body. `ConversationMessage::chat_messages()` and
+`ChatMessage::into_conversation()` project those typed fields without parsing
+JSON or media markers out of text. The message timestamp remains a number; a
+provider adapter can render it at the request boundary.
+
+Missing optional fields default to empty values, and serializing a plain message
+still emits only `role` and `content`. Rust struct-literal callers must initialize
+the new fields or use the message constructors. Existing flat tool-carrier and
+media-marker consumers still run in this layer; the dependent integration
+replaces those consumers and removes their compatibility paths. These field
+declarations alone do not enable full-trace persistence or native attachments.
+
 ## Native SQLite implementation (not yet selected)
 
 `zeroclaw-infra::session_events::SqliteEventStore` implements the event port in

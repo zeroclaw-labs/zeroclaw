@@ -3374,8 +3374,8 @@ impl OpenAiCompatibleModelProvider {
                 .map(|message| {
                     if message.role == "tool" {
                         ChatMessage {
-                            role: message.role.clone(),
                             content: Self::sanitize_tool_result_message(&message.content),
+                            ..message.clone()
                         }
                     } else {
                         message.clone()
@@ -4466,10 +4466,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Normalize image markers (e.g. local file paths from channel
         // attachments) into base64 data URIs before this message reaches the
         // upstream provider.
-        let user_msg = ChatMessage {
-            role: "user".to_string(),
-            content: message.to_string(),
-        };
+        let user_msg = ChatMessage::user(message.to_string());
         let normalized_user = self
             .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
             .await?
@@ -5166,10 +5163,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             // Normalize image markers in the user-supplied message before
             // forwarding upstream — seefor the OpenAI-compatible
             // remote-vs-local file path problem.
-            let user_msg = ChatMessage {
-                role: "user".to_string(),
-                content: message_owned,
-            };
+            let user_msg = ChatMessage::user(message_owned);
             let normalized_user = match provider
                 .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
                 .await
@@ -13615,10 +13609,7 @@ mod tests {
         std::fs::write(&path, png).expect("write pixel.png");
         let path_str = path.to_string_lossy().into_owned();
 
-        let msg = ChatMessage {
-            role: "user".into(),
-            content: format!("Caption please [IMAGE:{}]", path_str),
-        };
+        let msg = ChatMessage::user(format!("Caption please [IMAGE:{}]", path_str));
 
         // Omit-policy tool-result stripping must not touch user-message
         // normalization: this user image still rewrites to a data URI with
@@ -13672,10 +13663,7 @@ mod tests {
             std::fs::write(&path, boundary_test_png()).expect("write fixture");
             markers.push_str(&format!(" [IMAGE:{}]", path.display()));
         }
-        let msg = ChatMessage {
-            role: "user".into(),
-            content: markers,
-        };
+        let msg = ChatMessage::user(markers);
 
         let configured = zeroclaw_config::schema::MultimodalConfig {
             max_images: 8,
@@ -13980,10 +13968,7 @@ mod tests {
     #[tokio::test]
     async fn chat_with_tools_without_key_attempts_request() {
         let p = make_model_provider("TestProvider", "http://127.0.0.1:1", None);
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "hello".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("hello".to_string())];
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -16939,10 +16924,7 @@ mod tests {
     #[test]
     fn strip_native_tool_messages_drops_internal_pruning_markers_before_coalescing() {
         let messages = vec![
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: ChatMessage::pruned_tool_exchange_summary(1),
-            },
+            ChatMessage::assistant(ChatMessage::pruned_tool_exchange_summary(1)),
             ChatMessage::pruned_context_separator(),
             ChatMessage::assistant(
                 r#"{"content":"","tool_calls":[{"id":"t1","name":"shell","arguments":"{}"}]}"#,
