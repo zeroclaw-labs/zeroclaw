@@ -1747,13 +1747,6 @@ async fn run_tool_call_loop_impl<'a>(
         ))
         .await;
     }
-    let store = zeroclaw_api::link_provenance::LinkProvenance::current().unwrap_or_else(|| {
-        let session_key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
-            .try_with(Clone::clone)
-            .ok()
-            .flatten();
-        crate::security::link_provenance::for_session(session_key.as_deref())
-    });
     let opening_text = match &initial_ingress {
         Some(InitialIngressSubject::Original(text)) => Some(*text),
         Some(InitialIngressSubject::AlreadyAdmitted) => None,
@@ -1764,9 +1757,7 @@ async fn run_tool_call_loop_impl<'a>(
             .find(|m| m.role == "user")
             .map(|m| m.content.as_str()),
     };
-    if let Some(text) = opening_text {
-        crate::security::link_provenance::record_turn_input(&store, &p.ingress, text);
-    }
+    let store = zeroclaw_tools::helpers::link_provenance::store_for_turn(&p.ingress, opening_text);
     zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
         .scope(
             Some(store),

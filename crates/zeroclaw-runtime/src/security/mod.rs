@@ -18,7 +18,6 @@ pub mod ingress;
 #[cfg(feature = "sandbox-landlock")]
 pub mod landlock;
 pub mod leak_detector;
-pub(crate) mod link_provenance;
 pub mod otp;
 pub mod pairing;
 pub mod playbook;

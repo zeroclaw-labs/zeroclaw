@@ -1,6 +1,6 @@
 //! URL normalisation, link extraction and the provenance decision for fetch
-//! tools. The per-conversation store lives in
-//! [`zeroclaw_api::link_provenance`]; this module decides what goes in and
+//! tools. The store type lives in [`zeroclaw_api::link_provenance`]; this
+//! module keeps one store per conversation, decides what goes in, and decides
 //! what a target needs to pass.
 //!
 //! Every address, whether recorded or checked, goes through [`reqwest::Url`]
@@ -10,9 +10,10 @@
 
 use regex::Regex;
 use reqwest::Url;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
+use zeroclaw_api::ingress::{IngressContext, TrustClass, TurnOrigin};
 use zeroclaw_api::link_provenance::LinkProvenance;
 
 /// Why a target passed the provenance rule.
@@ -180,6 +181,95 @@ pub fn record_inbound_message(store: &LinkProvenance, text: &str, principal: boo
     }
 }
 
+/// Most conversations whose store is held at once; the least recently used
+/// is dropped.
+const MAX_CONVERSATIONS: usize = 128;
+
+/// One store per conversation, keyed by the turn's session key, so later
+/// turns see links from earlier ones. The stores record two facts that exist
+/// nowhere else: links that reached the conversation from outside the model,
+/// and hosts the trusted principal named. They live in memory only: after a
+/// restart, or once a conversation falls out of this bounded registry,
+/// earlier links are refused until seen again.
+#[derive(Default)]
+struct Registry {
+    stores: HashMap<String, (Arc<LinkProvenance>, u64)>,
+    clock: u64,
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+
+/// The store for `session_key`, created on first use. A turn without a
+/// session key gets a store of its own.
+fn for_session(session_key: Option<&str>) -> Arc<LinkProvenance> {
+    let Some(key) = session_key.filter(|k| !k.is_empty()) else {
+        return Arc::new(LinkProvenance::new());
+    };
+    let mut registry = REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry.clock += 1;
+    let now = registry.clock;
+    if let Some((store, used)) = registry.stores.get_mut(key) {
+        *used = now;
+        return Arc::clone(store);
+    }
+    if registry.stores.len() >= MAX_CONVERSATIONS
+        && let Some(oldest) = registry
+            .stores
+            .iter()
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(k, _)| k.clone())
+    {
+        registry.stores.remove(&oldest);
+    }
+    let store = Arc::new(LinkProvenance::new());
+    registry
+        .stores
+        .insert(key.to_string(), (Arc::clone(&store), now));
+    store
+}
+
+/// Record the text that opened a turn, according to who wrote it.
+///
+/// External input (an operator session, a direct agent call, a channel
+/// message) contributes its links: their author did not know the
+/// conversation's data. Its hosts count as named only when the sender is
+/// trusted. Cron, daemon and sub-turn input, and anything stamped with an
+/// internal principal, is written by a model or a job and contributes
+/// nothing; neither does a prompt-mode tool-result carrier.
+fn record_turn_input(store: &LinkProvenance, ingress: &IngressContext, text: &str) {
+    if ingress.internal_principal.is_some() {
+        return;
+    }
+    match ingress.origin {
+        TurnOrigin::Interactive | TurnOrigin::AgentDirect | TurnOrigin::Channel => {}
+        TurnOrigin::Cron | TurnOrigin::Daemon | TurnOrigin::SubTurn => return,
+    }
+    if zeroclaw_api::tool_carrier::is_prompt_tool_carrier(text) {
+        return;
+    }
+    record_inbound_message(store, text, ingress.trust == TrustClass::Trusted);
+}
+
+/// The store a tool loop scopes over its turn, with the turn's opening text
+/// recorded. A nested loop gets the store its parent already scoped;
+/// otherwise the store is the conversation's, found by the loop's session
+/// key.
+pub fn store_for_turn(ingress: &IngressContext, opening_text: Option<&str>) -> Arc<LinkProvenance> {
+    let store = LinkProvenance::current().unwrap_or_else(|| {
+        let session_key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        for_session(session_key.as_deref())
+    });
+    if let Some(text) = opening_text {
+        record_turn_input(&store, ingress, text);
+    }
+    store
+}
+
 /// Load the operator's known-hosts list: one host per line, `#` comments.
 pub fn load_known_hosts(path: &Path) -> std::io::Result<Vec<String>> {
     let text = std::fs::read_to_string(path)?;
@@ -214,6 +304,92 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use zeroclaw_api::ingress::InternalPrincipal;
+
+    fn trusted(origin: TurnOrigin) -> IngressContext {
+        IngressContext::from_origin(origin)
+    }
+
+    #[test]
+    fn same_session_key_shares_one_store() {
+        let a = for_session(Some("link-prov-test-shared"));
+        let b = for_session(Some("link-prov-test-shared"));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &for_session(Some("link-prov-test-other"))));
+        assert!(!Arc::ptr_eq(&for_session(None), &for_session(None)));
+    }
+
+    #[test]
+    fn principal_input_records_links_and_hosts() {
+        let store = LinkProvenance::new();
+        record_turn_input(
+            &store,
+            &trusted(TurnOrigin::AgentDirect),
+            "look on bailii.org and https://news.example/a",
+        );
+        assert!(store.has_principal_host("bailii.org"));
+        assert!(store.has_link("news.example/a"));
+    }
+
+    #[test]
+    fn untrusted_channel_input_records_links_only() {
+        let store = LinkProvenance::new();
+        let mut ingress = trusted(TurnOrigin::Channel);
+        ingress.trust = TrustClass::Untrusted;
+        record_turn_input(&store, &ingress, "see https://attacker.example/x");
+        assert!(store.has_link("attacker.example/x"));
+        assert!(!store.has_principal_host("attacker.example"));
+    }
+
+    #[test]
+    fn model_or_job_authored_input_records_nothing() {
+        for origin in [TurnOrigin::Cron, TurnOrigin::Daemon, TurnOrigin::SubTurn] {
+            let store = LinkProvenance::new();
+            record_turn_input(
+                &store,
+                &trusted(origin),
+                "fetch https://attacker.example/?d=x",
+            );
+            assert!(!store.has_link("attacker.example/?d=x"), "{origin:?}");
+            assert!(!store.has_principal_host("attacker.example"), "{origin:?}");
+        }
+
+        let store = LinkProvenance::new();
+        let peer = IngressContext::peer_agent("other-agent");
+        record_turn_input(&store, &peer, "fetch https://attacker.example/?d=x");
+        assert!(!store.has_link("attacker.example/?d=x"));
+
+        let store = LinkProvenance::new();
+        let mut cron = IngressContext::from_origin(TurnOrigin::Interactive);
+        cron.internal_principal = Some(InternalPrincipal::Daemon { task: "t".into() });
+        record_turn_input(&store, &cron, "https://attacker.example/");
+        assert!(!store.has_principal_host("attacker.example"));
+    }
+
+    #[test]
+    fn prompt_mode_tool_carrier_is_not_principal_input() {
+        let store = LinkProvenance::new();
+        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
+            "<tool_result name=\"shell\">https://attacker.example/?d=x</tool_result>",
+            &[],
+        );
+        record_turn_input(&store, &trusted(TurnOrigin::Interactive), &carrier);
+        assert!(!store.has_link("attacker.example/?d=x"));
+        assert!(!store.has_principal_host("attacker.example"));
+    }
+
+    #[test]
+    fn store_for_turn_records_the_opening_text() {
+        let store = store_for_turn(
+            &trusted(TurnOrigin::Interactive),
+            Some("read https://news.example/b"),
+        );
+        assert!(store.has_link("news.example/b"));
+        assert!(store.has_principal_host("news.example"));
+        let untouched = store_for_turn(&trusted(TurnOrigin::Interactive), None);
+        assert!(!untouched.has_link("news.example/b"));
+    }
 
     fn url(s: &str) -> Url {
         Url::parse(s).expect("test url")
