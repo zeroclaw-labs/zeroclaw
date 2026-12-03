@@ -226,6 +226,7 @@ pub(super) fn read_trim_breadcrumb(path: &Path) -> std::io::Result<Option<bool>>
 
 /// Settle the old master's run-state column before its history is migrated.
 /// Does not create a database or initialize/upgrade its schema.
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn recover_abandoned_turns_at(data_dir: &Path) -> std::io::Result<usize> {
     let path = data_dir.join("sessions/sessions.db");
     if !path.try_exists()? {
