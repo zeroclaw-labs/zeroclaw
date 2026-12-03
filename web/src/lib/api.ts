@@ -405,7 +405,7 @@ export async function getAdminPairCode(): Promise<{
     }>;
   }
 
-  const response = await fetchThroughRestart("/admin/paircode");
+  const response = await fetchThroughRestart(`${basePath}/admin/paircode`);
   if (!response.ok) {
     throw new Error(`Failed to fetch pairing code (${response.status})`);
   }

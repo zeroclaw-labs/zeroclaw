@@ -7080,7 +7080,8 @@ mod tests {
                 WhatsAppWebChannel::handle_inbound_message_event(&captioned, &client, &context),
             )
             .await
-            .expect("caption handling must finish without a paired account");
+            .expect("caption handling must finish without a paired account")
+            .expect("caption handling succeeds");
             let dispatched = rx
                 .try_recv()
                 .expect("allowed captioned group mention must reach dispatch");
