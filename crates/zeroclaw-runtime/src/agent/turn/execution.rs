@@ -379,6 +379,7 @@ mod run_model_query_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -427,6 +428,7 @@ mod run_model_query_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -703,6 +705,7 @@ mod run_model_query_tests {
                     cache_creation_input_tokens: Some(1_000),
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         };
         let messages = [ChatMessage::user("hi")];
@@ -769,6 +772,7 @@ mod run_model_query_tests {
                         cache_creation_input_tokens: None,
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             };
             let ctx = ToolLoopCostTrackingContext::usage_only();
@@ -819,6 +823,7 @@ mod run_model_query_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         };
         let messages = [ChatMessage::user("hi")];

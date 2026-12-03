@@ -94,6 +94,22 @@ bodies remain bounded.
 
 When `supports_streaming()` is false, callers use the provider's non-streaming chat path. Channel adapters can still send the completed reply, but they do not receive incremental provider stream events.
 
+### Ordered output contract
+
+`ChatResponse::output_blocks` carries adapter-classified content in its observed
+order: text, opaque reasoning, tool calls, media bytes or references, supplemental
+protocol evidence, and unknown content with its original type. It excludes HTTP
+headers and authentication metadata. Media references are preserved without
+fetching them. The existing text, tool-call, and reasoning fields remain the
+projections consumed by current callers; adapters must populate those projections
+when they start supplying ordered blocks.
+
+This stacked layer establishes the type contract. Existing adapters supply an
+empty block list until their protocol decoding and capture paths are connected.
+An empty list means only the existing projections were supplied, not that a
+response contained no content. Typed text, tool calls, or media count as terminal
+content; reasoning, protocol evidence, and unknown blocks alone do not.
+
 ## Code references
 
 - `crates/zeroclaw-api/src/model_provider.rs`: `ModelProvider` trait, `StreamEvent` enum

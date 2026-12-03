@@ -5520,6 +5520,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -5550,6 +5551,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
                 .collect();
             Self {
@@ -5579,12 +5581,14 @@ mod tests {
                     .collect(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             let final_turn = ChatResponse {
                 text: Some(final_text.to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             let capabilities = ProviderCapabilities {
                 native_tool_calling: true,
@@ -5691,6 +5695,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -5762,6 +5767,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -7357,6 +7363,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9038,6 +9045,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: None,
@@ -9049,18 +9057,21 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: Some("step recovered".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: Some("outer done".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ];
             if !native {
@@ -9473,12 +9484,14 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]))),
             offered: Arc::clone(&offered),
@@ -13827,12 +13840,14 @@ This is an example, not an invocation."#;
                     }],
                     usage: None,
                     reasoning_content: Some("provider reasoning".into()),
+                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: Some("Final answer".into()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]))),
             capabilities: ProviderCapabilities {
@@ -18907,6 +18922,7 @@ Let me check the result."#;
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -19020,6 +19036,7 @@ Let me check the result."#;
                 cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let accepted = ChatResponse {
             text: Some("accepted response".to_string()),
@@ -19031,6 +19048,7 @@ Let me check the result."#;
                 cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let provider = ReliableModelProvider::new(
             "reliable-test",
@@ -19237,6 +19255,7 @@ Let me check the result."#;
                 cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let accepted = ChatResponse {
             text: Some("accepted response".to_string()),
@@ -19248,6 +19267,7 @@ Let me check the result."#;
                 cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let provider = ReliableModelProvider::new(
             "reliable-test",
@@ -19614,6 +19634,7 @@ Let me check the result."#;
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -19706,6 +19727,7 @@ Let me check the result."#;
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -20078,6 +20100,7 @@ Let me check the result."#;
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]))),
                 capabilities: ProviderCapabilities::default(),
             };
@@ -20148,6 +20171,7 @@ Let me check the result."#;
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -20222,6 +20246,7 @@ Let me check the result."#;
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -20343,12 +20368,14 @@ Let me check the result."#;
                         cache_creation_input_tokens: None,
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: Some("Nothing to save.".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]))),
             capabilities: ProviderCapabilities {
@@ -20415,6 +20442,7 @@ Let me check the result."#;
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -22103,6 +22131,7 @@ Let me check the result."#;
                         cache_creation_input_tokens: None,
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -22310,6 +22339,7 @@ Let me check the result."#;
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -22709,6 +22739,7 @@ Let me check the result."#;
                         cache_creation_input_tokens: None,
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -23181,6 +23212,7 @@ Let me check the result."#;
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -23569,6 +23601,7 @@ Let me check the result."#;
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
 
@@ -25453,6 +25486,7 @@ mod capability_entry_point_tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 assert_eq!(model, START_MODEL);
@@ -25474,6 +25508,7 @@ mod capability_entry_point_tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -26128,6 +26163,7 @@ mod capability_entry_point_tests {
                 tool_calls,
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

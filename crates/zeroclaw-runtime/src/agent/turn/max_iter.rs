@@ -615,6 +615,7 @@ mod graceful_summary_metering_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -655,6 +656,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -889,6 +891,7 @@ mod graceful_summary_metering_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: Some("internal reasoning".to_string()),
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -990,6 +993,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -2215,6 +2219,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

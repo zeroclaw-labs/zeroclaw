@@ -27371,6 +27371,7 @@ api_key = "anthropic-key"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -28854,6 +28855,7 @@ runtime_profile = "hinted"
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -28861,6 +28863,7 @@ runtime_profile = "hinted"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -28941,6 +28944,7 @@ runtime_profile = "hinted"
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -28948,6 +28952,7 @@ runtime_profile = "hinted"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -29824,6 +29829,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -29831,6 +29837,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -33902,6 +33909,7 @@ api_key = "other-key"
                 tool_calls,
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 

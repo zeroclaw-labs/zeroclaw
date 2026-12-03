@@ -462,6 +462,7 @@ impl OpenAiModelProvider {
             tool_calls,
             usage: None,
             reasoning_content,
+            output_blocks: Vec::new(),
         }
     }
 
@@ -1473,6 +1474,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             tool_calls: extract_responses_api_tool_calls(&body),
             usage: parse_responses_usage(body.usage.as_ref()),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 
@@ -1672,6 +1674,7 @@ mod tool_round_policy_tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
         fn stream_chat_with_tool_round_policy(

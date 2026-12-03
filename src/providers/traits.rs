@@ -76,6 +76,7 @@ mod tests {
             tool_calls: vec![],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         assert!(!empty.has_tool_calls());
         assert_eq!(empty.text_or_empty(), "");
@@ -90,6 +91,7 @@ mod tests {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         assert!(with_tools.has_tool_calls());
         assert_eq!(with_tools.text_or_empty(), "Let me check");
@@ -114,6 +116,7 @@ mod tests {
                 cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         assert_eq!(resp.usage.as_ref().unwrap().input_tokens, Some(100));
         assert_eq!(resp.usage.as_ref().unwrap().output_tokens, Some(50));

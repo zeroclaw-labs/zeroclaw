@@ -2388,6 +2388,7 @@ impl AnthropicModelProvider {
             tool_calls,
             usage,
             reasoning_content,
+            output_blocks: Vec::new(),
         };
 
         if parsed.is_semantically_empty_terminal() {

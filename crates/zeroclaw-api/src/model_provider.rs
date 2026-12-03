@@ -463,6 +463,10 @@ pub struct TokenUsage {
 /// An LLM response that may contain text, tool calls, or both.
 #[derive(Debug, Clone)]
 pub struct ChatResponse {
+    /// Original ordered, adapter-classified protocol content. This creates
+    /// the order/media fact absent from the legacy text/tool projections.
+    /// Empty means the adapter only supplied the legacy projections.
+    pub output_blocks: Vec<ProviderOutputBlock>,
     /// Text content of the response (may be empty if only tool calls).
     pub text: Option<String>,
     /// Tool calls requested by the LLM.
@@ -474,6 +478,53 @@ pub struct ChatResponse {
     /// sent back in subsequent API requests — some model_providers reject tool-call
     /// history that omits this field.
     pub reasoning_content: Option<String>,
+}
+
+/// Ordered adapter-classified output; transport/authentication headers are excluded.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderOutputBlock {
+    /// Adapter-observed protocol evidence; this is not conversation content.
+    /// `provider_item` and `content_metadata` retain supplemental fields with
+    /// an output/content position or call identity. Normalized bodies have
+    /// their own blocks and are never copied into that evidence.
+    ProtocolMetadata {
+        metadata: serde_json::Value,
+    },
+    Text {
+        text: String,
+    },
+    Reasoning {
+        representation: String,
+        bytes: Vec<u8>,
+        replay_requirement: String,
+    },
+    ToolCall {
+        call: ToolCall,
+    },
+    Media {
+        media_type: String,
+        format: Option<String>,
+        source: ProviderMediaSource,
+    },
+    /// Content fields classified by the adapter, never a full HTTP object.
+    Other {
+        type_name: String,
+        content: serde_json::Value,
+    },
+}
+
+/// Inline media bytes or an un-fetched provider media reference.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderMediaSource {
+    Bytes {
+        bytes: Vec<u8>,
+    },
+    Reference {
+        locator: String,
+        expires_at: Option<i64>,
+    },
 }
 
 /// A transport-successful provider result that cannot complete a request.
@@ -507,10 +558,127 @@ impl ChatResponse {
     ///
     /// Reasoning content is intentionally excluded: it may need to be
     /// round-tripped to a provider, but it is not a user-visible final answer.
-    /// A response containing one or more tool calls remains valid even when
-    /// its text is empty.
+    /// A response containing tool calls or media remains valid even when its
+    /// text projection is empty. Protocol evidence and unknown content alone
+    /// do not establish a user-visible terminal answer.
     pub fn is_semantically_empty_terminal(&self) -> bool {
-        strip_think_tags(self.text_or_empty()).is_empty() && self.tool_calls.is_empty()
+        strip_think_tags(self.text_or_empty()).is_empty()
+            && self.tool_calls.is_empty()
+            && !self.output_blocks.iter().any(|block| match block {
+                ProviderOutputBlock::Media { .. } | ProviderOutputBlock::ToolCall { .. } => true,
+                ProviderOutputBlock::Text { text } => !strip_think_tags(text).is_empty(),
+                _ => false,
+            })
+    }
+}
+
+#[cfg(test)]
+mod ordered_output_tests {
+    use super::*;
+
+    fn response(output_blocks: Vec<ProviderOutputBlock>) -> ChatResponse {
+        ChatResponse {
+            output_blocks,
+            text: None,
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        }
+    }
+
+    #[test]
+    fn ordered_content_round_trips_without_rewriting_opaque_values() {
+        let blocks = vec![
+            ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"output_index": 0, "signature": "opaque"}),
+            },
+            ProviderOutputBlock::Reasoning {
+                representation: "provider.signed_thinking".into(),
+                bytes: vec![0, 255, 13, 10],
+                replay_requirement: "provider_defined".into(),
+            },
+            ProviderOutputBlock::Text {
+                text: "done".into(),
+            },
+            ProviderOutputBlock::ToolCall {
+                call: ToolCall {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    arguments: "{\"path\": \"input.txt\"}".into(),
+                    extra_content: Some(serde_json::json!({"signature": "tool-opaque"})),
+                },
+            },
+            ProviderOutputBlock::Media {
+                media_type: "image".into(),
+                format: Some("image/png".into()),
+                source: ProviderMediaSource::Bytes {
+                    bytes: vec![0, 255],
+                },
+            },
+            ProviderOutputBlock::Media {
+                media_type: "audio".into(),
+                format: None,
+                source: ProviderMediaSource::Reference {
+                    locator: "https://example.invalid/output".into(),
+                    expires_at: Some(1_800_000_000),
+                },
+            },
+            ProviderOutputBlock::Other {
+                type_name: "vendor.future_block".into(),
+                content: serde_json::json!({"type": "vendor.future_block", "unknown": [1, 2]}),
+            },
+        ];
+        let encoded = serde_json::to_value(&blocks).unwrap();
+        let restored: Vec<ProviderOutputBlock> = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), encoded);
+        assert_eq!(encoded[1]["bytes"], serde_json::json!([0, 255, 13, 10]));
+        assert_eq!(encoded[6]["type_name"], "vendor.future_block");
+    }
+
+    #[test]
+    fn typed_text_tools_and_media_are_terminal_content() {
+        for block in [
+            ProviderOutputBlock::Text {
+                text: "done".into(),
+            },
+            ProviderOutputBlock::ToolCall {
+                call: ToolCall {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                },
+            },
+            ProviderOutputBlock::Media {
+                media_type: "image".into(),
+                format: None,
+                source: ProviderMediaSource::Bytes { bytes: vec![1] },
+            },
+        ] {
+            assert!(!response(vec![block]).is_semantically_empty_terminal());
+        }
+    }
+
+    #[test]
+    fn reasoning_and_protocol_evidence_do_not_complete_a_turn() {
+        let blocks = vec![
+            ProviderOutputBlock::Reasoning {
+                representation: "thinking".into(),
+                bytes: b"opaque".to_vec(),
+                replay_requirement: "provider_defined".into(),
+            },
+            ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"done": true}),
+            },
+            ProviderOutputBlock::Other {
+                type_name: "vendor.future_block".into(),
+                content: serde_json::json!({"text": "not classified as final text"}),
+            },
+            ProviderOutputBlock::Text {
+                text: "<think>hidden</think>".into(),
+            },
+        ];
+        assert!(response(blocks).is_semantically_empty_terminal());
     }
 }
 
@@ -1402,6 +1570,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             return (!response.is_semantically_empty_terminal())
                 .then_some(response)
@@ -1416,6 +1585,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         (!response.is_semantically_empty_terminal())
             .then_some(response)
@@ -1452,6 +1622,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         (!response.is_semantically_empty_terminal())
             .then_some(response)
@@ -1950,6 +2121,7 @@ mod sampling_input_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -2014,6 +2186,7 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: Some("internal reasoning".to_string()),
+            output_blocks: Vec::new(),
         };
 
         assert!(response.is_semantically_empty_terminal());
@@ -2026,6 +2199,7 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         assert!(response.is_semantically_empty_terminal());
@@ -2043,6 +2217,7 @@ mod turn_order_tests {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());
@@ -2055,6 +2230,7 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());
@@ -2072,6 +2248,7 @@ mod turn_order_tests {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());

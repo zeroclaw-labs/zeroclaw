@@ -134,6 +134,7 @@ impl ModelProvider for TraceLlmProvider {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }),
             TraceResponse::ToolCalls {
                 tool_calls,
@@ -159,6 +160,7 @@ impl ModelProvider for TraceLlmProvider {
                         cache_creation_input_tokens: None,
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }

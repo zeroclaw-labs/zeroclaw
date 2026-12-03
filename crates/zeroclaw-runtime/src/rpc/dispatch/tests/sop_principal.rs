@@ -31,6 +31,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopEntryProbe {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         // Request the forbidden name even when the registry does not advertise
@@ -45,6 +46,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopEntryProbe {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -472,6 +474,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopWorkshopApplyProbe {
             },
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

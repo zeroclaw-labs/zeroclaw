@@ -515,6 +515,7 @@ impl CopilotModelProvider {
             tool_calls,
             usage,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 

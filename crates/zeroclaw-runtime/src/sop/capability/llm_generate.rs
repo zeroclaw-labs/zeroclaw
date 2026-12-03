@@ -176,6 +176,7 @@ impl SopCapability for LlmGenerateCapability {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         if response.is_semantically_empty_terminal() {
             return Ok(CapabilityResult::failure(format!(

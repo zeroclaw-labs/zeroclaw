@@ -1702,6 +1702,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             tool_calls: response.tool_calls,
             usage: response.usage,
             reasoning_content: response.reasoning_content,
+            output_blocks: Vec::new(),
         })
     }
 
