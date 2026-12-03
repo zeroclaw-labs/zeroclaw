@@ -3496,6 +3496,51 @@ mod tests {
         assert_eq!(store.decrypt(&lark.app_secret).unwrap(), "lark-secret");
     }
 
+    #[tokio::test]
+    async fn matrix_channel_fields_persist_token_auth() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "matrix",
+            "probe",
+            &[
+                ("homeserver", "matrix.example.org"),
+                ("access_token", "matrix-token"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let matrix = &reloaded.channels.matrix["probe"];
+        assert_eq!(matrix.homeserver, "matrix.example.org");
+        assert!(matrix.enabled);
+        let stored_token = matrix.access_token.as_deref().expect("persisted token");
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(stored_token).unwrap(), "matrix-token");
+    }
+
+    #[tokio::test]
+    async fn matrix_channel_fields_persist_password_login() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "matrix",
+            "probe",
+            &[
+                ("homeserver", "matrix.example.org"),
+                ("user_id", "@bot:matrix.org"),
+                ("password", "matrix-password"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let matrix = &reloaded.channels.matrix["probe"];
+        assert_eq!(matrix.user_id.as_deref(), Some("@bot:matrix.org"));
+        assert!(matrix.enabled);
+        let stored_password = matrix.password.as_deref().expect("persisted password");
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(stored_password).unwrap(), "matrix-password");
+    }
+
     #[test]
     fn channel_apply_rejects_missing_required_credentials() {
         let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
