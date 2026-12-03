@@ -4,6 +4,8 @@ use base64::Engine;
 use serde_json::Value;
 use zeroclaw_api::model_provider::{ProviderMediaSource, ProviderOutputBlock, ToolCall};
 
+pub(crate) mod chat_completions;
+
 #[cfg(test)]
 mod tests;
 

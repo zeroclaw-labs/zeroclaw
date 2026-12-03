@@ -112,6 +112,12 @@ buffered usage facts, including provider-reported cost, remain protocol metadata
 rather than replacing the application's cost accounting. HTTP-success error
 envelopes retain their typed service failure and original body.
 
+Chat Completions response shapes and their output projection live in
+`zeroclaw-providers/src/output/chat_completions.rs`, independent of transport and credentials.
+OpenRouter consumes this crate-private wire schema; adapters continue to own
+their request policy. The module retains one received representation and
+projects it into the public response DTO without creating another recorder.
+
 Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
 thinking and inline think-tag representations remain reasoning blocks; inline
 bytes include their delimiters, so an unclosed tag remains distinguishable.
