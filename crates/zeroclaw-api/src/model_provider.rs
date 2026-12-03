@@ -1117,6 +1117,14 @@ pub enum StreamError {
     #[error("HTTP error: {0}")]
     ConnectFailed(String),
 
+    /// The transport observed a response/read deadline after dispatch.
+    #[error("HTTP error: {0}")]
+    ResponseTimeout(String),
+
+    /// EOF arrived without the adapter's required terminal protocol signal.
+    #[error("SSE stream closed before {0}: response truncated")]
+    MissingFinal(String),
+
     #[error("JSON parse error: {0}")]
     Json(serde_json::Error),
 
@@ -1125,6 +1133,11 @@ pub enum StreamError {
 
     #[error("ModelProvider error: {0}")]
     ModelProvider(String),
+
+    /// An explicit provider error frame. Preserve the classified cause and
+    /// codes while leaving retry policy with the dispatch owner.
+    #[error("ModelProvider error: {0}")]
+    ProtocolFailure(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 
     /// A provider returned a non-success HTTP response before streaming began.
     #[error("ModelProvider HTTP {status}: {message}")]
@@ -1142,6 +1155,11 @@ pub enum StreamError {
     /// for the typed terminal cause beneath it.
     #[error("terminal provider error: {0}")]
     Terminal(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+
+    /// Durable observation failed or the physical attempt became uncertain.
+    /// This is an execution fence, not exhausted provider retry policy.
+    #[error("session capture stopped: {0}")]
+    CaptureStopped(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
