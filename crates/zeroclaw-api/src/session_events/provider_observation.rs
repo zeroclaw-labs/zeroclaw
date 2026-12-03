@@ -31,12 +31,12 @@ pub fn order_provider_segments<T>(
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum BlockKey {
     Protocol(ProviderContentPosition),
-    Legacy(usize),
+    Indexed(usize),
 }
 type ComponentKey = (InvocationId, BlockKey, String);
 
 #[derive(Clone)]
-struct LegacyBlock {
+struct IndexedBlock {
     descriptor: StoredPayloadRef,
     finalized: bool,
 }
@@ -52,13 +52,13 @@ pub(super) struct ObservationIndex {
     components: HashMap<ComponentKey, Option<u64>>,
     segments: HashMap<(InvocationId, usize), Segment>,
     lengths: HashMap<InvocationId, usize>,
-    legacy: HashMap<(InvocationId, usize), LegacyBlock>,
+    indexed_blocks: HashMap<(InvocationId, usize), IndexedBlock>,
 }
 pub(super) struct ObservationDelta {
     components: HashMap<ComponentKey, Option<u64>>,
     segments: HashMap<(InvocationId, usize), Segment>,
     lengths: HashMap<InvocationId, usize>,
-    legacy: HashMap<(InvocationId, usize), LegacyBlock>,
+    indexed_blocks: HashMap<(InvocationId, usize), IndexedBlock>,
 }
 
 fn decode<T: serde::de::DeserializeOwned>(
@@ -129,7 +129,7 @@ impl ObservationIndex {
         self.components.extend(delta.components);
         self.segments.extend(delta.segments);
         self.lengths.extend(delta.lengths);
-        self.legacy.extend(delta.legacy);
+        self.indexed_blocks.extend(delta.indexed_blocks);
     }
     pub(super) fn plan(
         &self,
@@ -148,7 +148,7 @@ impl ObservationIndex {
         let mut components = OverlayMap::new(&self.components);
         let mut segments = OverlayMap::new(&self.segments);
         let mut lengths = OverlayMap::new(&self.lengths);
-        let mut legacy = OverlayMap::new(&self.legacy);
+        let mut indexed_blocks = OverlayMap::new(&self.indexed_blocks);
         for event in events {
             let Some(invocation) = &event.invocation_id else {
                 continue;
@@ -202,16 +202,16 @@ impl ObservationIndex {
                             descriptor_ref,
                         } => {
                             let key = (invocation.clone(), block_index);
-                            if strict && legacy.get(&key).is_some() {
+                            if strict && indexed_blocks.get(&key).is_some() {
                                 return Err(AppendError::InvalidTransition(
                                     "provider block already opened".into(),
                                 ));
                             }
                             let _: ResponseBlock =
                                 decode(payloads, &descriptor_ref, "session.evidence/v1")?;
-                            legacy.insert(
+                            indexed_blocks.insert(
                                 key,
-                                LegacyBlock {
+                                IndexedBlock {
                                     descriptor: descriptor_ref,
                                     finalized: false,
                                 },
@@ -225,7 +225,7 @@ impl ObservationIndex {
                             bytes_ref,
                         } => {
                             let key = (invocation.clone(), block_index);
-                            let Some(open) = legacy.get(&key) else {
+                            let Some(open) = indexed_blocks.get(&key) else {
                                 if strict {
                                     return Err(AppendError::InvalidTransition(
                                         "provider bytes require opened block".into(),
@@ -252,7 +252,7 @@ impl ObservationIndex {
                                 ));
                             }
                             let component_key =
-                                (invocation.clone(), BlockKey::Legacy(block_index), declared);
+                                (invocation.clone(), BlockKey::Indexed(block_index), declared);
                             let expected =
                                 components.get(&component_key).copied().unwrap_or(Some(0));
                             if strict && expected.is_none() {
@@ -277,7 +277,7 @@ impl ObservationIndex {
                             finalized_block_ref,
                         } => {
                             let key = (invocation.clone(), block_index);
-                            if let Some(open) = legacy.get_mut(&key) {
+                            if let Some(open) = indexed_blocks.get_mut(&key) {
                                 if strict
                                     && (open.finalized || open.descriptor != finalized_block_ref)
                                 {
@@ -299,7 +299,7 @@ impl ObservationIndex {
                                     && components
                                         .get(&(
                                             invocation.clone(),
-                                            BlockKey::Legacy(block_index),
+                                            BlockKey::Indexed(block_index),
                                             kind.into(),
                                         ))
                                         .copied()
@@ -350,7 +350,7 @@ impl ObservationIndex {
             };
             if strict
                 && matches!(event.body.data, EventData::ProviderAttemptCompleted { .. })
-                && legacy
+                && indexed_blocks
                     .iter()
                     .any(|((owner, _), block)| owner == invocation && !block.finalized)
             {
@@ -371,8 +371,7 @@ impl ObservationIndex {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let sorted =
-                    order_provider_segments(&mut ordered, |segment| segment.position.as_ref());
+                order_provider_segments(&mut ordered, |segment| segment.position.as_ref());
                 let positioned = ordered.iter().any(|segment| segment.position.is_some());
                 let expected: Vec<ResponseBlock> = ordered
                     .iter()
@@ -381,23 +380,6 @@ impl ObservationIndex {
                 if (positioned && response.blocks != expected)
                     || (!positioned && !response.blocks.starts_with(&expected))
                 {
-                    // Older writers sorted mixed coordinate shapes. Preserve
-                    // those committed facts without admitting new such output.
-                    if !strict
-                        && !sorted
-                        && ordered.iter().all(|segment| segment.position.is_some())
-                    {
-                        ordered.sort_by(|left, right| left.position.cmp(&right.position));
-                        let legacy_expected: Vec<ResponseBlock> = ordered
-                            .iter()
-                            .map(|segment| {
-                                decode(payloads, &segment.reference, "session.evidence/v1")
-                            })
-                            .collect::<Result<_, _>>()?;
-                        if response.blocks == legacy_expected {
-                            continue;
-                        }
-                    }
                     return Err(AppendError::InvalidReference(
                         "provider response order or segment references mismatch".into(),
                     ));
@@ -408,7 +390,7 @@ impl ObservationIndex {
             components: components.into_changes(),
             segments: segments.into_changes(),
             lengths: lengths.into_changes(),
-            legacy: legacy.into_changes(),
+            indexed_blocks: indexed_blocks.into_changes(),
         })
     }
 }

@@ -175,8 +175,10 @@ impl HistoryIndex {
         let mut reconciled = OverlaySet::new(&self.reconciled);
         let mut streams = OverlaySet::new(&self.streams);
         let mut closed = OverlaySet::new(&self.closed);
+        // The call path owns the trust distinction. An append must not become
+        // trusted replay merely because its caller supplied committed coordinates.
+        let incoming = !batch_events.is_empty();
         for event in events {
-            let incoming = event.sequence == 0;
             if incoming {
                 event.validate_for_append()?;
                 if prior.contains_key(&event.event_id) {
@@ -1368,14 +1370,5 @@ pub(super) fn validate_child_terminal(
     {
         return Err(reference("child terminal does not match bound execution"));
     }
-    Ok(())
-}
-
-/// Compatibility facade over the single incremental validator.
-pub fn validate_history_batch(
-    history: &[SessionEvent],
-    request: &AppendRequest,
-) -> Result<(), AppendError> {
-    HistoryIndex::from_history(history)?.plan(request)?;
     Ok(())
 }

@@ -162,7 +162,7 @@ impl SessionCoordinator {
                 payloads,
                 erasure_reference_commitment: None,
             };
-            rules::validate_history_batch(&history, &request)?;
+            rules::HistoryIndex::from_history(&history)?.plan(&request)?;
             owner.store.append_batch(request)?;
             let _ = owner.wakeups.send(stream);
             Ok(())
