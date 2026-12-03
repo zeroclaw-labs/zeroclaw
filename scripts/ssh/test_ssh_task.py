@@ -173,6 +173,26 @@ class TaskTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'task has ended'):
             self.pool.acquire('one', [], 'host-a')
 
+    def test_shutdown_continues_when_a_supervisor_does_not_exit_after_kill(self):
+        self.pool.acquire('stuck', [], 'host-a')
+        self.pool.acquire('healthy', [], 'host-b')
+        stuck, healthy = FakeMaster.starts
+        entries = list(self.pool.entries.values())
+        with patch.object(stuck, 'terminate'), patch.object(stuck, 'kill'), \
+                patch.object(stuck, 'wait', side_effect=subprocess.TimeoutExpired('supervisor', 3)) as wait:
+            with self.assertLogs('ssh_task', level='WARNING') as logs:
+                self.pool.close()
+        self.assertEqual(wait.call_count, 2)
+        self.assertIsNone(stuck.poll())
+        self.assertEqual(healthy.poll(), 0)
+        self.assertTrue(all(entry['log'].closed for entry in entries))
+        self.assertTrue(all(not pathlib.Path(entry['path']).exists() for entry in entries))
+        self.assertFalse(entries[0].get('group_stopped', False))
+        self.assertTrue(entries[1]['group_stopped'])
+        self.assertTrue(self.pool.closed)
+        self.assertEqual(self.pool.entries, {})
+        self.assertIn('ssh_task_supervisor_exit_timeout', logs.output[0])
+
     def test_failed_connect_is_not_retried_in_task(self):
         FakeMaster.fail = True
         with self.assertRaisesRegex(RuntimeError, 'not retried'):
