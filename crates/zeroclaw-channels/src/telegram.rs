@@ -7077,7 +7077,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let text = match manager.transcribe(&audio_data, &file_name).await {
             Ok(t) => t,
             Err(e) => {
-                let failure = super::transcription::failure_kind(&e);
+                let failure = zeroclaw_providers::transcription::failure_kind(&e);
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -7095,7 +7095,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 // on - the same contract as the duration and file-lookup
                 // drops above.
                 return match failure {
-                    super::transcription::TranscriptionFailure::Permanent => {
+                    zeroclaw_providers::transcription::TranscriptionFailure::Permanent => {
                         self.notify_voice_drop(
                             &chat_id,
                             thread_id.as_deref(),
@@ -7104,7 +7104,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                         .await;
                         UpdateDisposition::SkipPermanent
                     }
-                    super::transcription::TranscriptionFailure::Transient => {
+                    zeroclaw_providers::transcription::TranscriptionFailure::Transient => {
                         UpdateDisposition::RetryTransient
                     }
                 };

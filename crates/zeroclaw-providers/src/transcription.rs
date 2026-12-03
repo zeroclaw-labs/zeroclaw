@@ -118,9 +118,8 @@ fn validate_audio(audio_data: &[u8], file_name: &str) -> Result<(String, &'stati
 /// configuration, rate-limit, and service-availability failures stay
 /// `Transient`, because retrying a recoverable failure is safe while
 /// skipping a recoverable one loses a message.
-#[cfg(any(feature = "channel-telegram", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TranscriptionFailure {
+pub enum TranscriptionFailure {
     /// Retrying the same audio may succeed: transport failure, timeout,
     /// 408/429/5xx, 401/403 credentials, unrecognised or state-dependent 4xx,
     /// malformed vendor response, unclassified error.
@@ -141,7 +140,6 @@ pub(crate) enum TranscriptionFailure {
 pub(crate) struct TranscriptionError {
     /// Retry classification read back with [`failure_kind`]; only compiled
     /// when a channel that acknowledges vendor updates consumes it.
-    #[cfg(any(feature = "channel-telegram", test))]
     kind: TranscriptionFailure,
     message: String,
 }
@@ -149,7 +147,6 @@ pub(crate) struct TranscriptionError {
 impl TranscriptionError {
     fn permanent(message: impl Into<String>) -> Self {
         Self {
-            #[cfg(any(feature = "channel-telegram", test))]
             kind: TranscriptionFailure::Permanent,
             message: message.into(),
         }
@@ -158,10 +155,7 @@ impl TranscriptionError {
     /// Build a classified error from an HTTP status (see
     /// [`classify_transcription_http_status`]).
     fn from_status(status: reqwest::StatusCode, message: impl Into<String>) -> Self {
-        #[cfg(not(any(feature = "channel-telegram", test)))]
-        let _ = status;
         Self {
-            #[cfg(any(feature = "channel-telegram", test))]
             kind: classify_transcription_http_status(status),
             message: message.into(),
         }
@@ -173,7 +167,6 @@ impl TranscriptionError {
     /// permanent would acknowledge and drop the audio on a transient fault.
     fn transient(message: impl Into<String>) -> Self {
         Self {
-            #[cfg(any(feature = "channel-telegram", test))]
             kind: TranscriptionFailure::Transient,
             message: message.into(),
         }
@@ -228,7 +221,6 @@ impl std::error::Error for TranscriptionError {}
 /// the deployment - exactly the distinction the acknowledgement contract
 /// requires. Everything
 /// unrecognised stays transient and is retried instead.
-#[cfg(any(feature = "channel-telegram", test))]
 fn classify_transcription_http_status(status: reqwest::StatusCode) -> TranscriptionFailure {
     match status.as_u16() {
         413 | 415 => TranscriptionFailure::Permanent,
@@ -241,8 +233,7 @@ fn classify_transcription_http_status(status: reqwest::StatusCode) -> Transcript
 /// Defaults to `Transient` when no [`TranscriptionError`] is in the chain:
 /// absence of evidence is not evidence of permanence, so transport errors,
 /// timeouts, and legacy plain-string failures all stay retryable.
-#[cfg(any(feature = "channel-telegram", test))]
-pub(crate) fn failure_kind(error: &anyhow::Error) -> TranscriptionFailure {
+pub fn failure_kind(error: &anyhow::Error) -> TranscriptionFailure {
     error
         .downcast_ref::<TranscriptionError>()
         .map(|classified| classified.kind)
