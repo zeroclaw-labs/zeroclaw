@@ -220,3 +220,15 @@ output="$fixture/output-exact-with-decoys"
 ) >"$output" 2>&1 || { cat "$output" >&2; exit 1; }
 assert_output "$output" "Checksum verified"
 echo "PASS: SHA256SUMS exact asset matching (decoy rejection + exact binary-mode match)"
+
+# The checksum lookup runs under whatever awk the host has. The mawk that
+# Ubuntu 22.04 and Debian 12 ship as awk has no interval expressions and reads
+# a pattern such as /^[0-9a-f]{64}$/ as literal text, so no digest would match
+# and every prebuilt install there would fall back to a source build.
+for script in "$INSTALL_SH" "$ROOT/dev/test-termux-release.sh"; do
+  if grep -nE '~ */[^/]*\{[0-9]' "$script"; then
+    echo "FAIL: $script matches with an awk interval expression, which that mawk cannot read" >&2
+    exit 1
+  fi
+done
+echo "PASS: SHA256SUMS lookup avoids awk interval expressions"

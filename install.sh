@@ -375,7 +375,9 @@ install_prebuilt() {
         name = $2
         sub(/^\*/, "", name)
         sub(/^\.\//, "", name)
-        if (name == asset && digest ~ /^[0-9a-f]{64}$/) {
+        # Length check, not an interval expression: the mawk that Ubuntu 22.04
+        # and Debian 12 ship as awk reads {64} as literal text.
+        if (name == asset && length(digest) == 64 && digest !~ /[^0-9a-f]/) {
           count++
           found = digest
         }
