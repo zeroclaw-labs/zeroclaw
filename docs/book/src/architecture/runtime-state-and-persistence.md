@@ -89,7 +89,7 @@ that moment, the attempt is logged and not repeated until the next process
 start. Only the SQLite backend tracks run state, and its store is settled
 whenever it exists, whichever backend is configured.
 
-## Native event contract (not yet connected)
+## Native event contract and storage foundations
 
 `zeroclaw-api::session_events` defines the additive contract for the replacement
 history store. Existing JSONL, SQLite, ACP, and runtime entry points still use
@@ -139,8 +139,7 @@ IDs, owner, creation source, title, timestamps, first-user message ID/preview,
 cwd/Git information, provider/model, category/project, parent stream/agent,
 owning agent, lifecycle state, head sequence, message count, and extension
 metadata. Protocol source is metadata only. The record is a read model of
-events, not an independently writable session identity. This layer defines the
-row but does not yet persist the index or replace existing session lists.
+events, not an independently writable session identity. The catalog rebuilds this disposable read model from committed events and synchronizes it to the configured backend. It is not an independently writable session identity and does not replace the legacy entry points until the wiring layer is switched.
 Backend-independent lifecycle and authorized-window search ports let callers
 use this model without choosing concrete files or databases.
 
@@ -152,10 +151,9 @@ order. Queries use case-insensitive literal substring semantics, including a
 scan for terms shorter than three characters. This adds no retained search
 database or independent history writer. Building the index costs time and
 memory proportional to the supplied window; it is not an incremental index
-over the entire installation. Entrances do not select this capability yet.
+over the entire installation. The search port remains an explicit caller capability; it builds a temporary index over an authorized window and is not a second history store.
 
-Concrete backends, execution recovery, caller wiring, and one-way legacy
-migration remain follow-up layers. Native capture and migration must
+Execution recovery, caller wiring, and final legacy-writer removal remain follow-up layers. Native capture and migration must
 preserve current session isolation and erasure contracts and remain subject to
 the #10526 plaintext-first amendment and Core boundary decisions tracked in
 #12712. This contract alone does not establish crash recovery or enable replay.
@@ -178,13 +176,10 @@ media-marker consumers still run in this layer; the dependent integration
 replaces those consumers and removes their compatibility paths. These field
 declarations alone do not enable full-trace persistence or native attachments.
 
-## Native SQLite implementation (not yet selected)
+## Native SQLite and JSONL implementations
 
 `zeroclaw-infra::session_events::SqliteEventStore` implements the event port in
-`<data-dir>/sessions/session-events.db`. The existing backend factory still
-selects the message stores in the state map; no entry point calls the native
-factory yet. JSONL, the persisted discovery index, installation ownership, and
-master-to-native migration remain separate layers.
+`<data-dir>/sessions/session-events.db`. The installation manifest selects one backend and generation under an installation lock. The existing runtime factory is still switched in a later wiring layer; native handles do not contain protocol-specific adapters or permissions. JSONL, catalog/index projections, installation ownership, and master-to-native migration share the same event contract.
 
 The native database has three canonical tables: `session_events` stores ordered
 envelopes, `event_payloads` stores codec-tagged bytes and erasure state, and
@@ -212,7 +207,7 @@ power loss.
 
 Selecting the SQLite session backend imports legacy `data/sessions/*.jsonl` files when a backend handle is constructed. The importer moves each source to a private `.jsonl.importing` generation while holding the process-local JSONL mutation lock, writes the messages, metadata, and a source-bound import receipt in one SQLite transaction, then retains the source as `.jsonl.migrated` for rollback.
 
-The receipt binds the source filename, session key, SHA-256 digest, and byte length. Before the receipt transaction begins, the importer syncs the staged source file and, on Unix, the live-to-staged directory rename. Migration transactions use full SQLite synchronization for the import commit, then restore the normal runtime setting. Archive handoff likewise syncs directory metadata on Unix before removing the staged source. Backend construction restores the process-local inactive state from durable receipts before scanning source files. As soon as an import receipt is committed, JSONL mutations for that sessions directory remain inactive even if archive handoff or a later file fails. The next construction can verify the staged source against that receipt and finish the handoff without inserting duplicate messages. Empty and whitespace-only JSONL files are retained as zero-message SQLite sessions; a non-empty source with no valid messages still fails closed.
+The receipt binds the source filename, canonical source digest, and message-time digest. Before the receipt transaction begins, the importer syncs the staged source file and, on Unix, the live-to-staged directory rename. Migration transactions use full SQLite synchronization for the import commit, then restore the normal runtime setting. Archive handoff likewise syncs directory metadata on Unix before removing the staged source. Backend construction restores the process-local inactive state from durable receipts before scanning source files. As soon as an import receipt is committed, JSONL mutations for that sessions directory remain inactive even if archive handoff or a later file fails. The next construction can verify the staged source against that receipt and finish the handoff without inserting duplicate messages. Empty and whitespace-only JSONL files are retained as zero-message SQLite sessions; a non-empty source with no valid messages still fails closed.
 
 Constructing the SQLite backend without importing a source does not deactivate JSONL mutations. An in-process reload can therefore switch back to JSONL when no durable import receipt exists.
 

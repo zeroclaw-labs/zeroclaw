@@ -30,6 +30,10 @@ libc = "0.2"
 [dev-dependencies]
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 
+[features]
+# Old-schema writers used only to construct migration fixtures.
+test-util = []
+
 [lints.clippy]
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
