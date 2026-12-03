@@ -1,6 +1,6 @@
-//! Native SQLite storage for the append-only session-event contract.
-//! Storage validates historical consistency; live authorization and admission
-//! coordination remain outside the backend. Existing entry points are unchanged.
+//! Native SQLite and JSONL implementations of the append-only session-event
+//! contract.  These backends do not know about live policy or transport
+//! adapters; authorization and event admission belong to the coordinator.
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use zeroclaw_api::session_events::{
     AppendError, AppendReceipt, AppendRequest, ContractError, Digest, EventCursor, EventId,
     EventPage, MAX_BATCH_BYTES, PayloadId, PayloadRead, PayloadRecord, ReadError, SessionEvent,
-    SessionEventStore, SessionStreamId,
+    SessionEventStore, SessionId, SessionStreamId,
 };
 
 const MAX_PAGE_EVENTS: usize = 10_000;
@@ -30,12 +30,9 @@ fn committed_event_bytes(used: usize, event_len: usize) -> Result<usize, AppendE
     Ok(next)
 }
 
-mod filesystem;
-mod index;
-pub use index::{read_records as read_session_index, replace as replace_session_index};
-mod jsonl;
+pub mod catalog;
+pub mod index;
 pub mod search;
-mod sqlite_history;
 
 type SqlitePayloadRow = (String, String, Option<Vec<u8>>);
 
@@ -162,8 +159,8 @@ struct ValidationSnapshot {
 }
 
 impl SqliteEventStore {
-    pub fn open(data_dir: &Path) -> Result<Self, AppendError> {
-        let dir = data_dir.join("sessions");
+    pub fn open(workspace_dir: &Path) -> Result<Self, AppendError> {
+        let dir = workspace_dir.join("sessions");
         filesystem::directory(&dir)?;
         let path = dir.join("session-events.db");
         for suffix in ["-wal", "-shm"] {
@@ -236,6 +233,7 @@ impl SqliteEventStore {
         )
         .map_err(map_sqlite)?;
         }
+        index::ensure_sqlite_schema(&conn)?;
         // SQLite inherits the database mode for newly created sidecars; also
         // repair pre-existing files without following substituted links.
         for suffix in ["-wal", "-shm"] {
@@ -355,14 +353,6 @@ impl SqliteEventStore {
         Self::receipt_range(conn, &request.stream_id, first, last)
             .map(Some)
             .map_err(|error| AppendError::Corrupt(error.to_string()))
-    }
-
-    pub(super) fn with_connection<T>(
-        &self,
-        operation: impl FnOnce(&mut Connection) -> Result<T, AppendError>,
-    ) -> Result<T, AppendError> {
-        let mut connection = self.conn.lock();
-        operation(&mut connection)
     }
 }
 
@@ -818,15 +808,29 @@ impl SessionEventStore for SqliteEventStore {
     }
 }
 
-/// Open a native backend explicitly. This factory is not connected to live
-/// session entry points; unsupported selections fail instead of falling back.
+pub mod cli_state;
+mod filesystem;
+pub mod import;
+pub mod installation;
+mod jsonl;
+pub mod migration;
+pub mod ownership;
+pub mod scoped;
+mod sqlite_history;
+mod temporary;
+pub mod upgrade;
+pub use jsonl::JsonlEventStore;
+
+/// Construct the selected native event backend.  This is deliberately separate
+/// from the native installation backend; legacy ChatMessage adapters are kept
+/// only for migration compatibility and focused regression fixtures.
 pub fn open_event_store(
-    data_dir: &Path,
+    workspace_dir: &Path,
     backend: &str,
 ) -> Result<Arc<dyn SessionEventStore>, AppendError> {
     match backend {
-        "sqlite" => Ok(Arc::new(SqliteEventStore::open(data_dir)?)),
-        "jsonl" => Ok(Arc::new(jsonl::JsonlEventStore::open(data_dir)?)),
+        "sqlite" => Ok(Arc::new(SqliteEventStore::open(workspace_dir)?)),
+        "jsonl" => Ok(Arc::new(JsonlEventStore::open(workspace_dir)?)),
         other => Err(AppendError::StorageUnavailable(format!(
             "unsupported event backend `{other}`"
         ))),
@@ -835,6 +839,9 @@ pub fn open_event_store(
 
 #[cfg(test)]
 mod crash_tests;
+
+#[cfg(test)]
+mod scale_tests;
 
 #[cfg(test)]
 const TEST_BACKENDS: &[&str] = if cfg!(unix) {
@@ -1051,6 +1058,12 @@ mod tests {
     #[test]
     fn sqlite_append_is_idempotent_and_readable() {
         exercise(&SqliteEventStore::open(TempDir::new().expect("temp").path()).expect("sqlite"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_append_is_idempotent_and_readable() {
+        exercise(&JsonlEventStore::open(TempDir::new().expect("temp").path()).expect("jsonl"));
     }
 
     #[test]
@@ -1841,5 +1854,44 @@ mod conformance {
             assert_eq!(seen, vec![1, 2, 3, 4, 5, 6]);
             assert_eq!(store.head(&stream).expect("new head").sequence, 7);
         });
+    }
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_orphan_segments_are_invisible_but_committed_loss_is_corrupt() {
+        let dir = TempDir::new().expect("dir");
+        let store = JsonlEventStore::open(dir.path()).expect("store");
+        let stream = SessionStreamId::new();
+        store
+            .append_batch(batch(&store, &stream, vec![root(&stream)], vec![]))
+            .expect("root");
+        let segments = dir.path().join("sessions/session-events-jsonl/segments");
+        fs::write(segments.join("orphan.jsonl"), b"{incomplete orphan").expect("orphan");
+        assert_eq!(store.head(&stream).expect("head").sequence, 1);
+        let committed = fs::read_dir(&segments)
+            .expect("segments")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.file_name().is_some_and(|name| name != "orphan.jsonl"))
+            .expect("committed");
+        fs::remove_file(committed).expect("delete committed");
+        assert!(matches!(store.head(&stream), Err(ReadError::Corrupt(_))));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_independent_handles_serialize_same_head() {
+        let dir = TempDir::new().expect("dir");
+        let stream = SessionStreamId::new();
+        let first = JsonlEventStore::open(dir.path()).expect("first");
+        let second = JsonlEventStore::open(dir.path()).expect("second");
+        let one = batch(&first, &stream, vec![root(&stream)], vec![]);
+        let two = batch(&second, &stream, vec![root(&stream)], vec![]);
+        let a = std::thread::spawn(move || first.append_batch(one));
+        let b = std::thread::spawn(move || second.append_batch(two));
+        let a = a.join().expect("join");
+        let b = b.join().expect("join");
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        assert!(
+            matches!(a, Err(AppendError::HeadConflict { .. }))
+                || matches!(b, Err(AppendError::HeadConflict { .. }))
+        );
     }
 }
