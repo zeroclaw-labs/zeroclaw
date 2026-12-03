@@ -1,8 +1,11 @@
 //! GitHub Copilot model_provider with OAuth device-flow authentication.
 
+use crate::output::chat_completions::{
+    FunctionCall as NativeFunctionCall, Response as ApiChatResponse, ToolCall as NativeToolCall,
+};
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, TokenUsage, ToolCall as ProviderToolCall,
+    ModelProvider, ToolCall as ProviderToolCall,
 };
 use async_trait::async_trait;
 #[cfg(unix)]
@@ -19,7 +22,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::tool::ToolSpec;
 
 /// GitHub OAuth client ID for Copilot (VS Code extension).
@@ -156,8 +158,6 @@ struct ApiChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<NativeToolSpec<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<String>,
@@ -188,21 +188,6 @@ struct NativeToolFunctionSpec<'a> {
     parameters: &'a serde_json::Value,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct NativeToolCall {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
-    function: NativeFunctionCall,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct NativeFunctionCall {
-    name: String,
-    arguments: String,
-}
-
 /// Multi-part content for vision messages (OpenAI format).
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
@@ -225,42 +210,12 @@ struct ImageUrlDetail {
     url: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ApiChatResponse {
-    choices: Vec<Choice>,
-    #[serde(default)]
-    usage: Option<UsageInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UsageInfo {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Choice {
-    message: ResponseMessage,
-}
-
-#[derive(Debug, Deserialize)]
-struct ResponseMessage {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<NativeToolCall>>,
-}
-
 // ── ModelProvider ─────────────────────────────────────────────────────
 
 pub struct CopilotModelProvider {
     /// `[providers.models.<family>.<alias>]` config-key alias.
     alias: String,
     github_token: Option<String>,
-    max_tokens: Option<u32>,
-    timeout_secs: u64,
     /// Mutex ensures only one caller refreshes tokens at a time,
     /// preventing duplicate device flow prompts or redundant API calls.
     refresh_lock: Arc<Mutex<Option<CachedApiKey>>>,
@@ -276,8 +231,6 @@ pub struct CopilotModelProvider {
 pub struct CopilotBuilder {
     alias: String,
     github_token: Option<String>,
-    max_tokens: Option<u32>,
-    timeout_secs: Option<u64>,
 }
 
 impl CopilotBuilder {
@@ -288,34 +241,8 @@ impl CopilotBuilder {
         self
     }
 
-    /// Set a positive output token cap. Zero clears the cap.
-    pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
-        self.max_tokens = max_tokens.filter(|&limit| limit > 0);
-        self
-    }
-
-    /// Override the HTTP request timeout in seconds. Zero is ignored.
-    pub fn timeout_secs(mut self, secs: u64) -> Self {
-        if secs > 0 {
-            self.timeout_secs = Some(secs);
-        }
-        self
-    }
-
     pub fn build(self) -> CopilotModelProvider {
-        let token_dir = cache_result_or_warn(
-            CACHE_OPERATION_ADMIT_DIRECTORY,
-            cache_dir_from_location(project_cache_dir()),
-        );
-
-        CopilotModelProvider {
-            alias: self.alias,
-            github_token: self.github_token,
-            max_tokens: self.max_tokens,
-            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
-            refresh_lock: Arc::new(Mutex::new(None)),
-            token_dir,
-        }
+        CopilotModelProvider::new_impl(self.alias, self.github_token)
     }
 }
 
@@ -326,15 +253,26 @@ impl CopilotModelProvider {
         CopilotBuilder {
             alias: alias.to_string(),
             github_token: None,
-            max_tokens: None,
-            timeout_secs: None,
         }
     }
 
+    fn new_impl(alias: String, github_token: Option<String>) -> Self {
+        let token_dir = cache_result_or_warn(
+            CACHE_OPERATION_ADMIT_DIRECTORY,
+            cache_dir_from_location(project_cache_dir()),
+        );
+
+        Self {
+            alias,
+            github_token,
+            refresh_lock: Arc::new(Mutex::new(None)),
+            token_dir,
+        }
+    }
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.copilot",
-            self.timeout_secs,
+            120,
             10,
         )
     }
@@ -406,9 +344,12 @@ impl CopilotModelProvider {
                         .map(|tool_call| {
                             let name = tool_call.name;
                             NativeToolCall {
+                                extensions: Default::default(),
+                                extra_content: tool_call.extra_content,
                                 id: Some(tool_call.id),
                                 kind: Some("function".to_string()),
                                 function: NativeFunctionCall {
+                                    extensions: Default::default(),
                                     arguments: crate::compatible::sanitize_tool_arguments(
                                         &name,
                                         &tool_call.arguments,
@@ -467,7 +408,6 @@ impl CopilotModelProvider {
         tools: Option<&[ToolSpec]>,
         model: &str,
         temperature: Option<f64>,
-        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ProviderChatResponse> {
         let (token, endpoint) = self.get_api_key().await?;
         let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
@@ -477,7 +417,6 @@ impl CopilotModelProvider {
             model: model.to_string(),
             messages,
             temperature,
-            max_tokens: self.max_tokens,
             // Omit tool_choice when the tool list is empty — spec-compliant
             // validators reject tool_choice without a non-empty tools field.
             tool_choice: native_tools
@@ -486,11 +425,8 @@ impl CopilotModelProvider {
             tools: native_tools,
         };
 
-        let client = match budget {
-            Some(_) => crate::bounded::timeout_client("model_provider.copilot", self.timeout_secs)?,
-            None => self.http_client(),
-        };
-        let mut req = client
+        let mut req = self
+            .http_client()
             .post(&url)
             .header("Authorization", format!("Bearer {token}"))
             .json(&request);
@@ -499,52 +435,37 @@ impl CopilotModelProvider {
             req = req.header(*header, *value);
         }
 
-        let response = crate::bounded::send(req, budget, None).await?;
+        let response = req.send().await?;
 
         if !response.status().is_success() {
             return Err(super::api_error("GitHub Copilot", response).await);
         }
 
-        let api_response: ApiChatResponse = response.json().await?;
-        let usage = api_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        });
-        let choice = api_response.choices.into_iter().next().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                "copilot: empty choices in response"
-            );
-            anyhow::Error::msg("No response from GitHub Copilot")
-        })?;
+        let value: serde_json::Value = response.json().await?;
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(crate::dispatch::ProviderProtocolFailure::new(value).into());
+        }
+        let response: ApiChatResponse = serde_json::from_value(value)?;
+        let response = response.into_response("GitHub Copilot")?;
+        // The legacy default chat_with_tools entrypoint projects through a
+        // String method. Retain its complete wire response before projection,
+        // using the dispatch's existing recorder rather than a second owner.
+        crate::dispatch::capture::observe_adapter_response(&response, false).await?;
+        Ok(response)
+    }
 
-        let tool_calls = choice
-            .message
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tool_call| ProviderToolCall {
-                id: tool_call
-                    .id
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: tool_call.function.name,
-                arguments: tool_call.function.arguments,
-                extra_content: None,
-            })
-            .collect();
-
-        Ok(ProviderChatResponse {
-            text: choice.message.content,
-            tool_calls,
-            usage,
-            reasoning_content: None,
-            output_blocks: Vec::new(),
-        })
+    #[cfg(test)]
+    pub(crate) fn for_test_endpoint(endpoint: &str) -> Self {
+        Self {
+            alias: "fixture".into(),
+            github_token: None,
+            refresh_lock: Arc::new(Mutex::new(Some(CachedApiKey {
+                token: "fixture-credential".into(),
+                api_endpoint: endpoint.into(),
+                expires_at: i64::MAX,
+            }))),
+            token_dir: None,
+        }
     }
 
     /// Get a valid Copilot API key, refreshing or re-authenticating as needed.
@@ -735,11 +656,6 @@ impl CopilotModelProvider {
 }
 
 fn project_cache_dir() -> Option<PathBuf> {
-    #[cfg(test)]
-    if let Ok(path) = tests::CACHE_DIR.try_with(Clone::clone) {
-        return Some(path);
-    }
-
     directories::ProjectDirs::from("", "", "zeroclaw").map(|dir| dir.config_dir().join("copilot"))
 }
 
@@ -931,28 +847,6 @@ async fn remove_cache_file(dir: &Arc<Dir>, name: &'static str) -> bool {
         .is_ok_and(|result| result.is_ok())
 }
 
-impl CopilotModelProvider {
-    async fn chat_inner(
-        &self,
-        request: ProviderChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
-    ) -> anyhow::Result<ProviderChatResponse> {
-        if let Some(budget) = budget {
-            budget.ensure_available()?;
-        }
-        self.send_chat_request(
-            Self::convert_messages(request.messages),
-            request.tools,
-            model,
-            temperature,
-            budget,
-        )
-        .await
-    }
-}
-
 #[async_trait]
 impl ModelProvider for CopilotModelProvider {
     // ── ModelProvider-family defaults ──
@@ -984,7 +878,7 @@ impl ModelProvider for CopilotModelProvider {
         });
 
         let response = self
-            .send_chat_request(messages, None, model, temperature, None)
+            .send_chat_request(messages, None, model, temperature)
             .await?;
         Ok(response.text.unwrap_or_default())
     }
@@ -996,13 +890,7 @@ impl ModelProvider for CopilotModelProvider {
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
         let response = self
-            .send_chat_request(
-                Self::convert_messages(messages),
-                None,
-                model,
-                temperature,
-                None,
-            )
+            .send_chat_request(Self::convert_messages(messages), None, model, temperature)
             .await?;
         Ok(response.text.unwrap_or_default())
     }
@@ -1013,19 +901,13 @@ impl ModelProvider for CopilotModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        self.chat_inner(request, model, temperature, None).await
-    }
-
-    async fn chat_with_attempt_budget(
-        &self,
-        request: crate::traits::ChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
-        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
-    ) -> anyhow::Result<crate::traits::ChatResponse> {
-        self.chat_inner(request, model, temperature, Some(budget))
-            .await
+        self.send_chat_request(
+            Self::convert_messages(request.messages),
+            request.tools,
+            model,
+            temperature,
+        )
+        .await
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -1052,116 +934,8 @@ impl ::zeroclaw_api::attribution::Attributable for CopilotModelProvider {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
-
-    // Isolate the credential cache for each mock provider construction.
-    tokio::task_local! { pub(super) static CACHE_DIR: PathBuf; }
-
-    pub(crate) async fn assert_chat_options(
-        build_provider: impl FnOnce() -> Box<dyn ModelProvider>,
-        expected_max_tokens: Option<u32>,
-        expect_timeout: bool,
-    ) {
-        use serde_json::{Value, json};
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
-                    .set_delay(Duration::from_secs(2)),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let temp = tempfile::tempdir().unwrap();
-        let cache_path = temp.path().join("copilot");
-        let cache = admit_cache_dir(&cache_path).unwrap();
-        let key = ApiKeyInfo {
-            token: "test-copilot-token".into(),
-            expires_at: i64::MAX,
-            endpoints: Some(ApiEndpoints {
-                api: Some(server.uri()),
-            }),
-        };
-        let key_json = serde_json::to_string(&key).unwrap();
-        write_file_secure(&cache, "api-key.json", &key_json)
-            .await
-            .unwrap();
-        let provider = CACHE_DIR.sync_scope(cache_path, build_provider);
-
-        let result = provider
-            .chat_with_system(None, "hello", "test-model", None)
-            .await;
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let body: Value = requests[0].body_json().unwrap();
-        let timed_out = result
-            .as_ref()
-            .err()
-            .and_then(|error| error.downcast_ref::<reqwest::Error>())
-            .is_some_and(reqwest::Error::is_timeout);
-        assert_eq!(
-            (body.get("max_tokens").cloned(), timed_out),
-            (expected_max_tokens.map(Value::from), expect_timeout),
-            "unexpected Copilot max_tokens or timeout result: {result:?}"
-        );
-        if !expect_timeout {
-            assert_eq!(result.unwrap(), "ok");
-        }
-    }
-
-    #[test]
-    fn chat_request_serializes_only_positive_max_tokens() {
-        for (configured, expected) in [(Some(512), Some(512)), (None, None), (Some(0), None)] {
-            let provider = CopilotModelProvider::builder("test")
-                .max_tokens(configured)
-                .build();
-            let request = ApiChatRequest {
-                model: "test-model".into(),
-                messages: Vec::new(),
-                temperature: None,
-                max_tokens: provider.max_tokens,
-                tools: None,
-                tool_choice: None,
-            };
-            let body = serde_json::to_value(request).unwrap();
-            assert_eq!(
-                body.get("max_tokens").cloned(),
-                expected.map(serde_json::Value::from)
-            );
-        }
-    }
-
-    #[test]
-    fn builder_uses_default_timeout_unless_overridden_with_positive_value() {
-        let builder = || CopilotModelProvider::builder("test");
-        assert_eq!(builder().build().timeout_secs, 120);
-        assert_eq!(builder().timeout_secs(0).build().timeout_secs, 120);
-        assert_eq!(builder().timeout_secs(30).build().timeout_secs, 30);
-    }
-
-    #[tokio::test]
-    async fn chat_sends_max_tokens_and_times_out_slow_response() {
-        assert_chat_options(
-            || {
-                Box::new(
-                    CopilotModelProvider::builder("test")
-                        .max_tokens(Some(512))
-                        .timeout_secs(1)
-                        .build(),
-                )
-            },
-            Some(512),
-            true,
-        )
-        .await;
-    }
 
     #[test]
     fn new_without_token() {
@@ -1316,8 +1090,6 @@ pub(super) mod tests {
         CopilotModelProvider {
             alias: "test".to_string(),
             github_token: None,
-            max_tokens: None,
-            timeout_secs: BASELINE_TIMEOUT_SECS,
             refresh_lock: Arc::new(Mutex::new(None)),
             token_dir: Some(dir),
         }
@@ -1670,33 +1442,5 @@ pub(super) mod tests {
             cache_dir.read_to_string(foreign_name).unwrap(),
             "foreign-content"
         );
-    }
-}
-
-#[cfg(test)]
-mod attempt_budget_tests {
-    use super::*;
-    use crate::bounded::tests as fixture;
-
-    #[tokio::test]
-    async fn copilot_shares_budget_across_calls() {
-        let server = fixture::server(vec![
-            fixture::Reply::json(200, fixture::CHAT_OK),
-            fixture::Reply::json(200, fixture::CHAT_OK),
-        ])
-        .await;
-        let provider = CopilotModelProvider {
-            max_tokens: None,
-            timeout_secs: BASELINE_TIMEOUT_SECS,
-            alias: "fixture".into(),
-            github_token: None,
-            token_dir: None,
-            refresh_lock: Arc::new(tokio::sync::Mutex::new(Some(CachedApiKey {
-                token: "fixture-key".into(),
-                api_endpoint: server.url.clone(),
-                expires_at: i64::MAX,
-            }))),
-        };
-        fixture::assert_two_requests(&provider, &server).await;
     }
 }

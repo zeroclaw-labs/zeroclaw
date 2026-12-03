@@ -158,6 +158,8 @@ struct RawMessage {
     #[serde(default)]
     pub(crate) reasoning_content: Option<String>,
     #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
     pub(crate) tool_calls: Option<Vec<ToolCall>>,
     #[serde(flatten)]
     pub(crate) extensions: serde_json::Map<String, serde_json::Value>,
@@ -166,16 +168,19 @@ impl From<RawMessage> for Message {
     fn from(raw: RawMessage) -> Self {
         use zeroclaw_api::model_provider::ProviderOutputBlock;
         let (content, mut output_blocks) = crate::output::assistant_content(raw.content.as_ref());
-        if let Some(reasoning) = &raw.reasoning_content {
-            output_blocks.insert(
-                0,
-                ProviderOutputBlock::Reasoning {
-                    representation: "reasoning_content".into(),
-                    bytes: reasoning.to_owned().into_bytes(),
-                    replay_requirement: "provider_defined".into(),
-                },
-            );
-        }
+        let reasoning_blocks = [
+            ("reasoning_content", raw.reasoning_content.as_ref()),
+            ("reasoning", raw.reasoning.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(representation, text)| {
+            text.map(|text| ProviderOutputBlock::Reasoning {
+                representation: representation.into(),
+                bytes: text.as_bytes().to_vec(),
+                replay_requirement: "provider_defined".into(),
+            })
+        });
+        drop(output_blocks.splice(0..0, reasoning_blocks));
         if let Some(calls) = &raw.tool_calls {
             for call in calls {
                 output_blocks.extend(crate::output::chat_tool_metadata(
@@ -202,7 +207,7 @@ impl From<RawMessage> for Message {
         }
         Self {
             content,
-            reasoning_content: raw.reasoning_content,
+            reasoning_content: raw.reasoning_content.or(raw.reasoning),
             tool_calls: raw.tool_calls,
             output_blocks,
         }
