@@ -2326,7 +2326,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(selected_route_api_key(&no_key, "custom.other", "fast-model"), None);
+        assert_eq!(
+            selected_route_api_key(&no_key, "custom.other", "fast-model"),
+            None
+        );
     }
 
     #[test]
