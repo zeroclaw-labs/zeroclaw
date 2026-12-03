@@ -154,7 +154,8 @@ database or independent history writer. Building the index costs time and
 memory proportional to the supplied window; it is not an incremental index
 over the entire installation. The search port remains an explicit caller capability; it builds a temporary index over an authorized window and is not a second history store.
 
-Execution recovery, caller wiring, and final legacy-writer removal remain follow-up layers. Native capture and migration must
+The coordinator below supplies recovery capabilities; live caller wiring and
+final legacy-writer removal remain follow-up layers. Native capture and migration must
 preserve current session isolation and erasure contracts and remain subject to
 the #10526 plaintext-first amendment and Core boundary decisions tracked in
 #12712. This contract alone does not establish crash recovery or enable replay.
