@@ -144,6 +144,16 @@ row but does not yet persist the index or replace existing session lists.
 Backend-independent lifecycle and authorized-window search ports let callers
 use this model without choosing concrete files or databases.
 
+`zeroclaw-infra::session_events::search::FullTextSearch` implements the search
+port over a caller-supplied message window. The caller must authorize and
+resolve erased content before supplying that window. Each query builds a
+temporary in-memory SQLite FTS5 index and returns matching positions in input
+order. Queries use case-insensitive literal substring semantics, including a
+scan for terms shorter than three characters. This adds no retained search
+database or independent history writer. Building the index costs time and
+memory proportional to the supplied window; it is not an incremental index
+over the entire installation. Entrances do not select this capability yet.
+
 Concrete backends, execution recovery, caller wiring, and one-way legacy
 migration remain follow-up layers. Native capture and migration must
 preserve current session isolation and erasure contracts and remain subject to

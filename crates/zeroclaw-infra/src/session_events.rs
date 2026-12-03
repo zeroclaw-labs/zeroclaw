@@ -34,6 +34,7 @@ mod filesystem;
 mod index;
 pub use index::{read_records as read_session_index, replace as replace_session_index};
 mod jsonl;
+pub mod search;
 mod sqlite_history;
 
 type SqlitePayloadRow = (String, String, Option<Vec<u8>>);
