@@ -15933,8 +15933,10 @@ pub struct RuntimeProfileConfig {
     /// channels, `0` also skips persisting the current turn's tool rows.
     /// `None` inherits the global default (2).
     pub keep_tool_context_turns: Option<usize>,
-    /// Maximum memory entries injected per turn. `None` inherits global default (5).
-    /// Set to `0` for unlimited.
+    /// Base number of memory candidates automatic memory injection requests
+    /// per session scope; reranking can multiply it. `None` inherits the
+    /// global default (5). Set to `0` for no profile limit. Requests are
+    /// capped at 1,024 candidates either way.
     pub memory_recall_limit: Option<usize>,
     /// How skills are injected into the system prompt for agents on this
     /// profile. `None` inherits the global `[skills] prompt_injection_mode`;

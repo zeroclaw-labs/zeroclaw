@@ -10657,13 +10657,16 @@ async fn process_channel_message_body(
                     query: msg.content.clone(),
                     sessions: memory_sessions.clone(),
                     suppress: false,
-                    // The relevance floor stays the context's resolved copy;
-                    // the rerank stage settings thread from the live config.
+                    // The relevance floor stays the context's resolved copy, and
+                    // the rerank stage settings come from the startup config. The
+                    // recall limit comes from this turn's config snapshot, which
+                    // includes an accepted reload.
                     cfg: zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
                         min_relevance_score: ctx.min_relevance_score,
                         ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                             &ctx.prompt_config.memory,
-                            ctx.prompt_config
+                            runtime_defaults
+                                .config
                                 .effective_memory_recall_limit(&ctx.agent_alias),
                         )
                     },

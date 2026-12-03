@@ -521,10 +521,12 @@ async fn characterize_workspace_file_cap_per_entry_point() {
 
 /// Converged: A, B and D all recall the runtime profile's
 /// `memory_recall_limit` through `Config::effective_memory_recall_limit`:
-/// the built-in default (5) when unset, the configured value when set, and
-/// no limit (`usize::MAX`) for `0`.
+/// the built-in default (5) when unset and the configured value when set.
+/// `0` (no profile limit) requests the injector's candidate ceiling,
+/// `rerank::MAX_CANDIDATE_POOL`, never an unbounded limit.
 #[tokio::test]
 async fn characterize_memory_recall_limit_per_entry_point() {
+    const CEILING: usize = zeroclaw_memory::rerank::MAX_CANDIDATE_POOL;
     let mut requested = Vec::new();
     for setting in [None, Some(9), Some(0)] {
         let h = Harness::new(
@@ -549,10 +551,7 @@ async fn characterize_memory_recall_limit_per_entry_point() {
         [
             (None, [vec![5], vec![5], vec![5]]),
             (Some(9), [vec![9], vec![9], vec![9]]),
-            (
-                Some(0),
-                [vec![usize::MAX], vec![usize::MAX], vec![usize::MAX]]
-            ),
+            (Some(0), [vec![CEILING], vec![CEILING], vec![CEILING]]),
         ],
         "recall limits requested by A, B, D per memory_recall_limit setting"
     );

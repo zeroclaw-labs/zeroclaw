@@ -1,13 +1,15 @@
 //! Characterization tests for the channel orchestrator's turn path, ahead of
 //! the convergence of the turn assemblers onto one runtime-owned ingress path.
 //!
-//! Each test drives `process_channel_message` (path C: every turn a channel
-//! peer starts) over one config and pins what the channel turn does today,
-//! divergences included. A pin is not an endorsement: the convergence will
-//! flip specific assertions on purpose as this path moves onto the
-//! runtime-owned assembler. When a test here fails, the channel turn's
-//! behaviour changed; confirm that was the intent and update the pin in the
-//! same change.
+//! The turn tests drive `process_channel_message` (path C: turns the channel
+//! orchestrator runs for chat-channel messages; verified channel webhooks use
+//! B and ACP uses D) over one config and pin what the channel turn does
+//! today, divergences included. The ingress test calls the envelope
+//! constructor the channel turn uses; it does not observe the loop. A pin is
+//! not an endorsement: the convergence will flip specific assertions on
+//! purpose as this path moves onto the runtime-owned assembler. When a test
+//! here fails, the channel turn's behaviour changed; confirm that was the
+//! intent and update the pin in the same change.
 //!
 //! The runtime crate's `agent::turn_characterization` tests pin the other
 //! entry points over the same kind of config: A (`loop_::run_inner`), B
@@ -15,12 +17,14 @@
 //! comment below names how C compares with them.
 //!
 //! The channel context comes from the orchestrator's own test builder. The
-//! fields `start_channels` derives from config (agent config, memory,
-//! iteration cap, pacing) are set from the harness config the way
-//! `start_channels` sets them, and every turn reaches only the scripted
-//! provider supplied here. The system prompt `start_channels` renders once at
-//! startup (workspace file cap, tool descriptions) is not reachable without
-//! starting channels, so it is not pinned here.
+//! agent config, workspace, iteration cap and pacing are set from the harness
+//! config the way `start_channels` derives them; that startup wiring itself
+//! is not exercised. Memory is a recording stand-in, not the per-agent memory
+//! factory `start_channels` uses.
+//! Every turn reaches only the scripted provider supplied here. The system
+//! prompt `start_channels` renders once at startup (workspace file cap, tool
+//! descriptions) is not reachable without starting channels, so it is not
+//! pinned here.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,10 +44,12 @@ use zeroclaw_config::schema::{
     RuntimeProfileConfig,
 };
 use zeroclaw_memory::{Memory, MemoryCategory, MemoryEntry};
-use zeroclaw_providers::{ChatRequest, ChatResponse, ModelProvider};
+use zeroclaw_providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
 use zeroclaw_runtime::observability::NoopObserver;
 
-use super::{ChannelRuntimeContext, channel_ingress_context, process_channel_message};
+use super::{
+    ChannelRuntimeContext, channel_history_cap, channel_ingress_context, process_channel_message,
+};
 
 /// The agent alias the orchestrator's shared test context builder stamps.
 const AGENT: &str = "test-agent";
@@ -59,17 +65,26 @@ const SUMMARY: &str = "char final summary";
 #[derive(Clone, Copy)]
 enum Script {
     Reply,
-    /// Two identical probe calls in the first response, then a reply.
+    /// Two identical text-protocol probe calls in the first response, then a
+    /// reply.
     DoubleProbe,
-    /// A fresh probe call on every request; the max-iteration summary prompt
-    /// gets [`SUMMARY`].
-    ProbeForever,
+    /// Native tool calling: a fresh native probe call whenever the request
+    /// offers tools, and [`SUMMARY`] when it offers none.
+    NativeProbeWhileOffered,
     /// A reply after this many seconds.
     Slow(u64),
 }
 
-/// Every tool-loop request the provider received, as (role, content) pairs.
-type Sent = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+/// One tool-loop request as the provider received it.
+struct Request {
+    /// (role, content) of each message.
+    messages: Vec<(String, String)>,
+    /// Names of the native tool specs offered; `None` when it offered none.
+    tools: Option<Vec<String>>,
+}
+
+/// Every tool-loop request the provider received, in order.
+type Sent = Arc<Mutex<Vec<Request>>>;
 
 struct ScriptedProvider {
     script: Script,
@@ -99,6 +114,10 @@ impl ModelProvider for ScriptedProvider {
         Ok("REPLY".into())
     }
 
+    fn supports_native_tools(&self) -> bool {
+        matches!(self.script, Script::NativeProbeWhileOffered)
+    }
+
     async fn chat(
         &self,
         request: ChatRequest<'_>,
@@ -110,30 +129,42 @@ impl ModelProvider for ScriptedProvider {
             .iter()
             .map(|message| (message.role.clone(), message.content.clone()))
             .collect();
-        let summary_prompt = messages
-            .last()
-            .is_some_and(|(_, content)| content.contains("Summarize what you accomplished"));
+        let tools: Option<Vec<String>> = request
+            .tools
+            .map(|specs| specs.iter().map(|spec| spec.name.clone()).collect());
+        let tools_offered = tools.is_some();
         let index = {
             let mut sent = self.sent.lock();
-            sent.push(messages);
+            sent.push(Request { messages, tools });
             sent.len()
         };
-        let probe = |n: usize| {
+        let text_probe = |n: usize| {
             format!("<tool_call>{{\"name\":\"{PROBE}\",\"arguments\":{{\"n\":{n}}}}}</tool_call>")
         };
-        let text = match self.script {
-            Script::DoubleProbe if index == 1 => format!("{}\n{}", probe(1), probe(1)),
-            Script::ProbeForever if summary_prompt => SUMMARY.into(),
-            Script::ProbeForever => probe(index),
+        let (text, tool_calls) = match self.script {
+            Script::DoubleProbe if index == 1 => (
+                Some(format!("{}\n{}", text_probe(1), text_probe(1))),
+                Vec::new(),
+            ),
+            Script::NativeProbeWhileOffered if tools_offered => (
+                None,
+                vec![ToolCall {
+                    id: format!("char-call-{index}"),
+                    name: PROBE.into(),
+                    arguments: format!("{{\"n\":{index}}}"),
+                    extra_content: None,
+                }],
+            ),
+            Script::NativeProbeWhileOffered => (Some(SUMMARY.into()), Vec::new()),
             Script::Slow(secs) => {
                 tokio::time::sleep(Duration::from_secs(secs)).await;
-                REPLY.into()
+                (Some(REPLY.into()), Vec::new())
             }
-            _ => REPLY.into(),
+            _ => (Some(REPLY.into()), Vec::new()),
         };
         Ok(ChatResponse {
-            text: Some(text),
-            tool_calls: Vec::new(),
+            text,
+            tool_calls,
             usage: None,
             reasoning_content: None,
         })
@@ -166,8 +197,13 @@ impl Tool for ProbeTool {
 
 // ── Recall-recording memory ─────────────────────────────────────────────────
 
-/// Records the `limit` of every recall and returns nothing.
-struct RecallLog(Arc<Mutex<Vec<usize>>>);
+/// The `(session scope, limit)` of each recall request, in order.
+type Recalls = Arc<Mutex<Vec<(Option<String>, usize)>>>;
+
+/// Records the session scope and `limit` of every recall request and returns
+/// nothing, so it sees what the caller asks for, not what a storage backend
+/// would fetch.
+struct RecallLog(Recalls);
 
 impl Attributable for RecallLog {
     fn role(&self) -> Role {
@@ -196,11 +232,11 @@ impl Memory for RecallLog {
         &self,
         _query: &str,
         limit: usize,
-        _session_id: Option<&str>,
+        session_id: Option<&str>,
         _since: Option<&str>,
         _until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.0.lock().push(limit);
+        self.0.lock().push((session_id.map(str::to_string), limit));
         Ok(Vec::new())
     }
     async fn get(&self, _key: &str) -> anyhow::Result<Option<MemoryEntry>> {
@@ -242,24 +278,24 @@ impl Memory for RecallLog {
         _allowed_agent_ids: &[&str],
         _query: &str,
         limit: usize,
-        _session_id: Option<&str>,
+        session_id: Option<&str>,
         _since: Option<&str>,
         _until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.0.lock().push(limit);
+        self.0.lock().push((session_id.map(str::to_string), limit));
         Ok(Vec::new())
     }
 }
 
 // ── Recording channel ───────────────────────────────────────────────────────
 
-/// What the channel turn delivered, in order.
+/// What the channel turn delivered, and to which recipient, in order.
 #[derive(Debug, Clone, PartialEq)]
 enum Delivered {
     /// A final reply (`send_final`).
-    Final(String),
+    Final { to: String, text: String },
     /// Anything else: tool notices and error notices (`send`).
-    Notice(String),
+    Notice { to: String, text: String },
 }
 
 #[derive(Default)]
@@ -282,15 +318,17 @@ impl Channel for CharChannel {
         CHANNEL
     }
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
-        self.delivered
-            .lock()
-            .push(Delivered::Notice(message.content.clone()));
+        self.delivered.lock().push(Delivered::Notice {
+            to: message.recipient.clone(),
+            text: message.content.clone(),
+        });
         Ok(())
     }
     async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
-        self.delivered
-            .lock()
-            .push(Delivered::Final(message.content.clone()));
+        self.delivered.lock().push(Delivered::Final {
+            to: message.recipient.clone(),
+            text: message.content.clone(),
+        });
         Ok(())
     }
     async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
@@ -306,7 +344,7 @@ struct Harness {
     config: Config,
     script: Script,
     sent: Sent,
-    recalls: Arc<Mutex<Vec<usize>>>,
+    recalls: Recalls,
     probe_calls: Arc<AtomicUsize>,
     channel: Arc<CharChannel>,
 }
@@ -353,6 +391,7 @@ impl Harness {
                 ..Default::default()
             },
         );
+        std::fs::create_dir_all(config.agent_workspace_dir(AGENT)).expect("agent workspace");
         Self {
             _root: root,
             config,
@@ -385,9 +424,11 @@ impl Harness {
             vec![Box::new(ProbeTool(Arc::clone(&self.probe_calls)))],
         );
         assert_eq!(base.agent_alias.as_str(), AGENT, "shared builder alias");
-        // The shared builder fixes these; `start_channels` derives them from
-        // config exactly like this.
+        // The shared builder fixes these. `start_channels` derives the
+        // workspace, iteration cap and pacing from config like this; memory is
+        // the recording stand-in instead of the per-agent memory factory.
         Arc::new(ChannelRuntimeContext {
+            workspace_dir: Arc::new(self.config.agent_workspace_dir(AGENT)),
             memory: Arc::new(RecallLog(Arc::clone(&self.recalls))),
             max_tool_iterations: self.config.effective_max_tool_iterations(AGENT),
             pacing: self.config.pacing.clone(),
@@ -399,7 +440,8 @@ impl Harness {
     async fn turn(&self, ctx: &Arc<ChannelRuntimeContext>, id: &str, content: &str) {
         let message = ChannelMessage {
             id: id.into(),
-            sender: "char-sender".into(),
+            // The space shows the sender scope is the sanitized sender.
+            sender: "char sender".into(),
             reply_target: "char-room".into(),
             content: content.into(),
             channel: CHANNEL.into(),
@@ -422,7 +464,7 @@ impl Harness {
     /// Roles of request `index`, and whether it carries each of `markers`.
     fn request_shape(&self, index: usize, markers: &[&str]) -> (Vec<String>, Vec<bool>) {
         let sent = self.sent.lock();
-        let messages = &sent[index];
+        let messages = &sent[index].messages;
         (
             messages.iter().map(|(role, _)| role.clone()).collect(),
             markers
@@ -441,10 +483,13 @@ fn roles(roles: &[&str]) -> Vec<String> {
 
 /// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
-/// Memory recall limit: the channel turn recalls the runtime profile's
-/// `memory_recall_limit` (`Config::effective_memory_recall_limit`), as A, B
-/// and D do. A message outside a group recalls once per session scope: the
-/// conversation history key and the sender. A, B and D recall once per turn.
+/// Memory recall limit: the channel turn's memory injector asks for the
+/// runtime profile's `memory_recall_limit`
+/// (`Config::effective_memory_recall_limit`), as A, B and D do. A message
+/// outside a group makes one request per session scope, in this order: the
+/// conversation history key, then the sanitized sender; A, B and D make one
+/// per turn. The recorder observes the injector's requests, not what a
+/// storage backend would fetch for them.
 #[tokio::test]
 async fn characterize_channel_memory_recall_limit() {
     let h = Harness::new(
@@ -458,13 +503,75 @@ async fn characterize_channel_memory_recall_limit() {
 
     h.turn(&ctx, "char-1", "hello").await;
 
+    let recalls = h.recalls.lock().clone();
+    let recalls: Vec<(Option<&str>, usize)> = recalls
+        .iter()
+        .map(|(scope, limit)| (scope.as_deref(), *limit))
+        .collect();
     assert_eq!(
+        (h.config.effective_memory_recall_limit(AGENT), recalls),
         (
-            h.config.effective_memory_recall_limit(AGENT),
-            h.recalls.lock().clone(),
+            9,
+            vec![
+                (Some("char-channel_char-room_char_sender"), 9),
+                (Some("char_sender"), 9),
+            ]
         ),
-        (9, vec![9, 9]),
-        "configured memory_recall_limit, and the limit C requested per session scope"
+        "configured memory_recall_limit, and the (session scope, limit) of each recall C requested, in order"
+    );
+}
+
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
+///
+/// Memory recall limit across a config reload: each channel turn resolves
+/// the limit from its per-turn config snapshot, so a reload accepted between
+/// two turns on the same context applies to the next turn's requests.
+#[tokio::test]
+async fn characterize_channel_memory_recall_limit_after_reload() {
+    let h = Harness::new(
+        Script::Reply,
+        RuntimeProfileConfig {
+            memory_recall_limit: Some(9),
+            ..Default::default()
+        },
+    );
+    let ctx = h.context();
+    h.turn(&ctx, "char-1", "hello").await;
+
+    // Install a reload the way an accepted config update does: the new
+    // config under the next generation, with the provider cached for it.
+    let mut reloaded = h.config.clone();
+    reloaded
+        .runtime_profiles
+        .get_mut("char")
+        .expect("the harness runtime profile")
+        .memory_recall_limit = Some(3);
+    let snapshot = super::runtime_defaults_snapshot(&ctx);
+    let generation = snapshot.generation + 1;
+    ctx.provider_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            super::provider_cache_key(&snapshot.defaults.default_model_provider, None, generation),
+            Arc::new(ScriptedProvider {
+                script: h.script,
+                sent: Arc::clone(&h.sent),
+            }),
+        );
+    *ctx.runtime_defaults_override
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(super::ChannelRuntimeOverride {
+        config: Arc::new(reloaded),
+        defaults: snapshot.defaults,
+        generation,
+    }));
+    h.turn(&ctx, "char-2", "hello again").await;
+
+    let limits: Vec<usize> = h.recalls.lock().iter().map(|(_, limit)| *limit).collect();
+    assert_eq!(
+        limits,
+        [9, 9, 3, 3],
+        "limits C requested per session scope: the turn before the reload, then the turn after it"
     );
 }
 
@@ -494,9 +601,11 @@ async fn characterize_channel_session_history() {
 
 /// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
-/// History cap: the channel keeps at most the runtime profile's
-/// `max_history_messages` cached messages per sender (50 when unset), counted
-/// in messages, not exchanges, and drops the oldest first.
+/// History cap: the channel keeps at most `channel_history_cap` cached
+/// messages per sender, which resolves to a positive `max_history_messages`
+/// from the runtime profile, otherwise 50 (asserted as the resolved value,
+/// since three turns cannot reach it). The cap counts messages, not exchanges, and
+/// drops the oldest first.
 #[tokio::test]
 async fn characterize_channel_history_cap() {
     let mut third_turns = Vec::new();
@@ -519,6 +628,7 @@ async fn characterize_channel_history_cap() {
         assert_eq!(h.sent.lock().len(), 3, "one request per turn");
         third_turns.push((
             cap,
+            channel_history_cap(&ctx),
             h.request_shape(2, &["first char turn", "second char turn"]),
         ));
     }
@@ -528,6 +638,7 @@ async fn characterize_channel_history_cap() {
         [
             (
                 None,
+                50,
                 (
                     roles(&["system", "user", "assistant", "user", "assistant", "user"]),
                     vec![true, true],
@@ -535,27 +646,31 @@ async fn characterize_channel_history_cap() {
             ),
             (
                 Some(3),
+                3,
                 (
                     roles(&["system", "user", "assistant", "user"]),
                     vec![false, true],
                 ),
             ),
         ],
-        "third-turn request roles, and whether it carries the first and second messages, per max_history_messages"
+        "per max_history_messages: the resolved cap, then the third-turn request roles and whether it carries the first and second messages"
     );
 }
 
 /// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
-/// Iteration cap: the channel turn runs the runtime profile's
-/// `max_tool_iterations` tool rounds, then asks the model for a tools-free
-/// summary and delivers it as the final reply
+/// Iteration cap: with a native tool-calling provider, the channel turn runs
+/// the runtime profile's `max_tool_iterations` tool rounds with the tools
+/// offered, then makes one more request that offers no tools and delivers its
+/// answer, followed by the runtime's localized stop notice, as the final reply
 /// (`MaxIterationBehavior::GracefulSummary` from `LoopKnobs::default()`), like
 /// A, B and D's streamed turn; D's non-streamed `Agent::turn` fails instead.
+/// The provider answers from whether tools were offered, not from the summary
+/// prompt's wording.
 #[tokio::test]
 async fn characterize_channel_max_iteration_behaviour() {
     let h = Harness::new(
-        Script::ProbeForever,
+        Script::NativeProbeWhileOffered,
         RuntimeProfileConfig {
             max_tool_iterations: 2,
             ..Default::default()
@@ -565,22 +680,34 @@ async fn characterize_channel_max_iteration_behaviour() {
 
     h.turn(&ctx, "char-1", "loop").await;
 
-    let outcome = match h.last_delivered() {
-        Some(Delivered::Final(reply)) if reply.contains(SUMMARY) => "summary".to_string(),
-        Some(Delivered::Notice(notice)) if notice.contains("maximum tool iterations") => {
-            "cap error".to_string()
-        }
-        other => format!("{other:?}"),
-    };
+    let tools_offered: Vec<Option<Vec<String>>> = h
+        .sent
+        .lock()
+        .iter()
+        .map(|request| request.tools.clone())
+        .collect();
+    let probe_offered = Some(vec![PROBE.to_string()]);
+    let stop_notice = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+        "turn-max-iterations-reached",
+        &[("max_iterations", "2")],
+    );
     assert_eq!(
         (
             ctx.max_tool_iterations,
             h.probe_calls.load(Ordering::SeqCst),
-            h.sent.lock().len(),
-            outcome.as_str(),
+            tools_offered,
+            h.last_delivered(),
         ),
-        (2, 2, 3, "summary"),
-        "iteration cap, probe executions, model requests, and the outcome delivered at the cap (C)"
+        (
+            2,
+            2,
+            vec![probe_offered.clone(), probe_offered, None],
+            Some(Delivered::Final {
+                to: "char-room".into(),
+                text: format!("{SUMMARY}\n\n{stop_notice}"),
+            }),
+        ),
+        "iteration cap, probe executions, tools offered per model request, and the final delivery (C)"
     );
 }
 
@@ -598,7 +725,13 @@ async fn characterize_channel_duplicate_tool_call_handling() {
 
     assert_eq!(
         (h.probe_calls.load(Ordering::SeqCst), h.last_delivered()),
-        (1, Some(Delivered::Final(REPLY.to_string()))),
+        (
+            1,
+            Some(Delivered::Final {
+                to: "char-room".into(),
+                text: REPLY.into(),
+            })
+        ),
         "probe executions for one response carrying the same call twice, and the reply (C)"
     );
 }
@@ -608,9 +741,10 @@ async fn characterize_channel_duplicate_tool_call_handling() {
 /// Pacing source: the channel turn applies the context's `pacing`, which
 /// `start_channels` copies from `config.pacing` at startup (the harness copies
 /// it the same way), so a 1 s `step_timeout_secs` stops the slow model, like
-/// A; B runs on `PacingConfig::default()` and waits it out. The stop reaches
-/// the sender as an error notice.
-#[tokio::test]
+/// A; B runs on `PacingConfig::default()` and waits it out. The stop is
+/// delivered to the message's reply target as an error notice, not a final
+/// reply. The clock is paused, so the timeout wins deterministically.
+#[tokio::test(start_paused = true)]
 async fn characterize_channel_pacing_source() {
     let mut h = Harness::new(Script::Slow(3), RuntimeProfileConfig::default());
     h.config.pacing.step_timeout_secs = Some(1);
@@ -618,29 +752,31 @@ async fn characterize_channel_pacing_source() {
 
     h.turn(&ctx, "char-1", "slow").await;
 
-    let outcome = match h.last_delivered() {
-        Some(Delivered::Final(reply)) if reply.contains(REPLY) => "reply".to_string(),
-        Some(Delivered::Notice(notice)) if notice.contains("step_timeout_secs") => {
-            "step timeout".to_string()
+    let outcome: (String, String) = match h.last_delivered() {
+        Some(Delivered::Final { to, text }) if text.contains(REPLY) => ("reply".into(), to),
+        Some(Delivered::Notice { to, text }) if text.contains("step_timeout_secs") => {
+            ("step timeout notice".into(), to)
         }
-        other => format!("{other:?}"),
+        other => (format!("{other:?}"), String::new()),
     };
     assert_eq!(
-        outcome, "step timeout",
-        "outcome under a 1 s configured step timeout (C)"
+        outcome,
+        ("step timeout notice".to_string(), "char-room".to_string()),
+        "what was delivered, and to whom, under a 1 s configured step timeout (C)"
     );
 }
 
 /// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
-/// Turn origin: the channel turn hands the loop `channel_ingress_context` of
-/// the inbound message: a `Channel` origin with the message id, the
-/// platform's stable sender id over the display sender, the channel kind and
-/// alias, and an untrusted external source. A and B forward the origin their
-/// caller passes in a trusted internal envelope; D stamps `agent_direct()`.
-/// The runtime's ingress probe is private to the runtime crate's own tests,
-/// so this pins the envelope the channel call site builds rather than what
-/// the loop observes.
+/// Turn origin: `channel_ingress_context`, the constructor the channel turn's
+/// call site uses for the loop's ingress, builds a `Channel` origin with the
+/// message id, the platform's stable sender id over the display sender, the
+/// channel kind and alias, and an untrusted external source. A and B forward
+/// the origin their caller passes in a trusted internal envelope; D stamps
+/// `agent_direct()`. This checks the constructor's output only. The runtime's
+/// ingress probe is private to the runtime crate's own tests, so neither this
+/// test nor the turn tests observe what the loop receives, and a call site
+/// that passed a different envelope would not fail here.
 #[test]
 fn characterize_channel_ingress_context() {
     let message = ChannelMessage {
@@ -668,6 +804,6 @@ fn characterize_channel_ingress_context() {
             origin: TurnOrigin::Channel,
             internal_principal: None,
         },
-        "ingress the channel turn hands the loop for an aliased message with a platform sender id (C)"
+        "channel_ingress_context output for an aliased message with a platform sender id (C)"
     );
 }
