@@ -2297,13 +2297,15 @@ mod tests {
 
     #[test]
     fn selected_route_credentials_match_profile_and_model_exactly() {
-        let mut config = zeroclaw_config::schema::Config::default();
-        config.model_routes = vec![zeroclaw_config::schema::ModelRouteConfig {
-            hint: "fast".into(),
-            model_provider: "custom.other".into(),
-            model: "fast-model".into(),
-            api_key: Some("fixture-route-credential".into()),
-        }];
+        let config = zeroclaw_config::schema::Config {
+            model_routes: vec![zeroclaw_config::schema::ModelRouteConfig {
+                hint: "fast".into(),
+                model_provider: "custom.other".into(),
+                model: "fast-model".into(),
+                api_key: Some("fixture-route-credential".into()),
+            }],
+            ..Default::default()
+        };
         assert_eq!(
             selected_route_api_key(&config, "custom.other", "fast-model"),
             Some("fixture-route-credential")
@@ -2315,11 +2317,16 @@ mod tests {
         ] {
             assert_eq!(selected_route_api_key(&config, provider, model), None);
         }
-        config.model_routes[0].api_key = None;
-        assert_eq!(
-            selected_route_api_key(&config, "custom.other", "fast-model"),
-            None
-        );
+        let no_key = zeroclaw_config::schema::Config {
+            model_routes: vec![zeroclaw_config::schema::ModelRouteConfig {
+                hint: "fast".into(),
+                model_provider: "custom.other".into(),
+                model: "fast-model".into(),
+                api_key: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(selected_route_api_key(&no_key, "custom.other", "fast-model"), None);
     }
 
     #[test]
