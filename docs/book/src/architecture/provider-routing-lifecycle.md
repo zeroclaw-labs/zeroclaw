@@ -79,6 +79,20 @@ separate from readable thinking; the existing `ReasoningFinalized` projection
 continues to serve current input consumers without creating a second canonical
 copy in capture. The typed input/replay cutover remains dependent work.
 
+Gemini decodes a single complete response for structured and text-returning
+entrypoints. Capture observes its ordered parts before text projection, including
+thought signatures, opaque future parts, media, served model and finish reason.
+The existing thinking-only display fallback happens after capture; it does not
+create an answer-text observation. Media-only output remains valid. Nested OAuth
+responses inherit outer usage and model version when the inner response omits
+them. HTTP and protocol errors retain their existing typed evidence boundaries.
+
+Gemini input usage includes prompt and tool-use prompt tokens; output includes
+candidate and thinking tokens. Cached content is reported as cache reads already
+included in the prompt count, never added twice. Generation usage does not report
+cache creation, so that count remains absent. Authentication, request construction
+and input marker rendering retain their existing owners.
+
 The shared SSE completion guard reports `MissingFinal` when its adapter's
 required completion signal is absent. Anthropic read deadlines report
 `ResponseTimeout`; other reader errors keep their original I/O cause. These

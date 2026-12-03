@@ -97,3 +97,127 @@ fn legacy_response_blocks_need_no_new_fields_and_media_metadata_has_no_binary_co
     assert!(metadata["fields"]["source"].get("data").is_none());
     assert!(metadata["fields"]["source"].get("media_type").is_none());
 }
+
+#[test]
+fn gemini_reasoning_signature_and_inline_media_survive_classification() {
+    let thought = serde_json::json!({"thought":true,"text":"fixture thought","thoughtSignature":"opaque","futureField":{"kept":true}});
+    let ProviderOutputBlock::Reasoning { bytes, .. } = gemini_block(&thought) else {
+        panic!("reasoning");
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).expect("part"),
+        thought
+    );
+    assert!(
+        matches!(gemini_block(&serde_json::json!({"inlineData":{"mimeType":"image/png","data":"AQID"}})),
+        ProviderOutputBlock::Media {source:ProviderMediaSource::Bytes {bytes},..} if bytes==vec![1,2,3])
+    );
+    assert!(
+        matches!(gemini_block(&serde_json::json!({"fileData":{"mimeType":"video/mp4","fileUri":"https://fixture.invalid/video"}})),
+        ProviderOutputBlock::Media {source:ProviderMediaSource::Reference {locator,..},..} if locator=="https://fixture.invalid/video")
+    );
+}
+
+#[test]
+fn gemini_signature_does_not_turn_text_or_tool_into_reasoning() {
+    let text = serde_json::json!({
+        "text":"visible answer", "thoughtSignature":"sk-fixture-continuation",
+        "futureField":{"token":"fixture-token"},
+    });
+    let blocks = gemini_blocks(&text);
+    assert!(matches!(&blocks[0],ProviderOutputBlock::Text {text} if text=="visible answer"));
+    let ProviderOutputBlock::Reasoning { bytes, .. } = &blocks[1] else {
+        panic!("explicit replay metadata");
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(bytes).expect("replay metadata"),
+        serde_json::json!({"thoughtSignature":"sk-fixture-continuation"}),
+        "replay metadata does not duplicate the ordinary text or future fields",
+    );
+    assert!(
+        matches!(&blocks[2], ProviderOutputBlock::Other {content,..} if content == &serde_json::json!({"futureField":{"token":"fixture-token"}}))
+    );
+    let call = serde_json::json!({"functionCall":{"id":"fixture-call","name":"fixture_tool","args":{"value":1}},"thoughtSignature":"sk-fixture-continuation"});
+    let blocks = gemini_blocks(&call);
+    assert_eq!(blocks.len(), 1, "tool replay metadata already has an owner");
+    assert!(
+        matches!(&blocks[0],ProviderOutputBlock::ToolCall {call} if call.id=="fixture-call" && call.name=="fixture_tool" && call.extra_content.as_ref() == Some(&serde_json::json!({"thoughtSignature":"sk-fixture-continuation"})))
+    );
+}
+
+#[test]
+fn gemini_thought_preserves_original_text_signatures_and_unknown_fields() {
+    let thought = serde_json::json!({
+        "thought":true, "text":"ordinary api_key=fixture-key",
+        "thoughtSignature":"sk-fixture-continuation",
+        "futureField":{"token":"fixture-token","signature":"sk-untrusted-signature"},
+    });
+    let ProviderOutputBlock::Reasoning { bytes, .. } = gemini_block(&thought) else {
+        panic!("reasoning");
+    };
+    let value: Value = serde_json::from_slice(&bytes).expect("thought");
+    assert_eq!(value, thought);
+
+    let malformed = serde_json::json!({
+        "thought":true, "text":"ordinary",
+        "thoughtSignature":{"api_key":"fixture-key"},
+    });
+    let ProviderOutputBlock::Reasoning { bytes, .. } = gemini_block(&malformed) else {
+        panic!("reasoning");
+    };
+    let value: Value = serde_json::from_slice(&bytes).expect("malformed signature");
+    assert_eq!(value, malformed);
+}
+
+#[test]
+fn gemini_media_signature_metadata_does_not_duplicate_binary_content() {
+    let blocks = gemini_blocks(&serde_json::json!({
+        "inlineData":{"mimeType":"image/png","data":"AQID","displayName":"fixture.png"},
+        "thoughtSignature":"sk-fixture-continuation",
+    }));
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(
+        &blocks[0], ProviderOutputBlock::Media {
+            source: ProviderMediaSource::Bytes { bytes }, ..
+        } if bytes == &[1, 2, 3]
+    ));
+    let ProviderOutputBlock::Reasoning { bytes, .. } = &blocks[1] else {
+        panic!("replay metadata");
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(bytes).expect("replay metadata"),
+        serde_json::json!({"thoughtSignature":"sk-fixture-continuation"}),
+    );
+    let ProviderOutputBlock::Other { content, .. } = &blocks[2] else {
+        panic!("media metadata");
+    };
+    assert_eq!(
+        content,
+        &serde_json::json!({"inlineData":{"displayName":"fixture.png"}})
+    );
+}
+
+#[test]
+fn gemini_signature_only_and_future_parts_keep_known_replay_bytes() {
+    for future in [false, true] {
+        let mut part = serde_json::json!({"thoughtSignature":"sk-fixture-continuation"});
+        if future {
+            part["futureField"] = serde_json::json!({"token":"fixture-token"});
+        }
+        let blocks = gemini_blocks(&part);
+        assert_eq!(blocks.len(), if future { 2 } else { 1 });
+        let ProviderOutputBlock::Reasoning { bytes, .. } = &blocks[0] else {
+            panic!("known opaque signature");
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(bytes).expect("replay metadata"),
+            serde_json::json!({"thoughtSignature":"sk-fixture-continuation"}),
+        );
+        if future {
+            assert!(matches!(
+                &blocks[1], ProviderOutputBlock::Other { content, .. }
+                    if content == &serde_json::json!({"futureField":{"token":"fixture-token"}})
+            ));
+        }
+    }
+}
