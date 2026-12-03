@@ -915,7 +915,6 @@ impl AcpSessionStore {
     /// (RFC 7141 F2) without hydrating its full message history. Returns
     /// `Ok(None)` when the session does not exist, `Ok(Some(None))` for a
     /// NULL-owner (unscoped/legacy) row, and `Ok(Some(Some(id)))` when owned.
-    #[allow(clippy::option_option)]
     pub fn session_principal(&self, session_uuid: &str) -> Result<Option<Option<String>>> {
         let conn = self.conn.lock();
         let row = conn.query_row(

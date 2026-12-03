@@ -43,7 +43,6 @@ fn exact_request_replay_active() -> bool {
 /// A model_provider that speaks the OpenAI-compatible chat completions API.
 /// Used by: Venice, Vercel AI Gateway, Cloudflare AI Gateway, Moonshot,
 /// Synthetic, `OpenCode` Zen, `OpenCode` Go, `Z.AI`, `GLM`, `MiniMax`, Bedrock, Qianfan, Groq, Mistral, `xAI`, etc.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 pub struct OpenAiCompatibleModelProvider {
     /// `[providers.models.<alias>]` key this provider was constructed
@@ -221,7 +220,7 @@ fn zhipu_jwt_bearer(credential: &str) -> Result<String, String> {
         return Err("Zhipu API key must contain non-empty id and secret components".to_string());
     }
 
-    #[allow(clippy::cast_possible_truncation)] // millis won't exceed u64 until year 584 million
+    // millis won't exceed u64 until year 584 million
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?

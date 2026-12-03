@@ -11384,10 +11384,7 @@ mod tests {
         let messages = vec![
             ChatMessage::tool(native_tool_content),
             ChatMessage::assistant("I generated the screenshot.".to_string()),
-            ChatMessage::user(format!(
-                "Now inspect this [IMAGE:{}]",
-                fresh_path.display().to_string()
-            )),
+            ChatMessage::user(format!("Now inspect this [IMAGE:{}]", fresh_path.display())),
         ];
 
         let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
@@ -12452,9 +12449,9 @@ mod tests {
         }
 
         let messages = vec![
-            ChatMessage::user(format!("[IMAGE:{}]\nOld", paths[0].display().to_string())),
-            ChatMessage::user(format!("[IMAGE:{}]\nMid", paths[1].display().to_string())),
-            ChatMessage::user(format!("[IMAGE:{}]\nNew", paths[2].display().to_string())),
+            ChatMessage::user(format!("[IMAGE:{}]\nOld", paths[0].display())),
+            ChatMessage::user(format!("[IMAGE:{}]\nMid", paths[1].display())),
+            ChatMessage::user(format!("[IMAGE:{}]\nNew", paths[2].display())),
         ];
 
         let config = MultimodalConfig {
