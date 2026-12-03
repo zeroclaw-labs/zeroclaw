@@ -139,6 +139,19 @@ The single request path observes the response before text projection using the
 existing dispatch recorder. AWS credential resolution and SigV4 signing remain
 adapter-owned.
 
+ACP CLI adapters capture matching-session updates before their visible-reply
+projection: text, thought chunks, media, provider-native tools, usage updates
+and future update kinds. Native tool activity is protocol evidence, not a
+local tool proposal. Permission requests and selected/sent responses remain
+separate observations under the existing permission policy. Authentication
+frames and wrong-session content are excluded. Context-size/cost reports stay
+in their original protocol shape instead of being guessed into token counters.
+The existing dispatch recorder owns the trace and avoids appending the final
+display projection a second time. Protocol I/O shares one request deadline;
+an in-flight durable observation settles before another read or write checks
+that deadline. The process owner still tears down the child tree. Public ACP
+remote errors retain their phase-only display and opaque source-chain policy.
+
 Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
 thinking and inline think-tag representations remain reasoning blocks; inline
 bytes include their delimiters, so an unclosed tag remains distinguishable.

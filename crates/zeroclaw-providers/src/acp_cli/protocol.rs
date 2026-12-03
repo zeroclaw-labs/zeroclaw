@@ -1,7 +1,8 @@
 //! Bounded one-shot ACP client for CLI agents that speak ACP over stdio.
 //!
 //! The wire sequence is initialize → authenticate → session/new →
-//! session/prompt. Assistant text arrives in `session/update` notifications.
+//! session/prompt. Matching-session updates cross the existing capture port
+//! before the one-shot visible-text projection. Authentication frames do not.
 //! Every input frame and aggregate byte count is bounded before allocation
 //! grows. Server permission requests follow the explicit per-alias policy
 //! supplied by the provider and otherwise select reject-once so the tool fails
@@ -21,6 +22,7 @@ use zeroclaw_api::jsonrpc::{
     ACP_PROTOCOL_VERSION, JSONRPC_VERSION, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
     error_codes::METHOD_NOT_FOUND, field,
 };
+use zeroclaw_api::model_provider::{ChatResponse, ProviderOutputBlock, StreamEvent};
 
 /// Maximum size of one newline-delimited JSON-RPC frame.
 ///
@@ -104,10 +106,28 @@ impl AcpPromptContent {
 
 #[derive(Debug, Error)]
 pub(crate) enum AcpError {
+    #[error("ACP request timed out")]
+    Timeout {
+        #[source]
+        source: crate::traits::StreamError,
+    },
+    #[error("ACP session capture failed")]
+    Capture {
+        #[source]
+        source: anyhow::Error,
+    },
     #[error("ACP transport failed while writing {phase}")]
-    Write { phase: &'static str },
+    Write {
+        phase: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("ACP transport failed while reading {phase}")]
-    Read { phase: &'static str },
+    Read {
+        phase: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("ACP process closed before {phase} completed")]
     Closed { phase: &'static str },
     #[error("ACP stdout frame exceeded {limit} bytes")]
@@ -119,7 +139,11 @@ pub(crate) enum AcpError {
     #[error("ACP assistant output exceeded {limit} bytes")]
     AssistantLimit { limit: usize },
     #[error("ACP returned invalid JSON during {phase}")]
-    InvalidJson { phase: &'static str },
+    InvalidJson {
+        phase: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
     /// Classified child details remain available for capture, while public
     /// text and the source chain keep their existing phase-only contract.
     #[error("ACP returned an error during {phase}{code}", code = public_remote_error_code(.failure))]
@@ -157,6 +181,8 @@ impl AcpError {
 
     pub(crate) fn error_key(&self) -> &'static str {
         match self {
+            Self::Timeout { .. } => "timeout",
+            Self::Capture { .. } => "capture_failed",
             Self::Write { .. } => "acp_write_failed",
             Self::Read { .. } => "acp_read_failed",
             Self::Closed { .. } => "acp_closed",
@@ -175,6 +201,38 @@ impl AcpError {
             Self::SessionPolicy { .. } => "acp_session_policy",
         }
     }
+}
+
+tokio::task_local! {
+    static REQUEST_DEADLINE: tokio::time::Instant;
+}
+
+pub(crate) async fn scope_deadline<F: std::future::Future>(
+    duration: std::time::Duration,
+    future: F,
+) -> F::Output {
+    // Production callers clamp this budget to at most one hour in their
+    // builders; it cannot overflow Instant. Persistence is outside the race.
+    REQUEST_DEADLINE
+        .scope(tokio::time::Instant::now() + duration, future)
+        .await
+}
+
+async fn deadline_io<F: std::future::Future>(future: F) -> Result<F::Output, AcpError> {
+    let Ok(deadline) = REQUEST_DEADLINE.try_with(|deadline| *deadline) else {
+        return Ok(future.await);
+    };
+    let elapsed = || AcpError::Timeout {
+        source: crate::traits::StreamError::ResponseTimeout("ACP deadline elapsed".into()),
+    };
+    // A durable observation may finish after the deadline. Settle it before
+    // checking the budget for another read or permission response.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(elapsed());
+    }
+    tokio::time::timeout_at(deadline, future)
+        .await
+        .map_err(|_| elapsed())
 }
 
 /// Provider identity used to label public ACP errors and stable log keys.
@@ -473,6 +531,29 @@ where
         Some(session_id.as_str()),
     )
     .await?;
+    if let Some(reason) = prompt_result
+        .get("stopReason")
+        .or_else(|| prompt_result.get("stop_reason"))
+    {
+        observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"finish", "protocol":"acp", "stop_reason":reason,
+        })))
+        .await?;
+    }
+    if let Some(fields) = prompt_result.as_object() {
+        let fields: serde_json::Map<String, Value> = fields
+            .iter()
+            .filter(|(key, _)| !["stopReason", "stop_reason"].contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !fields.is_empty() {
+            observe(&StreamEvent::OutputBlock(ProviderOutputBlock::Other {
+                type_name: "acp.prompt_result".into(),
+                content: fields.into(),
+            }))
+            .await?;
+        }
+    }
     reject_failed_stop_reason(&prompt_result)?;
 
     settle_trailing_output(
@@ -487,7 +568,22 @@ where
     if trimmed.is_empty() {
         return Err(AcpError::EmptyOutput);
     }
-    Ok(trimmed.to_string())
+    let text = trimmed.to_string();
+    // The complete trace includes progress before display resets and the
+    // untrimmed chunks. Do not append the returned display projection again.
+    crate::dispatch::capture::observe_adapter_response(
+        &ChatResponse {
+            text: Some(text.clone()),
+            output_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        },
+        true,
+    )
+    .await
+    .map_err(|source| AcpError::Capture { source })?;
+    Ok(text)
 }
 
 struct AcpReader<R> {
@@ -523,19 +619,17 @@ where
             if trimmed.is_empty() {
                 continue;
             }
-            let message =
-                serde_json::from_slice(trimmed).map_err(|_| AcpError::InvalidJson { phase })?;
+            let message = serde_json::from_slice(trimmed)
+                .map_err(|source| AcpError::InvalidJson { phase, source })?;
             return Ok(Some(message));
         }
     }
 
     async fn read_frame(&mut self, phase: &'static str) -> Result<Option<Vec<u8>>, AcpError> {
         loop {
-            let available = self
-                .inner
-                .fill_buf()
-                .await
-                .map_err(|_| AcpError::Read { phase })?;
+            let available = deadline_io(self.inner.fill_buf())
+                .await?
+                .map_err(|source| AcpError::Read { phase, source })?;
             if available.is_empty() {
                 return if self.pending_frame.is_empty() {
                     Ok(None)
@@ -616,6 +710,7 @@ where
 
         if message.get(field::METHOD).is_some() && message.get(field::ID).is_some() {
             if session_matches(&message, session_id) {
+                observe_session_message(&message, session_id).await?;
                 discard_non_final_output(&message, assistant);
                 handle_server_request(stdin, &message, permission_policy).await?;
             } else {
@@ -627,6 +722,7 @@ where
         }
         if message.get(field::METHOD).is_some() && message.get(field::ID).is_none() {
             if session_matches(&message, session_id) {
+                observe_session_message(&message, session_id).await?;
                 discard_non_final_output(&message, assistant);
                 append_agent_message_chunk(&message, assistant)?;
             }
@@ -730,11 +826,12 @@ where
 
     let mut encoded = writer.bytes;
     encoded.push(b'\n');
-    stdin
-        .write_all(&encoded)
-        .await
-        .map_err(|_| AcpError::Write { phase })?;
-    stdin.flush().await.map_err(|_| AcpError::Write { phase })
+    deadline_io(stdin.write_all(&encoded))
+        .await?
+        .map_err(|source| AcpError::Write { phase, source })?;
+    deadline_io(stdin.flush())
+        .await?
+        .map_err(|source| AcpError::Write { phase, source })
 }
 
 async fn handle_server_request<W>(
@@ -753,13 +850,23 @@ where
 
     if method == "session/request_permission" || method.ends_with("/session/request_permission") {
         let outcome = permission_outcome(message, permission_policy);
+        observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"provider_permission_response", "protocol":"acp",
+            "request_id":id, "phase":"selected", "outcome":outcome,
+        })))
+        .await?;
         let response = JsonRpcResponse {
             jsonrpc: JSONRPC_VERSION,
             result: Some(json!({ "outcome": outcome })),
             error: None,
             id,
         };
-        return write_line(stdin, &response, "permission response").await;
+        write_line(stdin, &response, "permission response").await?;
+        return observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"provider_permission_response", "protocol":"acp",
+            "request_id":response.id, "phase":"sent", "response":response.result,
+        })))
+        .await;
     }
 
     let response = JsonRpcResponse {
@@ -846,6 +953,7 @@ where
                 quiet_intervals = 0;
                 if message.get(field::METHOD).is_some() && message.get(field::ID).is_some() {
                     if session_matches(&message, session_id) {
+                        observe_session_message(&message, session_id).await?;
                         discard_non_final_output(&message, assistant);
                         handle_server_request(stdin, &message, permission_policy).await?;
                     } else {
@@ -854,6 +962,7 @@ where
                 } else if message.get(field::METHOD).is_some()
                     && session_matches(&message, session_id)
                 {
+                    observe_session_message(&message, session_id).await?;
                     discard_non_final_output(&message, assistant);
                     append_agent_message_chunk(&message, assistant)?;
                 }
@@ -861,6 +970,85 @@ where
         }
     }
     Ok(())
+}
+
+async fn observe(event: &StreamEvent) -> Result<(), AcpError> {
+    crate::dispatch::capture::observe_adapter_event(event)
+        .await
+        .map_err(|source| AcpError::Capture { source })
+}
+
+// Preserve matching-session protocol facts before display projection or a
+// permission response. Provider-native work never becomes a local tool intent.
+async fn observe_session_message(
+    message: &Value,
+    session_id: Option<&str>,
+) -> Result<(), AcpError> {
+    if session_id.is_none() {
+        return Ok(());
+    }
+    if is_permission_request(message) {
+        return observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"provider_permission_request", "protocol":"acp",
+            "request_id":message.get(field::ID), "request":message.get("params"),
+        })))
+        .await;
+    }
+    let Some(method) = message.get(field::METHOD).and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if method != "session/update" && !method.ends_with("/session/update") {
+        return Ok(());
+    }
+    let Some(update) = message.pointer("/params/update") else {
+        return Ok(());
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if matches!(kind, "agent_message_chunk" | "agent_thought_chunk")
+        && let Some(content) = update.get("content")
+    {
+        let fields: serde_json::Map<String, Value> = update
+            .as_object()
+            .into_iter()
+            .flat_map(|fields| fields.iter())
+            .filter(|(name, _)| !["sessionUpdate", "content"].contains(&name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        if !fields.is_empty() {
+            observe(&StreamEvent::OutputBlock(ProviderOutputBlock::Other {
+                type_name: format!("acp.{kind}.metadata"),
+                content: fields.into(),
+            }))
+            .await?;
+        }
+        if kind == "agent_thought_chunk" {
+            return observe(&StreamEvent::ProtocolMetadata(json!({
+                "kind":"partial_content", "protocol":"acp",
+                "type_name":"acp.agent_thought_chunk", "component":"reasoning",
+                "content":content,
+            })))
+            .await;
+        }
+        for block in crate::output::content_blocks(content) {
+            observe(&StreamEvent::OutputBlock(block)).await?;
+        }
+        return Ok(());
+    }
+    if kind.starts_with("tool_") {
+        return observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"provider_tool_activity", "protocol":"acp",
+            "provider_call_id":update.get("toolCallId"), "activity":update,
+        })))
+        .await;
+    }
+    observe(&StreamEvent::OutputBlock(ProviderOutputBlock::Other {
+        type_name: format!("acp.{kind}"),
+        content: update.clone(),
+    }))
+    .await
 }
 
 fn append_agent_message_chunk(
@@ -907,8 +1095,8 @@ fn is_permission_request(message: &Value) -> bool {
     method == "session/request_permission" || method.ends_with("/session/request_permission")
 }
 
-/// Extract only documented agent text chunks. User-message echoes, thoughts,
-/// tool events, and non-text payloads are deliberately ignored.
+/// Extract documented agent text for the legacy visible reply. Thoughts,
+/// tool activity and non-text content were captured before this projection.
 fn extract_agent_message_chunk(message: &Value) -> Option<&str> {
     let method = message.get(field::METHOD)?.as_str()?;
     if method != "session/update" && !method.ends_with("/session/update") {
