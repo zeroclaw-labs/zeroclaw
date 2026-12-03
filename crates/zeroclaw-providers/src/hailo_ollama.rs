@@ -1190,11 +1190,8 @@ impl HailoOllamaModelProvider {
     }
 
     fn response_text(response: &ApiChatResponse) -> anyhow::Result<String> {
-        // Hailo advertises no extended-thinking capability. The native
-        // service can nevertheless place its only non-empty output in the
-        // optional `thinking` field, so this compatibility fallback is
-        // deliberately returned as ordinary text and not reported as
-        // `reasoning_content`.
+        // Preserve the existing visible-text fallback independently of the
+        // original wire observations retained by the shared decoder.
         let content = Self::strip_think_tags(&response.message.content);
         if !content.trim().is_empty() {
             return Ok(content);
@@ -1223,12 +1220,13 @@ impl HailoOllamaModelProvider {
         // ReliableModelProvider can classify it as semantic-empty and retain
         // any provider-reported usage before retry/fallback.
         let text = Self::response_text(&response).unwrap_or_default();
+        let output_blocks = response.output_blocks(&[]);
         Ok(ChatResponse {
             text: Some(text),
             tool_calls: Vec::new(),
             usage,
-            reasoning_content: None,
-            output_blocks: Vec::new(),
+            reasoning_content: response.message.thinking,
+            output_blocks,
         })
     }
 

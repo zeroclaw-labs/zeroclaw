@@ -112,6 +112,16 @@ buffered usage facts, including provider-reported cost, remain protocol metadata
 rather than replacing the application's cost accounting. HTTP-success error
 envelopes retain their typed service failure and original body.
 
+Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
+thinking and inline think-tag representations remain reasoning blocks; inline
+bytes include their delimiters, so an unclosed tag remains distinguishable.
+Display fallbacks do not become invented answer blocks in history. The Ollama
+wire DTO retains original argument strings; existing execution normalization
+happens at use time, and generated identities or normalized names keep their
+original provider identity in supplemental metadata. Input marker conversion,
+Hailo endpoint gating and transport-completion policy retain their existing
+owners in this layer.
+
 The shared SSE completion guard reports `MissingFinal` when its adapter's
 required completion signal is absent. Anthropic read deadlines report
 `ResponseTimeout`; other reader errors keep their original I/O cause. These

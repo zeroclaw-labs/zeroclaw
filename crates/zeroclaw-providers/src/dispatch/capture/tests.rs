@@ -10,6 +10,182 @@ use zeroclaw_kernel::session::{
 struct Allow;
 
 #[tokio::test]
+async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
+    let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+    let app = axum::Router::new().route("/{mode}/api/chat", axum::routing::post(
+        |axum::extract::Path(mode): axum::extract::Path<String>| async move {
+            let content = match mode.as_str() {
+                "thinking_only" => "",
+                "unterminated" => "before<think>unfinished",
+                _ => "before<think>inline thought</think>answer",
+            };
+            let mut message = serde_json::json!({"role":"assistant","content":content,"thinking":"native thought","future_message":7});
+            if mode == "tools" {
+                message["tool_calls"] = serde_json::json!([
+                    {"function":{"name":"tool.fixture","arguments":"not-json","future_function":7},"future_call":7},
+                    {"function":{"name":"tool_call","arguments":"{\"name\":\"second\",\"arguments\":{\"value\":7}}"}}
+                ]);
+            }
+            axum::Json(serde_json::json!({
+                "model":"fixture-served","message":message,"done":true,"done_reason":"stop",
+                "prompt_eval_count":120,"eval_count":40,"future_response":7
+            }))
+        }
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = ::zeroclaw_spawn::spawn!(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    for backend in ["sqlite", "jsonl"] {
+        for adapter in ["ollama", "hailo"] {
+            for mode in ["full", "thinking_only", "unterminated", "tools"] {
+                if adapter == "hailo" && mode == "tools" {
+                    continue;
+                }
+                let h = Harness::new(backend);
+                let base = format!("http://{address}/{mode}");
+                let provider: Box<dyn ModelProvider> = if adapter == "ollama" {
+                    Box::new(
+                        crate::ollama::OllamaModelProvider::builder("fixture")
+                            .base_url(Some(&base))
+                            .reasoning_enabled(Some(false))
+                            .build(),
+                    )
+                } else {
+                    Box::new(
+                        crate::hailo_ollama::HailoOllamaModelProvider::new(
+                            "fixture",
+                            Some(&base),
+                            5,
+                            5,
+                            crate::ollama::OllamaTuning::default(),
+                        )
+                        .expect("provider"),
+                    )
+                };
+                let messages = [ChatMessage::user("fixture")];
+                scope_provider_capture(h.admission.clone(), async {
+                    let response = ProviderDispatch::from_ref(provider.as_ref())
+                        .chat(
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking: None,
+                            },
+                            "fixture",
+                            None,
+                        )
+                        .await
+                        .expect("response");
+                    if mode == "tools" {
+                        assert_eq!(
+                            response.tool_calls[0].name, "fixture",
+                            "existing execution normalization"
+                        );
+                        assert_eq!(
+                            response.tool_calls[0].arguments, "{}",
+                            "existing invalid-JSON execution fallback"
+                        );
+                        assert_eq!(response.tool_calls[1].name, "second");
+                        assert_eq!(response.tool_calls[1].arguments, r#"{"value":7}"#);
+                    }
+                    if mode == "thinking_only" {
+                        assert_eq!(response.text.as_deref(), Some("native thought"));
+                    }
+                })
+                .await;
+                let events = h.events();
+                let EventData::ProviderAttemptCompleted {
+                    response_ref,
+                    served_attribution_ref: Some(served_ref),
+                    ..
+                } = &events.last().expect("terminal").body.data
+                else {
+                    panic!("complete response")
+                };
+                let served: serde_json::Value = h.payload(served_ref);
+                assert_eq!(served["model"], "fixture-served");
+                let stored: ProviderResponsePayload = h.payload(response_ref);
+                let usage: serde_json::Value = h.payload(stored.usage_ref.as_ref().expect("usage"));
+                assert_eq!(usage["input_tokens"], 120);
+                assert_eq!(usage["output_tokens"], 40);
+                let mut texts = String::new();
+                let mut thoughts = Vec::new();
+                let mut saw_response_extra = false;
+                let mut saw_original_tool = false;
+                for block in &stored.blocks {
+                    match block {
+                        ResponseBlock::Text { text_ref } => {
+                            texts.push_str(std::str::from_utf8(&h.bytes(text_ref)).expect("text"))
+                        }
+                        ResponseBlock::Reasoning { payload_ref, .. } => {
+                            thoughts.push(h.bytes(payload_ref))
+                        }
+                        ResponseBlock::Other {
+                            classified_body_ref,
+                            ..
+                        } => {
+                            let value: serde_json::Value = h.payload(classified_body_ref);
+                            saw_response_extra |= value["type_name"] == "ollama.response"
+                                && value["fields"]["future_response"] == 7;
+                        }
+                        ResponseBlock::ToolCall { tool_call_ref } => {
+                            let value: serde_json::Value = h.payload(tool_call_ref);
+                            let args: StoredPayloadRef =
+                                serde_json::from_value(value["arguments_ref"].clone())
+                                    .expect("args");
+                            let original = if value["name"] == "fixture" {
+                                "not-json"
+                            } else {
+                                assert_eq!(value["name"], "second");
+                                r#"{"name":"second","arguments":{"value":7}}"#
+                            };
+                            assert_eq!(h.bytes(&args), original.as_bytes());
+                            assert!(
+                                value["provider_call_id"]
+                                    .as_str()
+                                    .is_some_and(|id| !id.is_empty())
+                            );
+                            saw_original_tool = true;
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(thoughts.iter().any(|thought| thought == b"native thought"));
+                assert!(saw_response_extra);
+                match mode {
+                    "thinking_only" => assert!(
+                        texts.is_empty(),
+                        "display fallback must not become an observed answer"
+                    ),
+                    "unterminated" => {
+                        assert_eq!(texts, "before");
+                        assert!(
+                            thoughts
+                                .iter()
+                                .any(|thought| thought == b"<think>unfinished")
+                        );
+                    }
+                    _ => {
+                        assert_eq!(texts, "beforeanswer");
+                        assert!(
+                            thoughts
+                                .iter()
+                                .any(|thought| thought == b"<think>inline thought</think>")
+                        );
+                    }
+                }
+                assert_eq!(saw_original_tool, mode == "tools");
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn openrouter_wire_output_retains_native_content_usage_and_service_failures() {
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
     let app = axum::Router::new().route("/{mode}/chat/completions", axum::routing::post(
