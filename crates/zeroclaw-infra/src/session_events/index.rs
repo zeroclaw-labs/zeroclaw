@@ -587,11 +587,10 @@ mod tests {
                 .join("sessions/session-events-jsonl/session-index.jsonl"),
         )
         .expect("index");
-        assert!(
-            String::from_utf8(bytes)
-                .expect("utf8")
-                .contains("\"stream_id\":\"gw_jsonl\"")
-        );
+        let persisted: SessionIndexRecord = serde_json::from_slice(&bytes).expect("index row");
+        assert_eq!(persisted, records[0]);
+        assert_eq!(persisted.session_id.as_str(), "gw_jsonl");
+        assert_eq!(persisted.stream_id, SessionStreamId::from("gw_jsonl"));
         let index = directory
             .path()
             .join("sessions/session-events-jsonl/session-index.jsonl");
