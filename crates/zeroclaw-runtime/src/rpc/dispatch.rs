@@ -25354,6 +25354,7 @@ mod tests {
         peer_label: &str,
     ) -> (RpcDispatcher, tokio::sync::mpsc::Receiver<String>) {
         use zeroclaw_config::schema::{Config, SopConfig};
+        use zeroclaw_infra::session_queue::SessionActorQueue;
 
         let config = Config {
             data_dir: tmp.join("data"),
@@ -37227,7 +37228,6 @@ mod tests {
         assert_eq!(bob.permission_profiles, vec!["operator".to_string()]);
     }
 
-    #[tokio::test]
     /// The representative parity shape both count-parity tests replay: a
     /// user chat, a batch with text and two calls, a folded and a duplicate
     /// result, a reused call id, a degenerate empty batch, and results
@@ -37306,6 +37306,7 @@ mod tests {
     /// provider box and resolver while `sync_config_generation` publishes the
     /// post-rename config, so dispatch and reported limits straddle
     /// generations and the override itself dangles at a removed alias.
+    #[tokio::test]
     async fn native_provider_alias_rename_and_delete_preserve_persisted_selection() {
         use zeroclaw_api::session_events::capture::{ModelOverrideSelection, ModelRouteMode};
         use zeroclaw_api::session_events::{EventCursor, SessionStreamId};

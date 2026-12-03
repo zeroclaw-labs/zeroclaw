@@ -1780,8 +1780,9 @@ mod tests {
         );
 
         // Both turns' spend landed on the woken agent, not on any caller.
-        let tracker = CostTracker::get_or_init_global(config.cost.clone(), &config.data_dir)
-            .expect("an enabled cost config resolves a tracker");
+        let tracker =
+            CostTracker::get_or_init_global(config.cost.clone(), &config.data_dir, "jsonl")
+                .expect("an enabled cost config resolves a tracker");
         let mut recipient_summary = None;
         for _ in 0..20_000 {
             let summary = tracker
@@ -4245,8 +4246,9 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         await_slots_released(&coordinator).await;
 
-        let tracker = CostTracker::get_or_init_global(updated.cost.clone(), &updated.data_dir)
-            .expect("cost tracker should initialize once enabled");
+        let tracker =
+            CostTracker::get_or_init_global(updated.cost.clone(), &updated.data_dir, "jsonl")
+                .expect("cost tracker should initialize once enabled");
         let mut recipient_summary = None;
         for _ in 0..20_000 {
             let summary = tracker
