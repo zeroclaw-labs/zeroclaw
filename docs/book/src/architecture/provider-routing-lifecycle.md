@@ -72,6 +72,19 @@ without requiring transport EOF after a complete terminal frame. Other adapters'
 wire observations and the typed input pipeline remain dependent work; this layer
 does not remove the existing input marker producers or their edge rendering.
 
+Anthropic likewise preserves native content extensions, opaque redacted thinking,
+signed continuation, item identity, served model and finish evidence. Buffered
+responses synthesized into streams keep content order. Signed blocks remain
+separate from readable thinking; the existing `ReasoningFinalized` projection
+continues to serve current input consumers without creating a second canonical
+copy in capture. The typed input/replay cutover remains dependent work.
+
+The shared SSE completion guard reports `MissingFinal` when its adapter's
+required completion signal is absent. Anthropic read deadlines report
+`ResponseTimeout`; other reader errors keep their original I/O cause. These
+classifications retain already-observed partial content and do not change which
+protocol signals each adapter accepts as completion.
+
 | Concern | Current owner | Contract |
 | --- | --- | --- |
 | Provider profiles and fallback graph | `zeroclaw-config` provider schema and validation | A dotted `<family>.<alias>` identifies the endpoint, credentials, optional primary model, capabilities, and ordered fallback declarations for one profile. |
