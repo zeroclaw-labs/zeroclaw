@@ -825,9 +825,10 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     /// Recall memory entries scoped to a specific set of agent UUIDs.
     /// When `allowed_agent_ids` is non-empty, the backend filters its
     /// result set to rows whose `agent_id` matches one of the listed
-    /// UUIDs (or is NULL, for legacy rows written before the agent_id
-    /// column existed). Every backend must implement this explicitly
-    /// so the allowlist is never silently dropped at read time.
+    /// UUIDs; rows with no `agent_id` are not returned, and
+    /// `AgentScopedMemory` drops any that are. Every backend must implement
+    /// this explicitly so the allowlist is never silently dropped at read
+    /// time.
     ///
     /// For SQL-backed stores the filter is `WHERE agent_id IN (...)`.
     /// For Markdown the implementation walks the allowed agents'

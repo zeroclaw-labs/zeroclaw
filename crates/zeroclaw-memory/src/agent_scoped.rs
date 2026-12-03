@@ -117,13 +117,6 @@ impl AgentScopedMemory {
             .collect()
     }
 
-    fn filter_attributed_entries(&self, entries: Vec<MemoryEntry>) -> Vec<MemoryEntry> {
-        entries
-            .into_iter()
-            .filter(|entry| entry.agent_id.is_some() && self.entry_allowed(entry))
-            .collect()
-    }
-
     async fn recall_with_category_refill(
         &self,
         allowed_agent_ids: &[&str],
@@ -477,7 +470,7 @@ impl Memory for AgentScopedMemory {
         session_id: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
         let entries = self.inner.list(category, session_id).await?;
-        Ok(self.filter_attributed_entries(entries))
+        Ok(self.filter_entries(entries))
     }
 
     async fn forget(&self, key: &str) -> Result<bool> {
@@ -548,7 +541,7 @@ impl Memory for AgentScopedMemory {
         // Scope to the bound + allowlisted agents so a wrapper-using
         // caller does not see the install-wide row total.
         let entries = self.inner.list(None, None).await?;
-        Ok(self.filter_attributed_entries(entries).len())
+        Ok(self.filter_entries(entries).len())
     }
 
     async fn purge_namespace(&self, namespace: &str) -> Result<usize> {
