@@ -1059,7 +1059,6 @@ pub(crate) async fn run_responses_sse(
         // Cursor-based SSE framing: scan all complete records in `chunk_buf`
         // without shifting on each event, then compact once per read.
         let mut cursor = 0;
-        let mut stop_stream = false;
         while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
             let end = cursor + rel_idx;
             let chunk_str = &chunk_buf[cursor..end];
@@ -1084,7 +1083,6 @@ pub(crate) async fn run_responses_sse(
                         }
                     }
                     if state.saw_completion {
-                        stop_stream = true;
                         break;
                     }
                 }
@@ -1100,10 +1098,6 @@ pub(crate) async fn run_responses_sse(
                     return;
                 }
             }
-            if state.saw_completion {
-                chunk_buf.clear();
-                break;
-            }
         }
         if let Some(error) = decode_error {
             let _ = tx
@@ -1112,13 +1106,13 @@ pub(crate) async fn run_responses_sse(
             return;
         }
         if state.saw_completion {
+            // The complete terminal frame has been consumed. Its bytes must
+            // not be mistaken for an unfinished frame by the EOF check.
+            chunk_buf.clear();
             break;
         }
         if cursor > 0 {
             chunk_buf.drain(..cursor);
-        }
-        if stop_stream {
-            break;
         }
     }
 
