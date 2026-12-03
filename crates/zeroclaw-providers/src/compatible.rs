@@ -2809,7 +2809,11 @@ fn parse_proxy_tool_event(line: &str) -> Option<StreamEvent> {
             .and_then(|v| v.as_str())
             .unwrap_or("{}")
             .to_string();
-        return Some(StreamEvent::PreExecutedToolCall { name, args });
+        return Some(StreamEvent::PreExecutedToolCall {
+            name,
+            args,
+            provider_call_id: None,
+        });
     }
 
     if let Some(tr) = obj.get("x_tool_result") {
@@ -2823,7 +2827,11 @@ fn parse_proxy_tool_event(line: &str) -> Option<StreamEvent> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        return Some(StreamEvent::PreExecutedToolResult { name, output });
+        return Some(StreamEvent::PreExecutedToolResult {
+            name,
+            output,
+            provider_call_id: None,
+        });
     }
 
     None
@@ -17705,7 +17713,7 @@ mod tests {
         let event = parse_proxy_tool_event(line);
         assert!(matches!(
             event,
-            Some(StreamEvent::PreExecutedToolCall { ref name, ref args })
+            Some(StreamEvent::PreExecutedToolCall { ref name, ref args, .. })
             if name == "bash" && args == r#"{"cmd":"ls"}"#
         ));
     }
@@ -17722,7 +17730,7 @@ mod tests {
         let event = parse_proxy_tool_event(line);
         assert!(matches!(
             event,
-            Some(StreamEvent::PreExecutedToolCall { ref name, ref args })
+            Some(StreamEvent::PreExecutedToolCall { ref name, ref args, .. })
             if name == "read" && args == "{}"
         ));
     }
@@ -17733,7 +17741,7 @@ mod tests {
         let event = parse_proxy_tool_event(line);
         assert!(matches!(
             event,
-            Some(StreamEvent::PreExecutedToolResult { ref name, ref output })
+            Some(StreamEvent::PreExecutedToolResult { ref name, ref output, .. })
             if name == "bash" && output == "hello world"
         ));
     }
@@ -17744,7 +17752,7 @@ mod tests {
         let event = parse_proxy_tool_event(line);
         assert!(matches!(
             event,
-            Some(StreamEvent::PreExecutedToolResult { ref name, ref output })
+            Some(StreamEvent::PreExecutedToolResult { ref name, ref output, .. })
             if name == "unknown" && output.is_empty()
         ));
     }

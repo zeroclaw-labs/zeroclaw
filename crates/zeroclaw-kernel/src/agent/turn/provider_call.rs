@@ -1907,10 +1907,12 @@ mod streaming_fallback_tests {
                 Ok(StreamEvent::PreExecutedToolCall {
                     name: "provider_tool".to_string(),
                     args: "{}".to_string(),
+                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::PreExecutedToolResult {
                     name: "provider_tool".to_string(),
                     output: "completed".to_string(),
+                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::Final),
             ]))
