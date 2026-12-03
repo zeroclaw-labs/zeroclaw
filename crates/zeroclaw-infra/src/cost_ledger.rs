@@ -169,17 +169,30 @@ impl CostLedger {
                         model: row.get(3)?,
                         timestamp: DateTime::parse_from_rfc3339(&timestamp)
                             .map(|value| value.with_timezone(&Utc))
-                            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        input_tokens: u64::try_from(row.get::<_, i64>(5)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        output_tokens: u64::try_from(row.get::<_, i64>(6)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        cache_read_tokens: u64::try_from(row.get::<_, i64>(7)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        cache_creation_tokens: u64::try_from(row.get::<_, i64>(8)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        total_tokens: u64::try_from(row.get::<_, i64>(9)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+                            .map_err(|error| {
+                                rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                            })?,
+                        input_tokens: u64::try_from(row.get::<_, i64>(5)?).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                        output_tokens: u64::try_from(row.get::<_, i64>(6)?).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                        cache_read_tokens: u64::try_from(row.get::<_, i64>(7)?).map_err(
+                            |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)),
+                        )?,
+                        cache_creation_tokens: u64::try_from(row.get::<_, i64>(8)?).map_err(
+                            |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)),
+                        )?,
+                        total_tokens: u64::try_from(row.get::<_, i64>(9)?).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
                         cost_usd: row.get(10)?,
                         pricing_available: row.get(11)?,
                     })
                 })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into)
             }
         }
     }
