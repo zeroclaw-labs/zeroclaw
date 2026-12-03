@@ -4,6 +4,34 @@ use super::*;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 
+fn nofollow_options() -> OpenOptions {
+    #[cfg_attr(
+        not(any(unix, windows)),
+        expect(unused_mut, reason = "platform options are set on Unix and Windows")
+    )]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
+}
+
+fn regular_file(file: File) -> std::io::Result<File> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::other("session file is not a regular file"));
+    }
+    Ok(file)
+}
+
 /// Sync control-file publication using the same platform contract as config
 /// publication. Windows cannot flush directory handles (ERROR_ACCESS_DENIED);
 /// files must be synced before rename. JSONL commits use their stricter path.
@@ -41,18 +69,9 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), AppendError> {
 /// Read access never creates a missing object or follows a substituted link.
 /// Validate the opened descriptor, so a FIFO cannot become a blocking reader.
 pub(super) fn reader(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
+    let mut options = nofollow_options();
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("session file is not a regular file"));
-    }
-    Ok(file)
+    regular_file(options.open(path)?)
 }
 
 pub(super) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -77,7 +96,7 @@ pub(super) fn directory(path: &Path) -> Result<(), AppendError> {
     Ok(())
 }
 pub(super) fn file(path: &Path, exclusive: bool) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
+    let mut options = nofollow_options();
     options.read(true).write(true);
     if exclusive {
         options.create_new(true);
@@ -87,12 +106,9 @@ pub(super) fn file(path: &Path, exclusive: bool) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options.mode(0o600);
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("session file is not a regular file"));
-    }
+    let file = regular_file(options.open(path)?)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

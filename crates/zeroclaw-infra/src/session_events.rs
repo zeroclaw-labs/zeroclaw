@@ -186,6 +186,17 @@ impl SqliteEventStore {
                 "session SQLite schema {schema_version}"
             )));
         }
+        if schema_version == 0 {
+            let has_tables: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%')",
+                [], |row| row.get(0),
+            ).map_err(map_sqlite)?;
+            if has_tables {
+                return Err(AppendError::UnsupportedSchema(
+                    "unversioned native session database is not an empty installation".into(),
+                ));
+            }
+        }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
         )
@@ -839,6 +850,95 @@ mod tests {
     use zeroclaw_api::session_events::{EventActor, EventKind};
 
     #[test]
+    fn malformed_ids_never_commit_unreadable_records() {
+        use zeroclaw_api::session_events::*;
+        for malformed in ["envelope", "session", "nested_target"] {
+            let directory = TempDir::new().expect("directory");
+            let store = SqliteEventStore::open(directory.path()).expect("store");
+            let stream = SessionStreamId::new();
+            let mut proposed = request(&stream, "malformed-id", 0);
+            match malformed {
+                "envelope" => proposed.events[0].event_id = EventId::from("invalid/event"),
+                "session" => {
+                    let EventData::SessionStarted { session_id, .. } =
+                        &mut proposed.events[0].body.data
+                    else {
+                        panic!("root fixture");
+                    };
+                    *session_id = SessionId::from("invalid/session");
+                }
+                _ => {
+                    let mut cancellation = SessionEvent::typed(
+                        stream,
+                        EventData::CancellationRequested {
+                            target_ref: TargetRef::Branch {
+                                branch_id: BranchId::new(),
+                            },
+                            expected_incarnation: "fixture".into(),
+                            reason_key: "fixture".into(),
+                        },
+                        EventActor::default(),
+                    )
+                    .expect("cancellation fixture");
+                    let EventData::CancellationRequested { target_ref, .. } =
+                        &mut cancellation.body.data
+                    else {
+                        panic!("cancellation fixture");
+                    };
+                    *target_ref = TargetRef::Branch {
+                        branch_id: BranchId::from("invalid/branch"),
+                    };
+                    proposed.events.push(cancellation);
+                }
+            }
+            assert!(store.append_batch(proposed).is_err());
+            assert_eq!(store.head(&stream).expect("head").sequence, 0);
+            assert!(
+                store
+                    .lookup_receipt(&stream, "malformed-id")
+                    .expect("receipt")
+                    .is_none()
+            );
+            assert!(
+                store
+                    .read_page(&stream, &EventCursor::beginning(stream), None, 10)
+                    .expect("empty prefix")
+                    .events
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn unversioned_nonempty_and_future_native_databases_are_not_migrated() {
+        for version in [0, 2] {
+            let directory = TempDir::new().expect("directory");
+            let sessions = directory.path().join("sessions");
+            fs::create_dir(&sessions).expect("sessions");
+            let database = sessions.join("session-events.db");
+            let conn = Connection::open(&database).expect("connection");
+            conn.execute_batch("CREATE TABLE retained_fact(value TEXT); INSERT INTO retained_fact VALUES('fixture');")
+                .expect("existing fact");
+            conn.pragma_update(None, "user_version", version)
+                .expect("version");
+            drop(conn);
+            assert!(matches!(
+                SqliteEventStore::open(directory.path()),
+                Err(AppendError::UnsupportedSchema(_))
+            ));
+            let conn = Connection::open(&database).expect("inspect");
+            let fact: String = conn
+                .query_row("SELECT value FROM retained_fact", [], |row| row.get(0))
+                .expect("unchanged fact");
+            assert_eq!(fact, "fixture");
+            let observed: u32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .expect("unchanged version");
+            assert_eq!(observed, version);
+        }
+    }
+
+    #[test]
     fn latest_typed_lookup_skips_unsupported_body_codecs() {
         use zeroclaw_api::session_events::*;
         let dir = TempDir::new().expect("dir");
@@ -956,6 +1056,16 @@ mod tests {
     #[test]
     fn jsonl_append_is_idempotent_and_readable() {
         exercise(&JsonlEventStore::open(TempDir::new().expect("temp").path()).expect("jsonl"));
+    }
+
+    #[test]
+    fn native_factory_does_not_fallback_for_unknown_backend() {
+        let directory = TempDir::new().expect("temp");
+        assert!(matches!(
+            open_event_store(directory.path(), "unknown"),
+            Err(AppendError::StorageUnavailable(message))
+                if message.contains("unsupported event backend")
+        ));
     }
 
     #[test]
