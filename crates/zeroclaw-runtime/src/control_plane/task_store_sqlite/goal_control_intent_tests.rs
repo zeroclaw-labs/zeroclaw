@@ -39,6 +39,7 @@ fn start_intent(boot: &str) -> GoalControlIntent {
         predecessor_task_id: None,
         kind: GoalControlIntentKind::Start {
             budget: GoalBudgetSelection::Defaults,
+            paused: false,
         },
         owner_pid: std::process::id(),
         owner_boot_id: boot.into(),
@@ -178,6 +179,120 @@ async fn control_intent_v12_migration_preserves_existing_rows_and_reopens() {
         state(&reopened, &intent.intent_id),
         ("pending".into(), None)
     );
+}
+
+fn restore_v15_objective_schema(store: &SqliteTaskStore) {
+    let db = store.conn.lock();
+    let table_sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name = 'goal_control_intents'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let old_sql = table_sql.replace(",'set_objective'", "");
+    assert_ne!(old_sql, table_sql);
+    db.execute_batch(&format!(
+        "DROP TRIGGER trg_goal_tasks_objective_revision;
+         ALTER TABLE goal_tasks DROP COLUMN objective_revision;
+         CREATE TRIGGER trg_goal_tasks_objective_immutable BEFORE UPDATE OF objective
+             ON goal_tasks WHEN NEW.objective IS NOT OLD.objective
+             BEGIN SELECT RAISE(ABORT, 'Goal objective is immutable'); END;
+         ALTER TABLE goal_control_intents RENAME TO fixture_intents;
+         {old_sql};
+         INSERT INTO goal_control_intents SELECT * FROM fixture_intents;
+         DROP TABLE fixture_intents;
+         CREATE INDEX idx_goal_control_intents_session_state ON goal_control_intents(session_id, state);
+         CREATE INDEX idx_goal_control_intents_boot ON goal_control_intents(owner_boot_id);
+         PRAGMA user_version = 15;"
+    ))
+    .unwrap();
+}
+
+fn audit_rows(store: &SqliteTaskStore) -> Vec<Vec<rusqlite::types::Value>> {
+    let db = store.conn.lock();
+    let mut rows = db
+        .prepare("SELECT * FROM goal_control_intents ORDER BY intent_id")
+        .unwrap();
+    let columns = rows.column_count();
+    rows.query_map([], |row| (0..columns).map(|index| row.get(index)).collect())
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn objective_v15_migration_keeps_existing_intent_bytes_and_is_atomic() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SqliteTaskStore::new(directory.path()).unwrap();
+    let task = create_goal(&store).await;
+    for phase in 0..3 {
+        let intent = start_intent("current-boot");
+        store.record_control_intent(&intent).await.unwrap();
+        if phase > 0 {
+            store
+                .claim_control_intent(&intent.intent_id, "current-boot")
+                .await
+                .unwrap();
+        }
+        if phase > 1 {
+            store
+                .settle_control_intent(&intent.intent_id, GoalControlIntentSettlement::Applied)
+                .await
+                .unwrap();
+        }
+    }
+    restore_v15_objective_schema(&store);
+    let before = audit_rows(&store);
+    assert_eq!(before.len(), 3);
+    {
+        let db = store.conn.lock();
+        // This collision deliberately fails after the revision column/trigger
+        // statements, proving the version bump and DDL roll back together.
+        db.execute_batch("CREATE TABLE goal_control_intents_v15 (fixture_collision INTEGER);")
+            .unwrap();
+    }
+    assert!(SqliteTaskStore::new(directory.path()).is_err());
+    {
+        let db = store.conn.lock();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            15
+        );
+        assert!(
+            db.prepare("SELECT objective_revision FROM goal_tasks")
+                .is_err()
+        );
+        assert!(
+            db.execute("UPDATE goal_tasks SET objective = 'different'", [])
+                .is_err()
+        );
+        db.execute_batch("DROP TABLE goal_control_intents_v15;")
+            .unwrap();
+    }
+    assert_eq!(audit_rows(&store), before);
+    drop(store);
+    for _ in 0..2 {
+        let store = SqliteTaskStore::new(directory.path()).unwrap();
+        assert_eq!(audit_rows(&store), before);
+        let goal = store.get_goal_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(goal.objective, "Complete the bounded test");
+        assert_eq!(goal.objective_revision, 1);
+        let db = store.conn.lock();
+        assert!(
+            db.execute("UPDATE goal_tasks SET objective = 'different'", [])
+                .is_err()
+        );
+        assert!(
+            db.execute("UPDATE goal_tasks SET objective_revision = 2", [])
+                .is_err()
+        );
+        assert!(
+            db.execute("UPDATE goal_control_intents SET kind = 'unsupported'", [])
+                .is_err()
+        );
+    }
 }
 
 // Version 13 was written by candidate builds before ordinary progress landed.
@@ -449,6 +564,7 @@ async fn control_intent_parameters_are_bounded_and_contain_no_user_text() {
         (
             GoalControlIntentKind::Start {
                 budget: GoalBudgetSelection::Defaults,
+                paused: false,
             },
             serde_json::json!({"budget":{"mode":"defaults"}}),
         ),
@@ -457,6 +573,14 @@ async fn control_intent_parameters_are_bounded_and_contain_no_user_text() {
             serde_json::json!({"has_response":true}),
         ),
         (GoalControlIntentKind::Pause, serde_json::json!({})),
+        (GoalControlIntentKind::SetObjective, serde_json::json!({})),
+        (
+            GoalControlIntentKind::Start {
+                budget: GoalBudgetSelection::Defaults,
+                paused: true,
+            },
+            serde_json::json!({"budget":{"mode":"defaults"},"paused":true}),
+        ),
         (
             GoalControlIntentKind::SetBudget {
                 budget: GoalBudgetSelection::Unlimited,

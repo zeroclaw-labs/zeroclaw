@@ -11,13 +11,13 @@
   },
   "unit_responses": [
     "help", "disabled", "no_current_goal", "session_unavailable", "already_active",
-    "budget_required", "stale"
+    "budget_required", "objective_updated", "stale"
   ],
   "status_responses": [
     "started", "status", "budget", "budget_updated", "paused", "already_paused",
     "resumed", "cancelled", "already_cancelled", "terminal"
   ],
-  "queued_controls": ["start", "resume", "pause", "budget"],
+  "queued_controls": ["start", "resume", "pause", "budget", "objective"],
   "pending_actions": ["pause", "cancel"],
   "failure_reasons": [
     "agent_operation_failed", "tool_results_unpaired", "empty_agent_response",

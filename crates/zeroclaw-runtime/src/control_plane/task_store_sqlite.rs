@@ -17,7 +17,7 @@ use super::task_registry::{
 mod goal;
 pub(crate) mod session_disposition;
 
-const CONTROL_PLANE_SCHEMA_VERSION: i64 = 15;
+const CONTROL_PLANE_SCHEMA_VERSION: i64 = 16;
 
 pub struct SqliteTaskStore {
     conn: Mutex<Connection>,
@@ -211,6 +211,7 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
                 converge_to_v14(tx)?;
             }
             session_disposition::create_schema(tx)?;
+            goal::migrate_objective_schema(tx)?;
             Ok(())
         })?;
     }

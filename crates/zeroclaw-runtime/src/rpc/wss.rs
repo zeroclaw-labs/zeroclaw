@@ -6334,6 +6334,16 @@ mod accept_error_tests {
     }
 
     #[tokio::test]
+    async fn goal_objective_controls_over_wss() {
+        active_goal_wss_fixture(
+            "rpc::wss::accept_error_tests::goal_objective_controls_over_wss",
+            crate::rpc::goal_transport_test_support::OBJECTIVE,
+            crate::rpc::goal_transport_test_support::ResumeScenario::ObjectiveControls,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn goal_controls_preserve_rpc_only_outcomes_with_local_capabilities_over_wss() {
         goal_wss_fixture(
             "rpc::wss::accept_error_tests::goal_controls_preserve_rpc_only_outcomes_with_local_capabilities_over_wss",

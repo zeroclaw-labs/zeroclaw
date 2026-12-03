@@ -167,6 +167,7 @@ async fn exercise_matrix_revision_delivery(
         key.into(),
         message.clone(),
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Defaults,
             objective: "bounded repair".into(),
         },
@@ -537,6 +538,7 @@ async fn matrix_launch_handoff_rechecks_live_revocation() {
         key.into(),
         message,
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Defaults,
             objective: "fixture".into(),
         },
@@ -645,6 +647,7 @@ async fn matrix_initial_admission_uses_live_policy_and_budget_presence() {
             key.into(),
             message,
             GoalCommand::Start {
+                paused: false,
                 budget,
                 objective: "fixture".into(),
             },
@@ -701,6 +704,7 @@ async fn matrix_queued_start_uses_live_defaults_and_revocation_at_commit() {
             key.into(),
             message.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "fixture".into(),
             },
@@ -920,6 +924,7 @@ async fn queued_control_abandonment_fixture(exit: QueuedControlExit) {
             ingress,
             Arc::new(driver),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "fixture objective must not become a Goal".into(),
             },

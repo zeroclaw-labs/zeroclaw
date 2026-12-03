@@ -14,6 +14,7 @@ pub use zeroclaw_rpc_proto::types::*;
 /// Project the controller reply without exposing any of its runtime types.
 pub(crate) fn goal_response_wire(
     response: &zeroclaw_goal::control::GoalResponse,
+    objective_egress: Option<&zeroclaw_config::schema::LeakDetectionConfig>,
 ) -> GoalResponseWire {
     use GoalResponseWire as W;
     use zeroclaw_goal::control::{GoalPendingAction, GoalQueuedControl, GoalResponse as R};
@@ -31,22 +32,41 @@ pub(crate) fn goal_response_wire(
             GoalQueuedControl::Resume => GoalQueuedControlWire::Resume,
             GoalQueuedControl::Pause => GoalQueuedControlWire::Pause,
             GoalQueuedControl::Budget => GoalQueuedControlWire::Budget,
+            GoalQueuedControl::Objective => GoalQueuedControlWire::Objective,
         }),
         R::TransitionPending(action) => W::TransitionPending(match action {
             GoalPendingAction::Pause => GoalPendingActionWire::Pause,
             GoalPendingAction::Cancel => GoalPendingActionWire::Cancel,
         }),
         R::Started(status) => W::Started(goal_status_wire(status)),
-        R::Status(status) => W::Status(goal_status_wire(status)),
+        R::Status(status) => W::Status(goal_status_with_objective(status, objective_egress)),
+        R::Objective(objective) => match objective_egress {
+            Some(config) => W::Objective(crate::security::scrub_goal_objective(objective, config)),
+            None => W::Stale,
+        },
+        R::ObjectiveUpdated => W::ObjectiveUpdated,
         R::Budget(status) => W::Budget(goal_status_wire(status)),
         R::BudgetUpdated(status) => W::BudgetUpdated(goal_status_wire(status)),
-        R::Paused(status) => W::Paused(goal_status_wire(status)),
+        R::CreatedPaused(status) | R::Paused(status) => W::Paused(goal_status_wire(status)),
         R::AlreadyPaused(status) => W::AlreadyPaused(goal_status_wire(status)),
         R::Resumed(status) => W::Resumed(goal_status_wire(status)),
         R::Cancelled(status) => W::Cancelled(goal_status_wire(status)),
         R::AlreadyCancelled(status) => W::AlreadyCancelled(goal_status_wire(status)),
-        R::Terminal(status) => W::Terminal(goal_status_wire(status)),
+        R::Terminal(status) => W::Terminal(goal_status_with_objective(status, objective_egress)),
     }
+}
+
+fn goal_status_with_objective(
+    status: &zeroclaw_goal::control::GoalStatusProjection,
+    objective_egress: Option<&zeroclaw_config::schema::LeakDetectionConfig>,
+) -> GoalStatusWire {
+    let mut wire = goal_status_wire(status);
+    wire.objective = status
+        .objective
+        .as_deref()
+        .zip(objective_egress)
+        .map(|(objective, config)| crate::security::scrub_goal_objective(objective, config));
+    wire
 }
 
 fn goal_status_wire(status: &zeroclaw_goal::control::GoalStatusProjection) -> GoalStatusWire {
@@ -55,6 +75,7 @@ fn goal_status_wire(status: &zeroclaw_goal::control::GoalStatusProjection) -> Go
 
     GoalStatusWire {
         task_id: status.task_id.clone(),
+        objective: None,
         status: match status.status {
             TaskStatus::Running => GoalTaskStatusWire::Running,
             TaskStatus::Paused => GoalTaskStatusWire::Paused,
@@ -365,6 +386,7 @@ mod tests {
 
         let projection = zeroclaw_goal::control::GoalStatusProjection {
             task_id: "goal-fixture".into(),
+            objective: None,
             status: TaskStatus::Failed,
             execution_epoch: 2,
             token_limit: None,
@@ -454,7 +476,7 @@ mod tests {
         for value in values {
             let response: GoalResponse = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(&response).unwrap(), value);
-            let response = goal_response_wire(&response);
+            let response = goal_response_wire(&response, None);
             let result = SessionGoalResult {
                 response: response.clone(),
             };

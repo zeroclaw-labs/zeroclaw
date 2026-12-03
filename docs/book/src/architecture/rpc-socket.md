@@ -219,6 +219,26 @@ keeps live sessions with active, resumable, or unsettled Goals. Opening
 another same-mode session also keeps siblings with any bound Goal, including
 terminal ones. If a Goal lookup fails, the sweep retains the live session.
 
+Matrix and ZeroCode support the same objective controls. `/goal objective`
+shows only the current objective, also shown by `/goal status`.
+`/goal objective <text>` replaces it on the existing running or paused Goal,
+without resetting its budget, usage, history, or execution epoch. An edit
+during a running step applies at its boundary. The next parent turn uses the
+new objective; a valid verifier verdict for the old objective cannot decide
+the revised Goal. Editing a paused Goal leaves it paused. Terminal Goals'
+objectives can be read but not edited.
+
+`/goal start --paused` takes the normal objective and budget options but creates
+the Goal paused; no model call starts until an authorized `/goal resume`.
+If an ordinary turn is active, creation waits for its boundary. Older
+ZeroCode clients need an update to use the new objective commands. Existing
+clients can ignore the optional objective field on status; lifecycle events
+do not gain the field.
+
+The control-plane database upgrade adds an internal objective revision and
+retains previous Goal and audit rows. Preserve a pre-upgrade database snapshot
+if you may need to roll back to a binary that predates this schema.
+
 Goal output follows the client that currently holds the session once it has
 read the complete session history (a `session/messages` request without
 `limit`, `before_index` or `cursor`) and that history reads back without errors.

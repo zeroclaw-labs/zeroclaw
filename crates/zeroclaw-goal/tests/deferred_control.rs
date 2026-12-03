@@ -268,6 +268,7 @@ async fn explicit_command_budgets_start_without_configured_defaults() {
                 ingress,
                 driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget,
                     objective: "Start with an explicit budget".into(),
                 },
@@ -369,6 +370,7 @@ async fn invalid_defaults_reject_explicit_budget_start_with_typed_path() {
             ingress,
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Limits(zeroclaw_commands::goal::GoalBudgetLimits {
                     token_limit: Some(10),
                     cost_limit_usd: None,
@@ -879,6 +881,7 @@ fn command_classification_is_total_and_resume_text_never_changes_it() {
     let cases = [
         (
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "Complete the bounded fixture".into(),
             },
@@ -1147,6 +1150,7 @@ fn launch_command(resume: bool) -> GoalCommand {
         GoalCommand::Resume { response: None }
     } else {
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Defaults,
             objective: "Complete the bounded fixture".into(),
         }
@@ -1469,6 +1473,7 @@ async fn failed_intent_record_returns_no_ack_and_commits_nothing() {
             ingress,
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "Complete fixture".into(),
             },
@@ -1516,6 +1521,7 @@ async fn restart_gate_closes_queued_start_and_refuses_new_registration() {
         .await;
     let ordinary = driver.boundary.clone().lock_owned().await;
     let start = GoalCommand::Start {
+        paused: false,
         budget: GoalBudgetSelection::Defaults,
         objective: "Complete fixture".into(),
     };
@@ -1950,6 +1956,7 @@ async fn failed_audit_settlement_does_not_strand_a_new_epoch_without_a_worker() 
                 ingress,
                 driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "Complete fixture".into(),
                 },
@@ -2059,6 +2066,7 @@ async fn each_normal_control_waits_for_the_ordinary_turn_and_retains_commit_guar
         (
             None,
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "Complete the bounded fixture".into(),
             },
@@ -2177,6 +2185,7 @@ async fn idle_start_holds_boundary_through_the_observable_response() {
             ingress,
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "Complete the bounded fixture".into(),
             },
@@ -2213,6 +2222,7 @@ async fn rejected_controls_record_no_intent_even_when_an_ordinary_turn_is_active
     let ordinary = driver.boundary.clone().lock_owned().await;
     for command in [
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Defaults,
             objective: "Different goal".into(),
         },
@@ -2372,6 +2382,7 @@ async fn disposal_and_restart_close_pending_boundary_waits_without_waiting_for_o
                     ingress.clone(),
                     driver.clone(),
                     GoalCommand::Start {
+                        paused: false,
                         budget: GoalBudgetSelection::Defaults,
                         objective: "Complete fixture".into(),
                     },

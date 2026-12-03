@@ -3921,6 +3921,7 @@ mod tests {
                 ingress,
                 driver,
                 zeroclaw_commands::goal::GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                     objective: "exercise the actual registered child failure".into(),
                 },

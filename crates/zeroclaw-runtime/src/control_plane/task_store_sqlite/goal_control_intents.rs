@@ -23,7 +23,7 @@ pub(super) fn converge_schema(conn: &Connection) -> Result<()> {
              expected_epoch INTEGER,
              predecessor_task_id TEXT
                  CHECK(predecessor_task_id IS NULL OR length(trim(predecessor_task_id)) > 0),
-             kind TEXT NOT NULL CHECK(kind IN ('start','resume','pause','set_budget')),
+             kind TEXT NOT NULL CHECK(kind IN ('start','resume','pause','set_budget','set_objective')),
              parameters_json TEXT NOT NULL DEFAULT '{}'
                  CHECK(length(parameters_json) <= 512 AND json_valid(parameters_json)),
              state TEXT NOT NULL
@@ -49,6 +49,42 @@ pub(super) fn converge_schema(conn: &Connection) -> Result<()> {
     .context("ensure Goal control intent audit schema")
 }
 
+pub(super) fn migrate_objective_intent(conn: &Connection) -> Result<()> {
+    let ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'goal_control_intents'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("read Goal control intent schema")?;
+    match ddl {
+        None => converge_schema(conn),
+        Some(ddl) if ddl.contains("'set_objective'") => Ok(()),
+        Some(_) => {
+            conn.execute_batch(
+                "ALTER TABLE goal_control_intents RENAME TO goal_control_intents_v15;
+                 DROP INDEX IF EXISTS idx_goal_control_intents_session_state;
+                 DROP INDEX IF EXISTS idx_goal_control_intents_boot;",
+            )
+            .context("prepare Goal control intent upgrade")?;
+            converge_schema(conn)?;
+            conn.execute_batch(
+                "INSERT INTO goal_control_intents (
+                    intent_id, session_id, task_id, expected_epoch, predecessor_task_id,
+                    kind, parameters_json, state, outcome_reason, owner_pid,
+                    owner_boot_id, created_at, claimed_at, settled_at
+                 ) SELECT intent_id, session_id, task_id, expected_epoch, predecessor_task_id,
+                    kind, parameters_json, state, outcome_reason, owner_pid,
+                    owner_boot_id, created_at, claimed_at, settled_at
+                    FROM goal_control_intents_v15;
+                 DROP TABLE goal_control_intents_v15;",
+            )
+            .context("copy Goal control intent audit rows")
+        }
+    }
+}
+
 // Only these typed parameters can be persisted. The command's free text has no
 // field in this projection and must never be copied into an audit envelope.
 #[derive(Serialize)]
@@ -57,6 +93,8 @@ struct IntentParameters {
     budget: Option<IntentBudget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     has_response: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -96,19 +134,29 @@ fn budget_parameters(budget: GoalBudgetSelection, allow_defaults: bool) -> Resul
 }
 
 fn parameters(kind: &GoalControlIntentKind) -> Result<(&'static str, String)> {
-    let (name, budget, has_response) = match kind {
-        GoalControlIntentKind::Start { budget } => {
-            ("start", Some(budget_parameters(*budget, true)?), None)
+    let (name, budget, has_response, paused) = match kind {
+        GoalControlIntentKind::Start { budget, paused } => (
+            "start",
+            Some(budget_parameters(*budget, true)?),
+            None,
+            paused.then_some(true),
+        ),
+        GoalControlIntentKind::SetBudget { budget } => (
+            "set_budget",
+            Some(budget_parameters(*budget, false)?),
+            None,
+            None,
+        ),
+        GoalControlIntentKind::Resume { has_response } => {
+            ("resume", None, Some(*has_response), None)
         }
-        GoalControlIntentKind::SetBudget { budget } => {
-            ("set_budget", Some(budget_parameters(*budget, false)?), None)
-        }
-        GoalControlIntentKind::Resume { has_response } => ("resume", None, Some(*has_response)),
-        GoalControlIntentKind::Pause => ("pause", None, None),
+        GoalControlIntentKind::Pause => ("pause", None, None, None),
+        GoalControlIntentKind::SetObjective => ("set_objective", None, None, None),
     };
     let json = serde_json::to_string(&IntentParameters {
         budget,
         has_response,
+        paused,
     })
     .context("serialize bounded Goal control intent parameters")?;
     Ok((name, json))

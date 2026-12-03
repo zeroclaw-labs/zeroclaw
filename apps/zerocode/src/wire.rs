@@ -9,6 +9,8 @@ use serde_json::Value;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GoalStatusProjection {
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
     pub status: String,
     pub execution_epoch: i64,
     pub token_limit: Option<u64>,
@@ -54,6 +56,8 @@ pub enum GoalResponse {
     Queued(GoalQueuedControl),
     Started(GoalStatusProjection),
     Status(GoalStatusProjection),
+    Objective(String),
+    ObjectiveUpdated,
     Budget(GoalStatusProjection),
     BudgetUpdated(GoalStatusProjection),
     Paused(GoalStatusProjection),
@@ -84,6 +88,7 @@ pub enum GoalQueuedControl {
     Resume,
     Pause,
     Budget,
+    Objective,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionGoalResult {
@@ -144,6 +149,7 @@ mod goal_wire_tests {
     fn goal_status_projection_omits_empty_detail_fields() {
         let projection = GoalStatusProjection {
             task_id: "goal-1".to_owned(),
+            objective: None,
             status: "paused".to_owned(),
             execution_epoch: 4,
             token_limit: None,

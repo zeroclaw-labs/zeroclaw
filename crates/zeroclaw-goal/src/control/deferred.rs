@@ -20,6 +20,7 @@ pub enum GoalQueuedControl {
     Resume,
     Pause,
     Budget,
+    Objective,
 }
 
 /// Classify every command without interpreting its objective or resume answer.
@@ -31,8 +32,11 @@ pub const fn classify_goal_control(command: &GoalCommand) -> GoalControlClass {
             GoalControlClass::Normal(GoalQueuedControl::Pause)
         }
         GoalCommand::SetBudget(_) => GoalControlClass::Normal(GoalQueuedControl::Budget),
+        GoalCommand::SetObjective { .. } => GoalControlClass::Normal(GoalQueuedControl::Objective),
         GoalCommand::Cancel | GoalCommand::Pause { immediate: true } => GoalControlClass::Immediate,
-        GoalCommand::Help | GoalCommand::Status | GoalCommand::Budget => GoalControlClass::ReadOnly,
+        GoalCommand::Help | GoalCommand::Status | GoalCommand::Objective | GoalCommand::Budget => {
+            GoalControlClass::ReadOnly
+        }
     }
 }
 

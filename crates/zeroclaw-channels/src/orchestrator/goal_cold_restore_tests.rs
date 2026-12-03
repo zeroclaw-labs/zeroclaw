@@ -427,10 +427,18 @@ fn assert_read_only_restore(observation: &RestoreObservation, expected: &[ChatMe
             )
         })
         .collect();
-    let expected: Vec<_> = expected
+    let mut expected: Vec<_> = expected
         .iter()
         .map(|row| (row.role.as_str(), row.content.as_str()))
         .collect();
+    if expected
+        .last()
+        .is_some_and(|(role, _)| *role == "assistant")
+    {
+        // Keep the full saved prefix exact. The model request alone ends
+        // with the transient objective after an assistant-ending history.
+        expected.push(("user", OBJECTIVE));
+    }
     assert_eq!(
         restored, expected,
         "the complete cold prefix must reach the model unchanged"

@@ -460,6 +460,7 @@ async fn run_case_with_paired_tool(
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "finish bounded work".into(),
             },

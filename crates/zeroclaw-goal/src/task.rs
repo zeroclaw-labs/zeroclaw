@@ -9,10 +9,14 @@ use zeroclaw_api::task::{TaskRecord, TaskStatus};
 pub struct GoalTaskRecord {
     /// Foreign key to the canonical [`TaskRecord`].
     pub task_id: String,
-    /// Immutable, user-declared success criterion. It is supplied as
+    /// Current user-declared success criterion. It is supplied as
     /// untrusted prompt data to the parent and verifier, never as policy or
     /// authority data.
     pub objective: String,
+    /// Fences candidate and verifier evidence across edits in the same
+    /// execution epoch. Only a changed objective advances the revision.
+    #[serde(default = "first_objective_revision")]
+    pub objective_revision: i64,
     #[serde(default)]
     pub effective_token_limit: Option<u64>,
     #[serde(default)]
@@ -52,11 +56,16 @@ pub struct GoalTaskRecord {
     pub accounting_state: GoalAccountingState,
 }
 
+fn first_objective_revision() -> i64 {
+    1
+}
+
 impl Default for GoalTaskRecord {
     fn default() -> Self {
         Self {
             task_id: String::new(),
             objective: String::new(),
+            objective_revision: first_objective_revision(),
             effective_token_limit: None,
             effective_cost_limit_usd: None,
             pause_reason: None,
@@ -127,6 +136,7 @@ pub struct GoalControlIntent {
 pub enum GoalControlIntentKind {
     Start {
         budget: zeroclaw_commands::goal::GoalBudgetSelection,
+        paused: bool,
     },
     Resume {
         has_response: bool,
@@ -135,6 +145,7 @@ pub enum GoalControlIntentKind {
     SetBudget {
         budget: zeroclaw_commands::goal::GoalBudgetSelection,
     },
+    SetObjective,
 }
 
 /// Final audit disposition, independent of the canonical Goal lifecycle.
@@ -704,6 +715,20 @@ pub trait GoalTaskRegistry: Send + Sync {
         token_limit: Option<u64>,
         cost_limit_usd: Option<f64>,
     ) -> anyhow::Result<GoalTransitionResult>;
+
+    /// Update the success criterion without starting another execution epoch.
+    /// The exact same text is a successful no-op on a still-authorized Goal.
+    async fn update_session_goal_objective(
+        &self,
+        _task_id: &str,
+        _session_id: &str,
+        _principal_id: Option<&str>,
+        _expected_epoch: i64,
+        _expected_revision: i64,
+        _objective: &str,
+    ) -> anyhow::Result<GoalTransitionResult> {
+        anyhow::bail!("goal registry does not support objective edits")
+    }
 
     /// Hard-delete Goal control state after it has been fenced, quiesced, and
     /// settled. Usage ledger rows are deliberately outside this operation.

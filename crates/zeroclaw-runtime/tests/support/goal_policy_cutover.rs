@@ -239,6 +239,7 @@ async fn assert_worker_disposition(disposition: WorkerDisposition) {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "finish the bounded repair".into(),
                 },
@@ -434,6 +435,7 @@ async fn assert_worker_disposition(disposition: WorkerDisposition) {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "start a new bounded repair".into(),
                 },
@@ -522,6 +524,7 @@ async fn published_policy_expansion_blocks_new_goal_until_reconciled_replacement
             .unwrap();
         cutover.finish(true, None).await.unwrap();
         let start = GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Defaults,
             objective: "new explicitly authorized Goal".into(),
         };

@@ -297,6 +297,7 @@ async fn run_case_with_guard(reason: String, verdict: Verdict, guarded: bool) ->
             ingress,
             driver,
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "finish bounded work".into(),
             },

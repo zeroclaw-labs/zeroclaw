@@ -57,6 +57,36 @@ fn reject_session_goal_legacy_mutation(conn: &Connection, task_id: &str) -> Resu
     Ok(())
 }
 
+pub(super) fn migrate_objective_schema(conn: &Connection) -> Result<()> {
+    add_column_if_missing(
+        conn,
+        "goal_tasks",
+        "objective_revision",
+        "ALTER TABLE goal_tasks ADD COLUMN objective_revision INTEGER NOT NULL DEFAULT 1
+             CHECK(typeof(objective_revision) = 'integer' AND objective_revision >= 1)",
+    )?;
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS trg_goal_tasks_objective_immutable;
+         CREATE TRIGGER IF NOT EXISTS trg_goal_tasks_objective_revision
+             BEFORE UPDATE OF objective, objective_revision ON goal_tasks
+             FOR EACH ROW
+             WHEN (NEW.objective IS OLD.objective
+                     AND NEW.objective_revision IS NOT OLD.objective_revision)
+                  OR (NEW.objective IS NOT OLD.objective AND (
+                       OLD.objective_revision = 9223372036854775807
+                       OR NEW.objective_revision != OLD.objective_revision + 1
+                       OR NOT EXISTS (
+                           SELECT 1 FROM tasks WHERE id = OLD.task_id AND kind = 'goal'
+                               AND session_id IS NOT NULL AND length(trim(session_id)) > 0
+                               AND status IN ('running', 'paused')
+                       )
+                  ))
+             BEGIN SELECT RAISE(ABORT, 'invalid Goal objective revision'); END;",
+    )
+    .context("migrate Goal objective revision")?;
+    control_intents::migrate_objective_intent(conn)
+}
+
 pub(super) fn converge_schema(conn: &Connection) -> Result<()> {
     control_intents::converge_schema(conn)?;
     conn.execute_batch(
@@ -808,6 +838,7 @@ fn row_to_goal_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalTaskRecord>
     Ok(GoalTaskRecord {
         task_id: row.get("task_id")?,
         objective: row.get("objective")?,
+        objective_revision: row.get("objective_revision")?,
         effective_token_limit: token_limit_from_db(row.get("effective_token_limit")?)?,
         effective_cost_limit_usd: cost_limit_from_db(row.get("effective_cost_limit_usd")?)?,
         pause_reason,
@@ -852,8 +883,8 @@ fn insert_goal_task_record(conn: &Connection, rec: GoalTaskRecord) -> Result<()>
             (task_id, objective, effective_token_limit, effective_cost_limit_usd,
              pause_reason, pause_description, blockers_json,
              pending_call_id, pending_call_epoch, pending_tool_batch_id,
-             pending_tool_epoch, accounting_state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             pending_tool_epoch, accounting_state, objective_revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
         ",
         params![
             rec.task_id,
@@ -868,6 +899,7 @@ fn insert_goal_task_record(conn: &Connection, rec: GoalTaskRecord) -> Result<()>
             rec.pending_tool_batch_id,
             rec.pending_tool_epoch,
             accounting_state_to_db(rec.accounting_state),
+            rec.objective_revision,
         ],
     )
     .context("insert goal task record")?;
@@ -1076,7 +1108,7 @@ impl GoalTaskRegistry for SqliteTaskStore {
     async fn get_goal_task(&self, task_id: &str) -> Result<Option<GoalTaskRecord>> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT task_id, objective, effective_token_limit, effective_cost_limit_usd,
+            "SELECT task_id, objective, objective_revision, effective_token_limit, effective_cost_limit_usd,
                     pause_reason, pause_description, blockers_json,
                     pending_call_id, pending_call_epoch, pending_tool_batch_id,
                     pending_tool_epoch, accounting_state
@@ -1284,8 +1316,18 @@ impl GoalTaskRegistry for SqliteTaskStore {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .context("new goal requires a nonblank session_id")?;
-        if task.status != TaskStatus::Running || task.finished_at.is_some() {
-            anyhow::bail!("new session goals must start running without terminal metadata");
+        if !matches!(
+            (task.status, goal.pause_reason),
+            (TaskStatus::Running, None)
+                | (TaskStatus::Paused, Some(GoalPauseReason::OperatorPaused))
+        ) || task.finished_at.is_some()
+            || goal.pause_description.is_some()
+            || !goal.blockers.is_empty()
+            || goal.objective_revision != 1
+        {
+            anyhow::bail!(
+                "new session goals require a clean initial running or operator-paused state"
+            );
         }
         if goal.objective.trim().is_empty() {
             anyhow::bail!("new session goals require an objective");
@@ -1753,6 +1795,62 @@ impl GoalTaskRegistry for SqliteTaskStore {
         Ok(GoalTransitionResult::Applied)
     }
 
+    async fn update_session_goal_objective(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        principal_id: Option<&str>,
+        expected_epoch: i64,
+        expected_revision: i64,
+        objective: &str,
+    ) -> Result<GoalTransitionResult> {
+        zeroclaw_commands::goal::validate_goal_objective(objective)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("begin guarded Goal objective update")?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT goal_tasks.objective FROM goal_tasks
+                 JOIN tasks ON tasks.id = goal_tasks.task_id
+                 WHERE tasks.id = ?1 AND tasks.kind = 'goal' AND tasks.session_id = ?2
+                   AND tasks.principal_id IS ?3 AND tasks.execution_epoch = ?4
+                   AND tasks.status IN ('running', 'paused')
+                   AND goal_tasks.objective_revision = ?5
+                   AND NOT EXISTS (
+                       SELECT 1 FROM goal_session_dispositions WHERE session_id = ?2
+                   )",
+                params![
+                    task_id,
+                    session_id,
+                    principal_id,
+                    expected_epoch,
+                    expected_revision
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("check guarded Goal objective update")?;
+        let Some(current) = current else {
+            return transition_failure(&tx, task_id);
+        };
+        if current != objective {
+            let next_revision = expected_revision
+                .checked_add(1)
+                .context("Goal objective revision exhausted")?;
+            tx.execute(
+                "UPDATE goal_tasks SET objective = ?2, objective_revision = ?3
+                 WHERE task_id = ?1",
+                params![task_id, objective, next_revision],
+            )
+            .context("update the Goal objective and revision")?;
+        }
+        tx.commit()
+            .context("commit guarded Goal objective update")?;
+        Ok(GoalTransitionResult::Applied)
+    }
+
     async fn delete_session_goal(
         &self,
         task_id: &str,
@@ -1832,6 +1930,111 @@ mod tests {
             blockers: Vec::new(),
             ..GoalTaskRecord::default()
         }
+    }
+
+    #[tokio::test]
+    async fn paused_creation_and_objective_edits_preserve_identity_and_budget_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut task = rec("goal-edit", "main", 1, "boot-1");
+        task.kind = TaskKind::Goal;
+        task.status = TaskStatus::Paused;
+        task.session_id = Some("goal-session".into());
+        task.principal_id = Some("test-principal".into());
+        task.execution_epoch = 1;
+        let mut goal = goal_record(&task.id, "first");
+        goal.pause_reason = Some(GoalPauseReason::OperatorPaused);
+        goal.effective_token_limit = Some(50);
+        {
+            let store = SqliteTaskStore::new(directory.path()).unwrap();
+            assert_eq!(
+                store
+                    .create_or_replace_session_goal(task.clone(), goal.clone())
+                    .await
+                    .unwrap(),
+                GoalTransitionResult::Applied
+            );
+            for (principal, revision, objective, expected) in [
+                (
+                    Some("wrong-principal"),
+                    1,
+                    "reject",
+                    GoalTransitionResult::Stale,
+                ),
+                (
+                    Some("test-principal"),
+                    1,
+                    "second",
+                    GoalTransitionResult::Applied,
+                ),
+                (
+                    Some("test-principal"),
+                    2,
+                    "second",
+                    GoalTransitionResult::Applied,
+                ),
+                (
+                    Some("test-principal"),
+                    1,
+                    "reject",
+                    GoalTransitionResult::Stale,
+                ),
+                (
+                    Some("test-principal"),
+                    2,
+                    "first",
+                    GoalTransitionResult::Applied,
+                ),
+            ] {
+                assert_eq!(
+                    store
+                        .update_session_goal_objective(
+                            &task.id,
+                            "goal-session",
+                            principal,
+                            1,
+                            revision,
+                            objective,
+                        )
+                        .await
+                        .unwrap(),
+                    expected
+                );
+            }
+        }
+        let store = SqliteTaskStore::new(directory.path()).unwrap();
+        assert_eq!(
+            store
+                .current_goal_for_session("goal-session")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Paused
+        );
+        let restored = store.get_goal_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(
+            restored,
+            GoalTaskRecord {
+                objective_revision: 3,
+                ..goal
+            }
+        );
+        assert_eq!(
+            store
+                .resume_session_goal(&task.id, "goal-session", 1, 1, "boot-1")
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let resumed = store
+            .current_goal_for_session("goal-session")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (resumed.id, resumed.status, resumed.execution_epoch),
+            (task.id, TaskStatus::Running, 2)
+        );
     }
 
     /// Build a pre-v8 fixture without weakening the production session guard.

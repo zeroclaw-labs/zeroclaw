@@ -50,6 +50,7 @@ impl GoalParentTurnInput {
         let kind = match self.kind {
             GoalParentTurnKind::Start => "start",
             GoalParentTurnKind::Resume => "resume",
+            GoalParentTurnKind::ObjectiveChanged => "objective changed",
             GoalParentTurnKind::Continue => "continue",
         };
         ChatMessage::system(format!(

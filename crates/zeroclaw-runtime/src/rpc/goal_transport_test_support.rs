@@ -62,6 +62,7 @@ enum FixtureScript {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResumeScenario {
     Answered,
+    ObjectiveControls,
     Diagnostics,
     PlainThenAnswered,
     PrefixMatchesObjective,
@@ -1729,6 +1730,254 @@ impl GoalTestTransport {
     }
 }
 
+async fn assert_objective_controls(
+    fixture: &ActiveGoalFixture,
+    transport: &mut GoalTestTransport,
+    remote: bool,
+) {
+    let signature = fixture.context.tui_registry.sign(TUI_ID).unwrap();
+    transport
+        .send(
+            "initialize",
+            json!({
+                "protocol_version": 1, "tui_id": TUI_ID, "tui_sig": signature,
+                "auth_token": remote.then_some("zc_goal_test")
+            }),
+            1,
+        )
+        .await;
+    let initialized = transport.receive().await;
+    assert_eq!(initialized["id"], 1);
+    assert!(initialized["error"].is_null(), "{initialized}");
+
+    let history_before =
+        serde_json::to_value(fixture.backend.load(&format!("rpc_{SESSION_ID}"))).unwrap();
+    const SYNTHETIC_AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+    let revised = format!("Revised criterion\nDo not echo {SYNTHETIC_AWS_KEY}");
+    let mut responses = Vec::new();
+    for (index, command) in [
+        "/goal start --paused --unlimited Original criterion",
+        "/goal objective",
+        &format!("/goal objective {revised}"),
+        "/goal status",
+        "/goal budget",
+        "/goal cancel",
+        "/goal status",
+        "/goal budget",
+        "/goal objective",
+        "/goal objective This must not replace a terminal objective",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = index as u64 + 2;
+        transport
+            .send(
+                "session/goal",
+                json!({"session_id": SESSION_ID, "command": command}),
+                id,
+            )
+            .await;
+        let frame = transport.receive().await;
+        assert_eq!(frame["id"], id, "{frame}");
+        assert!(frame["error"].is_null(), "{frame}");
+        let response = frame["result"]["response"].clone();
+        assert!(!response.to_string().contains(SYNTHETIC_AWS_KEY));
+        responses.push(response);
+    }
+    assert_eq!(responses[0]["kind"], "paused");
+    assert_eq!(responses[0]["status"]["pause_reason"], "operator_paused");
+    assert_eq!(responses[0]["status"]["execution_epoch"], 1);
+    assert_eq!(
+        responses[1],
+        json!({"kind": "objective", "status": "Original criterion"})
+    );
+    assert_eq!(responses[2], json!({"kind": "objective_updated"}));
+    assert_eq!(
+        responses[3]["status"]["task_id"],
+        responses[0]["status"]["task_id"]
+    );
+    assert_eq!(responses[3]["status"]["execution_epoch"], 1);
+    assert_eq!(responses[3]["status"]["status"], "paused");
+    let display = responses[3]["status"]["objective"].as_str().unwrap();
+    assert!(
+        display.starts_with("Revised criterion\nDo not echo "),
+        "{display}"
+    );
+    assert_eq!(responses[6]["kind"], "terminal");
+    assert_eq!(responses[6]["status"]["objective"], display);
+    assert_eq!(
+        responses[8],
+        json!({"kind": "objective", "status": display})
+    );
+    for i in [0, 4, 5, 7, 9] {
+        assert!(
+            responses[i]["status"].get("objective").is_none(),
+            "{}",
+            responses[i]
+        );
+    }
+    assert_eq!(responses[9]["kind"], "terminal");
+    assert!(fixture.server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        serde_json::to_value(fixture.backend.load(&format!("rpc_{SESSION_ID}"))).unwrap(),
+        history_before
+    );
+}
+
+async fn assert_running_objective_edit(
+    fixture: &ActiveGoalFixture,
+    transport: &mut GoalTestTransport,
+) {
+    const ORIGINAL: &str = "Original running criterion";
+    const REVISED: &str = "Revised running criterion";
+    let body = |request: &Request| serde_json::from_slice::<Value>(&request.body).unwrap();
+    Mock::given(method("POST"))
+        .and(move |request: &Request| {
+            let body = body(request);
+            body["model"] == "goal-worker"
+                && body["messages"].as_array().unwrap().iter().any(|row| {
+                    row["role"] == "system" && row["content"].as_str().unwrap().contains(ORIGINAL)
+                })
+        })
+        .respond_with(|request: &Request| {
+            GoalModelResponses
+                .respond(request)
+                .set_delay(Duration::from_secs(2))
+        })
+        .with_priority(1)
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+
+    let session_key = format!("rpc_{SESSION_ID}");
+    let prefix = fixture.backend.load(&session_key);
+    transport
+        .send(
+            "session/goal",
+            json!({
+                "session_id": SESSION_ID, "command": format!("/goal start --unlimited {ORIGINAL}")
+            }),
+            40,
+        )
+        .await;
+    let started = transport.receive().await;
+    assert_eq!(started["id"], 40);
+    assert_eq!(
+        started["result"]["response"]["kind"], "started",
+        "{started}"
+    );
+    let initial = &started["result"]["response"]["status"];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("original parent must reach the provider before the objective edit");
+    transport
+        .send(
+            "session/goal",
+            json!({
+                "session_id": SESSION_ID, "command": format!("/goal objective {REVISED}")
+            }),
+            41,
+        )
+        .await;
+
+    let mut queued = false;
+    let mut updated = false;
+    let mut chunks = String::new();
+    loop {
+        let frame = transport.receive().await;
+        assert!(frame["error"].is_null(), "{frame}");
+        if frame["id"] == 41 {
+            assert_eq!(
+                frame["result"]["response"],
+                json!({"kind": "queued", "status": "objective"})
+            );
+            assert!(
+                chunks.is_empty(),
+                "the control must acknowledge during the original call"
+            );
+            queued = true;
+        } else if frame["method"] == "session/update" {
+            let update: SessionUpdateEvent =
+                serde_json::from_value(frame["params"].clone()).unwrap();
+            if let SessionUpdateEvent::AgentMessageChunk { text, .. } = update {
+                chunks.push_str(&text);
+            }
+        } else if frame["method"] == "session/goal_update" {
+            let update: SessionGoalUpdate =
+                serde_json::from_value(frame["params"].clone()).unwrap();
+            match update {
+                SessionGoalUpdate::Lifecycle {
+                    response: GoalResponse::ObjectiveUpdated,
+                    ..
+                } => {
+                    assert!(queued);
+                    updated = true;
+                }
+                SessionGoalUpdate::PausedForBlocker { .. } => break,
+                _ => {}
+            }
+        } else {
+            panic!("unexpected frame: {frame}");
+        }
+    }
+    assert!(queued && updated);
+    assert_eq!(chunks, format!("{QUESTION}{QUESTION}"));
+    let requests = fixture.server.received_requests().await.unwrap();
+    let requests: Vec<_> = requests.iter().map(body).collect();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests[0]["model"], "goal-worker");
+    assert_eq!(requests[1]["model"], "goal-worker");
+    assert_eq!(requests[2]["model"], "goal-verifier");
+    let revised = requests[1]["messages"].as_array().unwrap();
+    let system = revised[0]["content"].as_str().unwrap();
+    assert!(system.contains(REVISED) && !system.contains(ORIGINAL));
+    assert!(
+        revised
+            .iter()
+            .any(|row| row["role"] == "assistant" && row["content"] == QUESTION)
+    );
+
+    let history = fixture.backend.load(&session_key);
+    let mut expected = prefix;
+    expected.extend([
+        ChatMessage::assistant(QUESTION),
+        ChatMessage::assistant(QUESTION),
+    ]);
+    assert_eq!(
+        serde_json::to_value(history).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+
+    transport
+        .send(
+            "session/goal",
+            json!({
+                "session_id": SESSION_ID, "command": "/goal status"
+            }),
+            42,
+        )
+        .await;
+    let status = transport.receive().await;
+    assert_eq!(status["id"], 42, "{status}");
+    let result: SessionGoalResult = serde_json::from_value(status["result"].clone()).unwrap();
+    let GoalResponse::Status(projection) = result.response else {
+        panic!("expected revised Goal status: {result:?}");
+    };
+    assert_eq!(projection.status, GoalTaskStatusWire::Paused);
+    assert_eq!(projection.task_id, initial["task_id"].as_str().unwrap());
+    assert_eq!(
+        projection.execution_epoch,
+        initial["execution_epoch"].as_i64().unwrap() + 1
+    );
+    assert_eq!(projection.objective.as_deref(), Some(REVISED));
+    assert_eq!(projection.usage_totals.unwrap().total_tokens, 36);
+}
+
 pub(crate) async fn assert_active_goal_scenario_with_objective(
     fixture: &ActiveGoalFixture,
     transport: &mut GoalTestTransport,
@@ -1736,6 +1985,11 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
     objective: &str,
     scenario: ResumeScenario,
 ) {
+    if scenario == ResumeScenario::ObjectiveControls {
+        assert_objective_controls(fixture, transport, remote).await;
+        assert_running_objective_edit(fixture, transport).await;
+        return;
+    }
     if scenario == ResumeScenario::Diagnostics {
         diagnostics::assert_diagnostics(fixture, transport, remote).await;
         return;

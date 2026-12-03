@@ -514,6 +514,8 @@ impl fmt::Debug for GoalParentTurn {
 pub enum GoalParentTurnKind {
     Start,
     Resume,
+    /// Rebuild from canonical history after an edit, without a lifecycle transition.
+    ObjectiveChanged,
     Continue,
 }
 
@@ -921,6 +923,8 @@ fn goal_command_kind(command: &GoalCommand) -> &'static str {
     match command {
         GoalCommand::Start { .. } => "start",
         GoalCommand::Status => "status",
+        GoalCommand::Objective => "objective",
+        GoalCommand::SetObjective { .. } => "objective_set",
         GoalCommand::Budget => "budget",
         GoalCommand::SetBudget(_) => "budget_set",
         GoalCommand::Pause { .. } => "pause",
@@ -1618,6 +1622,11 @@ pub struct GoalHostSettingsSnapshot {
 }
 
 impl GoalHostSettingsSnapshot {
+    /// Egress policy for an explicit Goal reply on the current host.
+    pub fn leak_detection(&self) -> &zeroclaw_config::schema::LeakDetectionConfig {
+        &self.config.security.leak_detection
+    }
+
     /// Borrow settings tied structurally to this exact captured pair. The
     /// snapshot cannot be edited or paired with a different Config by callers.
     pub fn settings(&self) -> GoalHostSettings<'_> {
@@ -1702,7 +1711,12 @@ pub enum GoalResponse {
     /// A durable control intent is registered; no lifecycle transition yet.
     Queued(GoalQueuedControl),
     Started(GoalStatusProjection),
+    /// A new Goal created directly in OperatorPaused, with no worker to drain or launch.
+    CreatedPaused(GoalStatusProjection),
     Status(GoalStatusProjection),
+    /// An authorized explicit read; not published as a lifecycle event.
+    Objective(String),
+    ObjectiveUpdated,
     Budget(GoalStatusProjection),
     BudgetUpdated(GoalStatusProjection),
     /// An immediate lifecycle fence was committed, but an already-admitted
@@ -1738,6 +1752,9 @@ pub enum GoalPendingAction {
 #[serde(rename_all = "snake_case")]
 pub struct GoalStatusProjection {
     pub task_id: String,
+    /// Set only in response to an authorized explicit status request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
     pub status: TaskStatus,
     pub execution_epoch: i64,
     pub token_limit: Option<u64>,
@@ -1754,6 +1771,7 @@ impl GoalStatusProjection {
         let resumable = goal_is_resumable(task, &goal);
         Self {
             task_id: task.id.clone(),
+            objective: None,
             status: task.status,
             execution_epoch: task.execution_epoch,
             token_limit: goal.effective_token_limit,
@@ -1829,7 +1847,10 @@ impl GoalController {
         }
         let ingress = submission.ingress();
         let session_id = ingress.session_key().durable_id();
-        if let GoalCommand::Start { objective, budget } = submission.command() {
+        if let GoalCommand::Start {
+            objective, budget, ..
+        } = submission.command()
+        {
             validate_goal_objective(objective).map_err(|error| Error::msg(format!("{error:?}")))?;
             settings.require_execution_admissible()?;
             let Some(_) = select_limits(|| settings.default_limits(), *budget)? else {
@@ -1891,6 +1912,11 @@ impl GoalController {
                     select_budget_update_limits(*selection)?;
                     None
                 }
+                GoalCommand::SetObjective { objective } => {
+                    validate_goal_objective(objective)
+                        .map_err(|error| Error::msg(format!("{error:?}")))?;
+                    None
+                }
                 GoalCommand::Pause { immediate: false } => None,
                 _ => bail!("normal Goal preflight received a non-normal control"),
             }
@@ -1937,11 +1963,26 @@ impl GoalController {
         }
         match submission.command() {
             GoalCommand::Help => Ok(GoalResponse::Help),
-            GoalCommand::Start { budget, objective } => {
-                self.start(settings, submission.ingress(), *budget, objective, guard)
-                    .await
+            GoalCommand::Start {
+                budget,
+                objective,
+                paused,
+            } => {
+                self.start(
+                    settings,
+                    submission.ingress(),
+                    *budget,
+                    objective,
+                    *paused,
+                    guard,
+                )
+                .await
             }
             GoalCommand::Status => self.status(submission.ingress(), false).await,
+            GoalCommand::Objective => self.objective(submission.ingress()).await,
+            GoalCommand::SetObjective { objective } => {
+                self.set_objective(submission.ingress(), objective).await
+            }
             GoalCommand::Budget => self.status(submission.ingress(), true).await,
             GoalCommand::SetBudget(selection) => {
                 self.set_budget(submission.ingress(), *selection).await
@@ -1973,6 +2014,7 @@ impl GoalController {
         ingress: &GoalIngressContext,
         selection: GoalBudgetSelection,
         objective: &str,
+        paused: bool,
         mut guard: Option<&mut GoalLaunchGuard>,
     ) -> Result<GoalResponse> {
         settings.require_execution_admissible()?;
@@ -1982,12 +2024,16 @@ impl GoalController {
         };
         let session_id = ingress.session_key().durable_id();
         let task_id = Uuid::new_v4().to_string();
-        let scope = GoalExecutionScope::new(task_id.clone(), session_id.clone(), 1)?;
+        let status = if paused {
+            TaskStatus::Paused
+        } else {
+            TaskStatus::Running
+        };
         let task = TaskRecord {
             id: task_id.clone(),
             kind: TaskKind::Goal,
             agent: ingress.agent().to_owned(),
-            status: TaskStatus::Running,
+            status,
             owner_pid: settings.owner_pid,
             owner_boot_id: settings.owner_boot_id.clone(),
             heartbeat_at: None,
@@ -2008,6 +2054,7 @@ impl GoalController {
             objective: objective.to_owned(),
             effective_token_limit: limits.token_limit,
             effective_cost_limit_usd: limits.cost_limit_usd,
+            pause_reason: paused.then_some(GoalPauseReason::OperatorPaused),
             ..GoalTaskRecord::default()
         };
         match self
@@ -2016,8 +2063,24 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
+                if paused {
+                    return self
+                        .projection_response(
+                            ingress,
+                            &session_id,
+                            &task_id,
+                            (TaskStatus::Paused, 1),
+                            None,
+                            GoalResponse::CreatedPaused,
+                        )
+                        .await;
+                }
                 if let Some(guard) = guard.as_deref_mut() {
-                    guard.arm(scope)?;
+                    guard.arm(GoalExecutionScope::new(
+                        task_id.clone(),
+                        session_id.clone(),
+                        1,
+                    )?)?;
                 }
                 self.admitted_projection_response(
                     ingress,
@@ -2063,7 +2126,10 @@ impl GoalController {
             Ok(task) => task,
             Err(failure) => return Ok(failure.into_response()),
         };
-        let Some(projection) = self.project_current(ingress, &session_id, &task).await? else {
+        let Some(projection) = self
+            .project_current_detail(ingress, &session_id, &task, !budget)
+            .await?
+        else {
             return Ok(GoalResponse::Stale);
         };
         if task.status.is_terminal() {
@@ -2072,6 +2138,67 @@ impl GoalController {
             Ok(GoalResponse::Budget(projection))
         } else {
             Ok(GoalResponse::Status(projection))
+        }
+    }
+
+    async fn objective(&self, ingress: &GoalIngressContext) -> Result<GoalResponse> {
+        let session_id = ingress.session_key().durable_id();
+        let task = match self.current(ingress, &session_id).await? {
+            Ok(task) => task,
+            Err(failure) => return Ok(failure.into_response()),
+        };
+        let goal = self.registry.get_goal_task(&task.id).await?;
+        if !self
+            .current(ingress, &session_id)
+            .await?
+            .ok()
+            .as_ref()
+            .is_some_and(|current| same_task_snapshot(current, &task))
+        {
+            return Ok(GoalResponse::Stale);
+        }
+        let goal = goal.context("Goal task extension is missing during objective read")?;
+        Ok(GoalResponse::Objective(goal.objective))
+    }
+
+    async fn set_objective(
+        &self,
+        ingress: &GoalIngressContext,
+        objective: &str,
+    ) -> Result<GoalResponse> {
+        validate_goal_objective(objective).map_err(|error| Error::msg(format!("{error:?}")))?;
+        let session_id = ingress.session_key().durable_id();
+        let task = match self.current(ingress, &session_id).await? {
+            Ok(task) => task,
+            Err(failure) => return Ok(failure.into_response()),
+        };
+        if task.status.is_terminal() {
+            return self
+                .projection_response_for_current(
+                    ingress,
+                    &session_id,
+                    &task,
+                    GoalResponse::Terminal,
+                )
+                .await;
+        }
+        let Some(goal) = self.registry.get_goal_task(&task.id).await? else {
+            return Ok(GoalResponse::Stale);
+        };
+        match self
+            .registry
+            .update_session_goal_objective(
+                &task.id,
+                &session_id,
+                task.principal_id.as_deref(),
+                task.execution_epoch,
+                goal.objective_revision,
+                objective,
+            )
+            .await?
+        {
+            GoalTransitionResult::Applied => Ok(GoalResponse::ObjectiveUpdated),
+            GoalTransitionResult::Stale | GoalTransitionResult::Missing => Ok(GoalResponse::Stale),
         }
     }
 
@@ -2351,6 +2478,17 @@ impl GoalController {
         session_id: &str,
         task: &TaskRecord,
     ) -> Result<Option<GoalStatusProjection>> {
+        self.project_current_detail(ingress, session_id, task, false)
+            .await
+    }
+
+    async fn project_current_detail(
+        &self,
+        ingress: &GoalIngressContext,
+        session_id: &str,
+        task: &TaskRecord,
+        include_objective: bool,
+    ) -> Result<Option<GoalStatusProjection>> {
         let Some(goal) = self.registry.get_goal_task(&task.id).await? else {
             // A terminal predecessor can be atomically replaced between the
             // current-task read and extension read. Recheck only on that
@@ -2373,7 +2511,10 @@ impl GoalController {
             {
                 return Ok(None);
             }
-            return Ok(Some(GoalStatusProjection::from_parts(task, goal)));
+            let objective = include_objective.then(|| goal.objective.clone());
+            let mut projection = GoalStatusProjection::from_parts(task, goal);
+            projection.objective = objective;
+            return Ok(Some(projection));
         };
 
         let totals = read_status_totals(reader.as_ref(), &task.id).await;
@@ -2396,7 +2537,9 @@ impl GoalController {
         let totals = totals.map(|totals| {
             mark_stale_totals_if_state_changed(totals, task, &current, &goal, &current_goal)
         });
+        let objective = include_objective.then(|| current_goal.objective.clone());
         let mut projection = GoalStatusProjection::from_parts(&current, current_goal);
+        projection.objective = objective;
         projection.usage_totals = totals;
         Ok(Some(projection))
     }

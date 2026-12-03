@@ -327,6 +327,8 @@ rpc_type! {
     #[derive(PartialEq)]
     pub struct GoalStatusWire {
         pub task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub objective: Option<String>,
         pub status: GoalTaskStatusWire,
         pub execution_epoch: i64,
         pub token_limit: Option<u64>,
@@ -355,6 +357,8 @@ rpc_type! {
         TransitionPending(GoalPendingActionWire),
         Started(GoalStatusWire),
         Status(GoalStatusWire),
+        Objective(String),
+        ObjectiveUpdated,
         Budget(GoalStatusWire),
         BudgetUpdated(GoalStatusWire),
         Paused(GoalStatusWire),
@@ -430,6 +434,7 @@ rpc_type! {
         Resume,
         Pause,
         Budget,
+        Objective,
     }
 }
 

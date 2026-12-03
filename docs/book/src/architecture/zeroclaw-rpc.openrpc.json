@@ -1553,7 +1553,8 @@
           "start",
           "resume",
           "pause",
-          "budget"
+          "budget",
+          "objective"
         ],
         "type": "string"
       },
@@ -1711,6 +1712,34 @@
           {
             "properties": {
               "kind": {
+                "const": "objective",
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "objective_updated",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
                 "const": "budget",
                 "type": "string"
               },
@@ -1854,6 +1883,12 @@
           "execution_epoch": {
             "format": "int64",
             "type": "integer"
+          },
+          "objective": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "pause_reason": {
             "anyOf": [

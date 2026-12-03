@@ -1609,10 +1609,14 @@ impl GoalCommandPurpose {
         use zeroclaw_commands::goal::GoalCommand;
         match command {
             GoalCommand::Start { .. } | GoalCommand::Resume { .. } => Self::Execution,
-            GoalCommand::Help | GoalCommand::Status | GoalCommand::Budget => Self::ReadOnly,
-            GoalCommand::SetBudget(_) | GoalCommand::Pause { .. } | GoalCommand::Cancel => {
-                Self::Control
-            }
+            GoalCommand::Help
+            | GoalCommand::Status
+            | GoalCommand::Objective
+            | GoalCommand::Budget => Self::ReadOnly,
+            GoalCommand::SetBudget(_)
+            | GoalCommand::SetObjective { .. }
+            | GoalCommand::Pause { .. }
+            | GoalCommand::Cancel => Self::Control,
         }
     }
 }
@@ -9901,8 +9905,24 @@ impl RpcDispatcher {
                     "Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs.",
                 )
             })?;
+        let objective_egress = match submission.response() {
+            zeroclaw_goal::GoalResponse::Objective(_) => true,
+            zeroclaw_goal::GoalResponse::Status(status)
+            | zeroclaw_goal::GoalResponse::Terminal(status) => status.objective.is_some(),
+            _ => false,
+        }
+        .then(|| {
+            self.ctx
+                .config_authority
+                .snapshot_config()
+                .security
+                .leak_detection
+        });
         let result = match to_result(SessionGoalResult {
-            response: super::types::goal_response_wire(submission.response()),
+            response: super::types::goal_response_wire(
+                submission.response(),
+                objective_egress.as_ref(),
+            ),
         }) {
             Ok(result) => result,
             Err(error) => {
@@ -24984,6 +25004,7 @@ pub(crate) mod connection_test_support {
                 session_id: SID.into(),
                 response: GoalResponse::BudgetUpdated(GoalStatusWire {
                     task_id: "budget-observer-task".into(),
+                    objective: None,
                     status: crate::rpc::types::GoalTaskStatusWire::Running,
                     execution_epoch: 3,
                     token_limit: Some(1), cost_limit_usd: None,
@@ -25633,6 +25654,7 @@ pub(crate) mod connection_test_support {
             GoalQueuedControl::Resume => W::Resume,
             GoalQueuedControl::Pause => W::Pause,
             GoalQueuedControl::Budget => W::Budget,
+            GoalQueuedControl::Objective => W::Objective,
         };
         (registry, control, restart)
     }

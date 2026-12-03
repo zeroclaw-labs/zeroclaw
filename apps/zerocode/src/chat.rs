@@ -91,8 +91,11 @@ fn goal_response_message(response: &crate::wire::GoalResponse) -> String {
         GoalResponse::Queued(GoalQueuedControl::Resume) => ("zc-goal-queued-resume", None),
         GoalResponse::Queued(GoalQueuedControl::Pause) => ("zc-goal-queued-pause", None),
         GoalResponse::Queued(GoalQueuedControl::Budget) => ("zc-goal-queued-budget", None),
+        GoalResponse::Queued(GoalQueuedControl::Objective) => ("zc-goal-queued-objective", None),
         GoalResponse::Started(projection) => ("zc-goal-started", Some(projection)),
         GoalResponse::Status(projection) => ("zc-goal-status", Some(projection)),
+        GoalResponse::Objective(objective) => return goal_objective_message(objective),
+        GoalResponse::ObjectiveUpdated => ("zc-goal-objective-updated", None),
         GoalResponse::Budget(projection) => ("zc-goal-budget", Some(projection)),
         GoalResponse::BudgetUpdated(projection) => ("zc-goal-budget-updated", Some(projection)),
         GoalResponse::Paused(projection) | GoalResponse::AlreadyPaused(projection) => {
@@ -120,7 +123,17 @@ fn goal_response_message(response: &crate::wire::GoalResponse) -> String {
         message.push('\n');
         message.push_str(&goal_projection_message(projection));
     }
+    if let GoalResponse::Status(status) | GoalResponse::Terminal(status) = response
+        && let Some(objective) = &status.objective
+    {
+        message.push('\n');
+        message.push_str(&goal_objective_message(objective));
+    }
     message
+}
+
+fn goal_objective_message(objective: &str) -> String {
+    crate::i18n::t_args("zc-goal-objective", &[("objective", objective)])
 }
 
 fn goal_projection_message(projection: &crate::wire::GoalStatusProjection) -> String {
@@ -14790,7 +14803,7 @@ mod tests {
     fn goal_catalogue_help_lists_commands() {
         assert_eq!(
             goal_response_message(&crate::wire::GoalResponse::Help),
-            "Goal commands: start, status, budget, pause, resume, cancel, help."
+            "Goal commands: start (optionally --paused), status, objective, budget, pause, resume, cancel, help."
         );
     }
 
@@ -14941,11 +14954,26 @@ mod tests {
     }
 
     #[test]
+    fn goal_objective_reply_is_native_multiline_text() {
+        let response: crate::wire::GoalResponse = serde_json::from_value(serde_json::json!({
+            "kind": "objective",
+            "status": "Finish the fixture\nThen verify its result."
+        }))
+        .unwrap();
+        let rendered = goal_response_message(&response);
+        assert!(
+            rendered.contains("Objective: Finish the fixture\nThen verify its result."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Status:"));
+    }
+
+    #[test]
     fn goal_queued_controls_round_trip_and_render() {
         for (control, message) in [
             (
                 "start",
-                "Goal start queued; it begins after the current turn.",
+                "Goal creation queued; it applies after the current turn.",
             ),
             (
                 "resume",
@@ -14958,6 +14986,10 @@ mod tests {
             (
                 "budget",
                 "Goal budget change queued; it applies after the current step.",
+            ),
+            (
+                "objective",
+                "Goal objective change queued; it applies after the current step.",
             ),
         ] {
             let value = serde_json::json!({"kind": "queued", "status": control});
@@ -15724,6 +15756,7 @@ mod tests {
     fn paused_goal_response_renders_controller_projection() {
         let response = crate::wire::GoalResponse::Paused(crate::wire::GoalStatusProjection {
             task_id: "goal-1".to_owned(),
+            objective: None,
             status: "paused".to_owned(),
             execution_epoch: 4,
             token_limit: Some(12_000),
@@ -15757,6 +15790,7 @@ mod tests {
         ] {
             let response = crate::wire::GoalResponse::Status(crate::wire::GoalStatusProjection {
                 task_id: "goal-1".to_owned(),
+                objective: None,
                 status: status.to_owned(),
                 execution_epoch: 1,
                 token_limit: None,
@@ -15778,6 +15812,7 @@ mod tests {
     fn goal_status_renders_known_totals_before_incomplete_usage_notes() {
         let response = crate::wire::GoalResponse::Paused(crate::wire::GoalStatusProjection {
             task_id: "goal-1".to_owned(),
+            objective: None,
             status: "paused".to_owned(),
             execution_epoch: 4,
             token_limit: Some(12_000),
@@ -15809,6 +15844,7 @@ mod tests {
     fn goal_projection_uses_none_for_an_absent_pause_reason() {
         let response = crate::wire::GoalResponse::Status(crate::wire::GoalStatusProjection {
             task_id: "goal-1".to_owned(),
+            objective: None,
             status: "running".to_owned(),
             execution_epoch: 1,
             token_limit: None,
@@ -29811,6 +29847,7 @@ mod tests {
                 result: Ok(crate::wire::GoalResponse::Started(
                     crate::wire::GoalStatusProjection {
                         task_id: "goal-1".into(),
+                        objective: None,
                         status: "running".into(),
                         execution_epoch: 1,
                         token_limit: None,

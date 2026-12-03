@@ -774,6 +774,7 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "finish the bounded fixture".into(),
                 },

@@ -564,6 +564,7 @@ async fn prepared_terminal_target_fences_replacement_and_live_effect_runs_once()
         predecessor_task_id: None,
         kind: GoalControlIntentKind::Start {
             budget: GoalBudgetSelection::Defaults,
+            paused: false,
         },
         owner_pid: std::process::id(),
         owner_boot_id: BOOT.into(),

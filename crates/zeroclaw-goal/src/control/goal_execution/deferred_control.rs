@@ -472,7 +472,9 @@ impl GoalExecutionSupervisor {
             guard.intent.expected_epoch,
         ) {
             (
-                GoalControlIntentKind::Pause | GoalControlIntentKind::SetBudget { .. },
+                GoalControlIntentKind::Pause
+                | GoalControlIntentKind::SetBudget { .. }
+                | GoalControlIntentKind::SetObjective,
                 Some(task_id),
                 Some(execution_epoch),
             ) => {
@@ -541,12 +543,16 @@ impl GoalExecutionSupervisor {
         current: Option<&TaskRecord>,
     ) -> Result<IntentGuard> {
         let kind = match command {
-            GoalCommand::Start { budget, .. } => GoalControlIntentKind::Start { budget: *budget },
+            GoalCommand::Start { budget, paused, .. } => GoalControlIntentKind::Start {
+                budget: *budget,
+                paused: *paused,
+            },
             GoalCommand::Resume { response } => GoalControlIntentKind::Resume {
                 has_response: response.is_some(),
             },
             GoalCommand::Pause { immediate: false } => GoalControlIntentKind::Pause,
             GoalCommand::SetBudget(budget) => GoalControlIntentKind::SetBudget { budget: *budget },
+            GoalCommand::SetObjective { .. } => GoalControlIntentKind::SetObjective,
             _ => bail!("non-normal Goal control cannot create an intent"),
         };
         let start = matches!(kind, GoalControlIntentKind::Start { .. });
@@ -820,7 +826,8 @@ impl GoalDeferredControl {
                     && match kind {
                         GoalControlIntentKind::Pause => task.status == TaskStatus::Running,
                         GoalControlIntentKind::Resume { .. } => task.status == TaskStatus::Paused,
-                        GoalControlIntentKind::SetBudget { .. } => !task.status.is_terminal(),
+                        GoalControlIntentKind::SetBudget { .. }
+                        | GoalControlIntentKind::SetObjective => !task.status.is_terminal(),
                         GoalControlIntentKind::Start { .. } => false,
                     }
             }
@@ -1022,9 +1029,11 @@ impl GoalDeferredReady {
         let applied = matches!(
             runtime_submission.response(),
             GoalResponse::Started(_)
+                | GoalResponse::CreatedPaused(_)
                 | GoalResponse::Resumed(_)
                 | GoalResponse::Paused(_)
                 | GoalResponse::BudgetUpdated(_)
+                | GoalResponse::ObjectiveUpdated
         );
         // Own the durable admission before audit persistence can suspend.
         let mut submission = control.supervisor.execution_submission(

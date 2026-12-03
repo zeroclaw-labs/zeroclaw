@@ -19,12 +19,15 @@ struct Script {
     lease_entered: Semaphore,
     entered: Semaphore,
     parent_calls: AtomicUsize,
+    prepared_objectives: std::sync::Mutex<Vec<String>>,
+    parent_turns: std::sync::Mutex<Vec<(zeroclaw_goal::GoalParentTurnKind, String)>>,
     release: Semaphore,
     published: AtomicUsize,
     verified: AtomicUsize,
     notices: AtomicUsize,
     hold_verifier: AtomicBool,
     continue_verifier: AtomicBool,
+    next_verifier_response: std::sync::Mutex<Option<&'static str>>,
     verifier_entered: Semaphore,
     verifier_release: Semaphore,
     fail_launch_bind: AtomicBool,
@@ -56,12 +59,15 @@ impl Default for Script {
             lease_entered: Semaphore::new(0),
             entered: Semaphore::new(0),
             parent_calls: AtomicUsize::new(0),
+            prepared_objectives: std::sync::Mutex::new(vec![]),
+            parent_turns: std::sync::Mutex::new(vec![]),
             release: Semaphore::new(0),
             published: AtomicUsize::new(0),
             verified: AtomicUsize::new(0),
             notices: AtomicUsize::new(0),
             hold_verifier: AtomicBool::new(false),
             continue_verifier: AtomicBool::new(false),
+            next_verifier_response: std::sync::Mutex::new(None),
             verifier_entered: Semaphore::new(0),
             verifier_release: Semaphore::new(0),
             fail_launch_bind: AtomicBool::new(false),
@@ -213,16 +219,26 @@ impl GoalSessionExecutionLease for WorkerLease {
 
     async fn canonical_history(
         &mut self,
-        _input: &zeroclaw_goal::control::GoalParentTurnInput,
+        input: &zeroclaw_goal::control::GoalParentTurnInput,
     ) -> Result<Vec<ChatMessage>> {
+        self.script
+            .prepared_objectives
+            .lock()
+            .unwrap()
+            .push(input.objective_message().content);
         Ok(vec![])
     }
 
     async fn run_parent_turn(
         &mut self,
         _scope: &GoalOperationScope,
-        _turn: GoalParentTurn,
+        turn: GoalParentTurn,
     ) -> Result<GoalParentTurnResult> {
+        self.script
+            .parent_turns
+            .lock()
+            .unwrap()
+            .push((turn.kind, turn.objective));
         self.script.parent_calls.fetch_add(1, Ordering::SeqCst);
         self.script.entered.add_permits(1);
         self.script.release.acquire().await?.forget();
@@ -288,12 +304,13 @@ impl GoalSessionExecutionLease for WorkerLease {
                 anyhow::Error::new(failure).context("fixture verifier accounting")
             });
         }
+        let response = self.script.next_verifier_response.lock().unwrap().take();
         Ok(GoalVerifierResult {
-            response: if self.script.continue_verifier.load(Ordering::SeqCst) {
+            response: response.unwrap_or(if self.script.continue_verifier.load(Ordering::SeqCst) {
                 r#"{"decision":"continue","reason":"More work remains.","blockers":[]}"#
             } else {
                 r#"{"decision":"complete","reason":"The declared criterion is satisfied.","blockers":[]}"#
-            }.into(),
+            }).into(),
             attribution: None,
         })
     }
@@ -1197,6 +1214,7 @@ async fn launched_worker_on(
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "Complete the bounded fixture".into(),
                 },
@@ -1209,6 +1227,7 @@ async fn launched_worker_on(
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "Complete the bounded fixture".into(),
                 },
@@ -1278,6 +1297,7 @@ async fn launch_gap_control(
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "bounded fixture".into(),
             },
@@ -1504,6 +1524,7 @@ async fn parked_launch_gap_waiter_moves_to_worker_checkpoint() {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded fixture".into(),
                 },
@@ -1585,6 +1606,7 @@ async fn launch_gap_controls_keep_fifo_before_first_operation() {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded fixture".into(),
                 },
@@ -1682,6 +1704,7 @@ async fn queued_pause_in_launch_gap_reaches_next_parent_boundary() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "bounded fixture".into(),
             },
@@ -3577,6 +3600,7 @@ async fn failed_tail_before_fifo_queues_start_until_original_and_notice_settle()
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded successor".into(),
                 },
@@ -3744,6 +3768,7 @@ async fn assert_ack_failure_releases_command_authority(unsettled: bool) {
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded successor".into(),
                 },
@@ -4133,6 +4158,7 @@ async fn assert_drainer_delivery_queues_start(unsettled: bool) {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "bounded successor".into(),
             },
@@ -4229,6 +4255,7 @@ async fn disposal_withdraws_failed_tail_and_closes_its_queued_start() {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded successor".into(),
                 },
@@ -4281,6 +4308,7 @@ async fn restart_closes_queued_start_while_failed_tail_publication_is_pending() 
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded successor".into(),
                 },
@@ -5293,6 +5321,7 @@ async fn failed_tail_notice_is_retried_once_without_repeating_the_parked_origina
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded retry successor".into(),
                 },
@@ -5354,6 +5383,7 @@ async fn failed_tail_notice_stays_unpublished_without_repeating_original_before_
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded successor".into(),
                 },
@@ -5421,6 +5451,7 @@ async fn published_failed_tail_is_consumed_once_and_allows_direct_successor() {
             ingress,
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "settled successor".into(),
             },
@@ -5865,6 +5896,7 @@ async fn running_worker_rejects_start_and_resume_without_creating_intents() {
     let (driver, ingress, registry, supervisor) = running_worker().await;
     for command in [
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Defaults,
             objective: "Another goal".into(),
         },
@@ -6279,6 +6311,7 @@ async fn completed_predecessor_allows_direct_start_without_failure_delivery() {
             ingress,
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "next bounded fixture".into(),
             },
@@ -6338,6 +6371,7 @@ async fn completed_worker_falls_back_to_the_ordinary_boundary_without_duplicate_
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "Complete the next bounded fixture".into(),
                 },
@@ -6373,6 +6407,193 @@ async fn completed_worker_falls_back_to_the_ordinary_boundary_without_duplicate_
     assert_eq!(registry.0.lock().unwrap().intents.len(), 1);
     assert_eq!(driver.script.published.load(Ordering::SeqCst), 1);
     assert_eq!(driver.script.verified.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn paused_start_waits_for_ordinary_turn_without_launching_a_worker() {
+    let config = goal_config();
+    let settings_source = managed_fixture_source(config.clone());
+    let (driver, ingress, registry, supervisor) = unlaunched_worker_fixture();
+    let ordinary = driver.ordinary.boundary.clone().lock_owned().await;
+    let deferred = queued(
+        supervisor
+            .admit_control(
+                &settings(&config),
+                ingress,
+                driver.clone(),
+                GoalCommand::Start {
+                    paused: true,
+                    budget: GoalBudgetSelection::Defaults,
+                    objective: "Wait for my explicit resume".into(),
+                },
+            )
+            .await
+            .unwrap(),
+        GoalQueuedControl::Start,
+    );
+    assert!(registry.0.lock().unwrap().task.is_none());
+    drop(ordinary);
+    let ready = tokio::time::timeout(Duration::from_secs(2), deferred.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let commit = ready.commit(&settings(&config)).await.unwrap();
+    let GoalResponse::CreatedPaused(projection) = commit.response() else {
+        panic!("queued paused creation returned {:?}", commit.response());
+    };
+    assert_eq!(projection.execution_epoch, 1);
+    assert_eq!(
+        projection.pause_reason,
+        Some(zeroclaw_goal::GoalPauseReason::OperatorPaused)
+    );
+    let mut submission = commit.release();
+    assert!(
+        supervisor
+            .launch_after_response(&settings_source, &mut submission)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(driver.script.acquisitions.load(Ordering::SeqCst), 0);
+    assert_eq!(driver.script.parent_calls.load(Ordering::SeqCst), 0);
+    let state = registry.0.lock().unwrap();
+    assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Paused);
+    assert_eq!(state.intents.len(), 1);
+    assert_eq!(
+        state.intents[0].1,
+        IntentState::Settled(GoalControlIntentSettlement::Applied)
+    );
+}
+
+#[tokio::test]
+async fn objective_edit_discards_only_superseded_evidence() {
+    for old_verdict in [
+        None,
+        Some(r#"{"decision":"complete","reason":"The old criterion is satisfied.","blockers":[]}"#),
+        Some(
+            r#"{"decision":"continue","reason":"The old criterion needs further work.","blockers":[]}"#,
+        ),
+        Some(
+            r#"{"decision":"blocked","reason":"The old criterion needs a service.","blockers":[{"kind":"external_dependency","message":"Wait for the service."}]}"#,
+        ),
+    ] {
+        let edit_during_verifier = old_verdict.is_some();
+        let config = goal_config();
+        let (driver, ingress, registry, supervisor) = running_worker().await;
+        let (initial_task, initial_goal) = {
+            let state = registry.0.lock().unwrap();
+            (state.task.clone().unwrap(), state.goal.clone().unwrap())
+        };
+        if edit_during_verifier {
+            *driver.script.next_verifier_response.lock().unwrap() = old_verdict;
+            driver.script.hold_verifier.store(true, Ordering::SeqCst);
+            driver.script.release.add_permits(1);
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                driver.script.verifier_entered.acquire(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        }
+        let deferred = queued(
+            supervisor
+                .admit_control(
+                    &settings(&config),
+                    ingress,
+                    driver.clone(),
+                    GoalCommand::SetObjective {
+                        objective: "Check the revised criterion.\nKeep the same session.".into(),
+                    },
+                )
+                .await
+                .unwrap(),
+            GoalQueuedControl::Objective,
+        );
+        assert_eq!(
+            registry
+                .0
+                .lock()
+                .unwrap()
+                .goal
+                .as_ref()
+                .unwrap()
+                .objective_revision,
+            1
+        );
+        driver.script.hold_verifier.store(false, Ordering::SeqCst);
+        if edit_during_verifier {
+            driver.script.verifier_release.add_permits(1);
+        } else {
+            driver.script.release.add_permits(1);
+        }
+        let ready = tokio::time::timeout(Duration::from_secs(2), deferred.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let commit = ready.commit(&settings(&config)).await.unwrap();
+        assert_eq!(commit.response(), &GoalResponse::ObjectiveUpdated);
+        let _submission = commit.release();
+        tokio::time::timeout(Duration::from_secs(2), driver.script.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        {
+            let state = registry.0.lock().unwrap();
+            let task = state.task.as_ref().unwrap();
+            let goal = state.goal.as_ref().unwrap();
+            assert_eq!(task.id, initial_task.id);
+            assert_eq!(task.session_id, initial_task.session_id);
+            assert_eq!(task.execution_epoch, initial_task.execution_epoch);
+            assert_eq!(task.status, TaskStatus::Running);
+            assert_eq!(
+                goal.effective_token_limit,
+                initial_goal.effective_token_limit
+            );
+            assert_eq!(
+                goal.effective_cost_limit_usd,
+                initial_goal.effective_cost_limit_usd
+            );
+            assert_eq!(goal.objective_revision, 2);
+            let prepared = driver.script.prepared_objectives.lock().unwrap();
+            assert_eq!(
+                &*prepared,
+                &[initial_goal.objective, goal.objective.clone()]
+            );
+            let turns = driver.script.parent_turns.lock().unwrap();
+            assert_eq!(
+                turns[1],
+                (
+                    zeroclaw_goal::GoalParentTurnKind::ObjectiveChanged,
+                    goal.objective.clone()
+                )
+            );
+        }
+        assert_eq!(driver.script.published.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            driver.script.verified.load(Ordering::SeqCst),
+            usize::from(edit_during_verifier)
+        );
+        driver.script.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if registry.0.lock().unwrap().task.as_ref().unwrap().status == TaskStatus::Completed
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(driver.script.published.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            driver.script.verified.load(Ordering::SeqCst),
+            usize::from(edit_during_verifier) + 1
+        );
+    }
 }
 
 #[tokio::test]

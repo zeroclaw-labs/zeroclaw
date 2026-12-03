@@ -313,6 +313,7 @@ async fn assert_pairing_failure_path(
     let snapshot = settings_source.snapshot();
     let settings = snapshot.settings();
     let command = GoalCommand::Start {
+        paused: false,
         budget: GoalBudgetSelection::Defaults,
         objective: "finish bounded work".into(),
     };

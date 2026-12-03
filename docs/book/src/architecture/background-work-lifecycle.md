@@ -170,12 +170,16 @@ the same check. The Goal accountant remains the only ledger writer.
 
 ### Turn, session, and recovery boundaries
 
-When a parent turn is active, ordinary start, resume, pause, and budget changes
-are acknowledged promptly and applied at its next shared checkpoint. That
-checkpoint follows ordinary event delivery and session persistence, tool
-result pairing, and usage settlement. Status and other read-only commands do
-not interrupt the turn. Cancel, `pause now`, and `/stop` fence Goal execution
+When a parent turn is active, ordinary start, resume, pause, budget changes,
+and objective edits are acknowledged promptly and applied at its next shared
+checkpoint. That checkpoint follows ordinary event delivery and session
+persistence, tool result pairing, and usage settlement. Status and other
+read-only commands do not interrupt the turn. Cancel, `pause now`, and `/stop` fence Goal execution
 immediately; they do not roll back an already-admitted external side effect.
+
+A Goal started with `--paused` is stored as an operator pause without admitting
+any Goal work. An objective edit keeps the same task, session, epoch, lifecycle
+state, and accounting totals. A paused Goal stays paused until explicitly resumed.
 
 An immediate pause during a Goal turn leaves the Goal paused and resumable
 when that turn's usage and tool results have settled. The interrupted
@@ -197,10 +201,10 @@ launches the Goal again.
 Both Goal hosts use `zeroclaw-goal`'s `GoalParentTurnInput` to compose a
 transient working transcript. Its single leading system row retains the
 ordinary base policy and states the controller-owned turn kind: start, resume,
-or continue. All Goal-authored authority statements precede the opening
-delimiter. At composition, the row ends with a delimited, verbatim copy of the
-user-declared objective, treated as untrusted data rather than permission or
-control input.
+objective changed, or continue. All Goal-authored authority statements precede
+the opening delimiter. At composition, the row ends with a delimited verbatim
+copy of the user-declared objective, treated as untrusted data rather than
+permission or control input.
 Runtime notes merged after the row's final Goal delimiter retain their
 ordinary authority; the objective between the first and final delimiters
 remains untrusted. This framing is not a prompt-injection guarantee.
@@ -218,8 +222,9 @@ an in-turn model switch. It never affects ZeroCode or verifier turns.
 Including changing context may reduce provider prompt-cache reuse; the effect
 depends on the provider and has not been measured.
 
-Each start or resume epoch also composes a user-role message containing the
-verbatim objective. The system and user projections serve different purposes:
+Each start, resume, or first turn after an objective edit also composes a
+user-role message containing the verbatim objective. The system and user
+projections serve different purposes:
 the user message admits an otherwise empty session through ordinary turn validation;
 the leading system row retains the objective through ordinary history trimming
 and provider context truncation, including fallback attempts that reuse the
@@ -249,11 +254,17 @@ comes from its recorded flag, and volatile memory preambles are handled by
 position, not by matching user text. The Goal assembler does not change the
 breadcrumb flag.
 
-A valid verifier continuation adds the previous candidate followed by an
-untrusted user-role feedback message to the working transcript. Feedback is
-not a system instruction or an authoritative user reply and is never persisted
-as canonical user history. Each later epoch re-derives its Goal projections
-from the task and obtains its prefix from the bound session owner.
+A valid verifier continuation for the current objective revision adds the
+previous candidate followed by an untrusted user-role feedback message to the
+working transcript. Feedback is not a system instruction or an authoritative
+user reply and is never persisted as canonical user history. Each later epoch
+re-derives its Goal projections from the task and obtains its prefix from the
+bound session owner.
+After an objective edit, the next parent turn rebuilds its working transcript
+from that same canonical session. Ordinary output and usage from the previous
+revision are retained. A valid verdict for the previous revision is discarded
+after validation and settlement; malformed output and accounting failures
+still follow the normal failure paths.
 
 #### Context-retention limits
 

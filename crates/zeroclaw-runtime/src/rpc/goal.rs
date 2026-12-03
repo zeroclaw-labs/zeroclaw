@@ -133,7 +133,7 @@ async fn publish_goal_lifecycle(
         issuer,
         crate::rpc::types::SessionGoalUpdate::Lifecycle {
             session_id: session_id.to_owned(),
-            response: crate::rpc::types::goal_response_wire(response),
+            response: crate::rpc::types::goal_response_wire(response, None),
         },
     )
     .await
@@ -959,7 +959,9 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 let work = async {
                     let input = goal_parent_turn_input(&turn);
                     let prepared = match turn.kind {
-                        GoalParentTurnKind::Start | GoalParentTurnKind::Resume => {
+                        GoalParentTurnKind::Start
+                        | GoalParentTurnKind::Resume
+                        | GoalParentTurnKind::ObjectiveChanged => {
                             let mut prepared = self
                                 .prepared_parent
                                 .take()
@@ -982,7 +984,9 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                         }
                     };
                     let source = match turn.kind {
-                        GoalParentTurnKind::Start | GoalParentTurnKind::Resume => {
+                        GoalParentTurnKind::Start
+                        | GoalParentTurnKind::Resume
+                        | GoalParentTurnKind::ObjectiveChanged => {
                             IsolatedTranscriptSource::Canonical {
                                 prefix: turn.working_history,
                             }

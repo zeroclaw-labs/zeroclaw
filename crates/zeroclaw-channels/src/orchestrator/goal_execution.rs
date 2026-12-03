@@ -1574,7 +1574,9 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 turn_context.as_deref(),
             );
             let history = match turn.kind {
-                GoalParentTurnKind::Start | GoalParentTurnKind::Resume => {
+                GoalParentTurnKind::Start
+                | GoalParentTurnKind::Resume
+                | GoalParentTurnKind::ObjectiveChanged => {
                     input.goal_start_transcript(&base_system_prompt, turn.working_history)?
                 }
                 GoalParentTurnKind::Continue => {
@@ -7573,6 +7575,7 @@ mod tests {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "native history failure".into(),
                 },
@@ -7935,6 +7938,7 @@ mod tests {
                 ingress,
                 observed_driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded repair".into(),
                 },
@@ -11781,6 +11785,7 @@ mod tests {
                 ingress,
                 driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded repair".into(),
                 },
@@ -12990,6 +12995,7 @@ mod tests {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded repair".into(),
                 },
@@ -13790,6 +13796,7 @@ mod tests {
                 ingress,
                 driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded child".into(),
                 },
@@ -14440,6 +14447,7 @@ mod tests {
                 ingress,
                 driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "wait for child".into(),
                 },
@@ -15517,6 +15525,7 @@ mod tests {
                 ingress,
                 driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded repair".into(),
                 },
@@ -15682,6 +15691,7 @@ mod tests {
                 ingress,
                 driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "bounded repair".into(),
                 },

@@ -554,6 +554,36 @@ impl GoalTaskRegistry for Registry {
             state.transitions.push("budget");
         }))
     }
+    async fn update_session_goal_objective(
+        &self,
+        id: &str,
+        session: &str,
+        principal: Option<&str>,
+        epoch: i64,
+        revision: i64,
+        objective: &str,
+    ) -> Result<GoalTransitionResult> {
+        let mut state = self.0.lock().unwrap();
+        let (Some(task), Some(goal)) = (state.task.as_ref(), state.goal.as_ref()) else {
+            return Ok(GoalTransitionResult::Missing);
+        };
+        if task.id != id
+            || task.session_id.as_deref() != Some(session)
+            || task.principal_id.as_deref() != principal
+            || task.execution_epoch != epoch
+            || task.status.is_terminal()
+            || goal.objective_revision != revision
+        {
+            return Ok(GoalTransitionResult::Stale);
+        }
+        let goal = state.goal.as_mut().unwrap();
+        if goal.objective != objective {
+            goal.objective_revision += 1;
+            goal.objective = objective.into();
+            state.transitions.push("objective");
+        }
+        Ok(GoalTransitionResult::Applied)
+    }
     async fn delete_session_goal(
         &self,
         id: &str,

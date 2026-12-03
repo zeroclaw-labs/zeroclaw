@@ -1,4 +1,4 @@
-//! Transport-neutral parsing for the fixed Goal Mode V1 command grammar.
+//! Transport-neutral parsing for Goal Mode commands.
 
 pub use zeroclaw_api::goal::{
     GoalBudgetLimits, is_valid_finite_goal_cost_limit, is_valid_finite_goal_token_limit,
@@ -25,8 +25,13 @@ pub enum GoalCommand {
     Start {
         budget: GoalBudgetSelection,
         objective: String,
+        paused: bool,
     },
     Status,
+    Objective,
+    SetObjective {
+        objective: String,
+    },
     Budget,
     SetBudget(GoalBudgetSelection),
     Pause {
@@ -76,6 +81,7 @@ pub fn parse_goal_command(content: &str) -> Result<GoalCommand, GoalCommandParse
     match normalized_subcommand.as_str() {
         "start" => parse_start(arguments),
         "status" => argument_free(arguments, "status", GoalCommand::Status),
+        "objective" => parse_objective(arguments),
         "budget" => parse_budget(arguments),
         "pause" => parse_pause(arguments),
         "resume" => parse_resume(arguments),
@@ -106,9 +112,20 @@ fn split_token(input: &str) -> (&str, &str) {
         .map_or((input, ""), |(token, rest)| (token, rest))
 }
 
+fn parse_objective(arguments: &str) -> Result<GoalCommand, GoalCommandParseError> {
+    match validate_goal_objective(arguments) {
+        Ok(()) => Ok(GoalCommand::SetObjective {
+            objective: arguments.to_owned(),
+        }),
+        Err(GoalCommandParseError::MissingObjective) => Ok(GoalCommand::Objective),
+        Err(error) => Err(error),
+    }
+}
+
 fn parse_start(arguments: &str) -> Result<GoalCommand, GoalCommandParseError> {
     let mut remaining = arguments;
     let mut flags = String::new();
+    let mut paused = false;
 
     loop {
         let trimmed = remaining.trim_start();
@@ -119,6 +136,13 @@ fn parse_start(arguments: &str) -> Result<GoalCommand, GoalCommandParseError> {
         }
 
         match word {
+            "--paused" => {
+                if paused {
+                    return Err(GoalCommandParseError::DuplicateFlag("--paused"));
+                }
+                paused = true;
+                remaining = rest;
+            }
             "--unlimited" => {
                 flags.push_str(word);
                 flags.push(' ');
@@ -153,13 +177,14 @@ fn parse_start(arguments: &str) -> Result<GoalCommand, GoalCommandParseError> {
     Ok(GoalCommand::Start {
         budget: parse_budget_selection(&flags, true)?,
         objective: objective.to_string(),
+        paused,
     })
 }
 
 /// Validate an objective supplied through either parsed or typed Goal input.
 ///
-/// The runtime also calls this for directly constructed [`GoalCommand::Start`]
-/// values so command parsing and durable admission cannot drift.
+/// The runtime also calls this for typed Start and SetObjective values so
+/// command parsing and durable admission cannot drift.
 pub fn validate_goal_objective(objective: &str) -> Result<(), GoalCommandParseError> {
     let mut has_non_whitespace = false;
     for (index, character) in objective.chars().enumerate() {
@@ -281,6 +306,7 @@ mod tests {
         assert_eq!(
             parse_goal_command("/goal start finish the task"),
             Ok(GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             })
@@ -288,6 +314,7 @@ mod tests {
         assert_eq!(
             parse_goal_command("/goal start --tokens 12 --cost-usd 1.5 complete"),
             Ok(GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
                     token_limit: Some(12),
                     cost_limit_usd: Some(1.5),
@@ -298,6 +325,7 @@ mod tests {
         assert_eq!(
             parse_goal_command("/goal start --unlimited complete"),
             Ok(GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Unlimited,
                 objective: "complete".into(),
             })
@@ -317,6 +345,7 @@ mod tests {
         );
         for command in [
             "/goal status",
+            "/goal objective",
             "/goal budget",
             "/goal pause",
             "/goal pause now",
@@ -333,6 +362,7 @@ mod tests {
         assert_eq!(
             parse_goal_command("/goal start finish the task"),
             Ok(GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             })
@@ -340,6 +370,7 @@ mod tests {
         assert_eq!(
             parse_goal_command("/goal start --tokens 12 --cost-usd 1.5 complete"),
             Ok(GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
                     token_limit: Some(12),
                     cost_limit_usd: Some(1.5),
@@ -350,6 +381,7 @@ mod tests {
         assert_eq!(
             parse_goal_command("/goal start --unlimited complete"),
             Ok(GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Unlimited,
                 objective: "complete".into(),
             })
@@ -366,7 +398,7 @@ mod tests {
     fn rejects_retired_ambiguous_and_non_positive_forms() {
         for command in [
             "/goal start -- objective",
-            "/goal objective amend",
+            "/goal start --paused --paused objective",
             "/goal start --tokens=1 objective",
             "/goal start --tokens 0 objective",
             "/goal start --cost-usd 0 objective",
@@ -394,6 +426,64 @@ mod tests {
     }
 
     #[test]
+    fn objective_query_and_edit_are_distinct() {
+        for command in ["/goal objective", "/goal objective \t\n"] {
+            assert_eq!(parse_goal_command(command), Ok(GoalCommand::Objective));
+        }
+        assert_eq!(
+            parse_goal_command("/goal objective  --literal first\n\n  second "),
+            Ok(GoalCommand::SetObjective {
+                objective: " --literal first\n\n  second ".into(),
+            })
+        );
+        let limit = "🦀".repeat(MAX_GOAL_OBJECTIVE_CHARS);
+        assert!(parse_goal_command(&format!("/goal objective {limit}")).is_ok());
+        assert_eq!(
+            parse_goal_command(&format!("/goal objective {limit}🦀")),
+            Err(GoalCommandParseError::TextTooLong {
+                max: MAX_GOAL_OBJECTIVE_CHARS
+            })
+        );
+    }
+
+    #[test]
+    fn start_paused_is_orthogonal_to_budget() {
+        for command in [
+            "/goal start --paused --tokens 5 work --paused",
+            "/goal start --tokens 5 --paused work --paused",
+        ] {
+            assert_eq!(
+                parse_goal_command(command),
+                Ok(GoalCommand::Start {
+                    budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
+                        token_limit: Some(5),
+                        cost_limit_usd: None,
+                    }),
+                    objective: "work --paused".into(),
+                    paused: true,
+                })
+            );
+        }
+        assert_eq!(
+            parse_goal_command("/goal start --paused"),
+            Err(GoalCommandParseError::MissingObjective)
+        );
+        for (flags, budget) in [
+            ("--paused", GoalBudgetSelection::Defaults),
+            ("--paused --unlimited", GoalBudgetSelection::Unlimited),
+        ] {
+            assert_eq!(
+                parse_goal_command(&format!("/goal start {flags} work")),
+                Ok(GoalCommand::Start {
+                    budget,
+                    objective: "work".into(),
+                    paused: true
+                })
+            );
+        }
+    }
+
+    #[test]
     fn pause_only_accepts_the_immediate_now_modifier() {
         assert_eq!(
             parse_goal_command("/goal pause now"),
@@ -407,6 +497,7 @@ mod tests {
         assert_eq!(
             parse_goal_command("/goal start --tokens 1  \u{2003}complete -- exactly\u{2002}"),
             Ok(GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
                     token_limit: Some(1),
                     cost_limit_usd: None,

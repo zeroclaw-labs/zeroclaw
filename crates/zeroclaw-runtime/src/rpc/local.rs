@@ -5848,6 +5848,17 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn goal_objective_controls_over_local_ipc() {
+        active_goal_local_fixture(
+            "rpc::local::tests::goal_objective_controls_over_local_ipc",
+            crate::rpc::goal_transport_test_support::OBJECTIVE,
+            crate::rpc::goal_transport_test_support::ResumeScenario::ObjectiveControls,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn active_goal_preserves_question_and_multiline_resume_over_local_ipc() {
         active_goal_local_fixture(
             "rpc::local::tests::active_goal_preserves_question_and_multiline_resume_over_local_ipc",

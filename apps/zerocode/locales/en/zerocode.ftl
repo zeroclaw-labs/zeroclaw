@@ -153,12 +153,15 @@ zc-zerocode-help-navigate-rows = Navigate rows
 zc-zerocode-help-back-to-sections = Back to sections
 
 zc-zerocode-agent-modal-title = Select Agent
-zc-goal-help = Goal commands: start, status, budget, pause, resume, cancel, help.
+zc-goal-help = Goal commands: start (optionally --paused), status, objective, budget, pause, resume, cancel, help.
 zc-goal-disabled = Goal Mode is disabled.
-zc-goal-queued-start = Goal start queued; it begins after the current turn.
+zc-goal-queued-start = Goal creation queued; it applies after the current turn.
 zc-goal-queued-resume = Goal resume queued; it continues after the current turn.
 zc-goal-queued-pause = Goal pause queued; it applies after the current step.
 zc-goal-queued-budget = Goal budget change queued; it applies after the current step.
+zc-goal-queued-objective = Goal objective change queued; it applies after the current step.
+zc-goal-objective = Objective: { $objective }
+zc-goal-objective-updated = Goal objective updated.
 zc-goal-started = Goal started.
 zc-goal-status = Goal status is available.
 zc-goal-budget = Goal budget is available.

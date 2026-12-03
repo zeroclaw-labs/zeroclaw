@@ -1816,12 +1816,16 @@ rpc-cron-agent-principal-required = Agent cron jobs do not carry principal restr
 cron-rpc-requested-agent-forbidden = The principal is not entitled to the requested agent.
 
 # Goal Mode V1 channel control responses.
-goal-mode-help = Goal commands: start, status, budget, pause, resume, cancel, help.
+goal-mode-help = Goal commands: start (optionally --paused), status, objective, budget, pause, resume, cancel, help.
 goal-mode-disabled = Goal Mode is disabled.
-goal-mode-queued-start = Goal start queued; it begins after the current turn.
+goal-mode-queued-start = Goal creation queued; it applies after the current turn.
 goal-mode-queued-resume = Goal resume queued; it continues after the current turn.
 goal-mode-queued-pause = Goal pause queued; it applies after the current step.
 goal-mode-queued-budget = Goal budget change queued; it applies after the current step.
+goal-mode-queued-objective = Goal objective change queued; it applies after the current step.
+goal-mode-objective = Objective: { $objective }
+goal-mode-objective-updated = Goal objective updated.
+goal-mode-created-paused = Goal created in a paused state. Run /goal resume to start it.
 goal-mode-started = Goal started.
 goal-mode-completed = Goal completed.
 goal-mode-status = Goal status is available.

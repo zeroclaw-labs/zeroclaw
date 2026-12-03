@@ -162,10 +162,17 @@ impl GoalLifecycleReceipt {
 
 impl std::fmt::Debug for GoalExecutionSubmission {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("GoalExecutionSubmission")
-            .field("response", &self.response)
-            .finish_non_exhaustive()
+        let mut state = formatter.debug_struct("GoalExecutionSubmission");
+        match &self.response {
+            GoalResponse::Objective(_) => state.field("response", &"Objective"),
+            GoalResponse::Status(status) | GoalResponse::Terminal(status)
+                if status.objective.is_some() =>
+            {
+                state.field("response", &std::mem::discriminant(&self.response))
+            }
+            response => state.field("response", response),
+        };
+        state.finish_non_exhaustive()
     }
 }
 
@@ -3459,9 +3466,9 @@ impl GoalExecutionEngine {
         let scope = request.scope().clone();
         let resume_response = request.resume_response().map(ToOwned::to_owned);
         let initial_turn_kind = request.initial_turn_kind();
-        let Some(objective) = self.current_objective(&scope).await? else {
+        if self.current_objective(&scope).await?.is_none() {
             return Ok(GoalExecutionOutcome::Fenced);
-        };
+        }
         let accountant = self.accounting_factory.for_scope(scope.clone());
         let config = source.snapshot();
         let captured_revision = config.revision;
@@ -3526,7 +3533,6 @@ impl GoalExecutionEngine {
         > = Box::pin(GOAL_OPERATION_ACCOUNTING.scope(Some(accountant), async {
             self.run_scoped(
                 &scope,
-                &objective,
                 initial_turn_kind,
                 lease.as_mut(),
                 &checkpoint,
@@ -3572,13 +3578,17 @@ impl GoalExecutionEngine {
         result
     }
 
-    async fn current_objective(&self, scope: &GoalExecutionScope) -> Result<Option<String>> {
-        let Some(task) = self.exact_running_task_or_fenced(scope).await? else {
+    async fn current_objective(&self, scope: &GoalExecutionScope) -> Result<Option<(i64, String)>> {
+        if self.exact_running_task_or_fenced(scope).await?.is_none() {
             return Ok(None);
-        };
+        }
+        self.objective_snapshot(scope).await.map(Some)
+    }
+
+    async fn objective_snapshot(&self, scope: &GoalExecutionScope) -> Result<(i64, String)> {
         let goal = self
             .registry
-            .get_goal_task(&task.id)
+            .get_goal_task(scope.task_id())
             .await?
             .context("Goal extension disappeared before execution")?;
         ensure!(
@@ -3589,13 +3599,35 @@ impl GoalExecutionEngine {
             goal.accounting_state == GoalAccountingState::Complete,
             "Goal execution begins with incomplete accounting"
         );
-        Ok(Some(goal.objective))
+        Ok((goal.objective_revision, goal.objective))
+    }
+
+    async fn objective_revision_after_operation(
+        &self,
+        scope: &GoalExecutionScope,
+        error_report: &mut Option<&mut GoalRunErrorReport>,
+    ) -> Result<i64> {
+        match self.objective_snapshot(scope).await {
+            Ok((revision, _)) => Ok(revision),
+            Err(error) => {
+                let error = self
+                    .fail_with(
+                        scope,
+                        "accounting_missing_or_invalid",
+                        with_visible_context(
+                            error,
+                            "failed to read Goal objective after an operation",
+                        ),
+                    )
+                    .await;
+                Err(report_transition_error(error_report, error))
+            }
+        }
     }
 
     async fn run_scoped(
         &self,
         scope: &GoalExecutionScope,
-        objective: &str,
         mut parent_turn_kind: super::GoalParentTurnKind,
         lease: &mut dyn GoalSessionExecutionLease,
         checkpoint: &GoalParentTurnCheckpoint,
@@ -3610,31 +3642,8 @@ impl GoalExecutionEngine {
             .ok()
             .flatten()
             .context("Goal operation accountant is not scoped")?;
-        let input = super::GoalParentTurnInput::new(parent_turn_kind, objective.to_owned());
-        let mut working_history = match lease.canonical_history(&input).await {
-            Ok(history) => history,
-            Err(error) => {
-                let Some(publication) = failure_publication else {
-                    return Err(error);
-                };
-                let rendered = format!("{error:#}");
-                let accounting = accounting_failure_metadata(&error);
-                let mut publication = publication.lock().await;
-                if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
-                    publication.core_error = GoalCoreErrorPublication::Parked(error);
-                    // The held native lease must attempt the earliest original
-                    // before worker fallback can encounter a competing pause.
-                    if let Err(failure) =
-                        publish_parked_core_error(scope, lease, &mut publication).await
-                    {
-                        log_failure_notice_delivery_error(self, scope, &failure);
-                    }
-                }
-                report_run_error(&mut error_report, GoalRunErrorReport::Surfaced(accounting));
-                // The native host receives the typed original; the run returns its rendered chain.
-                return Err(anyhow::Error::msg(rendered));
-            }
-        };
+        let mut working_history = Vec::new();
+        let mut working_revision = None;
         let operation_scope = super::GoalOperationScope::new(scope.clone());
         loop {
             // The driver may return from a previously admitted parent call
@@ -3648,8 +3657,42 @@ impl GoalExecutionEngine {
                 Ok(operation) => operation,
                 Err(_) => return Ok(GoalExecutionOutcome::Fenced),
             };
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
+            let Some((revision, objective)) = self.current_objective(scope).await? else {
                 return Ok(GoalExecutionOutcome::Fenced);
+            };
+            if working_revision != Some(revision) {
+                if working_revision.is_some() {
+                    parent_turn_kind = super::GoalParentTurnKind::ObjectiveChanged;
+                }
+                let input = super::GoalParentTurnInput::new(parent_turn_kind, objective.to_owned());
+                working_history = match lease.canonical_history(&input).await {
+                    Ok(history) => history,
+                    Err(error) => {
+                        let Some(publication) = failure_publication else {
+                            return Err(error);
+                        };
+                        let rendered = format!("{error:#}");
+                        let accounting = accounting_failure_metadata(&error);
+                        let mut publication = publication.lock().await;
+                        if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
+                            publication.core_error = GoalCoreErrorPublication::Parked(error);
+                            // The held native lease must attempt the earliest original
+                            // before worker fallback can encounter a competing pause.
+                            if let Err(failure) =
+                                publish_parked_core_error(scope, lease, &mut publication).await
+                            {
+                                log_failure_notice_delivery_error(self, scope, &failure);
+                            }
+                        }
+                        report_run_error(
+                            &mut error_report,
+                            GoalRunErrorReport::Surfaced(accounting),
+                        );
+                        // The native host receives the typed original; the run returns its rendered chain.
+                        return Err(anyhow::Error::msg(rendered));
+                    }
+                };
+                working_revision = Some(revision);
             }
             let (parent_result, pairing_result) = crate::child_fence::scope_goal_parent(
                 crate::tool_pairing::scope_goal_tool_pairing(
@@ -3827,6 +3870,13 @@ impl GoalExecutionEngine {
                 .is_none()
             {
                 return Ok(GoalExecutionOutcome::Fenced);
+            }
+            if self
+                .objective_revision_after_operation(scope, &mut error_report)
+                .await?
+                != revision
+            {
+                continue;
             }
 
             let candidate_fingerprint = verifier_candidate_fingerprint(&candidate);
@@ -4049,7 +4099,6 @@ impl GoalExecutionEngine {
                     return Ok(GoalExecutionOutcome::Fenced);
                 }
             };
-
             // A control fence may commit while an admitted verifier call is
             // settling. Its result cannot override that transition or admit
             // another parent/verifier call.
@@ -4087,6 +4136,29 @@ impl GoalExecutionEngine {
                     "before_controller_action",
                 );
                 return Ok(GoalExecutionOutcome::Fenced);
+            }
+            if self
+                .objective_revision_after_operation(scope, &mut error_report)
+                .await?
+                != revision
+            {
+                let decision_kind = match &decision {
+                    VerifierDecision::Complete { .. } => "complete",
+                    VerifierDecision::Continue { .. } => "continue",
+                    VerifierDecision::Blocked { .. } => "blocked",
+                };
+                log_verifier_diagnostic(
+                    self.diagnostic_text_guard.as_deref(),
+                    scope,
+                    &candidate_fingerprint,
+                    verifier.attribution.as_ref(),
+                    "valid",
+                    Some(decision_kind),
+                    Some(DiagnosticReason::Fixed("The Goal objective was revised.")),
+                    "superseded_objective",
+                    "before_controller_action",
+                );
+                continue;
             }
 
             match decision {
@@ -5072,6 +5144,7 @@ mod tests {
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Unlimited,
                     objective: "Preserve the exact admitted task across publication".into(),
                 },
@@ -5658,6 +5731,7 @@ mod tests {
         let first = coordinator.begin_policy_cutover().await;
         let second = coordinator.begin_policy_cutover().await;
         let start = GoalCommand::Start {
+            paused: false,
             budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
             objective: "finish the bounded repair".into(),
         };
@@ -5763,6 +5837,7 @@ mod tests {
     async fn policy_completion_cannot_clear_restart_replacement_or_abandoned_duty() {
         let coordinator = GoalExecutionRestartCoordinator::new();
         let start = GoalCommand::Start {
+            paused: false,
             budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
             objective: "exercise independent generation closures".into(),
         };
@@ -5978,6 +6053,7 @@ mod tests {
             GoalCommand::Help,
             GoalCommand::Resume { response: None },
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "disabled commands must not start work".into(),
             },

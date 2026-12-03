@@ -578,6 +578,7 @@ async fn assert_original_execution_error_for_ingress(
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the admitted task".into(),
             },
@@ -1468,6 +1469,7 @@ async fn assert_ordinary_limit_refusal_pauses_resumably(
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Unlimited,
                 objective: "complete the bounded fixture".into(),
             },
@@ -1611,6 +1613,7 @@ async fn non_budget_turn_stop_from_the_parent_still_fails_the_goal() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Unlimited,
                 objective: "preserve the terminal control".into(),
             },
@@ -1724,6 +1727,7 @@ async fn assert_pending_parent_control(ingress: GoalIngressContext, control: Pen
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the admitted task".into(),
             },
@@ -2002,6 +2006,7 @@ async fn assert_public_run_preserves_original_errors(ingress: GoalIngressContext
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                     objective: "finish the admitted task".into(),
                 },
@@ -3522,6 +3527,7 @@ async fn host_rejects_missing_verifier_before_binding_start_or_resume() {
         );
         for command in [
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },
@@ -3574,6 +3580,7 @@ async fn host_rejects_malformed_and_dangling_verifiers_before_binding() {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                     objective: "finish the task".into(),
                 },
@@ -3600,6 +3607,7 @@ async fn controller_rechecks_invalid_config_without_replacing_terminal_predecess
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "preserve the terminal predecessor".into(),
             },
@@ -3643,6 +3651,7 @@ async fn controller_rechecks_invalid_config_without_replacing_terminal_predecess
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "must not replace predecessor".into(),
             },
@@ -3694,6 +3703,7 @@ async fn acquisition_rechecks_current_config_and_restored_config_can_acquire() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "acquire only while the verifier remains configured".into(),
             },
@@ -3779,6 +3789,7 @@ async fn invalid_verifier_preserves_admin_controls_and_rejected_resume_epoch() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "remain paused until valid config returns".into(),
             },
@@ -4012,6 +4023,7 @@ async fn explicit_unlimited_goal_defaults_remain_unlimited() {
             ingress,
             recording_driver(&matrix_ingress()),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "use explicitly unlimited defaults".into(),
             },
@@ -4045,6 +4057,7 @@ async fn start_without_budget_flags_or_defaults_returns_budget_required() {
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                     objective: "start without a configured budget".into(),
                 },
@@ -4125,6 +4138,7 @@ async fn explicit_command_budgets_start_without_configured_defaults() {
                     ingress.clone(),
                     driver,
                     GoalCommand::Start {
+                        paused: false,
                         budget,
                         objective: "start with the explicit command budget".into(),
                     },
@@ -4165,6 +4179,7 @@ async fn single_positive_default_starts_with_that_limit() {
                 ingress,
                 driver,
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                     objective: "use the single configured token limit".into(),
                 },
@@ -4205,6 +4220,7 @@ async fn zero_token_default_without_cost_default_returns_budget_required() {
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                     objective: "do not treat a zero-only default as a budget".into(),
                 },
@@ -4249,6 +4265,7 @@ async fn invalid_defaults_reject_explicit_budget_start_with_typed_path() {
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
                         token_limit: Some(10),
                         cost_limit_usd: None,
@@ -4285,6 +4302,7 @@ async fn invalid_goal_limits_are_rejected_before_binding_with_typed_path() {
             ingress,
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "must not start with an invalid limit".into(),
             },
@@ -5520,6 +5538,7 @@ impl EngineFixture {
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Limits(
                         zeroclaw_commands::goal::GoalBudgetLimits {
                             token_limit: Some(100),
@@ -5923,6 +5942,7 @@ mod supervisor_error_contract {
                     matrix_ingress(),
                     hook.driver.clone(),
                     GoalCommand::Start {
+                        paused: false,
                         budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                         objective: "replace the settled cancelled goal".into(),
                     },
@@ -6317,6 +6337,7 @@ mod supervisor_error_contract {
                     ingress,
                     driver.clone(),
                     GoalCommand::Start {
+                        paused: false,
                         budget: zeroclaw_commands::goal::GoalBudgetSelection::Limits(
                             zeroclaw_commands::goal::GoalBudgetLimits {
                                 token_limit: Some(100),
@@ -6425,6 +6446,7 @@ mod supervisor_error_contract {
                     matrix_ingress(),
                     self.driver.clone(),
                     GoalCommand::Start {
+                        paused: false,
                         budget: zeroclaw_commands::goal::GoalBudgetSelection::Limits(
                             zeroclaw_commands::goal::GoalBudgetLimits {
                                 token_limit: Some(100),
@@ -6486,6 +6508,7 @@ mod supervisor_error_contract {
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                     objective: "finish the bounded task".into(),
                 },
@@ -10093,6 +10116,7 @@ async fn submission_debug_does_not_expose_goal_text_or_raw_principals() {
             ingress.clone(),
             recording_driver(&ingress),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "private stop condition".into(),
             },
@@ -10318,6 +10342,7 @@ async fn controller_uses_only_a_host_validated_submission_for_lifecycle_transiti
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "stop when the implementation is complete".into(),
             },
@@ -10417,6 +10442,7 @@ async fn controller_distinguishes_active_goals_from_terminal_goals_with_unsettle
     let host = GoalExecutionHost::new();
 
     let start_command = || GoalCommand::Start {
+        paused: false,
         budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
         objective: "finish the assigned task".into(),
     };
@@ -10513,6 +10539,7 @@ async fn resume_projects_a_paused_goal_that_is_not_yet_resumable() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the assigned task".into(),
             },
@@ -10679,6 +10706,7 @@ async fn controller_projects_each_command_state_without_reinterpreting_the_store
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the assigned task".into(),
             },
@@ -10904,6 +10932,7 @@ async fn runtime_start_without_budget_defaults_returns_budget_required_without_e
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Defaults,
                     objective: "start without configured budget defaults".into(),
                 },
@@ -10928,6 +10957,7 @@ async fn runtime_start_without_budget_defaults_returns_budget_required_without_e
                 ingress,
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
                         token_limit: Some(10),
                         cost_limit_usd: None,
@@ -10961,6 +10991,7 @@ async fn runtime_rejects_dangling_verifier_for_start_and_resume_but_allows_statu
 
     for command in [
         GoalCommand::Start {
+            paused: false,
             budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
             objective: "must not start".into(),
         },
@@ -11028,6 +11059,7 @@ async fn runtime_rechecks_dangling_verifier_before_execution_acquisition() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "acquire only while the verifier remains configured".into(),
             },
@@ -11083,6 +11115,7 @@ async fn runtime_rechecks_dangling_verifier_before_execution_acquisition() {
             fresh_ingress,
             fresh_driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "acquire with fresh valid settings".into(),
             },
@@ -11123,6 +11156,7 @@ async fn same_zerocode_session_retains_goal_control_after_agent_alias_refresh() 
             first_ingress,
             first_driver,
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the assigned task".into(),
             },
@@ -11186,6 +11220,7 @@ async fn same_zerocode_session_retains_goal_control_after_agent_alias_refresh() 
             refreshed_ingress,
             refreshed_driver,
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the reassigned task".into(),
             },
@@ -11233,6 +11268,7 @@ async fn matrix_goal_control_requires_the_exact_raw_principal_after_key_normaliz
             first_ingress.clone(),
             recording_driver(&first_ingress),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the assigned task".into(),
             },
@@ -11249,6 +11285,10 @@ async fn matrix_goal_control_requires_the_exact_raw_principal_after_key_normaliz
 
     for command in [
         GoalCommand::Status,
+        GoalCommand::Objective,
+        GoalCommand::SetObjective {
+            objective: "An objective from another principal".into(),
+        },
         GoalCommand::Budget,
         GoalCommand::SetBudget(zeroclaw_commands::goal::GoalBudgetSelection::Unlimited),
         GoalCommand::Pause { immediate: false },
@@ -11281,8 +11321,13 @@ async fn matrix_goal_control_requires_the_exact_raw_principal_after_key_normaliz
     )));
     for command in [
         GoalCommand::Start {
+            paused: false,
             budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
             objective: "finish a different task".into(),
+        },
+        GoalCommand::Objective,
+        GoalCommand::SetObjective {
+            objective: "An objective from another principal".into(),
         },
         GoalCommand::Pause { immediate: false },
         GoalCommand::Resume { response: None },
@@ -11311,6 +11356,7 @@ async fn matrix_goal_control_requires_the_exact_raw_principal_after_key_normaliz
             colliding_ingress.clone(),
             recording_driver(&colliding_ingress),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish a different task".into(),
             },
@@ -11339,7 +11385,10 @@ async fn matrix_goal_control_requires_the_exact_raw_principal_after_key_normaliz
             .submit(&host_settings(&config), &first_status)
             .await
             .unwrap(),
-        GoalResponse::Status(started)
+        GoalResponse::Status(zeroclaw_goal::GoalStatusProjection {
+            objective: Some("finish the assigned task".into()),
+            ..started
+        })
     );
 
     let first_cancel = host
@@ -11365,6 +11414,7 @@ async fn matrix_goal_control_requires_the_exact_raw_principal_after_key_normaliz
             colliding_ingress.clone(),
             recording_driver(&colliding_ingress),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "replace another principal's terminal goal".into(),
             },
@@ -11402,6 +11452,7 @@ async fn matrix_goal_control_requires_the_exact_raw_principal_after_key_normaliz
             first_ingress.clone(),
             recording_driver(&first_ingress),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "replace the owner's terminal goal".into(),
             },
@@ -11446,6 +11497,7 @@ async fn typed_start_objective_is_rejected_before_durable_write() {
             ingress.clone(),
             recording_driver(&ingress),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "x".repeat(zeroclaw_commands::goal::MAX_GOAL_OBJECTIVE_CHARS + 1),
             },
@@ -11854,6 +11906,7 @@ async fn supervisor_rechecks_live_config_at_acquisition_and_settles_refusal() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "refuse acquisition after the verifier is removed".into(),
             },
@@ -11968,6 +12021,7 @@ async fn supervisor_rechecks_live_config_at_acquisition_and_settles_refusal() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "execute a new goal after restoring valid config".into(),
             },
@@ -12065,6 +12119,7 @@ async fn verifier_continue_preserves_repeated_parent_output_and_stops_after_comp
             ingress,
             driver,
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },
@@ -12171,6 +12226,7 @@ async fn assert_parent_error_after_tool_batch(settle_batch: bool) {
             ingress,
             driver,
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },
@@ -12293,6 +12349,7 @@ async fn supervisor_immediate_pause_acknowledges_before_draining_parent() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },
@@ -12430,6 +12487,7 @@ async fn supervisor_pause_drains_the_admitted_parent_without_starting_a_verifier
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },
@@ -12559,6 +12617,7 @@ async fn verifier_block_publishes_the_parent_request_before_goal_pause() {
             ingress.clone(),
             driver,
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "choose the appropriate option".into(),
             },
@@ -12646,6 +12705,7 @@ async fn supervisor_pauses_without_starting_when_the_surface_cannot_acknowledge(
             ingress.clone(),
             driver,
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },
@@ -12721,6 +12781,7 @@ async fn assert_launch_rebind_failure_outcome(cancel_before_launch: bool) {
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                     objective: "finish the admitted task".into(),
                 },
@@ -12813,6 +12874,7 @@ async fn assert_post_commit_projection_failure_is_settled(resume: bool, cancelle
         let session_id = ingress.session_key().durable_id();
         let driver = recording_driver(&ingress);
         let start = GoalCommand::Start {
+            paused: false,
             budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
             objective: "finish the bounded task".into(),
         };
@@ -12949,6 +13011,7 @@ async fn start_hands_off_the_same_epoch_when_projection_observes_updated_limits(
             ingress,
             driver,
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
                     token_limit: Some(100),
                     cost_limit_usd: None,
@@ -13018,6 +13081,7 @@ async fn unlaunched_pause_write_failure_retains_ownership_until_explicit_retry()
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the bounded fixture task".into(),
             },
@@ -13102,6 +13166,7 @@ async fn supervised_projection_and_finish_failure_keep_the_committed_epoch_owned
         let driver = recording_driver(&ingress);
         let config = valid_goal_config(true);
         let start = GoalCommand::Start {
+            paused: false,
             budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
             objective: "finish the supervised fixture task".into(),
         };
@@ -13240,6 +13305,7 @@ async fn unlaunched_saturated_epoch_finishes_without_overflow_or_model_work() {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the saturated fixture task".into(),
             },
@@ -13393,6 +13459,7 @@ async fn daemon_restart_fences_goal_until_explicit_resume_in_the_next_generation
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },
@@ -13562,6 +13629,7 @@ async fn live_policy_generation_rejects_stale_start_and_resume_before_store_admi
     live.publish(live.next_revision().unwrap(), valid_goal_config(true))
         .unwrap();
     let start = GoalCommand::Start {
+        paused: false,
         budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
         objective: "finish the bounded repair".into(),
     };
@@ -13703,6 +13771,7 @@ async fn revoked_target_drain_preserves_other_workers_and_continues_after_read_f
                     ingress.clone(),
                     driver,
                     GoalCommand::Start {
+                        paused: false,
                         budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                         objective: "finish the bounded repair".into(),
                     },
@@ -13860,6 +13929,7 @@ async fn supervisor_external_cancel_pauses_before_the_admitted_parent_settles() 
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },
@@ -13999,6 +14069,7 @@ async fn exercise_external_cancel_preserves_newer_epoch(owned_successor: bool) {
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
                 objective: "finish the task".into(),
             },

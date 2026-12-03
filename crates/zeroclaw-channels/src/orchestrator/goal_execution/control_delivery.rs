@@ -7,7 +7,21 @@ pub(in crate::orchestrator) async fn deliver_matrix_goal_command(
     channel: Option<Arc<dyn Channel>>,
     message: ChannelMessage,
 ) {
-    if let Err(error) = send_response(channel.as_ref(), &message, command.response()).await {
+    let initial = match (&command, command.response()) {
+        (
+            MatrixGoalCommandSubmission::Deferred {
+                settings_source, ..
+            },
+            response @ (GoalResponse::Objective(_)
+            | GoalResponse::Status(_)
+            | GoalResponse::Terminal(_)),
+        ) => super::super::render_goal_response_for_request(
+            response,
+            Some(settings_source.snapshot().leak_detection()),
+        ),
+        (_, response) => super::super::render_goal_response(response),
+    };
+    if let Err(error) = send_text(channel.as_ref(), &message, initial).await {
         log_delivery_error(
             "Goal command acknowledgement could not be delivered",
             &error,
@@ -139,13 +153,21 @@ async fn send_response(
     message: &ChannelMessage,
     response: &GoalResponse,
 ) -> Result<()> {
+    send_text(
+        channel,
+        message,
+        super::super::render_goal_response(response),
+    )
+    .await
+}
+
+async fn send_text(
+    channel: Option<&Arc<dyn Channel>>,
+    message: &ChannelMessage,
+    text: String,
+) -> Result<()> {
     let channel = channel.context("Matrix channel is unavailable for Goal response")?;
-    channel
-        .send(&SendMessage::reply_to(
-            message,
-            super::super::render_goal_response(response),
-        ))
-        .await
+    channel.send(&SendMessage::reply_to(message, text)).await
 }
 
 pub(super) async fn send_command_failed(

@@ -196,7 +196,7 @@ static BUILTIN_COMMANDS: &[CommandSpec] = &[
         id: BuiltinCommandId::Goal,
         name: "goal",
         aliases: &[],
-        usage: "/goal start [--tokens N] [--cost-usd D] OBJECTIVE",
+        usage: "/goal start [--paused] [--tokens N] [--cost-usd D] OBJECTIVE",
         description_key: "command-goal-description",
         surfaces: CHANNEL_AND_TUI,
         execution: CommandExecution::GoalAdmission,
@@ -363,7 +363,7 @@ mod tests {
 
         assert_eq!(
             command_by_name("/goal").map(|command| command.usage),
-            Some("/goal start [--tokens N] [--cost-usd D] OBJECTIVE")
+            Some("/goal start [--paused] [--tokens N] [--cost-usd D] OBJECTIVE")
         );
     }
 }

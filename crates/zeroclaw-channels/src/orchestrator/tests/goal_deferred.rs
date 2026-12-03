@@ -1,6 +1,92 @@
 use super::*;
 
 #[tokio::test]
+async fn matrix_goal_objective_controls_use_owned_session_and_safe_replies() {
+    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
+        matrix_goal_objective_controls_use_owned_session_and_safe_replies
+    ))
+    .await
+    {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let handle =
+        zeroclaw_runtime::control_plane::ControlPlaneHandle::open(directory.path()).unwrap();
+    let registry = handle.goal_store().unwrap();
+    let channel = Arc::new(SendMessageRecordingChannel::matrix());
+    let provider = Arc::new(GatedProbeModelProvider::default());
+    let mut config = matrix_control_test_config();
+    config.data_dir = directory.path().to_owned();
+    configure_matrix_fixture_verifier(&mut config);
+    let mut context = test_runtime_ctx_with_config_agent_and_provider_ref(
+        channel.clone(),
+        provider,
+        config,
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+        "test-provider",
+        None,
+    );
+    Arc::get_mut(&mut context).unwrap().session_store = Some(Arc::new(
+        zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(directory.path()).unwrap(),
+    ));
+    let mut message = matrix_msg("@fixture:example.test");
+    let key = runtime_conversation_history_key(&context, &message);
+    foreground::install_goal_test_control_plane(&context.persist_locks, &key, handle);
+    let objective = "Revised criterion\n[image:/private/test] @room AKIAIOSFODNN7EXAMPLE";
+    for (index, command) in [
+        "/goal start --paused --unlimited Original criterion",
+        "/goal objective",
+        &format!("/goal objective {objective}"),
+        "/goal status",
+        "/goal budget",
+        "/goal cancel",
+        "/goal status",
+        "/goal budget",
+        "/goal objective This terminal edit must be rejected",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        message.id = format!("objective-command-{index}");
+        message.content = command.to_owned();
+        route_matrix_goal_fixture_control(context.clone(), message.clone()).await;
+    }
+    let replies = channel.sent_messages.lock().await;
+    assert_eq!(replies.len(), 9);
+    assert!(replies[0].content.contains("Status: ⏸️ paused"));
+    assert!(replies[1].content.contains("Objective: Original criterion"));
+    assert!(!replies[1].content.contains("Status:"));
+    assert_eq!(replies[2].content, "Goal objective updated.");
+    assert!(replies[3].content.contains("epoch: 1"));
+    assert!(replies[6].content.contains("epoch: 2"));
+    for index in [3, 6] {
+        let content = &replies[index].content;
+        assert!(
+            content.contains("Objective: Revised criterion"),
+            "{content}"
+        );
+        assert!(content.contains("&#91;image"));
+        assert!(!content.contains("[image:"));
+        assert!(!content.contains("@room"));
+        assert!(!content.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(replies[index].attachments.is_empty());
+    }
+    for index in [0, 4, 5, 7, 8] {
+        assert!(!replies[index].content.contains("Objective:"));
+    }
+    let task = registry
+        .current_goal_for_session(&key)
+        .await
+        .unwrap()
+        .unwrap();
+    let goal = registry.get_goal_task(&task.id).await.unwrap().unwrap();
+    assert_eq!(task.execution_epoch, 2);
+    assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Cancelled);
+    assert_eq!(goal.objective, objective);
+    assert_eq!(goal.objective_revision, 2);
+}
+
+#[tokio::test]
 async fn matrix_goal_managed_factory_uses_canonical_settings_and_scope() {
     use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
     use zeroclaw_goal::{GoalHostSettingsSource, GoalResponse, GoalRuntime};
@@ -86,6 +172,7 @@ async fn matrix_goal_managed_factory_uses_canonical_settings_and_scope() {
             key.clone(),
             message,
             GoalCommand::Start {
+                paused: false,
                 budget: GoalBudgetSelection::Unlimited,
                 objective: "canonical settings fixture".into(),
             },
@@ -686,6 +773,7 @@ async fn assert_matrix_goal_stop_order_and_bound(check_bound: bool) {
         key.clone(),
         message.clone(),
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Unlimited,
             objective: "bounded cancellation fixture".into(),
         },
@@ -1129,6 +1217,7 @@ async fn assert_matrix_fenced_parent_failure_delivery(
         key.clone(),
         message.clone(),
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Unlimited,
             objective: "bounded predecessor repair".into(),
         },
@@ -1826,6 +1915,7 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
         key.clone(),
         message.clone(),
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Unlimited,
             objective: "bounded held tool-batch repair".into(),
         },
@@ -2320,6 +2410,7 @@ async fn assert_matrix_failure_delivery_behind_ordinary_lane(case: MatrixFailure
         key.clone(),
         message.clone(),
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Unlimited,
             objective: "bounded predecessor repair".into(),
         },
@@ -2628,6 +2719,7 @@ async fn assert_matrix_failure_delivery_behind_ordinary_lane(case: MatrixFailure
                 key.clone(),
                 message.clone(),
                 GoalCommand::Start {
+                    paused: false,
                     budget: GoalBudgetSelection::Unlimited,
                     objective: "bounded successor".into(),
                 },
@@ -3106,6 +3198,7 @@ async fn matrix_goal_failed_predecessor_max_epoch_status_preserves_terminal_reco
         key.clone(),
         message.clone(),
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Unlimited,
             objective: "bounded predecessor repair".into(),
         },
@@ -3432,6 +3525,7 @@ async fn assert_matrix_goal_failed_predecessor_control(replace: bool, exhausted_
         key.clone(),
         message.clone(),
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Unlimited,
             objective: "bounded predecessor repair".into(),
         },
@@ -3609,6 +3703,7 @@ async fn assert_matrix_goal_failed_predecessor_control(replace: bool, exhausted_
     assert!(original_indices[0] < notice_index, "{diagnostic}");
     let command = if replace {
         GoalCommand::Start {
+            paused: false,
             budget: GoalBudgetSelection::Unlimited,
             objective: "bounded successor repair".into(),
         }
@@ -4022,6 +4117,7 @@ async fn assert_matrix_goal_launch_notice_settlement(
     let slot = foreground::goal_supervisor_slot(&context.persist_locks, &key);
     *slot.lock().await = Some(supervisor.clone());
     let start = GoalCommand::Start {
+        paused: false,
         budget: GoalBudgetSelection::Unlimited,
         objective: "finish the bounded lifecycle fixture".into(),
     };
@@ -4442,6 +4538,22 @@ async fn matrix_goal_pause_is_queued_through_actual_ingress_until_parent_settlem
 }
 
 #[tokio::test]
+async fn matrix_goal_objective_edit_reaches_next_parent_through_actual_ingress() {
+    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
+        matrix_goal_objective_edit_reaches_next_parent_through_actual_ingress
+    ))
+    .await
+    {
+        return;
+    }
+    assert_matrix_goal_deferred_ingress(
+        GoalIngressAdmission::Start,
+        GoalIngressEnding::DeferredObjective,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn matrix_goal_budget_is_queued_and_enforced_after_parent_settlement() {
     if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
         matrix_goal_budget_is_queued_and_enforced_after_parent_settlement
@@ -4681,6 +4793,7 @@ async fn matrix_goal_and_rpc_pending_controls_are_revoked_by_one_live_disable() 
         matrix_key.clone(),
         matrix_message.clone(),
         zeroclaw_commands::goal::GoalCommand::Start {
+            paused: false,
             budget: zeroclaw_commands::goal::GoalBudgetSelection::Unlimited,
             objective: "finish the Matrix cutover fixture".into(),
         },
@@ -5599,6 +5712,7 @@ enum GoalIngressEnding {
     Cancel,
     DeferredPause,
     DeferredBudget,
+    DeferredObjective,
     ImmediatePause,
     Stop,
     ImmediatePauseDrainFailure,
@@ -6030,6 +6144,7 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
             key.clone(),
             message.clone(),
             zeroclaw_commands::goal::GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Unlimited,
                 objective: "fixture existing reset objective".into(),
             },
@@ -7119,6 +7234,7 @@ async fn assert_matrix_goal_direct_reset(
             start_key,
             start_message,
             zeroclaw_commands::goal::GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Unlimited,
                 objective: "fixture post-reset direct objective".into(),
             },
@@ -7378,6 +7494,7 @@ async fn assert_matrix_goal_deferred_ingress(
             key.clone(),
             message.clone(),
             zeroclaw_commands::goal::GoalCommand::Start {
+                paused: false,
                 budget: zeroclaw_commands::goal::GoalBudgetSelection::Unlimited,
                 objective: "fixture boundary objective".into(),
             },
@@ -7899,6 +8016,94 @@ async fn assert_matrix_goal_deferred_ingress(
             }));
             return;
         }
+        if matches!(ending, GoalIngressEnding::DeferredObjective) {
+            const REVISED: &str = "Revised boundary criterion";
+            message.content = format!("/goal objective {REVISED}");
+            sender.send(message.clone()).await.unwrap();
+            let queued = channel_runtime_cli_string("goal-mode-queued-objective");
+            tokio::time::timeout(Duration::from_millis(250), async {
+                while !channel
+                    .sent_messages
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|reply| reply.content == queued)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the edit must acknowledge before the admitted parent settles");
+            let held = registry.get_goal_task(&task.id).await.unwrap().unwrap();
+            assert_eq!(held.objective_revision, 1);
+            assert_eq!(provider.requests.lock().unwrap().len(), 2);
+            provider.goal_release.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while provider.requests.lock().unwrap().len() < 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the next parent must run with the revised objective, not verify the old one");
+            {
+                let requests = provider.requests.lock().unwrap();
+                assert!(
+                    requests[1][0]
+                        .content
+                        .contains("fixture boundary objective")
+                );
+                assert!(requests[2][0].content.contains(REVISED));
+                assert!(
+                    !requests[2][0]
+                        .content
+                        .contains("fixture boundary objective")
+                );
+                assert!(requests[2].iter().any(|row| {
+                    row.role == "assistant" && row.content == "Goal boundary candidate"
+                }));
+            }
+            let current = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.id, task.id);
+            assert_eq!(current.execution_epoch, task.execution_epoch);
+            assert_eq!(current.status, TaskStatus::Running);
+            let revised = registry.get_goal_task(&current.id).await.unwrap().unwrap();
+            assert_eq!(revised.objective_revision, 2);
+            assert_eq!(tracker.get_usage_totals_for_task(&task.id).unwrap().0, 12);
+            assert!(backend.load(&key).iter().any(|row| {
+                row.role == "assistant" && row.content == "Goal boundary candidate"
+            }));
+            assert!(
+                verifier_server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            message.content = "/goal cancel".into();
+            sender.send(message.clone()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while registry
+                    .current_goal_for_session(&key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    != TaskStatus::Cancelled
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("fixture cleanup must fence the revised parent before release");
+            provider.resumed_release.notify_one();
+            return;
+        }
         let expected_status = match ending {
             GoalIngressEnding::Cancel => {
                 message.content = "/goal cancel".into();
@@ -7920,7 +8125,8 @@ async fn assert_matrix_goal_deferred_ingress(
                 message.content = "/stop".into();
                 TaskStatus::Paused
             }
-            GoalIngressEnding::CustodyDispose
+            GoalIngressEnding::DeferredObjective
+            | GoalIngressEnding::CustodyDispose
             | GoalIngressEnding::StopAdmissionFailure
             | GoalIngressEnding::SettingsFailure
             | GoalIngressEnding::ClaimFailure
@@ -7939,6 +8145,7 @@ async fn assert_matrix_goal_deferred_ingress(
                 GoalIngressEnding::DeferredPause => ("goal-mode-queued-pause", "pause"),
                 GoalIngressEnding::DeferredBudget => ("goal-mode-queued-budget", "set_budget"),
                 GoalIngressEnding::Cancel
+                | GoalIngressEnding::DeferredObjective
                 | GoalIngressEnding::ImmediatePause
                 | GoalIngressEnding::Stop
                 | GoalIngressEnding::ImmediatePauseDrainFailure
@@ -8499,6 +8706,17 @@ async fn assert_matrix_goal_deferred_ingress(
         );
         return;
     }
+    if matches!(ending, GoalIngressEnding::DeferredObjective) {
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        assert!(
+            verifier_server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        return;
+    }
     if matches!(ending, GoalIngressEnding::DeferredBudget) {
         // Unlike Pause/Cancel, a budget update does not fence and drain the
         // worker itself. Consume its completion through the real supervisor;
@@ -8557,6 +8775,7 @@ async fn assert_matrix_goal_deferred_ingress(
                 (zeroclaw_goal::GoalPauseReason::OperatorPaused, None)
             }
             GoalIngressEnding::Cancel
+            | GoalIngressEnding::DeferredObjective
             | GoalIngressEnding::ImmediatePauseDrainFailure
             | GoalIngressEnding::StopDrainFailure
             | GoalIngressEnding::StopAdmissionFailure
@@ -8970,7 +9189,7 @@ fn matrix_goal_queued_acknowledgements_name_the_control_boundary() {
     for (control, expected) in [
         (
             GoalQueuedControl::Start,
-            "Goal start queued; it begins after the current turn.",
+            "Goal creation queued; it applies after the current turn.",
         ),
         (
             GoalQueuedControl::Resume,

@@ -12179,19 +12179,35 @@ fn matrix_goal_message_snapshot(message: &ChannelMessage) -> ChannelMessage {
 }
 
 fn render_goal_response(response: &zeroclaw_goal::GoalResponse) -> String {
+    render_goal_response_for_request(response, None)
+}
+
+fn render_goal_response_for_request(
+    response: &zeroclaw_goal::GoalResponse,
+    objective_egress: Option<&zeroclaw_config::schema::LeakDetectionConfig>,
+) -> String {
     use zeroclaw_goal::{GoalPendingAction, GoalQueuedControl, GoalResponse, GoalStatusProjection};
     let (key, projection): (&str, Option<&GoalStatusProjection>) = match response {
         GoalResponse::Queued(GoalQueuedControl::Start) => ("goal-mode-queued-start", None),
         GoalResponse::Queued(GoalQueuedControl::Resume) => ("goal-mode-queued-resume", None),
         GoalResponse::Queued(GoalQueuedControl::Pause) => ("goal-mode-queued-pause", None),
         GoalResponse::Queued(GoalQueuedControl::Budget) => ("goal-mode-queued-budget", None),
+        GoalResponse::Queued(GoalQueuedControl::Objective) => ("goal-mode-queued-objective", None),
         GoalResponse::Help => ("goal-mode-help", None),
         GoalResponse::Disabled => ("goal-mode-disabled", None),
         GoalResponse::Started(projection) => ("goal-mode-started", Some(projection)),
         GoalResponse::Status(projection) => ("goal-mode-status", Some(projection)),
+        GoalResponse::Objective(objective) => {
+            return objective_egress.map_or_else(
+                || channel_runtime_cli_string("goal-mode-stale"),
+                |config| render_matrix_goal_objective(objective, config),
+            );
+        }
+        GoalResponse::ObjectiveUpdated => ("goal-mode-objective-updated", None),
         GoalResponse::Budget(projection) => ("goal-mode-budget", Some(projection)),
         GoalResponse::BudgetUpdated(projection) => ("goal-mode-budget-updated", Some(projection)),
         GoalResponse::BudgetRequired => ("goal-mode-budget-required", None),
+        GoalResponse::CreatedPaused(projection) => ("goal-mode-created-paused", Some(projection)),
         GoalResponse::Paused(projection) => ("goal-mode-paused", Some(projection)),
         GoalResponse::AlreadyPaused(projection) => ("goal-mode-already-paused", Some(projection)),
         GoalResponse::TransitionPending(GoalPendingAction::Pause) => {
@@ -12216,7 +12232,35 @@ fn render_goal_response(response: &zeroclaw_goal::GoalResponse) -> String {
         message.push('\n');
         message.push_str(&render_goal_projection(projection));
     }
+    if let GoalResponse::Status(status) | GoalResponse::Terminal(status) = response
+        && let Some((objective, config)) = status.objective.as_deref().zip(objective_egress)
+    {
+        message.push('\n');
+        message.push_str(&render_matrix_goal_objective(objective, config));
+    }
     message
+}
+
+fn render_matrix_goal_objective(
+    objective: &str,
+    config: &zeroclaw_config::schema::LeakDetectionConfig,
+) -> String {
+    let objective = zeroclaw_runtime::security::scrub_goal_objective(objective, config);
+    let mut literal = String::with_capacity(objective.len());
+    for ch in objective.chars() {
+        match ch {
+            // Matrix scans for bracketed attachment markers before Markdown
+            // processing, so a backslash alone is not enough here.
+            '[' => literal.push_str("&#91;"),
+            '@' => literal.push_str("@\u{200b}"),
+            ch if ch.is_ascii_punctuation() => {
+                literal.push('\\');
+                literal.push(ch);
+            }
+            ch => literal.push(ch),
+        }
+    }
+    channel_runtime_cli_string_with_args("goal-mode-objective", &[("objective", &literal)])
 }
 
 fn render_goal_projection(projection: &zeroclaw_goal::GoalStatusProjection) -> String {
@@ -12326,6 +12370,7 @@ mod goal_response_render_tests {
     fn paused_goal_response_renders_controller_projection() {
         let response = GoalResponse::Paused(GoalStatusProjection {
             task_id: "goal-1".to_owned(),
+            objective: None,
             status: TaskStatus::Paused,
             execution_epoch: 4,
             token_limit: Some(12_000),
@@ -12350,6 +12395,7 @@ mod goal_response_render_tests {
     fn matrix_status_renders_known_totals_before_incomplete_usage_notes() {
         let response = GoalResponse::Paused(GoalStatusProjection {
             task_id: "goal-1".to_owned(),
+            objective: None,
             status: TaskStatus::Paused,
             execution_epoch: 4,
             token_limit: Some(12_000),
@@ -12390,6 +12436,7 @@ mod goal_response_render_tests {
         ] {
             let response = GoalResponse::Status(GoalStatusProjection {
                 task_id: "goal-1".to_owned(),
+                objective: None,
                 status,
                 execution_epoch: 1,
                 token_limit: None,
@@ -12421,6 +12468,7 @@ mod goal_response_render_tests {
         ] {
             let rendered = render_goal_response(&GoalResponse::Status(GoalStatusProjection {
                 task_id: "goal-1".to_owned(),
+                objective: None,
                 status,
                 execution_epoch: 3,
                 token_limit: None,
@@ -12453,6 +12501,7 @@ mod goal_response_render_tests {
         ] {
             let rendered = render_goal_response(&GoalResponse::Status(GoalStatusProjection {
                 task_id: "goal-1".to_owned(),
+                objective: None,
                 status: TaskStatus::Running,
                 execution_epoch: 3,
                 token_limit: None,
@@ -12505,6 +12554,7 @@ mod goal_response_render_tests {
         ] {
             let rendered = render_goal_response(&GoalResponse::Status(GoalStatusProjection {
                 task_id: "goal-1".to_owned(),
+                objective: None,
                 status: TaskStatus::Paused,
                 execution_epoch: 3,
                 token_limit: None,
