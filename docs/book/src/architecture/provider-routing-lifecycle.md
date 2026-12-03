@@ -69,6 +69,14 @@ than converting it to a display string and allocating a second error wrapper.
 Shared HTTP failures now expose their real status to existing status-aware
 consumers; no new retry or model-selection policy is introduced here.
 
+ACP CLI peer rejections retain the classified error object in one
+`ProviderProtocolFailure`. Original codes, messages and extra fields remain
+available to the dependent capture layer. The ACP public error and its source
+chain keep the existing phase text and allowlisted integer-code suffix; raw peer
+details are not added to that display chain. Protocol codes are derived from the
+error object, including its error type when a code is absent or null, rather than
+from the outer envelope's event type or formatted prose.
+
 For a production alias, the factory flattens the configured graph depth-first. The effective order is:
 
 1. The profile's effective primary model, or one unpinned entry when no effective primary model exists.

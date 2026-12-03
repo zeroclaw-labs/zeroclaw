@@ -48,6 +48,65 @@ impl ProviderHttpFailure {
     }
 }
 
+/// A classified service rejection inside a successful protocol envelope.
+/// Codes and details are projections of this one observed body.
+#[derive(Debug)]
+pub(crate) struct ProviderProtocolFailure {
+    pub(crate) body: serde_json::Value,
+}
+
+impl ProviderProtocolFailure {
+    pub(crate) fn new(body: serde_json::Value) -> Self {
+        Self { body }
+    }
+
+    pub(crate) fn error(&self) -> &serde_json::Value {
+        self.body
+            .pointer("/response/error")
+            .or_else(|| self.body.get("error"))
+            .unwrap_or(&self.body)
+    }
+
+    pub(crate) fn code(&self) -> Option<String> {
+        let error = self.error();
+        error
+            .get("code")
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                // An envelope's type is not a provider rejection code.
+                if std::ptr::eq(error, &self.body) {
+                    None
+                } else {
+                    error.get("type").filter(|value| !value.is_null())
+                }
+            })
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            })
+    }
+}
+
+impl std::fmt::Display for ProviderProtocolFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(code) = self.code() {
+            write!(formatter, "{code}: ")?;
+        }
+        match self
+            .error()
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(message) => formatter.write_str(message),
+            None => write!(formatter, "{}", self.error()),
+        }
+    }
+}
+
+impl std::error::Error for ProviderProtocolFailure {}
+
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidUsageReason {
@@ -1379,6 +1438,19 @@ impl<'a> ProviderDispatchRef<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protocol_failure_codes_come_from_the_error_not_the_envelope_type() {
+        let failure = super::ProviderProtocolFailure::new(serde_json::json!({
+            "type": "response.failed",
+            "response": {"error": {"code": null, "type": "context_length_exceeded", "message": "large"}},
+        }));
+        assert_eq!(failure.code().as_deref(), Some("context_length_exceeded"));
+        let envelope = super::ProviderProtocolFailure::new(serde_json::json!({
+            "type": "response.failed", "message": "unclassified envelope",
+        }));
+        assert!(envelope.code().is_none());
+    }
+
     use super::*;
     use futures_util::StreamExt;
     use std::sync::Arc;
