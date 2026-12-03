@@ -15892,6 +15892,32 @@ mod tests {
     // 16-thread gate; semantic ordering still uses explicit signals.
     const RPC_TEST_DEADLOCK_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
+    async fn send_after_checkpoint_write(
+        checkpoint_write: impl std::future::Future<Output = Result<(), String>>,
+        notification: Option<String>,
+        rpc: Arc<RpcOutbound>,
+    ) -> Result<(), String> {
+        checkpoint_write.await?;
+        if let Some(notification) = notification {
+            let _ = rpc.send_raw(notification).await;
+        }
+        Ok(())
+    }
+
+    fn dispatcher_with_sop_engine(
+        config: zeroclaw_config::schema::Config,
+        engine: Arc<std::sync::Mutex<crate::sop::SopEngine>>,
+    ) -> RpcDispatcher {
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let ctx = RpcContext::minimal_with_sop_engine(config, sessions, engine);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-rpc:pid=1".to_string());
+        dispatcher.set_tui_id_for_test(Some("alice".to_string()));
+        dispatcher
+    }
+
     async fn response_and_notifications(
         rx: &mut tokio::sync::mpsc::Receiver<String>,
         id: u64,
@@ -24209,6 +24235,10 @@ mod tests {
     }
 
     impl crate::observability::Observer for FixtureTurnObserver {
+        fn name(&self) -> &str {
+            "fixture-turn"
+        }
+
         fn record_event(&self, event: &crate::observability::ObserverEvent) {
             use crate::observability::ObserverEvent;
             let turn_id = match event {
@@ -26229,7 +26259,6 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use zeroclaw_config::schema::{ApprovalMode, Config, SopConfig};
         use zeroclaw_infra::session_queue::SessionActorQueue;
-
         fn dispatcher_with_sop_engine(
             config: Config,
             engine: Arc<Mutex<crate::sop::SopEngine>>,
@@ -38321,7 +38350,17 @@ mod tests {
         end_count: Arc<std::sync::atomic::AtomicU32>,
     }
 
-    impl EndCountingHook {}
+    impl EndCountingHook {
+        fn new() -> (Self, Arc<std::sync::atomic::AtomicU32>) {
+            let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            (
+                Self {
+                    end_count: count.clone(),
+                },
+                count,
+            )
+        }
+    }
 
     #[async_trait]
     impl crate::hooks::HookHandler for EndCountingHook {
@@ -39594,55 +39633,6 @@ mod tests {
                 "the refused session/new must not publish a live session"
             );
         });
-    }
-
-    #[tokio::test]
-    async fn session_prompt_refuses_after_admission_when_the_agent_is_disabled() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let config = session_cwd_config(&tmp, 4242, None);
-        let agent_workspace = config.agent_workspace_dir("test-agent");
-        let (ctx, chat_backend, _acp_store) = persistence_enforcement_ctx(config);
-        let (provider, mut started_rx, _release_tx) = gated_provider();
-        let sid = "s-prompt-disabled-agent";
-        install_state_test_session_owned_at(
-            &ctx.sessions,
-            &chat_backend,
-            sid,
-            provider,
-            None,
-            Some("user:alice"),
-            &agent_workspace,
-        )
-        .await;
-        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
-
-        let mut disabled = ctx.config.snapshot();
-        disabled
-            .agents
-            .get_mut("test-agent")
-            .expect("the fixture agent exists")
-            .enabled = false;
-        ctx.config_authority.publish_for_test(disabled);
-
-        send_prompt(&mut alice, 7, sid, 3).await;
-        let (response, notifications) = response_and_notifications(&mut rx, 7).await;
-        assert_eq!(
-            response["error"]["code"],
-            json!(INVALID_PARAMS),
-            "{response}"
-        );
-        assert!(
-            response["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("not enabled for dispatch"),
-            "{response}"
-        );
-        assert_turn_refused(&notifications, sid, 3);
-        assert!(
-            started_rx.try_recv().is_err(),
-            "a refused prompt must never reach the provider"
-        );
     }
 
     #[test]

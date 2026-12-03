@@ -5047,7 +5047,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         ));
 
         // Add one more to cross boundary (>1)
-        let messages = vec![
+        let messages = [
             ChatMessage {
                 timestamp: None,
                 tool_calls: Vec::new(),

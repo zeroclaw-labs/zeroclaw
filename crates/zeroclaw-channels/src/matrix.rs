@@ -9673,12 +9673,17 @@ mod tests {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             };
                             assert_eq!(
-                                channel.pending_approvals.lock().await.resolve(
-                                    &token,
-                                    ChannelApprovalResponse::Deny,
-                                    true,
-                                    room.room_id().as_str()
-                                ),
+                                channel
+                                    .pending_approvals
+                                    .lock()
+                                    .await
+                                    .resolve(
+                                        &token,
+                                        ChannelApprovalResponse::Deny,
+                                        true,
+                                        room.room_id().as_str()
+                                    )
+                                    .await,
                                 crate::util::PendingApprovalResolution::Resolved
                             );
                         }
@@ -9839,12 +9844,12 @@ mod tests {
                         };
                         let (token, response) = parse_reply(&format!("{token} always")).unwrap();
                         assert_eq!(
-                            channel.pending_approvals.lock().await.resolve(
-                                &token,
-                                response,
-                                true,
-                                room.room_id().as_str()
-                            ),
+                            channel
+                                .pending_approvals
+                                .lock()
+                                .await
+                                .resolve(&token, response, true, room.room_id().as_str())
+                                .await,
                             crate::util::PendingApprovalResolution::Resolved
                         );
                     }

@@ -7990,8 +7990,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 )
                 .await
             }
-            TelegramAttachmentKind::Video => self.send_video(chat_id, thread_id, path, None).await,
-            TelegramAttachmentKind::Audio => self.send_audio(chat_id, thread_id, path, None).await,
         }
     }
 
