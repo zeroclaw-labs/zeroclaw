@@ -1,6 +1,9 @@
+use crate::output::chat_completions::{
+    FunctionCall as NativeFunctionCall, Response as NativeChatResponse, ToolCall as NativeToolCall,
+};
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, ProviderCapabilities, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
+    ModelProvider, ProviderCapabilities, ToolCall as ProviderToolCall, ToolsPayload,
 };
 use async_trait::async_trait;
 use reqwest::Client;
@@ -135,60 +138,6 @@ fn parse_native_tool_spec(value: serde_json::Value) -> anyhow::Result<NativeTool
     }
 
     Ok(spec)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct NativeToolCall {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
-    function: NativeFunctionCall,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct NativeFunctionCall {
-    name: String,
-    arguments: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct NativeChatResponse {
-    choices: Vec<NativeChoice>,
-    #[serde(default)]
-    usage: Option<UsageInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UsageInfo {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct NativeChoice {
-    message: NativeResponseMessage,
-}
-
-#[derive(Debug, Deserialize)]
-struct NativeResponseMessage {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    reasoning_content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<NativeToolCall>>,
-}
-
-impl NativeResponseMessage {
-    fn effective_content(&self) -> Option<String> {
-        self.content
-            .as_ref()
-            .filter(|content| !content.is_empty())
-            .cloned()
-    }
 }
 
 /// Typed builder for [`AzureOpenAiModelProvider`].
@@ -407,9 +356,12 @@ impl AzureOpenAiModelProvider {
                         .map(|tc| {
                             let name = tc.name;
                             NativeToolCall {
+                                extensions: Default::default(),
+                                extra_content: tc.extra_content,
                                 id: Some(tc.id),
                                 kind: Some("function".to_string()),
                                 function: NativeFunctionCall {
+                                    extensions: Default::default(),
                                     arguments: crate::compatible::sanitize_tool_arguments(
                                         &name,
                                         &tc.arguments,
@@ -464,28 +416,25 @@ impl AzureOpenAiModelProvider {
             .collect()
     }
 
-    fn parse_native_response(message: NativeResponseMessage) -> ProviderChatResponse {
-        let text = message.effective_content();
-        let reasoning_content = message.reasoning_content.clone();
-        let tool_calls = message
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tc| ProviderToolCall {
-                id: tc.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: tc.function.name,
-                arguments: tc.function.arguments,
-                extra_content: None,
-            })
-            .collect::<Vec<_>>();
-
-        ProviderChatResponse {
-            text,
-            tool_calls,
-            usage: None,
-            reasoning_content,
-            output_blocks: Vec::new(),
+    async fn decode_native_response(
+        response: reqwest::Response,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let value: serde_json::Value = response.json().await?;
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(crate::dispatch::ProviderProtocolFailure::new(value).into());
         }
+        let native: NativeChatResponse = serde_json::from_value(value)?;
+        let mut result = native.into_response("Azure OpenAI")?;
+        // Keep the adapter's existing empty-text projection separate from its
+        // complete observed output blocks.
+        result.text = result.text.filter(|text| !text.is_empty());
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_endpoint(mut self, endpoint: &str) -> Self {
+        self.base_url = endpoint.trim_end_matches('/').into();
+        self
     }
 
     fn http_client(&self) -> Client {
@@ -644,30 +593,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
             .send_native_chat_request(credential, &mut native_request)
             .await?;
 
-        let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "azure_openai: empty choices in response"
-                );
-                anyhow::Error::msg("No response from Azure OpenAI")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+        Self::decode_native_response(response).await
     }
 
     async fn chat_with_tools(
@@ -718,30 +644,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
             .send_native_chat_request(credential, &mut native_request)
             .await?;
 
-        let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "azure_openai: empty choices in response"
-                );
-                anyhow::Error::msg("No response from Azure OpenAI")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+        Self::decode_native_response(response).await
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
@@ -1371,7 +1274,7 @@ mod tests {
         }}],"usage":{"prompt_tokens":50,"completion_tokens":25}}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = AzureOpenAiModelProvider::parse_native_response(message);
+        let parsed = message.into_response();
         assert_eq!(parsed.text.as_deref(), Some("Let me check"));
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].id, "call_abc123");
@@ -1389,7 +1292,7 @@ mod tests {
         }}]}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = AzureOpenAiModelProvider::parse_native_response(message);
+        let parsed = message.into_response();
         assert_eq!(parsed.tool_calls.len(), 1);
         assert!(!parsed.tool_calls[0].id.is_empty());
     }
@@ -1402,7 +1305,7 @@ mod tests {
         }}]}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = AzureOpenAiModelProvider::parse_native_response(message);
+        let parsed = message.into_response();
         assert_eq!(
             parsed.reasoning_content.as_deref(),
             Some("internal reasoning")
