@@ -507,6 +507,7 @@ ci-all = [
     "plugins-wasm", "plugins-wasm-cranelift",
     "webauthn", "memory-postgres",
     "tools-saas", "tools-coding-cli", "tools-external",
+    "portable-ssh",
 ]
 
 [profile.dev]
