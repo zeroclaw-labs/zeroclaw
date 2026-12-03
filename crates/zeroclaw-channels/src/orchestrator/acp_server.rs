@@ -96,9 +96,16 @@ enum TerminalOutcome {
     },
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("requested session ID is unavailable")]
+#[derive(Debug)]
 struct RequestedSessionIdConflict;
+
+impl std::fmt::Display for RequestedSessionIdConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("requested session ID is unavailable")
+    }
+}
+
+impl std::error::Error for RequestedSessionIdConflict {}
 
 // ── Configuration ────────────────────────────────────────────────
 
@@ -3022,7 +3029,7 @@ impl AcpServer {
                     temperature,
                     mem.as_ref(),
                     &memory_config,
-                    &user_prompt_for_consolidation,
+                    &user_prompt_for_consolidation.content,
                     &assistant_resp,
                 )
                 .await

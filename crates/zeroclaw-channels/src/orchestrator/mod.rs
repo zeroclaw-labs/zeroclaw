@@ -9091,12 +9091,14 @@ async fn process_channel_message_body(
                 let recovered_composite = channel_scope(&recovered);
                 let recovered_message_id = recovered.id.clone();
                 let recovered_sender = recovered.sender.clone();
+                let recovered_inbound = recovered.content.clone();
                 let engine = Box::pin(process_channel_message_body_inner(
                     ctx.clone(),
                     recovered,
                     cancellation_token.clone(),
                     recovered_composite.clone(),
                     recovered_message_id.clone(),
+                    recovered_inbound,
                     turn_lease.clone(),
                     Some(recovered_port.clone()),
                 ));
@@ -9132,6 +9134,7 @@ async fn process_channel_message_body(
             cancellation_token,
             channel_composite,
             delivery_message_id,
+            inbound_content,
             turn_lease,
             native.clone(),
         ));
@@ -9154,6 +9157,7 @@ async fn process_channel_message_body_inner(
     cancellation_token: CancellationToken,
     channel_composite: String,
     delivery_message_id: String,
+    inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     native_history: Option<Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>>,
 ) -> anyhow::Result<String> {

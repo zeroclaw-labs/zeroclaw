@@ -23,9 +23,8 @@ pub fn build_consolidation_model(
         .providers
         .models
         .find(provider_type, provider_alias)?;
-    let (provider, _, resolved_model, _) =
-        build_session_model_provider(config, provider_ref, Some(model)).ok()?;
-    Some((provider, resolved_model, entry.temperature))
+    let binding = build_session_model_provider(config, provider_ref, Some(model)).ok()?;
+    Some((binding.provider, binding.model, entry.temperature))
 }
 
 #[cfg(test)]
