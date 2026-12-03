@@ -22,15 +22,20 @@ const TURN: &str = "list the quasarwidget codes";
 
 #[tokio::test]
 async fn interactive_agent_honors_runtime_profile_memory_recall_limit() {
-    let config_dir = tempfile::tempdir().expect("temporary config directory");
+    let root = tempfile::tempdir().expect("temporary test root");
+    let config_dir = root.path().join("config");
+    let home = root.path().join("home");
+    for dir in [&config_dir, &home] {
+        std::fs::create_dir(dir).expect("create a test directory");
+    }
     // Seeding never contacts the provider; each run rewrites the config with
     // its own mock's address.
-    write_config(config_dir.path(), "http://127.0.0.1:9", None);
-    seed_memories(config_dir.path()).await;
+    write_config(&config_dir, "http://127.0.0.1:9", None);
+    seed_memories(&config_dir).await;
 
     // The limited run goes first, so it reads exactly the seeded store.
-    let limited = first_turn_request(config_dir.path(), Some(1)).await;
-    let control = first_turn_request(config_dir.path(), None).await;
+    let limited = first_turn_request(&config_dir, &home, Some(1)).await;
+    let control = first_turn_request(&config_dir, &home, None).await;
 
     // Control: the default limit injects both memories, which proves both
     // reach the REPL's recall and pass the relevance floor.
@@ -119,6 +124,8 @@ runtime_profile = "default"
 /// and drops Conversation entries, so the rows are Core with no session.
 async fn seed_memories(config_dir: &Path) {
     let raw = std::fs::read_to_string(config_dir.join("config.toml")).expect("read test config");
+    // Unlike the binary's config load, this applies no `ZEROCLAW_*`
+    // environment overrides, so the test's environment cannot change it.
     let mut config =
         zeroclaw_config::migration::migrate_to_current(&raw).expect("parse test config");
     // `--config-dir <dir>` keeps the install's databases under `<dir>/data`.
@@ -141,7 +148,11 @@ async fn seed_memories(config_dir: &Path) {
 
 /// Runs one interactive turn and `/quit` with the given recall limit, and
 /// returns the body of the turn's first provider request.
-async fn first_turn_request(config_dir: &Path, recall_limit: Option<usize>) -> serde_json::Value {
+async fn first_turn_request(
+    config_dir: &Path,
+    home: &Path,
+    recall_limit: Option<usize>,
+) -> serde_json::Value {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -167,8 +178,18 @@ async fn first_turn_request(config_dir: &Path, recall_limit: Option<usize>) -> s
         .await;
     write_config(config_dir, &server.uri(), recall_limit);
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
-        .env("RUST_LOG", "off")
+    // The child starts from an empty environment: an inherited `ZEROCLAW_*`
+    // variable overrides the fixture config (`ZEROCLAW_memory__auto_save`, for
+    // one), and the developer's HOME must not reach the run. It keeps PATH
+    // and, on Windows, SystemRoot, without which sockets fail to initialize.
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
+    command.env_clear().env("HOME", home).env("RUST_LOG", "off");
+    for key in ["PATH", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = command
         .current_dir(config_dir)
         .arg("--config-dir")
         .arg(config_dir)
