@@ -576,7 +576,7 @@ async fn shared_leaf_erasure_requires_every_scope_and_freezes_indirect_reads() {
         assert_eq!(
             query
                 .read_payload(
-                    a.clone(),
+                    a,
                     PayloadSelector {
                         event_sequence: 2,
                         reference_path: vec![0, 0]

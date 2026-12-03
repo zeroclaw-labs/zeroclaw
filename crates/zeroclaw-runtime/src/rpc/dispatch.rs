@@ -1597,15 +1597,20 @@ impl RpcHistoryAuthority {
                     "RPC child target revoked".into(),
                 ));
             }
-            drop(config);
             if let Some(grants) = grants.as_ref() {
                 self.admission
                     .dispatcher
-                    .selector_session_agent_with_grants(Method::SessionPrompt, grants, target)
+                    .selector_session_agent_with_grants(
+                        Method::SessionPrompt,
+                        grants,
+                        &config,
+                        target,
+                    )
                     .map_err(|error| {
                         zeroclaw_kernel::session::SessionError::PermissionDenied(error.message)
                     })?;
             }
+            drop(config);
             crate::live_config_authority::AgentExecutionCapability::from_parts(
                 self.admission.dispatcher.ctx.config.clone(),
                 self.admission.dispatcher.ctx.agent_lifecycle.clone(),
@@ -1996,14 +2001,14 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryReader {
             .map_err(|error| {
                 zeroclaw_kernel::session::SessionError::PermissionDenied(error.message)
             })?;
+        let config = self.dispatcher.ctx.config.read();
         if let Some(grants) = grants.as_ref() {
             self.dispatcher
-                .selector_session_agent_with_grants(self.method, grants, &self.agent_alias)
+                .selector_session_agent_with_grants(self.method, grants, &config, &self.agent_alias)
                 .map_err(|error| {
                     zeroclaw_kernel::session::SessionError::PermissionDenied(error.message)
                 })?;
         }
-        let config = self.dispatcher.ctx.config.read();
         if config
             .agent(&self.agent_alias)
             .is_none_or(|agent| !agent.enabled)

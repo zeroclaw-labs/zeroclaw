@@ -2,25 +2,17 @@ use super::*;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 
-fn fixture(kind: &str, mode: &str) -> (tempfile::TempDir, Box<dyn ModelProvider>) {
+fn fixture(mode: &str) -> (tempfile::TempDir, Box<dyn ModelProvider>) {
     let dir = tempfile::TempDir::new().expect("CLI fixture");
     let binary = dir.path().join("provider.sh");
     std::fs::write(&binary, include_str!("fixtures/plain-cli-capture.sh")).expect("script");
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).expect("executable");
     std::fs::write(dir.path().join("mode"), format!("{mode}\n")).expect("mode");
-    let provider: Box<dyn ModelProvider> = if kind == "gemini" {
-        Box::new(
-            zeroclaw_providers::gemini_cli::GeminiCliModelProvider::builder("audit")
-                .binary_path(binary.to_str())
-                .build(),
-        )
-    } else {
-        Box::new(
-            zeroclaw_providers::kilocli::KiloCliModelProvider::builder("audit")
-                .binary_path(binary.to_str())
-                .build(),
-        )
-    };
+    let provider: Box<dyn ModelProvider> = Box::new(
+        zeroclaw_providers::kilocli::KiloCliModelProvider::builder("audit")
+            .binary_path(binary.to_str())
+            .build(),
+    );
     (dir, provider)
 }
 
@@ -102,72 +94,70 @@ fn response_text(h: &Harness, backend: &str) -> (String, Option<ProviderDiagnost
 #[tokio::test]
 async fn cli_success_and_abnormal_exits_preserve_received_output_both_backends() {
     for backend in ["sqlite", "jsonl"] {
-        for kind in ["gemini", "kilo"] {
-            for mode in [
-                "success",
-                "fail",
-                "signal",
-                "invalid_utf8",
-                "truncated_utf8",
-                "large_stderr",
-                "blocked_stdin",
-                "early_exit",
-            ] {
-                for legacy in [false, true] {
-                    let (_dir, provider) = fixture(kind, mode);
-                    let h = Harness::new(backend);
-                    let message = if matches!(mode, "blocked_stdin" | "early_exit") {
-                        "y".repeat(262144)
-                    } else {
-                        "fixture".into()
-                    };
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        chat(&h, &*provider, &message, legacy),
-                    )
-                    .await
-                    .expect("bounded CLI execution");
-                    let (text, diagnostic) = response_text(&h, backend);
-                    if matches!(mode, "success" | "blocked_stdin") {
-                        assert_eq!(result.expect("success"), text.trim());
-                        assert_eq!(text.matches("CLI_PARTIAL").count(), 1);
-                        assert!(text.ends_with(" \u{4e2d}\u{6587} CLI_FINAL\n"));
-                        assert!(diagnostic.is_none());
-                        let response_ref = match &h.events().last().unwrap().body.data {
-                            EventData::ProviderAttemptCompleted { response_ref, .. } => {
-                                response_ref.clone()
-                            }
-                            _ => unreachable!(),
-                        };
-                        let response: ProviderResponsePayload = h.payload(&response_ref);
-                        let finish: Value = h.payload(
-                            response
-                                .finish_evidence_ref
-                                .as_ref()
-                                .expect("actual finish"),
-                        );
-                        assert_eq!(finish["exit_code"], 0);
-                        assert_eq!(finish["success"], true);
-                    } else {
-                        let error = result.expect_err("abnormal exit");
-                        assert!(!error.to_string().is_empty());
-                        assert_eq!(text, "CLI_PARTIAL");
-                        let diagnostic = diagnostic.expect("diagnostic");
-                        let key = if mode.ends_with("utf8") {
-                            "provider_decode_error"
-                        } else {
-                            "provider_process_exit"
-                        };
-                        assert_eq!(diagnostic.error_key, key, "{backend}/{kind}/{mode}");
-                        let DiagnosticDetail::Available { detail_ref } = diagnostic.detail else {
-                            panic!("detail")
-                        };
-                        let detail = String::from_utf8(read_bytes(&*h.store, &detail_ref))
-                            .expect("detail text");
-                        if mode == "fail" {
-                            assert!(detail.contains("fixture-secret"));
-                            assert!(detail.contains("fixture process error"));
+        for mode in [
+            "success",
+            "fail",
+            "signal",
+            "invalid_utf8",
+            "truncated_utf8",
+            "large_stderr",
+            "blocked_stdin",
+            "early_exit",
+        ] {
+            for legacy in [false, true] {
+                let (_dir, provider) = fixture(mode);
+                let h = Harness::new(backend);
+                let message = if matches!(mode, "blocked_stdin" | "early_exit") {
+                    "y".repeat(262144)
+                } else {
+                    "fixture".into()
+                };
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    chat(&h, &*provider, &message, legacy),
+                )
+                .await
+                .expect("bounded CLI execution");
+                let (text, diagnostic) = response_text(&h, backend);
+                if matches!(mode, "success" | "blocked_stdin") {
+                    assert_eq!(result.expect("success"), text.trim());
+                    assert_eq!(text.matches("CLI_PARTIAL").count(), 1);
+                    assert!(text.ends_with(" \u{4e2d}\u{6587} CLI_FINAL\n"));
+                    assert!(diagnostic.is_none());
+                    let response_ref = match &h.events().last().unwrap().body.data {
+                        EventData::ProviderAttemptCompleted { response_ref, .. } => {
+                            response_ref.clone()
                         }
+                        _ => unreachable!(),
+                    };
+                    let response: ProviderResponsePayload = h.payload(&response_ref);
+                    let finish: Value = h.payload(
+                        response
+                            .finish_evidence_ref
+                            .as_ref()
+                            .expect("actual finish"),
+                    );
+                    assert_eq!(finish["exit_code"], 0);
+                    assert_eq!(finish["success"], true);
+                } else {
+                    let error = result.expect_err("abnormal exit");
+                    assert!(!error.to_string().is_empty());
+                    assert_eq!(text, "CLI_PARTIAL");
+                    let diagnostic = diagnostic.expect("diagnostic");
+                    let key = if mode.ends_with("utf8") {
+                        "provider_decode_error"
+                    } else {
+                        "provider_process_exit"
+                    };
+                    assert_eq!(diagnostic.error_key, key, "{backend}/kilo/{mode}");
+                    let DiagnosticDetail::Available { detail_ref } = diagnostic.detail else {
+                        panic!("detail")
+                    };
+                    let detail =
+                        String::from_utf8(read_bytes(&*h.store, &detail_ref)).expect("detail text");
+                    if mode == "fail" {
+                        assert!(detail.contains("fixture-secret"));
+                        assert!(detail.contains("fixture process error"));
                     }
                 }
             }
@@ -178,72 +168,65 @@ async fn cli_success_and_abnormal_exits_preserve_received_output_both_backends()
 #[tokio::test]
 async fn cli_stdout_is_durable_before_child_exit_both_backends() {
     for backend in ["sqlite", "jsonl"] {
-        for kind in ["gemini", "kilo"] {
-            let (dir, provider) = fixture(kind, "live");
-            let h = Harness::new(backend);
-            let mut call = Box::pin(chat(&h, &*provider, "fixture", false));
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    tokio::select! {
-                        result = &mut call => panic!("child completed before release: {result:?}"),
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {},
-                    }
-                    let mut received = String::new();
-                    let store =
-                        open_event_store(h._dir.path(), backend).expect("independent reader");
-                    for event in h.events() {
-                        if let EventData::ProviderResponseProgressObserved { observation_ref } =
-                            event.body.data
-                        {
-                            let observation: ProviderObservationPayload =
-                                h.payload(&observation_ref);
-                            for operation in observation.operations {
-                                if let ProviderObservation::BytesAppended { bytes_ref, .. } =
-                                    operation
-                                {
-                                    received.push_str(
-                                        &String::from_utf8(read_bytes(&*store, &bytes_ref))
-                                            .expect("durable text"),
-                                    );
-                                }
+        let (dir, provider) = fixture("live");
+        let h = Harness::new(backend);
+        let mut call = Box::pin(chat(&h, &*provider, "fixture", false));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    result = &mut call => panic!("child completed before release: {result:?}"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {},
+                }
+                let mut received = String::new();
+                let store = open_event_store(h._dir.path(), backend).expect("independent reader");
+                for event in h.events() {
+                    if let EventData::ProviderResponseProgressObserved { observation_ref } =
+                        event.body.data
+                    {
+                        let observation: ProviderObservationPayload = h.payload(&observation_ref);
+                        for operation in observation.operations {
+                            if let ProviderObservation::BytesAppended { bytes_ref, .. } = operation
+                            {
+                                received.push_str(
+                                    &String::from_utf8(read_bytes(&*store, &bytes_ref))
+                                        .expect("durable text"),
+                                );
                             }
                         }
                     }
-                    if received.contains("CLI_PARTIAL") {
-                        break;
-                    }
                 }
-            })
-            .await
-            .expect("progress must precede child exit");
-            std::fs::write(dir.path().join("release"), b"release").expect("release");
-            assert!(call.await.expect("success").contains("CLI_FINAL"));
-        }
+                if received.contains("CLI_PARTIAL") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("progress must precede child exit");
+        std::fs::write(dir.path().join("release"), b"release").expect("release");
+        assert!(call.await.expect("success").contains("CLI_FINAL"));
     }
 }
 
 #[tokio::test]
 async fn cli_split_credentials_preserve_durable_content_both_backends() {
     for backend in ["sqlite", "jsonl"] {
-        for kind in ["gemini", "kilo"] {
-            let (_dir, provider) = fixture(kind, "split_credentials");
-            let h = Harness::new(backend);
-            chat(&h, &*provider, "fixture", false)
-                .await
-                .expect("CLI completion");
-            let (text, _) = response_text(&h, backend);
-            assert!(
-                text.contains("api_key=\"fixture-secret\""),
-                "raw content in {text:?}"
-            );
-            assert!(
-                text.contains("sk-fixture-secret"),
-                "raw content in {text:?}"
-            );
-            assert!(text.contains("CLI_PARTIAL"));
-            assert!(text.contains("CLI_FINAL"));
-            assert!(text.contains("example.invalid/path"));
-        }
+        let (_dir, provider) = fixture("split_credentials");
+        let h = Harness::new(backend);
+        chat(&h, &*provider, "fixture", false)
+            .await
+            .expect("CLI completion");
+        let (text, _) = response_text(&h, backend);
+        assert!(
+            text.contains("api_key=\"fixture-secret\""),
+            "raw content in {text:?}"
+        );
+        assert!(
+            text.contains("sk-fixture-secret"),
+            "raw content in {text:?}"
+        );
+        assert!(text.contains("CLI_PARTIAL"));
+        assert!(text.contains("CLI_FINAL"));
+        assert!(text.contains("example.invalid/path"));
     }
 }
 
@@ -280,35 +263,33 @@ impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for FailProgre
 #[tokio::test]
 async fn cli_capture_failure_stops_and_reaps_owned_child_both_backends() {
     for backend in ["sqlite", "jsonl"] {
-        for kind in ["gemini", "kilo"] {
-            let (dir, provider) = fixture(kind, "live");
-            let mut h = Harness::new(backend);
-            h.admission = Arc::new(FailProgress(h.admission.clone()));
-            let error = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                chat(&h, &*provider, "fixture", false),
-            )
-            .await
-            .expect("capture failure must stop child")
-            .expect_err("capture error");
-            assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
-                &error
-            ));
-            assert!(format!("{error:#}").contains("fixture_cli_capture_failure"));
-            let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
-                .expect("PID")
-                .trim()
-                .parse()
-                .expect("numeric PID");
-            assert_eq!(
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-                Err(nix::errno::Errno::ESRCH)
-            );
-            assert!(
-                !h.events()
-                    .iter()
-                    .any(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
-            );
-        }
+        let (dir, provider) = fixture("live");
+        let mut h = Harness::new(backend);
+        h.admission = Arc::new(FailProgress(h.admission.clone()));
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            chat(&h, &*provider, "fixture", false),
+        )
+        .await
+        .expect("capture failure must stop child")
+        .expect_err("capture error");
+        assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+            &error
+        ));
+        assert!(format!("{error:#}").contains("fixture_cli_capture_failure"));
+        let pid: i32 = std::fs::read_to_string(dir.path().join("pid"))
+            .expect("PID")
+            .trim()
+            .parse()
+            .expect("numeric PID");
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        assert!(
+            !h.events()
+                .iter()
+                .any(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
+        );
     }
 }

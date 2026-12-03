@@ -2545,16 +2545,29 @@ mod tests {
         let messages = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("run it"),
-            ChatMessage::assistant_tool_calls("calling", vec![zeroclaw_api::model_provider::ToolCall {
-extra_content: None,
- id: ("call_1").into(), name: ("shell").into(), arguments: ("{}").into() }], Some((encode_responses_history_items (
-                &[
-                    serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": []}),
-                    serde_json::json!({"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"}),
-                ],
-                true,
-            )).into())),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage { tool_call_id: ("call_1").into(), tool_name: ("").into(), success: None, content: ("done").into(), attachments: vec![] }),
+            ChatMessage::assistant_tool_calls(
+                "calling",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    extra_content: None,
+                    id: ("call_1").into(),
+                    name: ("shell").into(),
+                    arguments: ("{}").into(),
+                }],
+                encode_responses_history_items(
+                    &[
+                        serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+                        serde_json::json!({"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"}),
+                    ],
+                    true,
+                ),
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: ("call_1").into(),
+                tool_name: ("").into(),
+                success: None,
+                content: ("done").into(),
+                attachments: vec![],
+            }),
         ];
         let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
         let (instructions, input) = build_responses_input(&messages, "gpt-6.2-sol");

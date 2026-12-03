@@ -14773,9 +14773,11 @@ mod tests {
             extra_content: None,
         }];
         let arg_only = StreamToolCallDelta {
+            extensions: Default::default(),
             index: None,
             id: None,
             function: Some(StreamFunctionDelta {
+                extensions: Default::default(),
                 name: None,
                 arguments: Some(r#""key":"x"}"#.to_string()),
             }),
@@ -14811,9 +14813,11 @@ mod tests {
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let deltas = [
             StreamToolCallDelta {
+ extensions: Default::default(),
                 index: None,
                 id: Some("call_mem".to_string()),
                 function: Some(StreamFunctionDelta {
+ extensions: Default::default(),
                     name: Some("memory_store".to_string()),
                     arguments: Some("{".to_string()),
                 }),
@@ -14822,9 +14826,11 @@ mod tests {
                 extra_content: None,
             },
             StreamToolCallDelta {
+ extensions: Default::default(),
                 index: None,
                 id: None,
                 function: Some(StreamFunctionDelta {
+ extensions: Default::default(),
                     name: None,
                     arguments: Some(
                         r#""key":"dog_name","content":"My dog is named Biscuit.","category":"core"}"#
@@ -14867,9 +14873,11 @@ mod tests {
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let deltas = [
             StreamToolCallDelta {
+                extensions: Default::default(),
                 index: None,
                 id: Some("call_a".to_string()),
                 function: Some(StreamFunctionDelta {
+                    extensions: Default::default(),
                     name: Some("memory_store".to_string()),
                     arguments: Some(r#"{"key":"a"}"#.to_string()),
                 }),
@@ -14878,9 +14886,11 @@ mod tests {
                 extra_content: None,
             },
             StreamToolCallDelta {
+                extensions: Default::default(),
                 index: None,
                 id: Some("call_b".to_string()),
                 function: Some(StreamFunctionDelta {
+                    extensions: Default::default(),
                     name: Some("shell".to_string()),
                     arguments: Some(r#"{"command":"date"}"#.to_string()),
                 }),

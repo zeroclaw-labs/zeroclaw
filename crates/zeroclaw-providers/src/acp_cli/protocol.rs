@@ -95,7 +95,7 @@ pub(crate) fn prompt_content(
             if attachment.kind == zeroclaw_api::media::AttachmentKind::Image {
                 content.push(
                     AcpPromptContent::image_from_data_uri(&attachment.target).ok_or_else(|| {
-                        anyhow::anyhow!("ACP image attachment was not normalized")
+                        anyhow::Error::msg("ACP image attachment was not normalized")
                     })?,
                 );
             }

@@ -869,7 +869,7 @@ impl ChildBinding {
                         "child-terminal-evidence",
                         "session.evidence/v1",
                         &ChildTerminalEvidence {
-                            child_terminal_cursor: terminal.clone(),
+                            child_terminal_cursor: terminal,
                             terminal_event_id: event.event_id.clone(),
                         },
                     )?;
