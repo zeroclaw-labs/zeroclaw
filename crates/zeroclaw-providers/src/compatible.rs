@@ -18442,11 +18442,7 @@ mod tests {
                 serde_json::from_value(serde_json::json!([])).expect("typed fixture attachments"),
             ),
         ];
-        let mut provider = make_model_provider("test", "https://example.com", None);
-        // This test targets the native tool-result image projection itself;
-        // the default relocation policy moves those parts to a following
-        // user message for providers that reject images in role=tool.
-        provider.tool_result_image_policy = ToolResultImagePolicy::ImageUrl;
+        let provider = make_model_provider("test", "https://example.com", None);
         let converted = provider.convert_messages_for_native(&input, true);
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0].role, "tool");
@@ -18478,7 +18474,11 @@ mod tests {
                 target: "data:image/png;base64,QUJD".into(),
             }]),
         ];
-        let provider = make_model_provider("test", "https://example.com", None);
+        let mut provider = make_model_provider("test", "https://example.com", None);
+        // This test targets the native tool-result image projection itself;
+        // the default relocation policy moves those parts to a following
+        // user message for providers that reject images in role=tool.
+        provider.tool_result_image_policy = ToolResultImagePolicy::ImageUrl;
         let converted = provider.convert_messages_for_native(&input, true);
         let value =
             serde_json::to_value(converted[0].content.as_ref().expect("tool content")).unwrap();
