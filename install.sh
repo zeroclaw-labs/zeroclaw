@@ -367,9 +367,28 @@ install_prebuilt() {
     return 1
   fi
 
-  expected=$(grep "$asset_name" "$tmp_dir/SHA256SUMS" | awk '{print $1}')
+  expected=$(awk -v asset="$asset_name" '
+    {
+      sub(/\r$/, "")
+      if (NF == 2) {
+        digest = tolower($1)
+        name = $2
+        sub(/^\*/, "", name)
+        sub(/^\.\//, "", name)
+        if (name == asset && digest ~ /^[0-9a-f]{64}$/) {
+          count++
+          found = digest
+        }
+      }
+    }
+    END {
+      if (count == 1) {
+        print found
+      }
+    }
+  ' "$tmp_dir/SHA256SUMS")
   if [ -z "$expected" ]; then
-    warn "No pre-built binary published for $triple — falling back to source build"
+    warn "No valid pre-built checksum entry published for $triple — falling back to source build"
     rm -rf "$tmp_dir"
     return 1
   fi

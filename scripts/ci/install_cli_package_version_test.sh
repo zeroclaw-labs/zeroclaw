@@ -177,3 +177,46 @@ for version_line in 'zeroclaw 0.8.7 (99bd353)' 'zeroclaw 0.8.7 (v0.8.7-33-ge6e4b
   done
 done
 echo "PASS: installer entrypoint ($case_count offline cases; all five version display sites)"
+
+# Verify SHA256SUMS asset matching rejects substring/regex decoy lines and
+# still succeeds when decoy lines appear alongside the exact asset entry.
+real_digest=$(sha256sum "$fixture/release.tar.gz" | awk '{print $1}')
+decoy_digest="0000000000000000000000000000000000000000000000000000000000000000"
+
+# 1. Decoy-only manifest (suffix, prefix, and regex-dot lookalike) must not match.
+cat >"$fixture/SHA256SUMS" <<EOF
+${decoy_digest}  zeroclaw-x86_64-unknown-linux-gnu.tar.gz.sig
+${decoy_digest}  prefix-zeroclaw-x86_64-unknown-linux-gnu.tar.gz
+${decoy_digest}  zeroclaw-x86_64-unknown-linux-gnuXtarXgz
+EOF
+home="$fixture/home-decoy-only"
+mkdir -p "$home/.cargo/bin"
+output="$fixture/output-decoy-only"
+if (
+  cd "$fixture/source"
+  env -i HOME="$home" SHELL=/bin/sh LC_ALL=C TMPDIR="$fixture/temp" \
+    PATH="$fixture/tools" FIXTURE_ROOT="$fixture" \
+    FIXTURE_VERSION='zeroclaw 0.8.7 (99bd353)' FIXTURE_OLD_VERSION='zeroclaw 0.8.4 (99bd353)' \
+    /bin/sh "$INSTALL_SH" --prebuilt --no-modify-path --skip-quickstart </dev/null
+) >"$output" 2>&1; then
+  cat "$output" >&2
+  echo "FAIL: installer matched a decoy SHA256SUMS entry when the exact asset was absent" >&2
+  exit 1
+fi
+assert_output "$output" "No valid pre-built checksum entry published for x86_64-unknown-linux-gnu"
+
+# 2. Exact entry (with binary '*' prefix and CRLF) alongside decoys must verify cleanly.
+printf '%s  zeroclaw-x86_64-unknown-linux-gnu.tar.gz.sig\r\n%s *zeroclaw-x86_64-unknown-linux-gnu.tar.gz\r\n%s  zeroclaw-x86_64-unknown-linux-gnuXtarXgz\r\n' \
+  "$decoy_digest" "$real_digest" "$decoy_digest" >"$fixture/SHA256SUMS"
+home="$fixture/home-exact-with-decoys"
+mkdir -p "$home/.cargo/bin"
+output="$fixture/output-exact-with-decoys"
+(
+  cd "$fixture/source"
+  env -i HOME="$home" SHELL=/bin/sh LC_ALL=C TMPDIR="$fixture/temp" \
+    PATH="$fixture/tools" FIXTURE_ROOT="$fixture" \
+    FIXTURE_VERSION='zeroclaw 0.8.7 (99bd353)' FIXTURE_OLD_VERSION='zeroclaw 0.8.4 (99bd353)' \
+    /bin/sh "$INSTALL_SH" --prebuilt --no-modify-path --skip-quickstart </dev/null
+) >"$output" 2>&1 || { cat "$output" >&2; exit 1; }
+assert_output "$output" "Checksum verified"
+echo "PASS: SHA256SUMS exact asset matching (decoy rejection + exact binary-mode match)"
