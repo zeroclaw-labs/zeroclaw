@@ -979,12 +979,10 @@ impl TranscriptionManager {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_test_provider(
-        mut self,
-        alias: &str,
-        provider: Box<dyn TranscriptionProvider>,
-    ) -> Self {
+    /// Test seam: register a scripted provider under an alias and bind it as
+    /// the agent provider. Available cross-crate so channel tests can drive
+    /// the manager with a stalling/failing provider.
+    pub fn with_test_provider(mut self, alias: &str, provider: Box<dyn AsrProvider>) -> Self {
         self.transcription_providers
             .insert(alias.to_string(), provider);
         self.agent_transcription_provider = alias.to_string();

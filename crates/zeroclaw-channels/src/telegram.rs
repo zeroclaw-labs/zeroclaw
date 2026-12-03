@@ -22951,10 +22951,11 @@ mod tests {
 
     #[tokio::test]
     async fn process_update_keeps_saved_audio_path_when_transcription_stalls() {
-        use super::super::transcription::{TranscriptionManager, TranscriptionProvider};
         use async_trait::async_trait;
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::asr::AsrProvider as TranscriptionProvider;
+        use zeroclaw_providers::transcription::TranscriptionManager;
 
         struct StallingTranscriptionProvider;
 
