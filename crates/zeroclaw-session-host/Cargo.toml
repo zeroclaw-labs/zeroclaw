@@ -5,7 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish = true
+# This package is staged before any production entrance depends on it.  The
+# entrance cutover layer will make it publishable once it is part of the root
+# release closure.
+publish = false
 description = "Native session composition shared by application hosts"
 
 [dependencies]
