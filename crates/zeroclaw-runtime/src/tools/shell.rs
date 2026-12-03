@@ -194,17 +194,16 @@ impl Tool for ShellTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        // Keep `approved` out of the model-facing schema. The agent runtime
+        // injects it via `set_runtime_approved_arg` after the operator gate;
+        // exposing it made models emit a value that looked like it controlled
+        // approval.
         json!({
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
                     "description": "The shell command to execute"
-                },
-                "approved": {
-                    "type": "boolean",
-                    "description": "Set true to explicitly approve medium/high-risk commands in supervised mode",
-                    "default": false
                 }
             },
             "required": ["command"]
@@ -1017,7 +1016,10 @@ mod tests {
                 .expect("schema required field should be an array")
                 .contains(&json!("command"))
         );
-        assert!(schema["properties"]["approved"].is_object());
+        assert!(
+            schema["properties"].get("approved").is_none(),
+            "approved must not be model-facing; runtime injects it after the approval gate (#12227)"
+        );
     }
 
     #[cfg(all(any(unix, windows), not(target_os = "android")))]
@@ -1817,6 +1819,62 @@ mod tests {
             .await
             .expect("absolute path argument should be blocked");
         assert_path_argument_blocked(&result, "absolute path argument");
+    }
+
+    /// End-to-end regression for a traversal behind `://`: with a directory
+    /// named `x:` in the workspace, `x://../../outside/o.txt` is an ordinary
+    /// relative path. Driving the real wrapped shell tool, the read and the
+    /// write are both refused before the command runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_blocks_traversal_in_url_like_argument_end_to_end() {
+        let root = std::env::temp_dir().join(format!(
+            "zeroclaw_shell_e2e_url_like_traversal_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(workspace.join("x:")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("o.txt"), "outside-content\n").unwrap();
+
+        // The default profile: supervised, confined to the workspace.
+        let reader = wrapped_shell(Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        }));
+        let read = reader
+            .execute(json!({"command": "cat x://../../outside/o.txt"}))
+            .await
+            .expect("shell tool must return a result");
+        assert!(
+            !read.output.as_str().contains("outside-content"),
+            "a file outside the workspace must not be read: {read:?}"
+        );
+        assert_path_argument_blocked(&read, "read behind `://`");
+
+        let writer = wrapped_shell(Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.clone(),
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        }));
+        let write = writer
+            .execute(json!({
+                "command": "echo pwned > x://../../outside/new.txt",
+                "approved": true
+            }))
+            .await
+            .expect("shell tool must return a result");
+        assert_path_argument_blocked(&write, "write behind `://`");
+        assert!(
+            !outside.join("new.txt").exists(),
+            "no file may be written outside the workspace"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// End-to-end regression for the shell workspace-boundary bypass: driving
