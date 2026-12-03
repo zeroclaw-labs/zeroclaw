@@ -3423,6 +3423,47 @@ pub(crate) mod tests {
         assert!(json["restart_hint"].as_str().is_some());
     }
 
+    #[tokio::test]
+    async fn api_status_reports_the_effective_memory_backend_for_an_agent() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "postgres.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
+        // Only markdown and none override the install-wide backend; every
+        // SQL/vector selector inherits `[memory].backend`.
+        for (selector, expected) in [
+            (MemoryBackendKind::Sqlite, "postgres"),
+            (MemoryBackendKind::Qdrant, "postgres"),
+            (MemoryBackendKind::Markdown, "markdown"),
+            (MemoryBackendKind::None, "none"),
+        ] {
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} must report the effective backend"
+            );
+        }
+    }
+
     #[test]
     fn integration_entry_json_derives_category_label_from_category() {
         let entry = zeroclaw_runtime::integrations::IntegrationEntry {
