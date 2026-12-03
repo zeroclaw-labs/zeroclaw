@@ -386,7 +386,6 @@ fn legacy_timestamp_prefixes_stay_literal_during_sqlite_and_jsonl_upgrade() {
 
 #[test]
 fn legacy_tool_metadata_survives_storage_upgrade_and_context_reconstruction() {
-    use zeroclaw_api::model_provider::ConversationMessage;
     use zeroclaw_api::session_events::context_read;
     for sqlite in [false, true] {
         for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
@@ -444,23 +443,30 @@ fn legacy_tool_metadata_survives_storage_upgrade_and_context_reconstruction() {
                 })
                 .collect();
             assert_eq!(messages.len(), 3);
-            let ConversationMessage::AssistantToolCalls {
-                text,
-                tool_calls,
-                reasoning_content,
-            } = &messages[1]
-            else {
-                panic!("typed assistant metadata missing");
-            };
-            assert_eq!(text.as_deref(), Some("checking"));
-            assert_eq!(tool_calls[0].arguments, arguments);
-            assert_eq!(reasoning_content.as_deref(), Some(reasoning));
-            let ConversationMessage::ToolResults(results) = &messages[2] else {
-                panic!("typed tool identity missing");
-            };
-            assert_eq!(results[0].tool_call_id, "call-1");
+            // Timestamped messages retain the Chat variant because grouped
+            // exchanges cannot represent their clocks. Check the typed fields
+            // through the lossless projection rather than require a variant.
+            let assistant = messages[1].chat_messages();
+            assert_eq!(assistant.len(), 1);
+            assert_eq!(assistant[0].role, "assistant");
+            assert_eq!(assistant[0].content, "checking");
+            assert_eq!(assistant[0].tool_calls.len(), 1);
+            assert_eq!(assistant[0].tool_calls[0].id, "call-1");
+            assert_eq!(assistant[0].tool_calls[0].arguments, arguments);
+            assert_eq!(assistant[0].reasoning_content.as_deref(), Some(reasoning));
+            assert_eq!(assistant[0].timestamp.is_some(), sqlite);
+            let results = messages[2].chat_messages();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].role, "tool");
+            let identity = results[0]
+                .tool_result
+                .as_ref()
+                .expect("typed tool identity");
+            assert_eq!(identity.tool_call_id, "call-1");
+            assert_eq!(identity.tool_name, "shell");
+            assert_eq!(identity.success, Some(false));
             assert_eq!(results[0].content, output);
-            assert_eq!(results[0].success, Some(false));
+            assert_eq!(results[0].timestamp.is_some(), sqlite);
         }
     }
 }
