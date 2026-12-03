@@ -14,6 +14,40 @@ use zeroclaw_api::model_provider::{
 
 pub(crate) mod accounting;
 
+/// Classified HTTP failure with the same sanitized display text as `api_error`.
+/// Only selected response metadata is retained; request/authentication headers
+/// are outside this value.
+#[derive(Debug, thiserror::Error)]
+#[error("{provider_ref} API error ({status}): {detail}")]
+pub struct ProviderHttpFailure {
+    pub(crate) provider_ref: String,
+    // Keep the original typed status so Display also preserves its reason text.
+    pub(crate) status: reqwest::StatusCode,
+    pub(crate) detail: String,
+    pub(crate) request_id: Option<String>,
+    pub(crate) retry_after: Option<String>,
+}
+
+impl ProviderHttpFailure {
+    /// Numeric status observed at the HTTP response boundary.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status.as_u16()
+    }
+
+    /// Selected provider request ID, when the response supplied one.
+    #[must_use]
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
+    /// Original `Retry-After` value, without imposing a retry policy.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<&str> {
+        self.retry_after.as_deref()
+    }
+}
+
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidUsageReason {

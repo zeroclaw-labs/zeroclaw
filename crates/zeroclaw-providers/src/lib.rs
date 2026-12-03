@@ -1309,11 +1309,28 @@ pub(crate) fn stream_idle_error_message(
 /// Build a sanitized model_provider error from a failed HTTP response.
 pub async fn api_error(model_provider: &str, response: reqwest::Response) -> anyhow::Error {
     let status = response.status();
+    let request_id = ["x-request-id", "request-id", "x-goog-request-id"]
+        .into_iter()
+        .find_map(|key| {
+            response
+                .headers()
+                .get(key)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        });
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = response
         .text()
         .await
         .unwrap_or_else(|_| "<failed to read model_provider error body>".to_string());
-    api_error_from_parts(model_provider, status, &body)
+    let mut failure = api_error_from_parts(model_provider, status, &body);
+    failure.request_id = request_id;
+    failure.retry_after = retry_after;
+    failure.into()
 }
 
 /// Build a sanitized model_provider error after a caller has already consumed
@@ -1322,7 +1339,7 @@ pub(crate) fn api_error_from_parts(
     model_provider: &str,
     status: reqwest::StatusCode,
     body: &str,
-) -> anyhow::Error {
+) -> dispatch::ProviderHttpFailure {
     let sanitized = sanitize_api_error(body);
     ::zeroclaw_log::record!(
         ERROR,
@@ -1335,9 +1352,73 @@ pub(crate) fn api_error_from_parts(
             })),
         "providers: API error"
     );
-    anyhow::Error::msg(format!(
-        "{model_provider} API error ({status}): {sanitized}"
-    ))
+    dispatch::ProviderHttpFailure {
+        provider_ref: model_provider.into(),
+        status,
+        detail: sanitized,
+        request_id: None,
+        retry_after: None,
+    }
+}
+
+#[cfg(test)]
+mod http_failure_tests {
+    use super::{api_error, api_error_from_parts, dispatch::ProviderHttpFailure};
+
+    #[test]
+    fn classified_parts_preserve_existing_status_reason_and_display() {
+        let failure =
+            api_error_from_parts("fixture", reqwest::StatusCode::TOO_MANY_REQUESTS, "limited");
+        assert_eq!(failure.status(), 429);
+        assert_eq!(failure.request_id(), None);
+        assert_eq!(failure.retry_after(), None);
+        assert_eq!(
+            failure.to_string(),
+            "fixture API error (429 Too Many Requests): limited"
+        );
+    }
+
+    #[tokio::test]
+    async fn classified_response_retains_selected_metadata_without_changing_display() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("x-request-id", "request-primary")
+                    .insert_header("request-id", "request-secondary")
+                    .insert_header("x-goog-request-id", "request-fallback")
+                    .insert_header("retry-after", "15")
+                    .insert_header("authorization", "Bearer fixture-only")
+                    .set_body_string("limited"),
+            )
+            .mount(&server)
+            .await;
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(server.uri())
+            .send()
+            .await
+            .unwrap();
+        let error = api_error("fixture", response).await;
+        let failure = error.downcast_ref::<ProviderHttpFailure>().unwrap();
+        assert!(
+            error
+                .downcast_ref::<crate::reliable::ProviderHttpError>()
+                .is_some()
+        );
+        assert_eq!(failure.status(), 429);
+        assert_eq!(failure.request_id(), Some("request-primary"));
+        assert_eq!(failure.retry_after(), Some("15"));
+        assert_eq!(
+            error.to_string(),
+            "fixture API error (429 Too Many Requests): limited"
+        );
+    }
 }
 
 /// Resolve API key for a model_provider from the typed alias config/override.

@@ -372,7 +372,7 @@ impl AzureOpenAiModelProvider {
                 continue;
             }
 
-            return Err(super::api_error_from_parts("Azure OpenAI", status, &body));
+            return Err(super::api_error_from_parts("Azure OpenAI", status, &body).into());
         }
     }
 
