@@ -35,6 +35,7 @@ mod openai_reasoning;
 pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
+mod output;
 pub mod pricing;
 mod qwen_video;
 pub use qwen_video::with_video_read_policy;
@@ -1369,6 +1370,18 @@ pub(crate) fn stream_idle_error_message(
         )
     } else {
         format_error_chain(error)
+    }
+}
+
+pub(crate) fn stream_read_error(
+    error: &reqwest::Error,
+    idle_timeout: StreamIdleBound,
+) -> traits::StreamError {
+    let message = stream_idle_error_message(error, idle_timeout);
+    if error.is_timeout() {
+        traits::StreamError::ResponseTimeout(message)
+    } else {
+        traits::StreamError::Http(message)
     }
 }
 

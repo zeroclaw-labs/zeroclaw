@@ -1,7 +1,8 @@
 use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
 use crate::openai_codex::{
     ResponsesStreamApiError, ResponsesStreamState, ResponsesToolSpec, append_utf8_stream_chunk,
-    build_responses_input, convert_tools, first_nonempty, parse_responses_usage, process_sse_chunk,
+    build_responses_input, convert_tools, finish_responses_sse, first_nonempty,
+    parse_responses_usage, process_sse_chunk,
 };
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
 use crate::traits::{
@@ -174,19 +175,47 @@ struct NativeToolCall {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
     function: NativeFunctionCall,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct NativeFunctionCall {
     name: String,
     arguments: String,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(from = "RawNativeChatResponse")]
 struct NativeChatResponse {
     choices: Vec<NativeChoice>,
     #[serde(default)]
     usage: Option<UsageInfo>,
+}
+#[derive(Debug, Deserialize)]
+struct RawNativeChatResponse {
+    choices: Vec<NativeChoice>,
+    #[serde(default)]
+    usage: Option<UsageInfo>,
+    #[serde(default)]
+    model: Option<String>,
+}
+impl From<RawNativeChatResponse> for NativeChatResponse {
+    fn from(mut raw: RawNativeChatResponse) -> Self {
+        if let Some(model) = raw.model {
+            for choice in &mut raw.choices {
+                choice.message.output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                    metadata: serde_json::json!({"kind":"served_attribution", "protocol":"chat_completions", "model":model, "source":"provider_response"}),
+                });
+            }
+        }
+        Self {
+            choices: raw.choices,
+            usage: raw.usage,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,17 +237,85 @@ struct PromptTokensDetails {
 #[derive(Debug, Deserialize)]
 struct NativeChoice {
     message: NativeResponseMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+impl NativeChoice {
+    fn into_message(mut self) -> NativeResponseMessage {
+        if let Some(reason) = self.finish_reason {
+            self.message.output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"finish", "protocol":"chat_completions", "finish_reason":reason}),
+            });
+        }
+        self.message
+    }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(from = "RawNativeResponseMessage")]
 struct NativeResponseMessage {
-    #[serde(default)]
     content: Option<String>,
+    reasoning_content: Option<String>,
+    tool_calls: Option<Vec<NativeToolCall>>,
+    output_blocks: Vec<zeroclaw_api::model_provider::ProviderOutputBlock>,
+}
+#[derive(Debug, Deserialize)]
+struct RawNativeResponseMessage {
+    #[serde(default)]
+    content: Option<serde_json::Value>,
     /// Reasoning/thinking models may return output in `reasoning_content`.
     #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<NativeToolCall>>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
+}
+impl From<RawNativeResponseMessage> for NativeResponseMessage {
+    fn from(raw: RawNativeResponseMessage) -> Self {
+        use zeroclaw_api::model_provider::ProviderOutputBlock;
+        let (content, mut output_blocks) = crate::output::assistant_content(raw.content.as_ref());
+        if let Some(reasoning) = &raw.reasoning_content {
+            output_blocks.insert(
+                0,
+                ProviderOutputBlock::Reasoning {
+                    representation: "reasoning_content".into(),
+                    bytes: reasoning.to_owned().into_bytes(),
+                    replay_requirement: "provider_defined".into(),
+                },
+            );
+        }
+        if let Some(calls) = &raw.tool_calls {
+            for call in calls {
+                output_blocks.extend(crate::output::chat_tool_metadata(
+                    call.id.as_deref(),
+                    &call.extensions,
+                    Some(&call.function.extensions),
+                ));
+            }
+        }
+        for (name, content) in raw.extensions {
+            if name == "role" {
+                continue;
+            }
+            if name == "audio" {
+                output_blocks.extend(crate::output::content_blocks(
+                    &serde_json::json!({"type":"audio","source":content}),
+                ));
+            } else {
+                output_blocks.push(ProviderOutputBlock::Other {
+                    type_name: format!("assistant.{name}"),
+                    content,
+                });
+            }
+        }
+        Self {
+            content,
+            reasoning_content: raw.reasoning_content,
+            tool_calls: raw.tool_calls,
+            output_blocks,
+        }
+    }
 }
 
 impl NativeResponseMessage {
@@ -392,7 +489,9 @@ impl OpenAiModelProvider {
                                         &tc.arguments,
                                     ),
                                     name,
+                                    extensions: Default::default(),
                                 },
+                                extensions: Default::default(),
                             }
                         })
                         .collect::<Vec<_>>();
@@ -456,12 +555,19 @@ impl OpenAiModelProvider {
             })
             .collect::<Vec<_>>();
 
+        let mut output_blocks = message.output_blocks;
+        output_blocks.extend(
+            tool_calls
+                .iter()
+                .cloned()
+                .map(|call| zeroclaw_api::model_provider::ProviderOutputBlock::ToolCall { call }),
+        );
         ProviderChatResponse {
+            output_blocks,
             text,
             tool_calls,
             usage: None,
             reasoning_content,
-            output_blocks: Vec::new(),
         }
     }
 
@@ -650,7 +756,7 @@ impl ModelProvider for OpenAiModelProvider {
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message)
+            .map(NativeChoice::into_message)
             .ok_or_else(|| {
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -738,7 +844,7 @@ impl ModelProvider for OpenAiModelProvider {
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message)
+            .map(NativeChoice::into_message)
             .ok_or_else(|| {
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -820,6 +926,10 @@ fn has_responses_tools(tools: Option<&[ResponsesToolSpec]>) -> bool {
 #[derive(Debug, Deserialize)]
 struct ResponsesApiBody {
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    incomplete_details: Option<serde_json::Value>,
+    #[serde(default)]
     output: Vec<serde_json::Value>,
     #[serde(default)]
     output_text: Option<String>,
@@ -899,6 +1009,11 @@ pub(crate) async fn run_responses_sse(
             let _ = tx
                 .send(Err(if err.is_connect() {
                     StreamError::ConnectFailed(super::stream_idle_error_message(&err, idle_timeout))
+                } else if err.is_timeout() {
+                    StreamError::ResponseTimeout(super::stream_idle_error_message(
+                        &err,
+                        idle_timeout,
+                    ))
                 } else {
                     StreamError::ModelProvider(super::stream_idle_error_message(&err, idle_timeout))
                 }))
@@ -912,9 +1027,10 @@ pub(crate) async fn run_responses_sse(
         let body = http_response.text().await.unwrap_or_default();
         let sanitized = super::sanitize_api_error(&body);
         let _ = tx
-            .send(Err(StreamError::ModelProvider(format!(
-                "OpenAI API error ({status}): {sanitized}"
-            ))))
+            .send(Err(StreamError::HttpStatus {
+                status: status.as_u16(),
+                message: sanitized,
+            }))
             .await;
         return;
     }
@@ -924,33 +1040,27 @@ pub(crate) async fn run_responses_sse(
     let mut pending_utf8: Vec<u8> = Vec::new();
     let mut chunk_buf = String::new();
 
-    'stream: loop {
-        match byte_stream.next().await {
+    loop {
+        let decode_error = match byte_stream.next().await {
             Some(Ok(bytes)) => {
-                if let Err(err) =
-                    append_utf8_stream_chunk(&mut chunk_buf, &mut pending_utf8, &bytes)
-                {
-                    let _ = tx
-                        .send(Err(StreamError::ModelProvider(err.to_string())))
-                        .await;
-                    return;
-                }
+                append_utf8_stream_chunk(&mut chunk_buf, &mut pending_utf8, &bytes).err()
             }
             Some(Err(err)) => {
                 let _ = tx
-                    .send(Err(StreamError::ModelProvider(
-                        super::stream_idle_error_message(&err, idle_timeout),
-                    )))
+                    .send(Err(super::stream_read_error(&err, idle_timeout)))
                     .await;
                 return;
             }
             None => break,
-        }
+        };
+
+        // Normalize complete CRLF pairs after appending so a pair split across
+        // network reads is handled before scanning for the blank-line delimiter.
+        chunk_buf = chunk_buf.replace("\r\n", "\n");
 
         // Cursor-based SSE framing: scan all complete records in `chunk_buf`
         // without shifting on each event, then compact once per read.
         let mut cursor = 0;
-        let mut stop_stream = false;
         while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
             let end = cursor + rel_idx;
             let chunk_str = &chunk_buf[cursor..end];
@@ -975,38 +1085,52 @@ pub(crate) async fn run_responses_sse(
                         }
                     }
                     if state.saw_completion {
-                        stop_stream = true;
                         break;
                     }
                 }
                 Err(err) => {
-                    if err.downcast_ref::<ResponsesStreamApiError>().is_some() {
-                        let _ = tx
-                            .send(Err(StreamError::ModelProvider(err.to_string())))
-                            .await;
-                        return;
-                    }
+                    let failure = if err.downcast_ref::<ResponsesStreamApiError>().is_some() {
+                        StreamError::ProtocolFailure(
+                            err.reallocate_into_boxed_dyn_error_without_backtrace(),
+                        )
+                    } else {
+                        StreamError::InvalidSse(err.to_string())
+                    };
+                    let _ = tx.send(Err(failure)).await;
+                    return;
                 }
             }
+        }
+        if let Some(error) = decode_error {
+            let _ = tx
+                .send(Err(StreamError::InvalidSse(error.to_string())))
+                .await;
+            return;
+        }
+        if state.saw_completion {
+            // The complete terminal frame has been consumed. Its bytes must
+            // not be mistaken for an unfinished frame by the EOF check.
+            chunk_buf.clear();
+            break;
         }
         if cursor > 0 {
             chunk_buf.drain(..cursor);
         }
-        if stop_stream {
-            break 'stream;
-        }
     }
 
-    if !state.saw_completion
-        && !chunk_buf.trim().is_empty()
-        && let Ok(events) = process_sse_chunk(&chunk_buf, &mut state)
-    {
-        for event in events {
-            let _ = tx.send(Ok(event)).await;
-        }
+    if let Err(error) = std::str::from_utf8(&pending_utf8) {
+        let _ = tx
+            .send(Err(StreamError::InvalidSse(error.to_string())))
+            .await;
+        return;
     }
 
-    if !state.saw_text_delta
+    if let Err(error) = finish_responses_sse(&chunk_buf, &mut state) {
+        let _ = tx.send(Err(error)).await;
+        return;
+    }
+
+    if !state.saw_text_delta()
         && let Some(text) = state.fallback_text.filter(|t| !t.is_empty())
     {
         let chunk = if count_tokens {
@@ -1468,12 +1592,18 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             return Err(super::api_error("OpenAI", response).await);
         }
         let body: ResponsesApiBody = response.json().await?;
+        let mut output_blocks = crate::output::responses_blocks(&body.output);
+        if let Some(status) = &body.status {
+            output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"finish", "protocol":"responses", "status":status, "incomplete_details":body.incomplete_details}),
+            });
+        }
         Ok(ProviderChatResponse {
+            output_blocks,
             text: extract_responses_api_text(&body),
             tool_calls: extract_responses_api_tool_calls(&body),
             usage: parse_responses_usage(body.usage.as_ref()),
             reasoning_content: None,
-            output_blocks: Vec::new(),
         })
     }
 
@@ -2022,6 +2152,80 @@ mod tool_round_policy_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_response_keeps_ordered_content_tool_identity_and_supplemental_fields() {
+        use zeroclaw_api::model_provider::{ProviderMediaSource, ProviderOutputBlock};
+        let wire = serde_json::json!({
+            "model":"served-fixture", "choices":[{
+                "finish_reason":"tool_calls", "message":{
+                    "role":"assistant", "content":[
+                        {"type":"text","text":"  before\n"},
+                        {"type":"output_audio","data":"AQID","format":"wav"},
+                        {"type":"future_content","raw":{"token":"fixture-token"}},
+                        {"type":"text","text":"after  "}
+                    ],
+                    "tool_calls":[{"id":"native-call", "type":"function",
+                        "future_call":true,
+                        "function":{"name":"lookup","arguments":" { \"a\": 1 } ","namespace":"search"}}]
+                }
+            }]
+        });
+        let decoded: NativeChatResponse =
+            serde_json::from_value(wire.clone()).expect("wire response");
+        let response = OpenAiModelProvider::parse_native_response(
+            decoded
+                .choices
+                .into_iter()
+                .next()
+                .expect("choice")
+                .into_message(),
+        );
+        assert_eq!(response.text.as_deref(), Some("  before\nafter  "));
+        assert!(
+            matches!(&response.output_blocks[0], ProviderOutputBlock::Text { text } if text == "  before\n")
+        );
+        assert!(
+            matches!(&response.output_blocks[1], ProviderOutputBlock::Media {
+            source: ProviderMediaSource::Bytes { bytes }, ..
+        } if bytes == &[1, 2, 3])
+        );
+        assert!(
+            matches!(&response.output_blocks[2], ProviderOutputBlock::Other { content, .. }
+            if content == &wire["choices"][0]["message"]["content"][2])
+        );
+        assert_eq!(response.tool_calls[0].id, "native-call");
+        assert_eq!(response.tool_calls[0].arguments, " { \"a\": 1 } ");
+        assert!(response.output_blocks.iter().any(|block| matches!(block,
+            ProviderOutputBlock::ProtocolMetadata { metadata }
+                if metadata["call_id"] == "native-call"
+                    && metadata["fields"]["function"]["namespace"] == "search")));
+        assert!(response.output_blocks.iter().any(|block| matches!(block,
+            ProviderOutputBlock::ProtocolMetadata { metadata }
+                if metadata["finish_reason"] == "tool_calls")));
+        assert!(response.output_blocks.iter().any(|block| matches!(block,
+            ProviderOutputBlock::ProtocolMetadata { metadata }
+                if metadata["model"] == "served-fixture")));
+    }
+
+    #[test]
+    fn native_plain_reasoning_is_preserved_without_inferring_signed_content() {
+        let reasoning =
+            r#"{"thinking":"ordinary token=fixture-token","signature":"sk-fixture-signature"}"#;
+        let message: NativeResponseMessage = serde_json::from_value(serde_json::json!({
+            "content":"answer", "reasoning_content":reasoning,
+        }))
+        .expect("native response");
+        assert_eq!(message.reasoning_content.as_deref(), Some(reasoning));
+        let zeroclaw_api::model_provider::ProviderOutputBlock::Reasoning { bytes, .. } =
+            &message.output_blocks[0]
+        else {
+            panic!("typed reasoning");
+        };
+        assert_eq!(bytes, reasoning.to_owned().as_bytes());
+        assert!(String::from_utf8_lossy(bytes).contains("fixture-token"));
+        assert!(String::from_utf8_lossy(bytes).contains("sk-fixture-signature"));
+    }
+
     #[tokio::test]
     async fn responses_model_listing_parses_normal_body() {
         use axum::{Json, Router, routing::get};
@@ -2112,6 +2316,7 @@ mod tests {
     async fn responses_model_listing_carries_header_only_profile_and_surfaces_auth_failure() {
         use axum::{Json, Router, extract::Request, http::StatusCode, routing::get};
         use tokio::net::TcpListener;
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
 
         // Success case: the configured X-Auth header must arrive, and no
         // Authorization header should be synthesized for a header-only profile.
@@ -2222,6 +2427,7 @@ mod tests {
     async fn responses_completed_ignores_trailing_events_without_eof() {
         use axum::{Router, response::IntoResponse, routing::post};
 
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
         let app = Router::new().route(
             "/responses",
             post(|| async {
@@ -2260,7 +2466,6 @@ mod tests {
         .await
         .expect("response.completed must finish without waiting for EOF");
         drop(tx);
-        server.abort();
 
         let mut text = None;
         let mut saw_final = false;
@@ -2273,6 +2478,37 @@ mod tests {
         }
         assert_eq!(text.as_deref(), Some("fallback"));
         assert!(saw_final, "response.completed must emit Final");
+
+        let directory = tempfile::tempdir().expect("provider state");
+        let provider = crate::openai_codex::OpenAiCodexModelProvider::new(
+            "fixture",
+            &crate::ModelProviderRuntimeOptions {
+                provider_api_url: Some(format!("http://{addr}")),
+                zeroclaw_dir: Some(directory.path().to_path_buf()),
+                secrets_encrypt: false,
+                ..Default::default()
+            },
+            Some("fixture-key"),
+        )
+        .expect("buffered Responses provider");
+        let messages = [ChatMessage::user("fixture")];
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider.chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "fixture",
+                None,
+            ),
+        )
+        .await
+        .expect("buffered completion must finish without EOF")
+        .expect("buffered response");
+        assert_eq!(response.text.as_deref(), Some("fallback"));
+        server.abort();
     }
 
     async fn capture_responses_bodies(
@@ -3972,7 +4208,7 @@ mod tests {
             .expect("stalled Responses stream must yield an error");
         server.abort();
         let message = match item {
-            Err(StreamError::ModelProvider(message)) => message,
+            Err(StreamError::ResponseTimeout(message)) => message,
             Err(other) => panic!("expected a model provider error, got {other:?}"),
             Ok(_) => panic!("expected an error from the stalled Responses stream"),
         };

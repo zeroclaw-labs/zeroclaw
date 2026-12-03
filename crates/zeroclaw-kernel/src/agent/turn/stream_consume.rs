@@ -479,7 +479,7 @@ async fn consume_provider_streaming_response_inner(
             StreamEvent::Final => break,
             // Structured evidence belongs to the provider capture boundary.
             // This projection consumes only the existing visible/tool events;
-            // current adapters do not emit ordered blocks in this layer.
+            // capture retains ordered evidence before this display projection.
             StreamEvent::ContentPosition(_)
             | StreamEvent::OutputBlock(_)
             | StreamEvent::ProtocolMetadata(_) => {}
