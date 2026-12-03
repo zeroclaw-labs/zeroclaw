@@ -1,4 +1,5 @@
 //! Immutable batch segments and one atomic commit root. Orphans are never read.
+use super::filesystem::storage;
 use super::*;
 use parking_lot::MutexGuard;
 use serde::{Deserialize, Serialize};
