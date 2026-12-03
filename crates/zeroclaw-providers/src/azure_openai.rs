@@ -927,36 +927,41 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {}}),
         )];
 
-        let response = provider
-            .chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: Some(&tools),
-                    thinking_level: None,
-                    thinking: None,
-                },
-                "gpt-5",
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.text.as_deref(), Some("ok"));
+        for thinking_level in [None, Some(zeroclaw_api::model_provider::ThinkingLevel::Low)] {
+            let response = provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: Some(&tools),
+                        thinking_level,
+                        thinking: None,
+                    },
+                    "gpt-5",
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.text.as_deref(), Some("ok"));
+        }
 
         let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 2, "fallback must retry exactly once");
+        assert_eq!(bodies.len(), 4, "each call must retry exactly once");
         assert_eq!(
-            bodies[0]
-                .get("reasoning_effort")
-                .and_then(serde_json::Value::as_str),
-            Some("high")
+            bodies[0], bodies[2],
+            "profile level must not change the initial Azure request"
         );
         assert_eq!(
-            bodies[1]
-                .get("reasoning_effort")
-                .and_then(serde_json::Value::as_str),
-            Some("none")
+            bodies[1], bodies[3],
+            "profile level must not change the Azure retry"
         );
-        assert!(bodies.iter().all(|body| body.get("tools").is_some()));
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+        assert!(bodies[0].get("tools").is_some());
+        let mut expected_retry = bodies[0].clone();
+        expected_retry["reasoning_effort"] = serde_json::json!("none");
+        assert_eq!(
+            bodies[1], expected_retry,
+            "retry changes only reasoning effort"
+        );
         server.abort();
     }
 

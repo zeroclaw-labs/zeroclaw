@@ -136,7 +136,7 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
 /// pub enum YourEnum { /* ... */ }
 /// ```
 ///
-/// Live examples: see `ChannelsConfig`, `ProvidersConfig`, and `MemoryConfig`
+/// Live examples: see `ChannelsConfig` and `MemoryConfig`
 /// in `crates/zeroclaw-config/src/schema.rs`.
 #[proc_macro_derive(
     Configurable,
@@ -1961,7 +1961,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 // Recurse into the nested type's map_key_sections AND
                 // create_map_key for non-Option nested fields. This is how
                 // the root Config picks up `providers.models` (declared on
-                // ProvidersConfig, not on Config).
+                // Providers, not on Config).
                 let field_ty = &field.ty;
                 map_key_recurse.push(quote! {
                     out.extend(<#field_ty>::map_key_sections());
@@ -2555,8 +2555,6 @@ pub fn derive_trigger_fields(input: TokenStream) -> TokenStream {
             pub(crate) fn field_specs(self) -> ::std::vec::Vec<crate::sop::trigger_registry::TriggerField> {
                 use crate::sop::trigger_registry::TriggerField;
                 use crate::sop::types::SopTriggerSource;
-                #[allow(unused_imports)]
-                use ::strum::IntoEnumIterator;
                 match self {
                     #(#source_arms)*
                 }

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use zeroclaw_config::schema::{Config, MultimodalConfig};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider, ProviderCapabilityError, multimodal};
 
 use crate::security::SecurityPolicy;
@@ -362,9 +363,9 @@ async fn resolve_vision_provider(
     .await
 }
 
-pub(crate) async fn prepare_messages_for_iteration(
+pub(crate) async fn prepare_messages_for_iteration<'policy>(
     history: &[ChatMessage],
-    multimodal_config: &MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     image_cache: Option<&mut multimodal::LocalImageCache>,
 ) -> Result<multimodal::PreparedMessages> {
@@ -378,9 +379,9 @@ pub(crate) async fn prepare_messages_for_iteration(
     .map(|(prepared, _)| prepared)
 }
 
-pub(super) async fn prepare_messages_with_source_rows(
+pub(super) async fn prepare_messages_with_source_rows<'policy>(
     history: &[ChatMessage],
-    multimodal_config: &MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     image_cache: Option<&mut multimodal::LocalImageCache>,
 ) -> Result<(multimodal::PreparedMessages, Vec<usize>)> {

@@ -1,18 +1,23 @@
-#![allow(clippy::to_string_in_format_args)]
 //! ModelProvider subsystem for model inference backends.
 
+pub(crate) mod acp_cli;
 pub mod anthropic;
+pub mod antigravity_cli;
 pub mod auth;
 pub mod azure_openai;
 pub mod bedrock;
 pub mod catalog;
 pub mod compatible;
 pub mod copilot;
+pub mod decision;
 pub mod dispatch;
+pub mod embedding;
 pub mod factory;
 pub mod gemini;
-pub mod gemini_cli;
 pub mod grok_cli;
+pub mod transcription;
+pub mod tts;
+pub mod turn_accounting;
 // glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
 pub mod kilocli;
@@ -118,7 +123,6 @@ impl Drop for RuntimeProxyTestGuard {
     }
 }
 
-#[allow(unused_imports)]
 pub use traits::{
     ChatMessage, ChatRequest, ChatResponse, ConversationMessage, ModelProvider,
     ProviderCapabilityError, ToolCall, ToolResultMessage, durable_chat_messages,
@@ -766,6 +770,8 @@ pub struct ModelProviderRuntimeOptions {
     /// instead of silently reverting to defaults and re-trimming history a
     /// configured request had legitimately accepted.
     pub multimodal: zeroclaw_config::schema::MultimodalConfig,
+    /// Installation-level translation rules for standalone provider image fetches.
+    pub nat64_prefixes: Vec<String>,
     /// How compatible chat-completions providers handle images a native
     /// role=`tool` result declared in its `attachments` array; legacy tool
     /// results (no array key) pass verbatim under both settings.
@@ -801,6 +807,7 @@ impl Default for ModelProviderRuntimeOptions {
             tls_ca_cert_path: None,
             tool_result_image_policy: Default::default(),
             multimodal: Default::default(),
+            nat64_prefixes: Vec::new(),
         }
     }
 }
@@ -869,6 +876,7 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
         chat_template_kwargs: entry.and_then(|e| e.chat_template_kwargs.clone()),
         tls_ca_cert_path,
         multimodal: config.multimodal.clone(),
+        nat64_prefixes: config.security.nat64_prefixes.clone(),
         tool_result_image_policy: entry
             .map(|e| e.tool_result_image_policy)
             .unwrap_or_default(),
@@ -929,6 +937,9 @@ pub fn options_for_provider_ref(
         Some((family, alias)) => provider_runtime_options_for_alias(config, family, alias),
         None => {
             let mut options = fallback.clone();
+            options
+                .nat64_prefixes
+                .clone_from(&config.security.nat64_prefixes);
             options.provider_kind = None;
             options.provider_api_url = None;
             // `vision` is provider-specific: a bare family ref must not inherit
@@ -1119,11 +1130,11 @@ fn mentions_tools_token(message: &str) -> bool {
         let preceded_by_word_char = message[..start]
             .chars()
             .next_back()
-            .is_some_and(&is_word_char);
+            .is_some_and(is_word_char);
         let followed_by_word_char = bytes
             .get(end)
             .map(|byte| *byte as char)
-            .is_some_and(&is_word_char);
+            .is_some_and(is_word_char);
 
         if !preceded_by_word_char && !followed_by_word_char {
             return true;
@@ -1519,6 +1530,8 @@ pub fn canonicalize_v2_model_provider_name(name: &str) -> &str {
         "gemini-cli" => "gemini_cli",
         // Grok Build CLI is its own typed slot (subprocess runtime).
         "grok-cli" | "grokcli" => "grok_cli",
+        // Antigravity CLI is its own typed slot (ACP subprocess runtime).
+        "antigravity-cli" | "agy" => "antigravity_cli",
         // Stepfun-intl folds with a different uri at the schema layer.
         "stepfun-intl" | "step-intl" => "stepfun",
         // Anthropic special folds.
@@ -1565,7 +1578,6 @@ fn apply_factory_leaf_metadata(
 }
 
 /// Factory: create model_provider with optional base URL and runtime options.
-#[allow(clippy::too_many_lines)]
 fn create_model_provider_inner(
     config: Option<&zeroclaw_config::schema::Config>,
     raw_name: &str,
@@ -1613,8 +1625,7 @@ fn create_model_provider_inner(
     }
     let resolved_credential = resolve_model_provider_credential(provider_kind, api_key)
         .map(|v| String::from_utf8(v.into_bytes()).unwrap_or_default());
-    #[allow(clippy::option_as_ref_deref)]
-    let key = resolved_credential.as_ref().map(String::as_str);
+    let key = resolved_credential.as_deref();
 
     // Pre-flight: catch obvious API-key / model_provider mismatches early.
     if let Some(key_value) = key {
@@ -2022,6 +2033,7 @@ pub fn provider_runtime_options_for_bare_family(
 ) -> ModelProviderRuntimeOptions {
     ModelProviderRuntimeOptions {
         multimodal: config.multimodal.clone(),
+        nat64_prefixes: config.security.nat64_prefixes.clone(),
         ..ModelProviderRuntimeOptions::default()
     }
 }
@@ -2358,8 +2370,9 @@ pub fn recommended_runtime_profile(name: &str) -> Option<&'static str> {
 /// `zeroclaw-config` are a dual-maintenance surface: the macro carries the
 /// canonical slot set, this list adds display-only fields (`display_name`,
 /// `local`). The `listed_model_providers_match_canonical_slots` test enforces
-/// that the two cover exactly the same slots, so a provider added to the macro
-/// without a display entry here (or vice versa) fails `cargo test`.
+/// that the two cover exactly the same slots, except
+/// [`RETIRED_MODEL_PROVIDER_SLOTS`], so a provider added to the macro without a
+/// display entry here (or vice versa) fails `cargo test`.
 pub fn list_model_providers() -> Vec<ModelProviderInfo> {
     let mut out: Vec<ModelProviderInfo> = Vec::new();
     push_family(
@@ -2386,6 +2399,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("cloudflare", "Cloudflare AI", false),
             ("atlascloud", "Atlas Cloud", false),
             ("cheaperinference", "Cheaper Inference", false),
+            ("bf16", "bf16.ai", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2407,8 +2421,8 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("perplexity", "Perplexity", false),
             ("cohere", "Cohere", false),
             ("copilot", "GitHub Copilot", false),
-            ("gemini_cli", "Gemini CLI", true),
             ("grok_cli", "Grok Build CLI", true),
+            ("antigravity_cli", "Antigravity CLI", true),
             ("kilocli", "KiloCLI", true),
             ("kilo", "Kilo", false),
             ("zerorouter", "ZeroRouter", false),
@@ -2484,12 +2498,18 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             .collect::<std::collections::BTreeSet<_>>(),
         canonical_model_provider_slots()
             .into_iter()
+            .filter(|slot| !RETIRED_MODEL_PROVIDER_SLOTS.contains(slot))
             .collect::<std::collections::BTreeSet<_>>(),
         "list_model_providers() drifted from for_each_model_provider_slot!: \
          every canonical slot needs exactly one display entry and vice versa"
     );
     out
 }
+
+/// Config slots kept only so existing configs parse and fail validation with
+/// a migration message. They are not offered in provider listings and their
+/// factories always refuse.
+pub const RETIRED_MODEL_PROVIDER_SLOTS: &[&str] = &["gemini_cli"];
 
 #[must_use]
 pub fn canonical_model_provider_slots() -> Vec<&'static str> {
@@ -2654,6 +2674,39 @@ mod tests {
         assert!(
             create_model_provider("atlascloud", Some("provider-test-credential")).is_ok(),
             "Atlas Cloud should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn resolve_bf16_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("BF16_API_KEY", Some("  bf16-env-key  "));
+        assert!(resolve_model_provider_credential("bf16", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("bf16", Some("  sk-bf16-v1-explicit  ")).as_deref(),
+            Some("sk-bf16-v1-explicit")
+        );
+    }
+
+    #[test]
+    fn bf16_uses_canonical_provider_id_only() {
+        assert_eq!(canonicalize_v2_model_provider_name("bf16"), "bf16");
+        for alias in ["bf16.ai", "bf16-ai", "bf16_ai"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn bf16_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let bf16 = providers
+            .iter()
+            .find(|provider| provider.name == "bf16")
+            .expect("bf16.ai provider should be listed");
+        assert_eq!(bf16.display_name, "bf16.ai");
+        assert!(
+            create_model_provider("bf16", Some("sk-bf16-v1-test")).is_ok(),
+            "bf16.ai should construct through the OpenAI-compatible family factory"
         );
     }
 
@@ -3136,6 +3189,7 @@ mod tests {
     fn root_multimodal_section_maps_into_runtime_options() {
         use zeroclaw_config::schema::{Config, ModelProviderConfig};
         let mut config = Config::default();
+        config.security.nat64_prefixes = vec!["2001:db8::/96".into()];
         config.multimodal.max_images = 1;
         config.multimodal.max_image_size_mb = 2;
         config.multimodal.max_image_turns = 3;
@@ -3147,6 +3201,16 @@ mod tests {
 
         // Operator limits must reach the adapter that expands `[IMAGE:...]`
         // markers; library defaults here mean the section is inert.
+        assert_eq!(opts.nat64_prefixes, config.security.nat64_prefixes);
+        assert_eq!(
+            options_for_provider_ref(&config, "openai", &ModelProviderRuntimeOptions::default())
+                .nat64_prefixes,
+            config.security.nat64_prefixes
+        );
+        assert_eq!(
+            provider_runtime_options_for_bare_family(&config).nat64_prefixes,
+            opts.nat64_prefixes
+        );
         assert_eq!(opts.multimodal.max_images, 1);
         assert_eq!(opts.multimodal.max_image_size_mb, 2);
         assert_eq!(opts.multimodal.max_image_turns, 3);
@@ -3828,6 +3892,8 @@ mod tests {
             "route".to_string(),
             OpenRouterModelProviderConfig {
                 base: ModelProviderConfig::default(),
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let options = provider_runtime_options_for_alias(&config, "openai", "primary");
@@ -3909,12 +3975,28 @@ mod tests {
     }
 
     #[test]
-    fn factory_gemini_cli() {}
+    fn factory_gemini_cli_is_retired_with_migration_guidance() {
+        let error = match create_model_provider("gemini_cli", None) {
+            Ok(_) => panic!("retired gemini_cli provider must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("retired"), "{error}");
+        assert!(error.contains("antigravity_cli"), "{error}");
+    }
 
     #[test]
     fn factory_grok_cli() {
         let error = match create_model_provider("grok_cli", None) {
             Ok(_) => panic!("unscoped grok_cli provider must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("working_directory"));
+    }
+
+    #[test]
+    fn factory_antigravity_cli() {
+        let error = match create_model_provider("antigravity_cli", Some("test-key")) {
+            Ok(_) => panic!("unscoped antigravity_cli provider must fail"),
             Err(error) => error,
         };
         assert!(error.to_string().contains("working_directory"));
@@ -4062,6 +4144,10 @@ mod tests {
         assert_eq!(
             default_model_provider_url("cheaperinference"),
             Some("https://api.cheaperinference.com/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("bf16"),
+            Some("https://api.bf16.ai/v1")
         );
     }
 
@@ -4481,9 +4567,9 @@ mod tests {
         // `normalize_model_provider_type` in `schema/v2.rs` and never reach
         // the runtime. `azure` is excluded (typed-config required, see
         // `listed_model_providers_are_constructible` skip list); `custom` is
-        // excluded (URI required); `grok_cli` is excluded because ACP requires
-        // an explicit absolute working_directory. Dedicated factory tests cover
-        // each required-config family.
+        // excluded (URI required); `grok_cli` and `antigravity_cli` are
+        // excluded because ACP requires an explicit absolute working_directory.
+        // Dedicated factory tests cover each required-config family.
         let canonical = [
             "openrouter",
             "anthropic",
@@ -4520,7 +4606,6 @@ mod tests {
             "perplexity",
             "cohere",
             "copilot",
-            "gemini_cli",
             "kilocli",
             "nvidia",
             "astrai",
@@ -4553,8 +4638,10 @@ mod tests {
     fn listed_model_providers_match_canonical_slots() {
         let listed: std::collections::BTreeSet<&str> =
             list_model_providers().iter().map(|p| p.name).collect();
-        let canonical: std::collections::BTreeSet<&str> =
-            canonical_model_provider_slots().into_iter().collect();
+        let canonical: std::collections::BTreeSet<&str> = canonical_model_provider_slots()
+            .into_iter()
+            .filter(|slot| !RETIRED_MODEL_PROVIDER_SLOTS.contains(slot))
+            .collect();
         let missing: Vec<&&str> = canonical.difference(&listed).collect();
         let phantom: Vec<&&str> = listed.difference(&canonical).collect();
         assert!(
@@ -4575,9 +4662,10 @@ mod tests {
             if model_provider.name == "custom" {
                 continue;
             }
-            // Grok ACP deliberately refuses the daemon cwd as an implicit
-            // trust boundary; a typed alias must provide working_directory.
-            if model_provider.name == "grok_cli" {
+            // ACP CLI providers deliberately refuse the daemon cwd as an
+            // implicit trust boundary; a typed alias must provide
+            // working_directory.
+            if matches!(model_provider.name, "grok_cli" | "antigravity_cli") {
                 continue;
             }
             let api_key = if model_provider.name == "hailo_ollama" {
@@ -5764,6 +5852,52 @@ mod tests {
         assert!(
             message.contains("uri"),
             "factory error must preserve the missing field detail: {message}"
+        );
+    }
+
+    #[test]
+    fn resilient_alias_fallback_to_retired_gemini_cli_reports_retirement() {
+        use zeroclaw_config::schema::{Config, GeminiCliModelProviderConfig, ModelProviderConfig};
+
+        let mut config = Config::default();
+        config.providers.models.openai.insert(
+            "primary".to_string(),
+            zeroclaw_config::schema::OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("gpt-4o".to_string()),
+                    api_key: Some("primary-key".to_string()),
+                    fallback: vec![zeroclaw_config::providers::ModelProviderRef::new(
+                        "gemini_cli.old",
+                    )],
+                    ..Default::default()
+                },
+            },
+        );
+        config
+            .providers
+            .models
+            .gemini_cli
+            .insert("old".to_string(), GeminiCliModelProviderConfig::default());
+
+        let message = match create_resilient_model_provider_for_alias(
+            &config,
+            "openai",
+            "primary",
+            Some("primary-key"),
+            None,
+            &zeroclaw_config::schema::ReliabilityConfig::default(),
+            &ModelProviderRuntimeOptions::default(),
+        ) {
+            Ok(_) => panic!("a retired gemini_cli fallback must abort the build"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            message.contains(zeroclaw_config::schema::GEMINI_CLI_PROVIDER_RETIRED),
+            "error must carry the retirement migration message: {message}"
+        );
+        assert!(
+            !message.contains("profile-resolved credential"),
+            "a retired provider must not ask for credentials: {message}"
         );
     }
 
