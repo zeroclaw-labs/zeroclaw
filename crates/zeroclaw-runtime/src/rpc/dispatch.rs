@@ -1646,6 +1646,19 @@ impl RpcHistoryAuthority {
     }
 }
 impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryAuthority {
+    fn authorize(
+        &self,
+        principal: &zeroclaw_api::principal::PrincipalId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
+        _access: zeroclaw_kernel::session::query::SessionAccess,
+    ) -> Result<(), zeroclaw_kernel::session::SessionError> {
+        if principal != &self.principal || stream != &self.stream {
+            return Err(zeroclaw_kernel::session::SessionError::PermissionDenied(
+                "RPC history scope mismatch".into(),
+            ));
+        }
+        self.check_scope(stream)
+    }
     fn session_owner_scope(
         &self,
     ) -> Result<Option<zeroclaw_api::principal::PrincipalId>, zeroclaw_kernel::session::SessionError>
@@ -1832,19 +1845,18 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryDiscover
         stream: &zeroclaw_api::session_events::SessionStreamId,
         _access: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
-        let reader = RpcHistoryReader {
-            dispatcher: self.dispatcher.spawn_handle(),
-            agent_alias: self.dispatcher.agent_alias.clone(),
-            record: None,
-            principal: principal.clone(),
-            stream: *stream,
-            method: self.method,
-        };
-        reader.authorize(
-            principal,
-            stream,
-            zeroclaw_kernel::session::query::SessionAccess::Read,
-        )
+        if self
+            .dispatcher
+            .auth
+            .as_ref()
+            .is_none_or(|auth| &auth.principal.id != principal)
+        {
+            return Err(zeroclaw_kernel::session::SessionError::PermissionDenied(
+                "RPC discovery principal mismatch".into(),
+            ));
+        }
+        let _ = stream;
+        Ok(())
     }
     fn authorize_summary(
         &self,
