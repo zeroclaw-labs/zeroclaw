@@ -5444,7 +5444,9 @@ impl DelegateTool {
         admission: DelegateAdmission,
         target_config: Option<&Config>,
     ) -> anyhow::Result<ToolResult> {
-        self.execute_agentic_with_approval_registry(
+        // Keep the complete child assembly and turn state out of each
+        // enclosing delegation future, including recursive bounded delegates.
+        Box::pin(self.execute_agentic_with_approval_registry(
             agent_name,
             agent_config,
             provider_type,
@@ -5457,7 +5459,7 @@ impl DelegateTool {
                 target_config,
                 registry: &crate::agent::loop_::live_approval_channel_registry,
             },
-        )
+        ))
         .await
     }
 
@@ -5799,7 +5801,7 @@ impl DelegateTool {
                 // peripherals / MCP / skills / memory-strip. A default config is
                 // load-bearing here: the caller's config could synthesize pipeline
                 // tools and violate the bounded parent-registry ceiling.
-                let bounded_default_config = Config::default();
+                let bounded_default_config = Box::new(Config::default());
                 let bounded_security = Arc::new(SecurityPolicy::default());
                 let assembled_bounded =
                     crate::tools::scoped::ScopedToolRegistry::assemble_prepared(
