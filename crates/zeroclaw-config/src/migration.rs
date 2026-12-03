@@ -1509,6 +1509,18 @@ pub fn migrate_file_with_notices(input: &str) -> Result<Option<(String, Vec<Migr
             doc.insert("tools", toml_value_to_edit_item(&omitted_tool_selection()));
         }
         stamp_doc_schema_version(doc.as_table_mut());
+        // The file written back must load. A V3 file that spells one section
+        // both ways (its `channels` beside a `channels_config`, say) is
+        // otherwise stamped and written as-is, and the strict load then
+        // refuses the duplicate field, leaving a config that only a manual
+        // edit recovers. Check a copy for the conflict every save refuses,
+        // without rewriting the spellings of the output itself.
+        let mut probe = doc.clone();
+        if let Err(err) = use_written_spellings(probe.as_table_mut()) {
+            anyhow::bail!(
+                "{err} (the file is V{from}, and migrating it does not choose between them)"
+            );
+        }
         log_notices(&notices);
         return Ok(Some((doc.to_string(), notices)));
     }

@@ -3213,3 +3213,43 @@ fn missing_schema_version_warns_and_migrates_instead_of_erroring() {
         load.dropped_security
     );
 }
+
+/// A V3 file that spells the channel section both ways cannot be migrated
+/// into something loadable: the strict load refuses two spellings of one
+/// root. The migration says so instead of stamping the duplicate roots and
+/// writing back a config the daemon cannot read, and nothing is written.
+#[test]
+fn unversioned_config_with_both_channel_roots_is_refused() {
+    let raw = "\
+[channels_config]
+cli = false
+
+[channels_config.discord.work]
+enabled = true
+bot_token = \"keep-token\"
+
+[channels]
+cli = true
+";
+    assert_eq!(detect_version(&toml::from_str(raw).unwrap()).unwrap(), 3);
+
+    let err = migrate_file_with_notices(raw)
+        .expect_err("a file holding both spellings of the channel root is refused");
+    let err = format!("{err:#}");
+    assert!(err.contains("`channels`"), "{err}");
+    assert!(err.contains("`channels_config`"), "{err}");
+    assert!(err.contains("cannot read together"), "{err}");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    std::fs::write(&config_path, raw).unwrap();
+    assert!(
+        migrate_file_in_place(&config_path).is_err(),
+        "the in-place migration must not stamp the duplicate roots"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        raw,
+        "the refused file is left exactly as it was"
+    );
+}
