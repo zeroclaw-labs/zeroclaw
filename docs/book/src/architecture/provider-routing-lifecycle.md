@@ -57,9 +57,20 @@ The plain Kilo CLI transport drains stdout and stderr concurrently, checkpoints
 valid UTF-8 segments, and reaps its owned child after failure or timeout. A
 deadline cannot cancel an in-flight checkpoint. It reports absent token usage
 when the process supplies none. Command construction, environment allowlists and
-prompt construction retain their existing owners. HTTP/ACP wire-specific
-observations and native entrance activation arrive in dependent layers; current
-entrances do not inject admission yet and continue their existing storage path.
+prompt construction retain their existing owners. Native entrance activation
+arrives in dependent layers; current entrances do not inject admission yet and
+continue their existing storage path.
+
+OpenAI Chat Completions and Responses/Codex decode ordered output blocks at the
+provider boundary. Text, reasoning and opaque continuation, tools, media, unknown
+content types, and item metadata retain their observed content. Supplemental
+metadata does not duplicate normalized text, tool arguments or media bytes.
+Responses streaming preserves item/content positions and partial observations
+before completion; buffered Codex calls checkpoint those same observations while
+waiting for the terminal response. UTF-8 and SSE frame boundaries are checked
+without requiring transport EOF after a complete terminal frame. Other adapters'
+wire observations and the typed input pipeline remain dependent work; this layer
+does not remove the existing input marker producers or their edge rendering.
 
 | Concern | Current owner | Contract |
 | --- | --- | --- |

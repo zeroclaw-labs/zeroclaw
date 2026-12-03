@@ -1704,3 +1704,381 @@ async fn native_stream_does_not_dispatch_before_durable_admission_or_when_unpoll
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn provider_content_metadata_survives_complete_and_interrupted_capture() {
+    for backend in ["sqlite", "jsonl"] {
+        for streamed in [false, true] {
+            let h = Harness::new(backend);
+            let provider = Leaf {
+                store: h.store.clone(),
+                stream: h.stream,
+                error: false,
+            };
+            let mut recorder = scope_provider_capture(
+                h.admission.clone(),
+                Recorder::begin(
+                    &provider,
+                    intent(&provider, "fixture", &[], None, None, None),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let blocks = crate::output::responses_blocks(&[
+                serde_json::json!({"type":"message","id":"msg_fixture","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"answer","annotations":[{"url":"https://fixture.invalid"}],"future":{"token":"fixture-secret"}}]}),
+                serde_json::json!({"type":"function_call","id":"fc_fixture","call_id":"call_fixture","name":"lookup","namespace":"search","arguments":"{}"}),
+            ]);
+            if streamed {
+                for block in &blocks {
+                    recorder
+                        .event(&StreamEvent::OutputBlock(block.clone()))
+                        .await
+                        .unwrap();
+                }
+                recorder
+                    .error(&anyhow::Error::msg("fixture interrupted"))
+                    .await
+                    .unwrap();
+            } else {
+                recorder
+                    .response(&ChatResponse {
+                        output_blocks: blocks,
+                        text: None,
+                        tool_calls: vec![],
+                        usage: None,
+                        reasoning_content: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let events = h.events();
+            let reference = match &events.last().unwrap().body.data {
+                EventData::ProviderAttemptCompleted { response_ref, .. } => response_ref,
+                EventData::ProviderAttemptFailed {
+                    partial_response_ref: Some(reference),
+                    ..
+                } => reference,
+                EventData::InvocationOutcomeUnknown {
+                    observed_partial_ref: Some(reference),
+                    ..
+                } => reference,
+                other => panic!("unexpected terminal {other:?}"),
+            };
+            let response: ProviderResponsePayload = h.payload(reference);
+            let metadata: Vec<serde_json::Value> = response
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ResponseBlock::Other {
+                        type_name,
+                        classified_body_ref,
+                    } if type_name == "provider.content_metadata" => {
+                        Some(h.payload(classified_body_ref))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(metadata.len(), 3);
+            assert_eq!(metadata[0]["fields"]["id"], "msg_fixture");
+            assert_eq!(metadata[0]["fields"]["phase"], "final_answer");
+            assert_eq!(
+                metadata[1]["position"],
+                serde_json::json!({"output_index":0,"content_index":0})
+            );
+            assert_eq!(metadata[1]["fields"]["future"]["token"], "fixture-secret");
+            assert_eq!(metadata[2]["fields"]["id"], "fc_fixture");
+            assert_eq!(metadata[2]["fields"]["namespace"], "search");
+            assert_eq!(
+                response.completion,
+                if streamed {
+                    ContentCompletion::Partial
+                } else {
+                    ContentCompletion::Complete
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_codex_buffered_api_checkpoints_wire_reasoning_and_never_retries_uncertainty() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+    for backend in ["sqlite", "jsonl"] {
+        for mode in [
+            "completed",
+            "truncated",
+            "json",
+            "malformed_sse",
+            "invalid_utf8",
+        ] {
+            for string_api in [false, true] {
+                let h = Harness::new(backend);
+                let calls = Arc::new(AtomicUsize::new(0));
+                let seen = calls.clone();
+                let store = h.store.clone();
+                let session_id = h.stream;
+                let app = axum::Router::new().route("/responses", axum::routing::post(move || {
+                    let seen = seen.clone();
+                    let store = store.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let output = serde_json::json!([
+                            {"type":"reasoning","id":"reason-1","encrypted_content":"opaque-continuation","summary":[{"type":"summary_text","text":"thinking fixture"}]},
+                            {"type":"message","id":"message-1","content":[{"type":"output_text","text":"answer fixture"}]}
+                        ]);
+                        if mode == "json" {
+                            return axum::response::Response::new(axum::body::Body::from(serde_json::json!({
+                                "status":"completed", "output":output, "usage":{"input_tokens":7,"output_tokens":9}
+                            }).to_string()));
+                        }
+                        let first = "data: {\"type\":\"response.output_audio.delta\",\"delta\":\"AAEC\"}\n\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"reason-1\",\"delta\":\"thinking fixture\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"answer fixture\"}\n\n".to_string();
+                        let second = format!("data: {}\n\ndata: {}\n\n", serde_json::json!({"type":"response.output_item.done","item":output[0]}), serde_json::json!({"type":"response.completed","response":{"status":"completed","output":output,"usage":{"input_tokens":7,"output_tokens":9}}}));
+                        let chunks = futures_util::stream::unfold(0, move |phase| {
+                            let first=first.clone(); let second=second.clone(); let store=store.clone();
+                            async move {
+                                if phase == 0 {
+                                    return Some((Ok::<_, std::io::Error>(first.into_bytes()), 1));
+                                }
+                                if phase == 1 {
+                                    // This is a real transport backpressure boundary: the
+                                    // server withholds the terminal frame until both
+                                    // earlier deltas are durable, while chat() is pending.
+                                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                                        loop {
+                                            let page=store.read_page(&session_id,&EventCursor::beginning(session_id),None,100).expect("history");
+                                            if page.events.iter().filter(|e|e.body.kind()==EventKind::ProviderResponseProgressObserved).count() >= 3 { break; }
+                                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                                        }
+                                    }).await.expect("wire deltas must be durable before chat returns");
+                                    if mode == "completed" { return Some((Ok(second.into_bytes()), 2)); }
+                                    if mode == "malformed_sse" { return Some((Ok(b"data: not-json\n\n".to_vec()), 2)); }
+                                    if mode == "invalid_utf8" { return Some((Ok(vec![0xff]), 2)); }
+                                }
+                                None
+                            }
+                        });
+                        axum::response::Response::new(axum::body::Body::from_stream(chunks))
+                    }
+                }));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("listener");
+                let address = listener.local_addr().expect("address");
+                let server = ::zeroclaw_spawn::spawn!(async move {
+                    axum::serve(listener, app).await.expect("server");
+                });
+                let options = crate::ModelProviderRuntimeOptions {
+                    provider_api_url: Some(format!("http://{address}")),
+                    zeroclaw_dir: Some(h._dir.path().to_path_buf()),
+                    secrets_encrypt: false,
+                    ..Default::default()
+                };
+                let provider = crate::openai_codex::OpenAiCodexModelProvider::new(
+                    "fixture",
+                    &options,
+                    Some("fixture-key"),
+                )
+                .expect("provider");
+                let messages = [ChatMessage::user("fixture")];
+                let result = scope_provider_capture(h.admission.clone(), async {
+                    if string_api {
+                        ProviderDispatch::from_ref(&provider)
+                            .chat_with_history(&messages, "fixture", None)
+                            .await
+                    } else {
+                        ProviderDispatch::from_ref(&provider)
+                            .chat(
+                                ChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking: None,
+                                },
+                                "fixture",
+                                None,
+                            )
+                            .await
+                            .map(|r| r.text.expect("text"))
+                    }
+                })
+                .await;
+                assert_eq!(calls.load(Ordering::SeqCst), 1, "no hidden physical retry");
+                let events = h.events();
+                let response: ProviderResponsePayload =
+                    if matches!(mode, "truncated" | "malformed_sse" | "invalid_utf8") {
+                        assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                            &result.expect_err("uncertain EOF")
+                        ));
+                        let EventData::InvocationOutcomeUnknown {
+                            observed_partial_ref: Some(reference),
+                            error_ref: Some(error),
+                            ..
+                        } = &events.last().expect("unknown").body.data
+                        else {
+                            panic!("typed unknown")
+                        };
+                        let diagnostic: ProviderDiagnostic = h.payload(error);
+                        assert_eq!(
+                            diagnostic.error_key,
+                            if mode == "truncated" {
+                                "provider_missing_final"
+                            } else {
+                                "provider_decode_error"
+                            }
+                        );
+                        if mode != "truncated" {
+                            assert_eq!(diagnostic.stage, DiagnosticStage::Decode);
+                        }
+                        h.payload(reference)
+                    } else {
+                        assert_eq!(result.expect("completed"), "answer fixture");
+                        let EventData::ProviderAttemptCompleted { response_ref, .. } =
+                            &events.last().expect("complete").body.data
+                        else {
+                            panic!("one terminal completion")
+                        };
+                        assert_eq!(
+                            events
+                                .iter()
+                                .filter(|e| e.body.kind() == EventKind::ProviderAttemptCompleted)
+                                .count(),
+                            1
+                        );
+                        h.payload(response_ref)
+                    };
+                let text = response
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ResponseBlock::Text { text_ref } => {
+                            Some(String::from_utf8(h.bytes(text_ref)).expect("utf8"))
+                        }
+                        _ => None,
+                    })
+                    .collect::<String>();
+                assert_eq!(text, "answer fixture", "no doubled accumulated text");
+                let reasoning = response
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ResponseBlock::Reasoning { payload_ref, .. } => {
+                            Some(String::from_utf8(h.bytes(payload_ref)).expect("utf8"))
+                        }
+                        _ => None,
+                    })
+                    .collect::<String>();
+                assert!(reasoning.contains("thinking fixture"));
+                if mode != "json" {
+                    assert!(response.blocks.iter().any(|block| matches!(block, ResponseBlock::Other {type_name,classified_body_ref} if type_name == "response.output_audio.delta" && String::from_utf8(h.bytes(classified_body_ref)).expect("media evidence").contains("AAEC"))), "unsupported media delta remains observable");
+                }
+                if matches!(mode, "completed" | "json") {
+                    assert!(
+                        reasoning.contains("opaque-continuation"),
+                        "actual opaque replay content"
+                    );
+                    assert!(response.usage_ref.is_some());
+                } else {
+                    assert_eq!(response.completion, ContentCompletion::Partial);
+                }
+                server.abort();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_http_header_and_error_frame_evidence_survives_protocol_adapters() {
+    use axum::{Router, routing::post};
+    let app = Router::new()
+        .route("/http", post(|| async {
+            (axum::http::StatusCode::TOO_MANY_REQUESTS,
+             [("x-request-id", "fixture-request"), ("retry-after", "7")],
+             r#"{"error":{"code":"rate_limit_exceeded","message":"fixture failure"}}"#)
+        }))
+        .route("/stream", post(|| async {
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"fixture limit\"}}}\n\n"
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = ::zeroclaw_spawn::spawn!(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    for backend in ["sqlite", "jsonl"] {
+        for endpoint in ["http", "stream"] {
+            let h = Harness::new(backend);
+            let port = h
+                .admission
+                .admit(ProviderDispatchIntent {
+                    requested_route: None,
+                    previous_attempt_event_id: None,
+                    tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                    thinking: None,
+                    provider_ref: "fixture".into(),
+                    model: "fixture-model".into(),
+                    messages: vec![ChatMessage::user("fixture")],
+                    tools: None,
+                    temperature: None,
+                })
+                .await
+                .expect("admit");
+            let mut recorder = Recorder {
+                port,
+                blocks: Vec::new(),
+                last_progress: None,
+                captured_bytes: 0,
+                usage_ref: None,
+                finish_ref: None,
+                served_ref: None,
+                adapter_response_observed: false,
+                pending_signed_projection: None,
+                pending_position: None,
+            };
+            let request = reqwest::Client::new().post(format!("http://{address}/{endpoint}"));
+            let error = if endpoint == "http" {
+                crate::api_error("fixture", request.send().await.expect("response")).await
+            } else {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+                crate::openai::run_responses_sse(
+                    request,
+                    &tx,
+                    false,
+                    crate::StreamIdleBound::Fixed(std::time::Duration::from_secs(5)),
+                )
+                .await;
+                anyhow::Error::new(
+                    rx.recv()
+                        .await
+                        .expect("error frame")
+                        .expect_err("explicit service error"),
+                )
+            };
+            assert!(recorder.error(&error).await.expect("durable failure"));
+            let events = h.events();
+            let EventData::ProviderAttemptFailed { error_ref, .. } =
+                &events.last().expect("terminal").body.data
+            else {
+                panic!("explicit failure must not become unknown")
+            };
+            let diagnostic: ProviderDiagnostic = h.payload(error_ref);
+            if endpoint == "http" {
+                assert!(
+                    matches!(&diagnostic.protocol_evidence[..], [ProtocolEvidence::Http {
+                    status_code:429,provider_error_code:Some(code),provider_request_id:Some(id),retry_after:Some(retry),
+                }] if code=="rate_limit_exceeded" && id=="fixture-request" && retry=="7")
+                );
+            } else {
+                assert_eq!(diagnostic.error_key, "provider_context_limit");
+                assert_eq!(
+                    diagnostic.protocol_evidence,
+                    vec![ProtocolEvidence::StreamTermination {
+                        evidence: "provider_error_code=context_length_exceeded".into()
+                    }]
+                );
+            }
+        }
+    }
+    server.abort();
+}
