@@ -334,16 +334,25 @@ impl TempFileCleanup {
     /// the file stays unowned and only its age protects it from a sweep. It is
     /// said once per process (see [`report_unowned`]), so it is not silent.
     fn take_lock(&mut self, file: &File) {
+        self.take_lock_reporting(file, &UNOWNED_REPORTED);
+    }
+
+    /// [`Self::take_lock`] with the once-flag as a parameter, so a test can use
+    /// its own and not the process-wide one.
+    fn take_lock_reporting(&mut self, file: &File, reported: &AtomicBool) {
         let holder = match file.try_clone() {
             Ok(holder) => holder,
             Err(err) => {
-                report_unowned(&UNOWNED_REPORTED, &self.path, &err);
+                report_unowned(reported, &self.path, &err);
                 return;
             }
         };
         match try_lock_file(&holder) {
             Ok(()) => self.lock = Some(holder),
-            Err(err) => report_unowned(&UNOWNED_REPORTED, &self.path, &err),
+            // `TryLockError::Error` displays only "lock acquisition failed due to
+            // I/O error": the cause the operator needs is the error inside it.
+            Err(TryLockError::Error(err)) => report_unowned(reported, &self.path, &err),
+            Err(err @ TryLockError::WouldBlock) => report_unowned(reported, &self.path, &err),
         }
     }
 
@@ -627,6 +636,55 @@ mod tests {
             text.contains("locking is not supported here"),
             "the cause: {text}"
         );
+    }
+
+    #[test]
+    fn a_producer_that_cannot_lock_its_temp_file_says_so() {
+        use crate::test_support::CapturedWarnings;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl.tmp.1.2");
+        let file = File::create(&path).unwrap();
+        let warnings = CapturedWarnings::default();
+        let subscriber = || {
+            tracing_subscriber::fmt()
+                .with_writer(warnings.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish()
+        };
+
+        // Control: a lock that can be taken says nothing.
+        let reported = AtomicBool::new(false);
+        let mut cleanup = TempFileCleanup::new(path.clone());
+        tracing::subscriber::with_default(subscriber(), || {
+            cleanup.take_lock_reporting(&file, &reported);
+        });
+        assert!(cleanup.holds_lock(), "the lock could be taken");
+        assert!(!reported.load(Ordering::Relaxed));
+        assert_eq!(warnings.text(), "");
+        cleanup.disarm();
+
+        // A lock that fails with an error is reported, with its cause.
+        let reported = AtomicBool::new(false);
+        let mut cleanup = TempFileCleanup::new(path.clone());
+        let _no_locks = LockFailure::arm();
+        tracing::subscriber::with_default(subscriber(), || {
+            cleanup.take_lock_reporting(&file, &reported);
+        });
+        assert!(!cleanup.holds_lock(), "no lock could be taken");
+        assert!(reported.load(Ordering::Relaxed));
+        let text = warnings.text();
+        assert_eq!(
+            text.matches("could not lock a temp file").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("injected: locking is not supported here"),
+            "the cause: {text}"
+        );
+        cleanup.disarm();
     }
 
     #[test]
