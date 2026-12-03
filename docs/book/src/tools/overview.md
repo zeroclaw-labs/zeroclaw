@@ -141,7 +141,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), or Firecrawl |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, or SpecStream |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -196,6 +196,28 @@ other providers. Use `web_fetch` to read a full page; its optional Firecrawl
 fallback is configured separately under `[web_fetch.firecrawl]` and uses its own
 key. Selecting this provider
 sends search queries to a third-party service. It does not change the default
+provider and is not used as an automatic fallback.
+
+### SpecStream provider
+
+[SpecStream](https://specstream.ai/docs) is an explicit, opt-in backend for
+`web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "specstream"
+specstream_api_key = "..."
+```
+
+The key can also come from `ZEROCLAW_web_search__specstream_api_key`. Search
+queries and the configured result limit are sent to
+`https://api.specstream.ai/v1/web-search` with the fast speed tier, which costs
+$1 per 1,000 searches. ZeroClaw sends the key only as a Bearer authorization
+header and does not follow redirects. Each result is a title, URL, and short
+snippet like the other providers. Selecting this provider sends search queries
+to a third-party service under SpecStream's
+[Terms](https://specstream.ai/terms) and
+[Privacy Policy](https://specstream.ai/privacy). It does not change the default
 provider and is not used as an automatic fallback.
 
 Additional first-party built-ins, included in full but not in minimal:
