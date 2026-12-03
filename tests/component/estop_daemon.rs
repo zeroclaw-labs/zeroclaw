@@ -400,6 +400,128 @@ fn a_stop_the_cli_acknowledged_governs_the_daemons_own_dispatch_and_survives_res
     assert!(ran && output.contains(PROBE), "{what}");
 }
 
+/// The revision and the `durable` flag from the `revision:` line the CLI prints.
+fn revision_line(stdout: &str) -> (u64, bool) {
+    let line = stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("revision:"))
+        .unwrap_or_else(|| panic!("no revision line in:\n{stdout}"));
+    let rest = line.trim_start().trim_start_matches("revision:").trim();
+    let revision = rest
+        .split_whitespace()
+        .next()
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("no revision number in {line:?}"));
+    (revision, rest.contains("durable: true"))
+}
+
+/// A stop the daemon applied but could not save. The state file path is a
+/// directory, so the write fails: the CLI's engage still succeeds, because the
+/// stop is live, and says that it is not restart-safe; `status` repeats that
+/// with the same revision; a resume that cannot be saved fails and leaves the
+/// stop in place; once the path is usable again the next engage is durable, and
+/// carries a higher revision.
+#[test]
+fn an_engage_the_daemon_could_not_save_is_live_and_acknowledged_as_not_durable() {
+    const PROBE: &str = "estop-probe-ran";
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("estop-state.json");
+    let port = free_port();
+    write_probe_config(dir.path(), port, &state_file);
+    let socket = dir.path().join("data").join("daemon.sock");
+
+    let mut daemon = spawn_daemon(dir.path(), port, "unsaved");
+    wait_until_ready(&mut daemon, dir.path(), "unsaved");
+
+    let added = rpc_result(
+        &socket,
+        "cron/add",
+        &format!(
+            r#"{{"agent":"test-agent","schedule":"0 0 1 1 *","command":"echo {PROBE}","name":"estop-probe"}}"#
+        ),
+    );
+    let job_id = added["id"].as_str().expect("cron/add returns the job id");
+    let trigger = format!(r#"{{"id":"{job_id}"}}"#);
+    let run_probe = |tag: &str| {
+        let result = rpc_result(&socket, "cron/trigger", &trigger);
+        let output = result["output"].as_str().unwrap_or_default().to_string();
+        (
+            result["success"].as_bool().unwrap_or(false),
+            output,
+            format!("{tag}: {result}"),
+        )
+    };
+    let (ran, output, what) = run_probe("before the stop");
+    assert!(ran && output.contains(PROBE), "{what}");
+
+    // A start writes nothing, so the path is free; a directory there makes
+    // every write of the state fail.
+    assert!(!state_file.exists());
+    std::fs::create_dir(&state_file).unwrap();
+
+    let engaged = estop(dir.path(), &[]);
+    let engaged_out = assert_ok(
+        &engaged,
+        "estop (the engage is live even if it is not saved)",
+    );
+    assert!(
+        engaged_out.contains("kill_all:        true"),
+        "{engaged_out}"
+    );
+    let (engaged_revision, durable) = revision_line(&engaged_out);
+    assert!(!durable, "{engaged_out}");
+    assert!(
+        stderr_of(&engaged).contains("could not be saved"),
+        "the operator is told the stop would not survive a restart:\n{}",
+        stderr_of(&engaged)
+    );
+    let (ran, output, what) = run_probe("after an engage that was not saved");
+    assert!(!ran, "{what}");
+    assert!(output.contains("emergency stop is engaged"), "{what}");
+
+    // `status` reports the same revision and the same caveat.
+    let status = estop(dir.path(), &["status"]);
+    let status_out = assert_ok(&status, "estop status");
+    assert!(status_out.contains("kill_all:        true"), "{status_out}");
+    assert_eq!(revision_line(&status_out), (engaged_revision, false));
+    assert!(stderr_of(&status).contains("could not be saved"));
+
+    // A resume that cannot be saved fails and leaves the stop, and the
+    // revision, where they were.
+    let resume = estop(dir.path(), &["resume"]);
+    assert!(
+        !resume.status.success(),
+        "a resume that was not saved must fail\nstdout:\n{}\nstderr:\n{}",
+        stdout_of(&resume),
+        stderr_of(&resume)
+    );
+    let (ran, _, what) = run_probe("after a resume that was not saved");
+    assert!(!ran, "{what}");
+    let still = assert_ok(&estop(dir.path(), &["status"]), "estop status");
+    assert!(still.contains("kill_all:        true"), "{still}");
+    assert_eq!(revision_line(&still), (engaged_revision, false));
+
+    // With the path usable again the next engage saves the whole stop.
+    std::fs::remove_dir(&state_file).unwrap();
+    let saved = estop(dir.path(), &[]);
+    let saved_out = assert_ok(&saved, "estop once the state can be saved");
+    let (saved_revision, durable) = revision_line(&saved_out);
+    assert!(durable && saved_revision > engaged_revision, "{saved_out}");
+    assert!(
+        !stderr_of(&saved).contains("could not be saved"),
+        "{}",
+        stderr_of(&saved)
+    );
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(on_disk["kill_all"], serde_json::json!(true));
+    assert_eq!(on_disk["revision"], serde_json::json!(saved_revision));
+
+    assert_ok(&estop(dir.path(), &["resume"]), "estop resume");
+    let (ran, output, what) = run_probe("after the resume");
+    assert!(ran && output.contains(PROBE), "{what}");
+}
+
 /// With a local user roster that admits nobody on this machine the CLI's
 /// credential-less handshake is refused, which is every connection on a
 /// Windows named pipe. The exported credential is then what admits it: the

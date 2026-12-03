@@ -46474,6 +46474,62 @@ mod tests {
         assert_eq!(unsaved.data, None);
     }
 
+    /// What `estop/status`, `estop/engage` and `estop/resume` put on the wire:
+    /// the revision, whether the state file holds that state, and the write
+    /// error, which names the state file path and is for operators only. The
+    /// snapshots come from a real authority whose write succeeded and then
+    /// failed.
+    #[test]
+    fn the_estop_snapshot_on_the_wire_carries_the_revision_and_whether_it_is_durable() {
+        use crate::security::estop::{EstopAuthority, EstopLevel};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_path = tmp.path().join("estop-state.json");
+        let config = zeroclaw_config::schema::EstopConfig {
+            enabled: true,
+            state_file: state_path.display().to_string(),
+            require_otp_to_resume: false,
+        };
+        let authority = EstopAuthority::new(&config, tmp.path(), None).unwrap();
+
+        let saved = authority
+            .engage(EstopLevel::ToolFreeze(vec!["shell".into()]))
+            .unwrap();
+        let value = RpcDispatcher::estop_snapshot_value(&saved, true);
+        assert_eq!(value["enabled"], json!(true));
+        assert_eq!(value["revision"], json!(saved.revision));
+        assert_eq!(value["durable"], json!(true));
+        assert!(value["persist_error"].is_null(), "{value}");
+        assert_eq!(value["enforced_levels"], json!(["kill-all", "tool-freeze"]));
+        assert_eq!(value["state"]["frozen_tools"], json!(["shell"]));
+
+        // The write now fails: the engage is live and the snapshot says so.
+        std::fs::remove_file(&state_path).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+        let lost = authority.engage(EstopLevel::KillAll).unwrap();
+        assert!(lost.state.kill_all && !lost.durable);
+
+        let operator = RpcDispatcher::estop_snapshot_value(&lost, true);
+        assert_eq!(operator["revision"], json!(lost.revision));
+        assert!(lost.revision > saved.revision);
+        assert_eq!(operator["durable"], json!(false));
+        assert_eq!(operator["state"]["kill_all"], json!(true));
+        let detail = operator["persist_error"]
+            .as_str()
+            .expect("an operator sees the write error");
+        assert!(!detail.is_empty(), "{operator}");
+
+        // Someone who is not an operator learns that it failed, not why.
+        let other = RpcDispatcher::estop_snapshot_value(&lost, false);
+        assert_eq!(other["durable"], json!(false));
+        assert_eq!(other["revision"], json!(lost.revision));
+        assert_eq!(other["persist_error"], json!(""), "{other}");
+        assert!(
+            !other.to_string().contains(detail),
+            "the write error must not leak to a non-operator: {other}"
+        );
+    }
+
     #[tokio::test]
     async fn checkpoint_start_failure_notifies_once_and_releases_session() {
         for missing_store in [false, true] {
