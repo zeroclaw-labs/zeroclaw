@@ -2050,10 +2050,17 @@ while IFS= read -r line; do :; done
             let temp = TempDir::new().expect("tempdir");
             let model_provider = fake_provider_with_vision(&temp, SUCCESS_BODY, 5);
             let reply = model_provider
-                .invoke_acp(
-                    None,
-                    "Describe [IMAGE:data:image/png;base64,cG5n]",
+                .chat_with_history(
+                    &[
+                        crate::traits::ChatMessage::user("Describe").with_attachments(vec![
+                            zeroclaw_api::media::AttachmentReference {
+                                kind: zeroclaw_api::media::AttachmentKind::Image,
+                                target: "data:image/png;base64,cG5n".into(),
+                            },
+                        ]),
+                    ],
                     "default",
+                    None,
                 )
                 .await
                 .expect("fake ACP reply");
