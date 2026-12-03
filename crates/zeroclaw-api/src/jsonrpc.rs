@@ -294,6 +294,13 @@ pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
 type PendingResponder = oneshot::Sender<std::result::Result<Value, JsonRpcError>>;
 
+/// Local request outcomes keep transport closure separate from peer RPC errors.
+#[derive(Debug)]
+pub enum RpcRequestError {
+    Rpc(JsonRpcError),
+    Disconnected,
+}
+
 #[derive(Debug)]
 pub struct RpcOutbound {
     writer_tx: mpsc::Sender<String>,
@@ -380,6 +387,25 @@ impl RpcOutbound {
         params: Value,
         max_frame_bytes: u64,
     ) -> std::result::Result<Value, JsonRpcError> {
+        self.request_bounded_outcome(method, params, max_frame_bytes)
+            .await
+            .map_err(|error| match error {
+                RpcRequestError::Rpc(error) => error,
+                RpcRequestError::Disconnected => JsonRpcError {
+                    code: error_codes::INTERNAL_ERROR,
+                    message: "Writer task closed".to_string(),
+                    data: None,
+                },
+            })
+    }
+
+    /// Preserve transport failure classification for local RPC clients.
+    pub async fn request_bounded_outcome(
+        &self,
+        method: &str,
+        params: Value,
+        max_frame_bytes: u64,
+    ) -> std::result::Result<Value, RpcRequestError> {
         let n = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("{OUTBOUND_ID_PREFIX}{n}");
         let (tx, mut rx) = oneshot::channel();
@@ -395,46 +421,36 @@ impl RpcOutbound {
         let body = match serde_json::to_string(&req) {
             Ok(s) => s,
             Err(e) => {
-                return Err(JsonRpcError {
+                return Err(RpcRequestError::Rpc(JsonRpcError {
                     code: error_codes::INTERNAL_ERROR,
                     message: format!("Failed to encode request: {e}"),
                     data: None,
-                });
+                }));
             }
         };
         if (body.len() as u64).saturating_add(1) > max_frame_bytes {
-            return Err(JsonRpcError {
+            return Err(RpcRequestError::Rpc(JsonRpcError {
                 code: error_codes::INVALID_PARAMS,
                 message: "JSON-RPC request exceeds the frame size limit".to_string(),
                 data: Some(serde_json::json!({
                     "reason": "frame_too_large",
                     "limit_bytes": max_frame_bytes,
                 })),
-            });
+            }));
         }
         if self.writer_tx.send(body).await.is_err() {
-            return Err(JsonRpcError {
-                code: error_codes::INTERNAL_ERROR,
-                message: "Writer task closed".to_string(),
-                data: None,
-            });
+            return Err(RpcRequestError::Disconnected);
         }
         tokio::select! {
             biased;
-            response = &mut rx => response.unwrap_or_else(|_| {
-                Err(JsonRpcError {
-                    code: error_codes::INTERNAL_ERROR,
-                    message: "Outbound RPC dropped".to_string(),
-                    data: None,
-                })
-            }),
+            response = &mut rx => response
+                .map_err(|_| RpcRequestError::Disconnected)?
+                .map_err(RpcRequestError::Rpc),
             () = self.writer_tx.closed() => {
                 // A response queued alongside disconnect is still valid.
-                rx.try_recv().unwrap_or_else(|_| Err(JsonRpcError {
-                    code: error_codes::INTERNAL_ERROR,
-                    message: "Writer task closed".to_string(),
-                    data: None,
-                }))
+                rx.try_recv()
+                    .map_err(|_| RpcRequestError::Disconnected)?
+                    .map_err(RpcRequestError::Rpc)
             }
         }
     }
@@ -696,11 +712,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outbound_request_prefers_queued_response_over_writer_close() {
+    async fn outbound_typed_request_prefers_queued_response_over_writer_close() {
         for rejected in [false, true] {
             let (writer, mut wire) = mpsc::channel(1);
             let rpc = RpcOutbound::new(writer);
-            let mut request = Box::pin(rpc.request("elicitation/create", json!({})));
+            let mut request =
+                Box::pin(rpc.request_bounded_outcome("elicitation/create", json!({}), u64::MAX));
             let frame = tokio::select! {
                 frame = wire.recv() => frame.expect("request sent"),
                 result = &mut request => panic!("request ended before a response: {result:?}"),
@@ -708,8 +725,9 @@ mod tests {
             let frame: JsonRpcRequest = serde_json::from_str(&frame).expect("request frame");
             let response = if rejected {
                 Err(JsonRpcError {
-                    code: error_codes::INVALID_PARAMS,
-                    message: "fixture response error".into(),
+                    // Matching transport-error text must remain a peer error.
+                    code: error_codes::INTERNAL_ERROR,
+                    message: "Writer task closed".into(),
                     data: Some(json!({"field":"requestedSchema"})),
                 })
             } else {
@@ -728,9 +746,12 @@ mod tests {
             drop(wire);
             let result = request.await;
             if rejected {
-                let error = result.expect_err("queued peer error wins");
-                assert_eq!(error.code, error_codes::INVALID_PARAMS);
-                assert_eq!(error.message, "fixture response error");
+                let RpcRequestError::Rpc(error) = result.expect_err("queued peer error wins")
+                else {
+                    panic!("peer error must not be classified as a disconnect");
+                };
+                assert_eq!(error.code, error_codes::INTERNAL_ERROR);
+                assert_eq!(error.message, "Writer task closed");
                 assert_eq!(error.data, Some(json!({"field":"requestedSchema"})));
             } else {
                 assert_eq!(

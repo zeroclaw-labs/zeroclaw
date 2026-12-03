@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::{AbortHandle, JoinHandle};
 use zeroclaw_api::jsonrpc::{
-    JSONRPC_VERSION, JsonRpcError, JsonRpcFrame, JsonRpcResponse, RpcOutbound,
+    JSONRPC_VERSION, JsonRpcError, JsonRpcFrame, JsonRpcResponse, RpcOutbound, RpcRequestError,
 };
 use zeroclaw_rpc_proto::types::{InitializeParams, InitializeResult};
 use zeroclaw_rpc_proto::{MAX_FRAME_BYTES, Method, RPC_PROTOCOL_VERSION};
@@ -544,21 +544,21 @@ impl RpcClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, ClientError> {
-        let outcome = tokio::time::timeout(timeout, async {
-            tokio::select! {
-                biased;
-                result = self.rpc.request_bounded(method, params, MAX_FRAME_BYTES) => Some(result),
-                () = self.rpc.closed() => None,
-            }
-        })
+        let outcome = tokio::time::timeout(
+            timeout,
+            self.rpc
+                .request_bounded_outcome(method, params, MAX_FRAME_BYTES),
+        )
         .await;
         match outcome {
-            Ok(Some(Ok(value))) => Ok(value),
-            Ok(Some(Err(error))) => Err(ClientError::Rpc(error)),
-            Ok(None) => Err(ClientError::Disconnected(match self.state() {
-                ConnectionState::Disconnected(reason) => reason,
-                ConnectionState::Connected => "connection closed".to_string(),
-            })),
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(RpcRequestError::Rpc(error))) => Err(ClientError::Rpc(error)),
+            Ok(Err(RpcRequestError::Disconnected)) => {
+                Err(ClientError::Disconnected(match self.state() {
+                    ConnectionState::Disconnected(reason) => reason,
+                    ConnectionState::Connected => "connection closed".to_string(),
+                }))
+            }
             Err(_) => Err(ClientError::Timeout {
                 method: method.to_string(),
                 after: timeout,
