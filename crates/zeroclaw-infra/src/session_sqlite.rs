@@ -946,7 +946,7 @@ impl SessionBackend for SqliteSessionBackend {
         let rows = match stmt.query_map(params![session_key], |row| {
             Ok(ChatMessage {
                 role: row.get(0)?,
-                content: row.get(1)?,
+                ..ChatMessage::user(row.get(1)?)
             })
         }) {
             Ok(r) => r,
@@ -967,7 +967,7 @@ impl SessionBackend for SqliteSessionBackend {
             .query_map(params![session_key], |row| {
                 Ok(ChatMessage {
                     role: row.get(0)?,
-                    content: row.get(1)?,
+                    ..ChatMessage::user(row.get(1)?)
                 })
             })
             .map_err(std::io::Error::other)?;
@@ -997,7 +997,10 @@ impl SessionBackend for SqliteSessionBackend {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
             Ok(TimestampedMessage {
-                message: ChatMessage { role, content },
+                message: ChatMessage {
+                    role,
+                    ..ChatMessage::user(content)
+                },
                 created_at,
             })
         }) {
