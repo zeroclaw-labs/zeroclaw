@@ -748,7 +748,7 @@ async fn creation_source_is_preserved_on_reopen() {
         );
         assert_eq!(
             hub.sessions().await.expect("sessions"),
-            vec![stream.to_string()]
+            vec![key.to_owned()]
         );
         let restored = port
             .restore_context()
