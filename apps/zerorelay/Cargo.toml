@@ -60,3 +60,7 @@ zeroclaw-tls = { workspace = true, features = ["testing"] }
 # budget regression asserts instantly instead of sleeping out the real budget.
 # Test-only: it does not reach the shipped binary. Mirrors apps/zerocode.
 tokio = { version = "1.50", default-features = false, features = ["test-util"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
