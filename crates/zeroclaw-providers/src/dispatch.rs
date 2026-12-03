@@ -896,9 +896,8 @@ impl ProviderDispatch {
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
         let attribution = zeroclaw_log::attribution_span!(&*self.inner);
         // Enter attribution synchronously so model_scope uses it as parent.
-        // Enter model_scope while constructing the inner stream as well as while
-        // polling it: providers may eagerly spawn parser tasks here, and those
-        // tasks must inherit the effective model attribution.
+        // Keep adapter preparation and stream polling inside model_scope.
+        // Shared parser tasks start on first poll and inherit this attribution.
         let _attribution_enter = attribution.enter();
         let model_scope = zeroclaw_log::info_span!(
             target: "zeroclaw_log_internal_scope",

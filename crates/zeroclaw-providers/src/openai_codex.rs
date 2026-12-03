@@ -2,7 +2,6 @@ use crate::ModelProviderRuntimeOptions;
 use crate::auth::AuthService;
 use crate::auth::openai_oauth::extract_account_id_from_jwt;
 use crate::multimodal;
-use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelProvider, ProviderCapabilities, StreamChunk, StreamError, StreamEvent, StreamOptions,
@@ -1732,7 +1731,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let count_tokens = options.count_tokens;
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
-        let handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = async move {
             let prepared = match crate::multimodal::prepare_messages_for_provider(
                 &messages,
                 crate::multimodal::ImagePreparationPolicy::new(
@@ -1822,13 +1821,9 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
             )
             .await;
-        });
+        };
 
-        let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 }
 

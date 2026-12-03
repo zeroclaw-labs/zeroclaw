@@ -4,7 +4,6 @@ use crate::openai_codex::{
     build_responses_input, convert_tools, first_nonempty, parse_responses_usage, process_sse_chunk,
 };
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
-use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelProvider, ProviderCapabilities, StreamChunk, StreamError, StreamEvent, StreamOptions,
@@ -1531,7 +1530,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let alias = ::zeroclaw_log::debug_enabled().then(|| self.alias.clone());
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
-        let handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = async move {
             let (instructions, input) = build_responses_input(&messages_owned, &model);
             let instructions = instructions.filter(|text| !text.is_empty());
             let tools = convert_tools(tools_owned.as_deref());
@@ -1582,13 +1581,9 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             let request_builder = request_builder.json(&req);
 
             run_responses_sse(request_builder, &tx, count_tokens, idle_timeout).await;
-        });
+        };
 
-        let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 }
 
