@@ -12288,26 +12288,16 @@ fn validate_serialized_required_credentials<T: serde::Serialize>(
 }
 
 /// Matrix accepts an access token or a user ID + password login. At least one
-/// mode must be present once the alias is enabled.
-fn validate_matrix_auth(alias: &str, config: &MatrixConfig) -> Result<()> {
-    if !config.enabled {
-        return Ok(());
-    }
+/// mode must be present once the alias is enabled, unless the channel can
+/// restore a saved session. Config validation treats a missing mode as a
+/// warning rather than an error so an existing restored-session config keeps
+/// loading and saving; Quickstart still refuses to stage an alias without one.
+fn matrix_has_auth(config: &MatrixConfig) -> bool {
     let present = |value: Option<&str>| {
         value.is_some_and(|value| !crate::traits::is_unset_display_value(value))
     };
-    let has_token = present(config.access_token.as_deref());
-    let has_password_login =
-        present(config.user_id.as_deref()) && present(config.password.as_deref());
-    if !has_token && !has_password_login {
-        let path = format!("channels.matrix.{alias}.access_token");
-        validation_bail!(
-            RequiredFieldEmpty,
-            path,
-            "{path} must be set when channels.matrix.{alias}.enabled = true, unless user_id and password are both set",
-        );
-    }
-    Ok(())
+    present(config.access_token.as_deref())
+        || (present(config.user_id.as_deref()) && present(config.password.as_deref()))
 }
 
 unsafe fn set_proxy_env_pair(key: &str, value: Option<&str>) {
@@ -24708,6 +24698,17 @@ impl Config {
         for (alias, em) in &self.channels.email {
             warnings.extend(validate_email_smtp_semantics(alias, em));
         }
+        for (alias, mx) in &self.channels.matrix {
+            if mx.enabled && !matrix_has_auth(mx) {
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    "matrix_auth_missing",
+                    format!(
+                        "channels.matrix.{alias} is enabled without `access_token` or                          `user_id` + `password`. It can only connect when a saved Matrix                          session is restored; Quickstart requires one of those auth modes."
+                    ),
+                    format!("channels.matrix.{alias}.access_token"),
+                ));
+            }
+        }
         // `wire_api` is only honored by bring-your-own-endpoint families; on a
         // branded family with a fixed wire protocol it is silently ignored.
         // Surface that so an operator who sets it on, e.g., `mistral` learns it
@@ -25750,7 +25751,6 @@ impl Config {
                             cfg,
                             fields,
                         )?;
-                        validate_matrix_auth(alias, cfg)?;
                     }
                 }
                 other => debug_assert!(
@@ -52564,6 +52564,59 @@ model = "gpt-4o"
             .validate()
             .expect("filled Lark credentials must validate");
 
+        let mut qq = Config::default();
+        qq.channels.qq.insert(
+            "probe".into(),
+            QQConfig {
+                enabled: true,
+                app_id: "qq-id".into(),
+                app_secret: "qq-secret".into(),
+                ..Default::default()
+            },
+        );
+        qq.validate().expect("filled QQ credentials must validate");
+
+        let mut dingtalk = Config::default();
+        dingtalk.channels.dingtalk.insert(
+            "probe".into(),
+            DingTalkConfig {
+                enabled: true,
+                client_id: "ding-id".into(),
+                client_secret: "ding-secret".into(),
+                ..Default::default()
+            },
+        );
+        dingtalk
+            .validate()
+            .expect("filled DingTalk credentials must validate");
+
+        let mut wecom = Config::default();
+        wecom.channels.wecom.insert(
+            "probe".into(),
+            WeComConfig {
+                enabled: true,
+                webhook_key: "hook-key".into(),
+                ..Default::default()
+            },
+        );
+        wecom
+            .validate()
+            .expect("filled WeCom credentials must validate");
+
+        let mut wecom_ws = Config::default();
+        wecom_ws.channels.wecom_ws.insert(
+            "probe".into(),
+            WeComWsConfig {
+                enabled: true,
+                bot_id: "bot-id".into(),
+                secret: "bot-secret".into(),
+                ..Default::default()
+            },
+        );
+        wecom_ws
+            .validate()
+            .expect("filled WeCom WS credentials must validate");
+
         let mut matrix = Config::default();
         matrix.channels.matrix.insert(
             "probe".into(),
@@ -52573,14 +52626,33 @@ model = "gpt-4o"
                 ..Default::default()
             },
         );
-        let error = matrix
+        matrix
             .validate()
-            .expect_err("enabled Matrix alias without an auth mode must fail")
-            .to_string();
+            .expect("Matrix homeserver is its only always-required leaf");
+
+        let has_matrix_auth_warning = |config: &Config| {
+            config
+                .collect_warnings()
+                .iter()
+                .any(|warning| warning.code == "matrix_auth_missing")
+        };
         assert!(
-            error.contains("channels.matrix.probe.access_token"),
-            "Matrix validation must name the missing auth mode; got {error}"
+            has_matrix_auth_warning(&matrix),
+            "an enabled Matrix alias without auth must warn"
         );
+
+        for blank in ["", "   ", crate::traits::UNSET_DISPLAY] {
+            matrix
+                .channels
+                .matrix
+                .get_mut("probe")
+                .unwrap()
+                .access_token = Some(blank.into());
+            assert!(
+                has_matrix_auth_warning(&matrix),
+                "Matrix token {blank:?} must count as missing"
+            );
+        }
 
         matrix
             .channels
@@ -52591,6 +52663,10 @@ model = "gpt-4o"
         matrix
             .validate()
             .expect("Matrix access token must validate");
+        assert!(
+            !has_matrix_auth_warning(&matrix),
+            "an access token must clear the Matrix auth warning"
+        );
 
         {
             let probe = matrix.channels.matrix.get_mut("probe").unwrap();
@@ -52601,6 +52677,10 @@ model = "gpt-4o"
         matrix
             .validate()
             .expect("Matrix user ID and password must validate");
+        assert!(
+            !has_matrix_auth_warning(&matrix),
+            "user ID + password must clear the Matrix auth warning"
+        );
     }
 
     #[test]
