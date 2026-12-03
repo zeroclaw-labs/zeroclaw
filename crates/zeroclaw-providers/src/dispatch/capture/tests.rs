@@ -9,6 +9,288 @@ use zeroclaw_kernel::session::{
 
 struct Allow;
 
+struct DelayedObservationPort {
+    inner: Arc<dyn ProviderObservationPort>,
+    completed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ProviderObservationPort for DelayedObservationPort {
+    fn started_event_id(&self) -> EventId {
+        self.inner.started_event_id()
+    }
+    async fn observe(
+        &self,
+        data: EventData,
+        payloads: Vec<PayloadRecord>,
+    ) -> anyhow::Result<AppendReceipt> {
+        if matches!(data, EventData::ProviderResponseProgressObserved { .. }) {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let receipt = self.inner.observe(data, payloads).await?;
+            self.completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(receipt);
+        }
+        self.inner.observe(data, payloads).await
+    }
+}
+
+#[tokio::test]
+async fn acp_exchange_captures_native_activity_and_settles_writes_before_deadlines() {
+    use crate::acp_cli::protocol::{
+        self as acp, AcpPermissionPolicy, AcpPromptContent, OneshotPrompt,
+    };
+    use tokio::io::AsyncReadExt;
+    for backend in ["sqlite", "jsonl"] {
+        for mode in ["complete", "remote_error", "invalid", "closed", "timeout"] {
+            let h = Harness::new(backend);
+            let provider = Leaf {
+                store: h.store.clone(),
+                stream: h.stream,
+                error: false,
+            };
+            let mut recorder = scope_provider_capture(
+                h.admission.clone(),
+                Recorder::begin(
+                    &provider,
+                    intent(&provider, "fixture", &[], None, None, None),
+                ),
+            )
+            .await
+            .expect("admission");
+            let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if mode == "timeout" {
+                let recording = recorder.as_mut().expect("recorder");
+                recording.port = Arc::new(DelayedObservationPort {
+                    inner: recording.port.clone(),
+                    completed: committed.clone(),
+                });
+            }
+            let update = |kind: &str, content: serde_json::Value| {
+                serde_json::json!({
+                    "jsonrpc":"2.0", "method":"session/update", "params":{"sessionId":"fixture-session", "update":{"sessionUpdate":kind, "content":content}}
+                })
+            };
+            let mut frames = vec![
+                serde_json::json!({"jsonrpc":"2.0", "id":1, "result":{"protocolVersion":zeroclaw_api::jsonrpc::ACP_PROTOCOL_VERSION, "authMethods":[{"id":"not-history-auth"}]}}),
+                serde_json::json!({"jsonrpc":"2.0", "id":2, "result":{"sessionId":"fixture-session"}}),
+                serde_json::json!({"jsonrpc":"2.0", "method":"session/update", "params":{"sessionId":"other-session", "update":{"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"wrong-session"}}}}),
+                update(
+                    "agent_message_chunk",
+                    serde_json::json!({"type":"text", "text":"progress "}),
+                ),
+                serde_json::json!({"jsonrpc":"2.0", "method":"session/request_permission", "id":9, "params":{"sessionId":"fixture-session", "toolCall":{"toolCallId":"native-call"}, "options":[{"kind":"allow_once", "optionId":"allow-fixture"},{"kind":"reject_once", "optionId":"reject-fixture"}]}}),
+                serde_json::json!({"jsonrpc":"2.0", "method":"session/update", "params":{"sessionId":"fixture-session", "update":{"sessionUpdate":"tool_call", "toolCallId":"native-call", "status":"in_progress", "rawInput":{"value":7}}}}),
+                update(
+                    "agent_thought_chunk",
+                    serde_json::json!({"type":"text", "text":"think\n", "opaque":"signature\n"}),
+                ),
+                update(
+                    "agent_message_chunk",
+                    serde_json::json!({"type":"image", "data":"AAEC", "mimeType":"image/png", "future_image":7}),
+                ),
+                serde_json::json!({"jsonrpc":"2.0", "method":"session/update", "params":{"sessionId":"fixture-session", "update":{"sessionUpdate":"tool_call_update", "toolCallId":"native-call", "status":"completed", "rawOutput":{"value":7}}}}),
+                serde_json::json!({"jsonrpc":"2.0", "method":"session/update", "params":{"sessionId":"fixture-session", "update":{"sessionUpdate":"usage_update", "used":120, "size":4096, "cost":{"amount":0.01, "currency":"USD"}}}}),
+                serde_json::json!({"jsonrpc":"2.0", "method":"session/update", "params":{"sessionId":"fixture-session", "update":{"sessionUpdate":"future_update", "future_field":7}}}),
+                update(
+                    "agent_message_chunk",
+                    serde_json::json!({"type":"text", "text":"  answer\n", "future_text":7}),
+                ),
+            ];
+            if mode == "complete" {
+                frames.push(serde_json::json!({"jsonrpc":"2.0", "id":3, "result":{"stopReason":"end_turn", "future_result":7}}));
+            } else if mode == "remote_error" {
+                frames.push(serde_json::json!({"jsonrpc":"2.0", "id":3, "error":{"code":"future.error", "message":"opaque remote detail", "data":{"future_error":7}}}));
+            }
+            let mut bytes = frames
+                .into_iter()
+                .map(|frame| format!("{frame}\n"))
+                .collect::<String>();
+            if mode == "invalid" {
+                bytes.push_str("{broken-json\n");
+            }
+            let (mut stdin, mut received) = tokio::io::duplex(65536);
+            let prompt = [AcpPromptContent::Text("fixture".into())];
+            let request = OneshotPrompt {
+                prompt: &prompt,
+                cwd: std::path::Path::new("/"),
+                permission_policy: AcpPermissionPolicy::RejectOnce,
+                max_stdout_bytes: acp::DEFAULT_ACP_STDOUT_LIMIT_BYTES,
+                session_meta: None,
+                model: None,
+                session_check: None,
+                failure_marker: None,
+            };
+            let budget =
+                std::time::Duration::from_millis(if mode == "timeout" { 100 } else { 5000 });
+            let result = scope_adapter_capture(
+                &mut recorder,
+                acp::scope_deadline(
+                    budget,
+                    acp::run_oneshot_prompt(
+                        &mut stdin,
+                        std::io::Cursor::new(bytes.into_bytes()),
+                        &request,
+                        |_| Ok(None),
+                    ),
+                ),
+            )
+            .await;
+            drop(stdin);
+            let mut sent = String::new();
+            received
+                .read_to_string(&mut sent)
+                .await
+                .expect("sent frames");
+            let recording = recorder.as_mut().expect("restored recorder");
+            match result {
+                Ok(text) => {
+                    assert_eq!(mode, "complete");
+                    assert_eq!(text, "answer");
+                    recording.text_response(&text).await.expect("complete");
+                }
+                Err(error) => {
+                    assert_ne!(mode, "complete");
+                    if mode == "remote_error" {
+                        assert!(!error.to_string().contains("opaque remote detail"));
+                    }
+                    let error = anyhow::Error::new(acp::LabeledAcpError {
+                        flavor: acp::AcpCliFlavor {
+                            label: "Fixture",
+                            key_prefix: "fixture",
+                        },
+                        error,
+                    });
+                    recording.error(&error).await.expect("terminal");
+                }
+            }
+            let events = h.events();
+            let (reference, diagnostic) = match &events.last().expect("terminal").body.data {
+                EventData::ProviderAttemptCompleted { response_ref, .. } => (response_ref, None),
+                EventData::ProviderAttemptFailed {
+                    partial_response_ref: Some(reference),
+                    error_ref,
+                    ..
+                } => {
+                    assert_eq!(mode, "remote_error");
+                    (reference, Some(error_ref))
+                }
+                EventData::InvocationOutcomeUnknown {
+                    observed_partial_ref: Some(reference),
+                    error_ref,
+                    ..
+                } => {
+                    assert!(["invalid", "closed", "timeout"].contains(&mode));
+                    (reference, error_ref.as_ref())
+                }
+                _ => panic!("unexpected terminal event"),
+            };
+            let stored: ProviderResponsePayload = h.payload(reference);
+            let mut text = Vec::new();
+            let mut evidence = String::new();
+            for block in &stored.blocks {
+                match block {
+                    ResponseBlock::Text { text_ref } => text.extend(h.bytes(text_ref)),
+                    ResponseBlock::Reasoning {
+                        payload_ref,
+                        completion,
+                        ..
+                    } => {
+                        assert_eq!(*completion, ContentCompletion::Partial);
+                        let value: serde_json::Value = h.payload(payload_ref);
+                        assert_eq!(value["content"]["opaque"], "signature\n");
+                        evidence.push_str(&value.to_string());
+                    }
+                    ResponseBlock::Other {
+                        classified_body_ref,
+                        ..
+                    } => evidence.push_str(
+                        &h.payload::<serde_json::Value>(classified_body_ref)
+                            .to_string(),
+                    ),
+                    ResponseBlock::Media {
+                        received: MediaReceived::Captured { representation_ref },
+                        ..
+                    } => assert_eq!(h.bytes(representation_ref), [0, 1, 2]),
+                    ResponseBlock::ToolCall { .. } => {
+                        panic!("provider-native work must not become local proposals")
+                    }
+                    _ => panic!("unexpected media representation"),
+                }
+            }
+            if mode == "timeout" {
+                assert!(
+                    committed.load(std::sync::atomic::Ordering::SeqCst),
+                    "inflight write was not cancelled"
+                );
+                assert_eq!(text, b"progress ");
+            } else {
+                assert_eq!(
+                    text, b"progress   answer\n",
+                    "display projection must not be appended again"
+                );
+                for event in &events {
+                    if let EventData::ProviderResponseProgressObserved { observation_ref } =
+                        &event.body.data
+                    {
+                        let observation: ProviderObservationPayload = h.payload(observation_ref);
+                        for operation in observation.operations {
+                            if let ProviderObservation::MetadataObserved { metadata_ref } =
+                                operation
+                            {
+                                evidence.push_str(
+                                    &h.payload::<serde_json::Value>(&metadata_ref).to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+                for field in [
+                    "provider_permission_request",
+                    "selected",
+                    "sent",
+                    "reject-fixture",
+                    "future_image",
+                    "future_text",
+                    "future_field",
+                    "usage_update",
+                    "rawInput",
+                    "rawOutput",
+                ] {
+                    assert!(evidence.contains(field), "missing {field}");
+                }
+                assert!(
+                    sent.contains("reject-fixture"),
+                    "existing permission policy is unchanged"
+                );
+                assert!(!evidence.contains("not-history-auth"));
+            }
+            if let Some(reference) = diagnostic {
+                let diagnostic: ProviderDiagnostic = h.payload(reference);
+                assert_eq!(
+                    diagnostic.error_key,
+                    match mode {
+                        "timeout" => "provider_response_timeout",
+                        "invalid" => "provider_decode_error",
+                        "remote_error" => "provider_protocol_error",
+                        _ => "provider_outcome_unresolved",
+                    }
+                );
+            } else {
+                let finish: serde_json::Value =
+                    h.payload(stored.finish_evidence_ref.as_ref().expect("finish"));
+                assert_eq!(finish["stop_reason"], "end_turn");
+                assert!(evidence.contains("future_result"));
+            }
+            assert!(
+                !String::from_utf8(text)
+                    .expect("text")
+                    .contains("wrong-session")
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
@@ -1139,29 +1421,6 @@ async fn gemini_wire_decoder_captures_full_content_before_text_projection() {
 #[tokio::test]
 async fn cli_deadline_cannot_cancel_an_inflight_durable_checkpoint() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    struct SlowPort {
-        inner: Arc<dyn ProviderObservationPort>,
-        completed: Arc<AtomicBool>,
-    }
-    #[async_trait::async_trait]
-    impl ProviderObservationPort for SlowPort {
-        fn started_event_id(&self) -> EventId {
-            self.inner.started_event_id()
-        }
-        async fn observe(
-            &self,
-            data: EventData,
-            payloads: Vec<PayloadRecord>,
-        ) -> anyhow::Result<AppendReceipt> {
-            if matches!(data, EventData::ProviderResponseProgressObserved { .. }) {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                let receipt = self.inner.observe(data, payloads).await?;
-                self.completed.store(true, Ordering::SeqCst);
-                return Ok(receipt);
-            }
-            self.inner.observe(data, payloads).await
-        }
-    }
     for backend in ["sqlite", "jsonl"] {
         let h = Harness::new(backend);
         let provider = Leaf {
@@ -1180,7 +1439,7 @@ async fn cli_deadline_cannot_cancel_an_inflight_durable_checkpoint() {
         .expect("admission");
         let completed = Arc::new(AtomicBool::new(false));
         let recording = recorder.as_mut().expect("native recorder");
-        recording.port = Arc::new(SlowPort {
+        recording.port = Arc::new(DelayedObservationPort {
             inner: recording.port.clone(),
             completed: completed.clone(),
         });
