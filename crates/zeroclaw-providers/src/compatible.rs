@@ -4279,6 +4279,7 @@ impl OpenAiCompatibleModelProvider {
             tool_calls,
             usage: None,
             reasoning_content,
+            output_blocks: Vec::new(),
         }
     }
 
@@ -5007,6 +5008,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     });
                 }
             };

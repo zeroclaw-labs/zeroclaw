@@ -1334,6 +1334,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -1772,6 +1773,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -1968,12 +1970,14 @@ mod tests {
                 }],
                 usage: Some(token_usage(10, 5)),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             let second = ChatResponse {
                 text: Some("matrix done".into()),
                 tool_calls: vec![],
                 usage: Some(token_usage(20, 8)),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
 
             let provider = TwoCallToolProvider {
@@ -2239,12 +2243,14 @@ mod tests {
             }],
             usage: Some(token_usage(100, 50)),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let second = ChatResponse {
             text: Some("w1 done".into()),
             tool_calls: vec![],
             usage: Some(token_usage(200, 80)),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         let provider = TwoCallToolProvider {

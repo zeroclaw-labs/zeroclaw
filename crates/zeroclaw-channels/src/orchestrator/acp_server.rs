@@ -4666,6 +4666,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -4729,6 +4730,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -6395,6 +6397,7 @@ mod tests {
                             }],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         })
                     }
                     1 => {
@@ -6427,6 +6430,7 @@ mod tests {
                             tool_calls: Vec::new(),
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         })
                     }
                     _ => anyhow::bail!("unexpected extra provider request"),
@@ -9128,6 +9132,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -9745,6 +9750,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -10029,6 +10035,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }),
                     1 => anyhow::bail!("400 Bad Request: provider rejected the request"),
                     _ => Ok(zeroclaw_api::model_provider::ChatResponse {
@@ -10036,6 +10043,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }),
                 }
             }
@@ -10722,6 +10730,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -10860,6 +10869,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }

@@ -697,6 +697,7 @@ impl OpenRouterModelProvider {
             tool_calls,
             usage: None,
             reasoning_content,
+            output_blocks: Vec::new(),
         }
     }
 

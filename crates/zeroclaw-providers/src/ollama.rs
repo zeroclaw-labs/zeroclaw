@@ -562,6 +562,7 @@ impl OllamaModelProvider {
                 tool_calls,
                 usage,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
         }
 
@@ -578,6 +579,7 @@ impl OllamaModelProvider {
             tool_calls: vec![],
             usage,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }
     }
 

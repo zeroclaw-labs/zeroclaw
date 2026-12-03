@@ -1548,6 +1548,7 @@ impl BedrockModelProvider {
             tool_calls,
             usage,
             reasoning_content,
+            output_blocks: Vec::new(),
         }
     }
 
