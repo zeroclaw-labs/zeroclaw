@@ -184,13 +184,12 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                             assert_eq!(value["fields"]["provider_call_id"], "call_fixture");
                             saw_original_identity = true;
                         }
-                        if value["type_name"] == "chat_completions.tool_call_delta" {
-                            if let Some(part) = value
+                        if value["type_name"] == "chat_completions.tool_call_delta"
+                            && let Some(part) = value
                                 .pointer("/activity/function/arguments")
                                 .and_then(serde_json::Value::as_str)
-                            {
-                                raw_fragments.push_str(part);
-                            }
+                        {
+                            raw_fragments.push_str(part);
                         }
                     }
                     _ => {}
