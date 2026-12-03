@@ -4408,7 +4408,7 @@ mod tests {
             ) -> anyhow::Result<String> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Err(zeroclaw_api::session_events::capture::capture_stopped(
-                    anyhow::anyhow!("429 transient fixture beneath an execution fence"),
+                    anyhow::Error::msg("429 transient fixture beneath an execution fence"),
                 ))
             }
         }
