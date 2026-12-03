@@ -18008,6 +18008,121 @@ type = "manual"
         assert_eq!(run.status, SopRunStatus::Completed);
     }
 
+    struct FailingForgeCommentAdapter {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl super::super::capability::ForgeCommentAdapter for FailingForgeCommentAdapter {
+        fn post_comment(
+            &self,
+            _channel: Option<&str>,
+            _repo: &str,
+            _number: u64,
+            _body: &str,
+        ) -> std::result::Result<(), String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("simulated post failure".to_string())
+        }
+    }
+
+    fn failing_forge_comment_registry(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<SopCapabilityRegistry> {
+        let mut registry = super::super::capability::SopCapabilityRegistry::with_builtins();
+        let adapter: Arc<dyn super::super::capability::ForgeCommentAdapter> =
+            Arc::new(FailingForgeCommentAdapter { calls });
+        registry.register(super::super::capability::ForgeCommentCapability::new(Some(
+            adapter,
+        )));
+        Arc::new(registry)
+    }
+
+    /// The no-replay rule for a send that is genuinely ambiguous: an attempt
+    /// was recorded as started and never confirmed (here the adapter failed, so
+    /// no completed marker exists). Replaying the step must not post again and
+    /// must say why. This is the counterpart of the refused-admission case: a
+    /// refusal leaves no started marker, an admitted attempt always leaves one.
+    #[test]
+    fn forge_comment_with_an_unconfirmed_attempt_is_not_replayed() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store: Arc<dyn SopRunStore> = Arc::new(FailFirstFinishStore::new());
+        let mut engine = engine_with_sops(vec![checkpoint_forge_comment_sop("forge-unconfirmed")])
+            .with_store(Arc::clone(&store))
+            .with_capabilities(failing_forge_comment_registry(Arc::clone(&calls)));
+
+        let first = engine
+            .start_run("forge-unconfirmed", forge_comment_event())
+            .unwrap();
+        let run_id = extract_run_id(&first).to_string();
+        // The injected terminal persistence failure keeps the run active in the
+        // store, as in the replay test above; the result is not what is under test.
+        let _ = engine.resolve_via_broker_inline(
+            &run_id,
+            super::super::approval::ApprovalDecision::Approve,
+            super::super::approval::ApprovalPrincipal::cli(None),
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the approved step attempts the send once"
+        );
+        let first_events = engine.run_events(&run_id).unwrap();
+        let count = |events: &[SopEventRecord], kind: &str| -> usize {
+            events.iter().filter(|ev| ev.kind == kind).count()
+        };
+        assert_eq!(
+            count(&first_events, "capability_effect_started"),
+            1,
+            "an admitted attempt leaves a started marker: {first_events:?}"
+        );
+        assert_eq!(
+            count(&first_events, "capability_effect_completed"),
+            0,
+            "a failed send is never confirmed: {first_events:?}"
+        );
+
+        drop(engine);
+
+        let mut restarted =
+            engine_with_sops(vec![checkpoint_forge_comment_sop("forge-unconfirmed")])
+                .with_store(Arc::clone(&store))
+                .with_capabilities(failing_forge_comment_registry(Arc::clone(&calls)));
+        restarted.restore_runs();
+        let restored_run = restarted
+            .get_run(&run_id)
+            .cloned()
+            .expect("the restart restores the run that stayed active");
+        let restored_sop = restarted.get_sop("forge-unconfirmed").cloned().unwrap();
+        let restored_step = restored_sop
+            .steps
+            .iter()
+            .find(|step| step.capability_id() == Some("forge.comment"))
+            .cloned()
+            .unwrap();
+        let replay_input = step_input_value(&restored_run, restored_step.number);
+        let action = restarted
+            .dispatch_deterministic_step(&run_id, &restored_sop, restored_step.number, replay_input)
+            .expect("restored forge step dispatches");
+        let outcome = restarted.drive_headless_deterministic(&run_id, action);
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an unconfirmed attempt must not be posted again automatically: {outcome:?}"
+        );
+        let events = restarted.run_events(&run_id).unwrap();
+        assert_eq!(
+            count(&events, "capability_effect_started"),
+            1,
+            "a refused replay must not write a second started marker: {events:?}"
+        );
+        let seen = format!("{outcome:?} {:?} {events:?}", restarted.get_run(&run_id));
+        assert!(
+            seen.contains("prior unconfirmed public-send attempt"),
+            "the refusal must say why: {seen}"
+        );
+    }
+
     #[test]
     fn forge_comment_rejects_agent_resolved_checkpoint() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

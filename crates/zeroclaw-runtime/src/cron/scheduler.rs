@@ -872,10 +872,12 @@ fn cron_agent_session_path(target: &SessionTarget, run_session_id: &str) -> std:
 
 /// How a job's attempts ended.
 ///
-/// `Stopped` is not a failed run: the emergency stop refused the very first
-/// attempt, so nothing ran. It must not reach `persist_job_result` (a failed
-/// run disables a one-shot job and moves a recurring job to its next
-/// occurrence), and it is not a result to announce.
+/// `Stopped` is not a failed run: the emergency stop refused an attempt, at the
+/// first or after a retry backoff, so the job is not recorded as having
+/// finished. It must not reach `persist_job_result` (a failed run disables a
+/// one-shot job and moves a recurring job to its next occurrence), and it is
+/// not a result to announce. The text is for a manual trigger, which reports
+/// it to the operator; after a retry it carries the failed attempt's output.
 enum JobRun {
     Finished(bool, String),
     Stopped(String),
@@ -949,18 +951,16 @@ async fn run_job_attempts(
         }
         // The stop is asked at the start of every attempt, for both job types:
         // a retry runs after a backoff, and the stop can be engaged during it.
-        // If the first attempt is refused nothing ran, so the job is deferred.
-        // If a retry is refused, an earlier attempt did run and failed, so the
-        // run is real and is recorded as that failure.
+        // A refusal at any attempt is a deferral, not a finished run: the
+        // scheduler releases the job and records nothing, so it runs again from
+        // its first attempt once the stop is lifted. After a retry, the text
+        // keeps the failed attempt's output for a manual trigger.
         if let Err(denied) = stop_refusal(job) {
-            return if attempt == 0 {
-                JobRun::Stopped(denied.to_string())
+            return JobRun::Stopped(if attempt == 0 {
+                denied.to_string()
             } else {
-                JobRun::Finished(
-                    false,
-                    format!("{last_output}\nretry not attempted: {denied}"),
-                )
-            };
+                format!("{last_output}\nretry not attempted: {denied}")
+            });
         }
         let (success, output) = match job.job_type {
             JobType::Shell => {
@@ -1243,8 +1243,8 @@ async fn execute_and_persist_job(
     .await;
     let (success, output) = match run {
         JobRun::Finished(success, output) => (success, output),
-        // The stop was engaged after the checks above and before the first
-        // attempt did anything: same outcome as the early refusal.
+        // The stop was engaged after the checks above, at the start of an
+        // attempt: same outcome as the early refusal.
         JobRun::Stopped(_) => {
             defer_job(&effective_config, job);
             return None;
@@ -3964,12 +3964,13 @@ mod tests {
         release_job(&config, &job.id).unwrap();
     }
 
-    /// A retry refused by the stop follows an attempt that ran and failed, so
-    /// the run is real: it is reported as that failure, not dropped, and the
-    /// refused attempt does not run the command again.
+    /// A retry refused by the stop is a deferral like a refused first attempt:
+    /// the attempt that ran and failed is not recorded as a finished run. The
+    /// text keeps that attempt's output for a manual trigger, and the refused
+    /// attempt does not run the command again.
     #[tokio::test]
     #[cfg(not(target_os = "windows"))]
-    async fn a_retry_the_stop_refuses_reports_the_attempt_that_did_run() {
+    async fn a_retry_the_stop_refuses_is_a_deferral_that_keeps_the_failed_output() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
         config.reliability.scheduler_retries = 2;
@@ -3997,17 +3998,81 @@ mod tests {
         )
         .await;
         match run {
-            JobRun::Finished(success, output) => {
-                assert!(!success);
-                assert!(output.contains("retry not attempted"), "{output}");
-                assert!(output.contains("refused by test gate"), "{output}");
+            JobRun::Stopped(text) => {
+                assert!(text.contains("retry not attempted"), "{text}");
+                assert!(text.contains("refused by test gate"), "{text}");
             }
-            JobRun::Stopped(refusal) => {
-                panic!("an attempt already ran, this is not a deferral: {refusal}")
+            JobRun::Finished(success, output) => {
+                panic!("a refused retry is a deferral, not a finished run: {success} {output}")
             }
         }
         let attempts = std::fs::read_to_string(config.data_dir.join("attempts.log")).unwrap();
         assert_eq!(attempts.lines().count(), 1, "{attempts}");
+    }
+
+    /// The scheduler side of the same case: a stop engaged during the retry
+    /// backoff leaves a one-shot job enabled with no run, no result and no
+    /// schedule change, and the lock released.
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn a_stop_engaged_during_a_retry_backoff_leaves_the_job_unrecorded() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.reliability.scheduler_retries = 2;
+        config.reliability.provider_backoff_ms = 1;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["sh".into()];
+        tokio::fs::write(
+            config.data_dir.join("fail-and-count.sh"),
+            "#!/bin/sh\necho ran >> attempts.log\nexit 1\n",
+        )
+        .await
+        .unwrap();
+        let at = Utc::now() + ChronoDuration::hours(1);
+        let job = cron::add_shell_job(
+            &config,
+            TEST_AGENT,
+            None,
+            Schedule::At { at },
+            "sh ./fail-and-count.sh",
+        )
+        .unwrap();
+        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+
+        // Work checks: `execute_and_persist_job` (1) and the first attempt (2)
+        // pass; the retry after the backoff (3) is refused.
+        let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            DenyWorkAfterGate::after(2),
+            execute_and_persist_job(
+                &config,
+                &test_security(&config),
+                TEST_AGENT,
+                &job,
+                "retry-stop-cron",
+                None,
+            ),
+        )
+        .await;
+
+        assert!(
+            result.is_none(),
+            "a deferred job is not a result: {result:?}"
+        );
+        let attempts = std::fs::read_to_string(config.data_dir.join("attempts.log")).unwrap();
+        assert_eq!(attempts.lines().count(), 1, "{attempts}");
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        let after = cron::get_job(&config, &job.id).unwrap();
+        assert!(after.enabled, "a deferred one-shot job must stay enabled");
+        assert!(after.last_status.is_none());
+        assert_eq!(after.next_run, job.next_run, "the schedule must not move");
+        assert!(
+            claim_job(&config, &job.id, Utc::now()).unwrap(),
+            "the in-flight lock must be released so the job is claimable again"
+        );
+        release_job(&config, &job.id).unwrap();
     }
 
     /// Jobs the stop refuses must not hold the `max_tasks` slots: with one slot
