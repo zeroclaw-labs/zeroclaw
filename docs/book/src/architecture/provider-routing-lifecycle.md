@@ -93,6 +93,16 @@ included in the prompt count, never added twice. Generation usage does not repor
 cache creation, so that count remains absent. Authentication, request construction
 and input marker rendering retain their existing owners.
 
+OpenAI-compatible output decoding preserves structured content parts, thinking
+blocks, tool extensions, unknown fields, served model and finish observations.
+Streaming checkpoints include received tool argument fragments, so interruption
+does not erase an in-progress provider proposal. Buffered output blocks retain
+original tool arguments while the existing execution projection keeps its strict
+argument normalization; rewritten call identities retain their original provider
+identity in supplemental metadata. Native text-returning dispatch already uses
+the structured response path before projection, so this adapter adds no second
+capture owner. Input marker and tool-result rendering remain unchanged here.
+
 The shared SSE completion guard reports `MissingFinal` when its adapter's
 required completion signal is absent. Anthropic read deadlines report
 `ResponseTimeout`; other reader errors keep their original I/O cause. These
