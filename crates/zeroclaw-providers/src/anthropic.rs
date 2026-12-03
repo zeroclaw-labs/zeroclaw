@@ -4396,6 +4396,9 @@ data: {\"type\":\"message_stop\"}\n\n"
         let states: Vec<&str> = events
             .iter()
             .map(|e| match e.as_ref() {
+                Ok(StreamEvent::ContentPosition(_)) => "position",
+                Ok(StreamEvent::OutputBlock(_)) => "output_block",
+                Ok(StreamEvent::ProtocolMetadata(_)) => "protocol_metadata",
                 Ok(StreamEvent::TextDelta(_)) => "text",
                 Ok(StreamEvent::ThinkingDelta(_)) => "thinking",
                 Ok(StreamEvent::OutputBlock(_)) => "output_block",
