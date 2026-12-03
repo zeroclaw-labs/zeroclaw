@@ -87,9 +87,9 @@ pub(crate) async fn finish_sse_stream(
         "stream: SSE connection closed before completion signal — truncated response, surfacing error"
     );
     let _ = tx
-        .send(Err(::zeroclaw_api::model_provider::StreamError::Http(
-            format!("SSE stream closed before {completion_signal}: response truncated"),
-        )))
+        .send(Err(
+            ::zeroclaw_api::model_provider::StreamError::MissingFinal(completion_signal.into()),
+        ))
         .await;
 }
 
@@ -162,9 +162,13 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(4);
         super::finish_sse_stream(&tx, false, "message_stop").await;
         match rx.recv().await {
-            Some(Err(StreamError::Http(msg))) => {
-                assert!(msg.contains("truncated"), "got: {msg}");
-                assert!(msg.contains("message_stop"), "got: {msg}");
+            Some(Err(StreamError::MissingFinal(signal))) => {
+                assert_eq!(signal, "message_stop");
+                assert!(
+                    StreamError::MissingFinal(signal)
+                        .to_string()
+                        .contains("truncated")
+                );
             }
             other => panic!("expected truncation StreamError, got {other:?}"),
         }

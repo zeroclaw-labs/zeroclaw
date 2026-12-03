@@ -10366,7 +10366,7 @@ mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(StreamError::Http(msg))) if msg.contains("truncated")
+                Some(Err(StreamError::MissingFinal(signal))) if signal == "[DONE] or finish_reason"
             ),
             "expected truncation error, got: {events:?}"
         );

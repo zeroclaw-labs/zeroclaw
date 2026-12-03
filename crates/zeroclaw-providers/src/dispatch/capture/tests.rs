@@ -2082,3 +2082,311 @@ async fn native_http_header_and_error_frame_evidence_survives_protocol_adapters(
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn native_anthropic_preserves_complete_and_interrupted_wire_observations() {
+    let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+    for backend in ["sqlite", "jsonl"] {
+        for (completed, forced_nonstream) in [(false, false), (true, false), (true, true)] {
+            let h = Harness::new(backend);
+            let requests = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+            let recorded = requests.clone();
+            let signature = "sk-fixture-signature";
+            let thinking = "weigh the options token=fixture-secret";
+            let signed = serde_json::json!({"thinking":thinking,"signature":signature}).to_string();
+            let opaque =
+                serde_json::json!({"type":"redacted_thinking","data":"sk-opaque-continuation"});
+            let native_response = serde_json::json!({
+                "model":"claude-sonnet-4-6",
+                "content":[
+                    {"type":"thinking","thinking":thinking,"signature":signature},
+                    opaque.clone(),
+                    {"type":"text","text":"answer"},
+                    {"type":"tool_use","id":"call_fixture","name":"fixture","input":{"query":"hello"}},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAEC"}},
+                    {"type":"future_content","result":"retained"},
+                ],
+                "stop_reason":"end_turn",
+            });
+            let mut frames = vec![
+                serde_json::json!({"type":"message_start","message":{"id":"fixture","model":"claude-sonnet-4-6"}}),
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":thinking}}),
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":signature,"api_key":"fixture-secret"}}),
+            ];
+            if completed {
+                frames.extend([
+                    serde_json::json!({"type":"content_block_stop","index":0}),
+                    serde_json::json!({"type":"content_block_start","index":1,"content_block":opaque}),
+                    serde_json::json!({"type":"content_block_stop","index":1}),
+                    serde_json::json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}),
+                    serde_json::json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"answer"}}),
+                    serde_json::json!({"type":"content_block_stop","index":2}),
+                    serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                    serde_json::json!({"type":"message_stop"}),
+                ]);
+            }
+            let wire = frames
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>();
+            let app = axum::Router::new().route(
+                "/v1/messages",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let recorded = recorded.clone();
+                    let wire = wire.clone();
+                    let native_response = native_response.clone();
+                    async move {
+                        let mut requests = recorded.lock().await;
+                        requests.push(body);
+                        if requests.len() == 1 && !forced_nonstream {
+                            axum::response::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(axum::body::Body::from(wire))
+                                .unwrap()
+                        } else if requests.len() == 1 {
+                            axum::response::Response::builder()
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(native_response.to_string()))
+                                .unwrap()
+                        } else {
+                            axum::response::Response::builder()
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(
+                                    serde_json::json!({
+                                        "content":[{"type":"text","text":"continued"}],
+                                        "stop_reason":"end_turn",
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap()
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = ::zeroclaw_spawn::spawn!(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let provider = crate::anthropic::AnthropicModelProvider::builder("fixture")
+                .credential(Some("fixture-key"))
+                .base_url(&format!("http://{address}"))
+                .build();
+            let messages = [ChatMessage::user("fixture")];
+            let events = scope_provider_capture(h.admission.clone(), async {
+                ProviderDispatch::from_ref(&provider)
+                    .stream_chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
+                                budget_tokens: 2_048,
+                                display: if forced_nonstream {
+                                    None
+                                } else {
+                                    Some(zeroclaw_api::model_provider::ThinkingDisplay::Updates)
+                                },
+                            }),
+                        },
+                        "claude-sonnet-4-6",
+                        None,
+                        StreamOptions::new(true),
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await;
+            assert_eq!(events.iter().all(Result::is_ok), completed);
+            let history = h.events();
+            let response: ProviderResponsePayload = history
+                .iter()
+                .find_map(|event| match &event.body.data {
+                    EventData::ProviderAttemptCompleted { response_ref, .. } => {
+                        Some(h.payload(response_ref))
+                    }
+                    EventData::InvocationOutcomeUnknown {
+                        observed_partial_ref: Some(response_ref),
+                        ..
+                    } => Some(h.payload(response_ref)),
+                    _ => None,
+                })
+                .expect("durable response");
+            if !completed {
+                let diagnostic = history
+                    .iter()
+                    .find_map(|event| match &event.body.data {
+                        EventData::InvocationOutcomeUnknown {
+                            error_ref: Some(reference),
+                            ..
+                        } => Some(h.payload::<ProviderDiagnostic>(reference)),
+                        _ => None,
+                    })
+                    .expect("interrupted diagnostic");
+                assert_eq!(diagnostic.error_key, "provider_missing_final");
+                assert_eq!(diagnostic.stage, DiagnosticStage::ConsumeStream);
+            }
+            let partial = response.blocks.iter().find_map(|block| match block {
+                ResponseBlock::Reasoning {
+                    representation_kind,
+                    payload_ref,
+                    completion: ContentCompletion::Partial,
+                    replay_requirement,
+                } if representation_kind == "signature_delta"
+                    && replay_requirement == "display_only" =>
+                {
+                    Some(h.payload::<serde_json::Value>(payload_ref))
+                }
+                _ => None,
+            });
+            if forced_nonstream {
+                assert!(partial.is_none());
+            } else {
+                let partial = partial.expect("durable partial signature");
+                assert_eq!(partial["activity"]["delta"]["signature"], signature);
+                assert_eq!(partial["activity"]["delta"]["api_key"], "fixture-secret");
+            }
+            let readable = response
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    ResponseBlock::Reasoning {
+                        representation_kind,
+                        payload_ref,
+                        ..
+                    } if representation_kind == "human_readable_delta" => {
+                        Some(h.bytes(payload_ref))
+                    }
+                    _ => None,
+                })
+                .expect("original readable thinking");
+            assert_eq!(readable, thinking.as_bytes());
+            let finalized = response
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ResponseBlock::Reasoning {
+                        representation_kind,
+                        payload_ref,
+                        completion: ContentCompletion::Complete,
+                        ..
+                    } if representation_kind == crate::anthropic::SIGNED_REPLAY_REPRESENTATION => {
+                        Some(h.bytes(payload_ref))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                finalized,
+                if completed {
+                    vec![signed.as_bytes().to_vec()]
+                } else {
+                    vec![]
+                }
+            );
+            assert!(!response.blocks.iter().any(|block| matches!(block,
+                ResponseBlock::Reasoning { representation_kind, .. } if representation_kind == "provider_replay"
+            )), "compatibility projection must not create a second canonical copy");
+            if completed {
+                let retained_opaque = response
+                    .blocks
+                    .iter()
+                    .find_map(|block| match block {
+                        ResponseBlock::Reasoning {
+                            representation_kind,
+                            payload_ref,
+                            ..
+                        } if representation_kind == "redacted_thinking" => {
+                            Some(h.bytes(payload_ref))
+                        }
+                        _ => None,
+                    })
+                    .expect("opaque continuation");
+                assert_eq!(retained_opaque, opaque.to_string().as_bytes());
+                if forced_nonstream {
+                    let block_kinds: Vec<_> = response
+                        .blocks
+                        .iter()
+                        .filter(|block| !matches!(block, ResponseBlock::Other { type_name, .. } if type_name == "provider.content_metadata"))
+                        .map(|block| match block {
+                            ResponseBlock::Reasoning { .. } => "reasoning",
+                            ResponseBlock::Text { .. } => "text",
+                            ResponseBlock::ToolCall { .. } => "tool",
+                            ResponseBlock::Media { .. } => "media",
+                            ResponseBlock::Other { .. } => "other",
+                        })
+                        .collect();
+                    assert_eq!(
+                        block_kinds,
+                        [
+                            "reasoning",
+                            "reasoning",
+                            "reasoning",
+                            "text",
+                            "tool",
+                            "media",
+                            "other"
+                        ]
+                    );
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, Ok(StreamEvent::TextDelta(_))))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, Ok(StreamEvent::ToolCall(_))))
+                            .count(),
+                        1
+                    );
+                    let media = response
+                        .blocks
+                        .iter()
+                        .find_map(|block| match block {
+                            ResponseBlock::Media {
+                                received: MediaReceived::Captured { representation_ref },
+                                ..
+                            } => Some(h.bytes(representation_ref)),
+                            _ => None,
+                        })
+                        .expect("forced nonstream retains received image bytes");
+                    assert_eq!(media, [0, 1, 2]);
+                    assert!(response.blocks.iter().any(|block| matches!(block,
+                        ResponseBlock::Other { type_name, .. } if type_name == "future_content"
+                    )));
+                    let served = history
+                        .iter()
+                        .find_map(|event| match &event.body.data {
+                            EventData::ProviderAttemptCompleted {
+                                served_attribution_ref: Some(reference),
+                                ..
+                            } => Some(h.payload::<serde_json::Value>(reference)),
+                            _ => None,
+                        })
+                        .expect("served model retains protocol attribution");
+                    assert_eq!(served["model"], "claude-sonnet-4-6");
+                    let finish: serde_json::Value = h.payload(
+                        response
+                            .finish_evidence_ref
+                            .as_ref()
+                            .expect("protocol finish evidence"),
+                    );
+                    assert_eq!(finish["stop_reason"], "end_turn");
+                }
+                let continuation = events
+                    .into_iter()
+                    .filter_map(|event| match event.unwrap() {
+                        StreamEvent::ReasoningFinalized(value) => Some(value),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                assert_eq!(continuation, format!("{signed}\n{opaque}"));
+                assert_eq!(requests.lock().await.len(), 1);
+            }
+            server.abort();
+        }
+    }
+}
