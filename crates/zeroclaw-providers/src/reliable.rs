@@ -4383,6 +4383,82 @@ mod tests {
     use std::sync::Arc;
     use zeroclaw_api::tool::ToolSpec;
 
+    #[tokio::test]
+    async fn capture_stop_prevents_retry_and_fallback_on_every_buffered_entrypoint() {
+        struct CaptureStopProvider(Arc<AtomicUsize>);
+
+        impl zeroclaw_api::attribution::Attributable for CaptureStopProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::System
+            }
+
+            fn alias(&self) -> &str {
+                "capture-stop-fixture"
+            }
+        }
+
+        #[async_trait]
+        impl ModelProvider for CaptureStopProvider {
+            async fn chat_with_system(
+                &self,
+                _system: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(zeroclaw_api::session_events::capture::capture_stopped(
+                    anyhow::anyhow!("429 transient fixture beneath an execution fence"),
+                ))
+            }
+        }
+
+        for entrypoint in 0..4 {
+            let primary_calls = Arc::new(AtomicUsize::new(0));
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "fixture",
+                vec![
+                    (
+                        "primary".into(),
+                        Box::new(CaptureStopProvider(primary_calls.clone())),
+                    ),
+                    (
+                        "fallback".into(),
+                        Box::new(CaptureStopProvider(fallback_calls.clone())),
+                    ),
+                ],
+                2,
+                1,
+            );
+            let messages = [ChatMessage::user("fixture")];
+            let result = match entrypoint {
+                0 => provider
+                    .chat_with_system(None, "fixture", "model", None)
+                    .await
+                    .map(|_| ()),
+                1 => provider
+                    .chat_with_history(&messages, "model", None)
+                    .await
+                    .map(|_| ()),
+                2 => provider
+                    .chat_with_tools(&messages, &[], "model", None)
+                    .await
+                    .map(|_| ()),
+                _ => provider
+                    .chat(ChatRequest::new(&messages), "model", None)
+                    .await
+                    .map(|_| ()),
+            };
+            let error = result.expect_err("capture fence must propagate");
+            assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                &error
+            ));
+            assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
     struct PolicyProbeProvider {
         fail: bool,
         stream_calls: Arc<AtomicUsize>,
