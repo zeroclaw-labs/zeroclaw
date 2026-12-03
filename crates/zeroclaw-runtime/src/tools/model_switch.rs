@@ -316,7 +316,7 @@ impl ModelSwitchTool {
         let family = provider_ref
             .split_once('.')
             .map_or(provider_ref, |(family, _)| family);
-        let config_for_build = (*self.config).clone();
+        let config_for_build = Arc::clone(&self.config);
         let provider_ref_for_build = provider_ref.to_string();
         let provider = tokio::task::spawn_blocking(move || {
             zeroclaw_providers::create_model_provider_from_ref(

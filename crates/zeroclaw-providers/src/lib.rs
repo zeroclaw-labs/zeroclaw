@@ -399,16 +399,19 @@ fn qwen_oauth_token_expired(credentials: &QwenOauthCredentials) -> bool {
     expiry_millis <= now_millis.saturating_add(30_000)
 }
 
-/// Execute a synchronous closure that constructs or drops a
-/// `reqwest::blocking::Client` without panicking if the caller is currently
-/// executing on a Tokio runtime thread.
+/// Run a closure that builds and uses a `reqwest::blocking::Client` from code
+/// that may be running on a Tokio runtime thread.
 ///
-/// `reqwest::blocking::Client` owns an internal Tokio runtime; constructing or
-/// dropping it directly on a Tokio worker panics with `"Cannot drop a runtime
-/// in a context where blocking is not allowed"`, which aborts the daemon under
-/// `panic = "abort"`. Offloading to a scoped OS thread whenever an outer Tokio
-/// handle is active eliminates that panic path while preserving synchronous
-/// factory signatures.
+/// A blocking client waits for its own runtime thread. In debug builds reqwest
+/// first checks that the caller is not inside a runtime, and inside one it
+/// panics with "Cannot drop a runtime in a context where blocking is not
+/// allowed". Release builds skip that check and block the calling worker for
+/// the whole request instead. Inside a runtime this runs the closure on a
+/// scoped OS thread, which removes the debug-build panic (including inside
+/// `spawn_blocking`, where `Handle::try_current()` is still `Ok` and the extra
+/// scoped thread hop is harmless). The caller still waits for the closure, so
+/// async callers keep their workers free only by building providers on
+/// `spawn_blocking`.
 pub(crate) fn run_blocking_http_safely<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|scope| {
@@ -6949,5 +6952,76 @@ mod context_window_discovery_tests {
             client.is_ok()
         });
         assert!(status);
+    }
+
+    /// The Qwen endpoint override is process-wide; these tests take turns.
+    static QWEN_TOKEN_ENDPOINT_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A one-shot token endpoint on its own OS thread, so it answers whatever
+    /// the test runtime is doing. Yields the request it received.
+    fn qwen_token_endpoint_once() -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/oauth2/token", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap();
+                }
+                request.push_str(&line);
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            request.push_str(&String::from_utf8_lossy(&body));
+            let reply = r#"{"access_token":"refreshed-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            request
+        });
+        (url, server)
+    }
+
+    /// Calls the real Qwen refresh helper from the test's runtime thread, the
+    /// way a provider factory does when it runs on an async worker.
+    fn refresh_qwen_from_the_runtime_thread() {
+        let _lock = QWEN_TOKEN_ENDPOINT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (url, server) = qwen_token_endpoint_once();
+        let _reset = scopeguard::guard((), |()| super::set_qwen_oauth_endpoint_for_test(None));
+        super::set_qwen_oauth_endpoint_for_test(Some(url));
+
+        let refreshed = super::refresh_qwen_oauth_access_token("old-refresh", "client-id")
+            .expect("the refresh must complete on a runtime thread");
+
+        assert_eq!(refreshed.access_token.as_deref(), Some("refreshed-access"));
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("rotated-refresh"));
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /oauth2/token "), "{request}");
+        assert!(request.contains("grant_type=refresh_token"), "{request}");
+        assert!(request.contains("refresh_token=old-refresh"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn qwen_oauth_refresh_completes_on_a_current_thread_runtime() {
+        refresh_qwen_from_the_runtime_thread();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qwen_oauth_refresh_completes_on_a_multi_thread_runtime() {
+        refresh_qwen_from_the_runtime_thread();
     }
 }
