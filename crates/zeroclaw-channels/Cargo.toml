@@ -175,6 +175,7 @@ jsonwebtoken = { version = "10", optional = true, default-features = false, feat
   "use_pem",
 ] }
 thiserror = { version = "2.0", optional = true }
+zeroclaw-gemini-live = { workspace = true, optional = true }
 
 [features]
 default = ["default-channels"]
@@ -207,6 +208,7 @@ channels-full = [
   "channel-reddit",
   "channel-signal",
   "channel-slack",
+  "channel-speech-to-speech",
   "channel-twitter",
   "channel-voice-call",
   "channel-wecom",
@@ -280,6 +282,7 @@ channel-clawdtalk = []
 channel-webhook = ["dep:axum"]
 channel-whatsapp-cloud = []
 channel-voice-call = ["dep:axum"]
+channel-speech-to-speech = ["dep:zeroclaw-gemini-live"]
 channel-acp-server = ["dep:zeroclaw-tools"]
 channel-matrix = ["dep:matrix-sdk", "dep:mime_guess", "dep:zeroclaw-tools"]
 voice-wake = ["dep:cpal"]
