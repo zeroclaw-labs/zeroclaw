@@ -253,19 +253,15 @@ impl Recorder {
         payloads: &mut Vec<PayloadRecord>,
     ) -> anyhow::Result<StoredPayloadRef> {
         let bytes = match codec {
-            // Provider continuation is already a protocol content surface.
-            // Its signed/opaque bytes must survive a request round trip exactly.
-            "session.reasoning/v1" => bytes,
+            // Provider continuation and argument strings are protocol content.
+            // Preserve their exact bytes independently of execution decoding.
+            "session.reasoning/v1" | "session.tool-arguments/v1" => bytes,
             "session.text/v1"
             | "session.error-detail/v1"
             | "session.tool-result/v1"
             | "session.locator/v1" => {
                 let text = std::str::from_utf8(&bytes)?;
                 text.to_owned().into_bytes()
-            }
-            "session.tool-arguments/v1" => {
-                let arguments: serde_json::Value = serde_json::from_slice(&bytes)?;
-                canonical_json(&arguments)?
             }
             _ => bytes,
         };
