@@ -118,14 +118,16 @@ export default function AgentDrawer({
   const perAgentBackend = agent.memoryBackend.trim();
   const agentOwnsBackend =
     perAgentBackend === 'markdown' || perAgentBackend === 'none';
-  const backendKind = (reference: string) =>
-    reference.split('.')[0]?.trim() || 'sqlite';
+  const backendKind = (reference: string): string | null =>
+    reference.split('.')[0]?.trim() || null;
   const effectiveMemoryBackend = agentOwnsBackend
     ? backendKind(perAgentBackend)
-    : backendKind(agent.defaultMemoryBackend || 'sqlite');
+    : backendKind(agent.defaultMemoryBackend);
   const memoryBackendLabel = agentOwnsBackend
-    ? effectiveMemoryBackend
-    : `${effectiveMemoryBackend} (${t('agent.memory_backend_inherited')})`;
+    ? (effectiveMemoryBackend ?? perAgentBackend)
+    : effectiveMemoryBackend
+      ? `${effectiveMemoryBackend} (${t('agent.memory_backend_inherited')})`
+      : t('agent.memory_backend_inherited');
 
   return (
     <div
@@ -250,7 +252,9 @@ export default function AgentDrawer({
               title={
                 agentOwnsBackend
                   ? `${t('agent.memory_backend_title_prefix')} ${effectiveMemoryBackend}`
-                  : `${t('agent.memory_backend_default_title')} ${effectiveMemoryBackend}`
+                  : effectiveMemoryBackend
+                    ? `${t('agent.memory_backend_default_title')} ${effectiveMemoryBackend}`
+                    : t('agent.memory_backend_default_title')
               }
             >
               <Database className="h-3 w-3 flex-shrink-0" />

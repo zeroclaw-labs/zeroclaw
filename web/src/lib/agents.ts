@@ -11,7 +11,8 @@ export interface AgentSummary {
    * string when unset (the agent inherits the install-wide backend). */
   memoryBackend: string;
   /** Install-wide `[memory].backend` dotted reference, used when this agent
-   * has no per-agent override. */
+   * has no per-agent override. Empty when the lookup failed, so callers show
+   * the value as unknown instead of guessing `sqlite`. */
   defaultMemoryBackend: string;
   skillBundles: string[];
   knowledgeBundles: string[];
@@ -84,9 +85,12 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
     .then(({ entries }) => {
       const entry = entries.find((e) => e.path === 'memory.backend');
       const raw = entryValue(entry ?? { populated: false });
+      // A missing entry means the config default (`sqlite`). A failed lookup
+      // returns empty below, so the drawer does not report a backend it
+      // could not confirm.
       return typeof raw === 'string' && raw.trim() ? raw : 'sqlite';
     })
-    .catch(() => 'sqlite');
+    .catch(() => '');
 
   // Reverse-build agent → peer_groups in parallel with the per-agent walks.
   // listProps('peer_groups.<alias>.agents') is the field that names members.
