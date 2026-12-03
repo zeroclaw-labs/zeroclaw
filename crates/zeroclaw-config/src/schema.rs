@@ -641,7 +641,7 @@ pub struct Config {
     #[group = "Agent"]
     pub hooks: HooksConfig,
 
-    /// Hardware configuration (wizard-driven physical world setup).
+    /// Hardware configuration (physical world setup).
     #[serde(default)]
     #[nested]
     pub hardware: HardwareConfig,
@@ -765,7 +765,8 @@ pub struct Config {
     #[group = "Integrations"]
     pub codex_cli: CodexCliConfig,
 
-    /// Gemini CLI tool configuration (`[gemini_cli]`).
+    /// Gemini CLI tool configuration (`[gemini_cli]`). Removed; enabling it
+    /// fails validation.
     #[serde(default)]
     #[nested]
     #[group = "Integrations"]
@@ -1232,7 +1233,7 @@ pub struct ModelProviderConfig {
 // - Family with computed-endpoint template: see `AzureModelProviderConfig`
 // - Multi-region family with a required `endpoint` field: see `MoonshotModelProviderConfig`
 //
-// The `ModelProviders` container in `crates/zeroclaw-config/src/model_providers.rs`
+// The `ModelProviders` container in `crates/zeroclaw-config/src/providers.rs`
 // holds a typed slot per family; the runtime impls in zeroclaw-providers
 // consume the typed configs directly.
 
@@ -1561,6 +1562,23 @@ pub struct OpenRouterModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
+    /// OpenRouter Management API key used only for account-level credit
+    /// reporting. This credential is never used for model inference and is
+    /// never returned by the gateway. When unset, the dashboard omits the
+    /// OpenRouter credit balance card.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_api_key: Option<String>,
+    /// Enable the dashboard credit balance card for this OpenRouter alias.
+    /// Disabled by default. Requires a Management API key and an enabled agent
+    /// using this alias. Turning this off preserves both stored API keys and
+    /// does not affect model inference.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub credit_balance_enabled: bool,
 }
 
 // ── Ollama (local-default endpoint) ──
@@ -2737,6 +2755,64 @@ pub struct CheaperInferenceModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Bf16Endpoint {
+    #[default]
+    Default,
+}
+
+impl Bf16Endpoint {
+    /// Canonical bf16.ai endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `Bf16ModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.bf16.ai/v1";
+}
+
+impl ModelEndpoint for Bf16Endpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.bf16"]
+pub struct Bf16ModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod bf16_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_endpoint_uri() {
+        assert_eq!(Bf16Endpoint::Default.uri(), "https://api.bf16.ai/v1");
+    }
+
+    #[test]
+    fn bf16_config_deserializes_with_defaults() {
+        let cfg: Bf16ModelProviderConfig = toml::from_str(
+            r#"
+            model = "deepseek/deepseek-v4.1-flash-uncensored"
+            api_key = "sk-bf16-v1-test"
+            "#,
+        )
+        .expect("bf16 config should deserialize");
+        assert_eq!(
+            cfg.base.model.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash-uncensored")
+        );
+        assert_eq!(cfg.base.api_key.as_deref(), Some("sk-bf16-v1-test"));
+    }
+}
+
 #[cfg(test)]
 mod cheaperinference_tests {
     use super::*;
@@ -3138,7 +3214,27 @@ pub struct GeminiModelProviderConfig {
     pub oauth_project: Option<String>,
 }
 
-// ── Gemini CLI (subprocess wrapper) ──
+// ── Gemini CLI (subprocess wrapper, retired) ──
+
+/// Why a `[providers.models.gemini_cli.<alias>]` entry is refused, and what to
+/// use instead. Shared by config validation and the provider factory so both
+/// surfaces tell the operator the same migration path.
+pub const GEMINI_CLI_PROVIDER_RETIRED: &str = "the `gemini_cli` model provider is retired: \
+     Google replaced Gemini CLI with Antigravity CLI, and Gemini CLI stopped serving Google AI \
+     free, Pro, and Ultra accounts on June 18, 2026. Move this alias to \
+     `[providers.models.antigravity_cli.<alias>]` (Antigravity CLI over `agy acp`, with a Gemini \
+     API key, Agent Platform, or Gemini Enterprise) or to `[providers.models.gemini.<alias>]` \
+     with an API key, point agent `model_provider` references at the new alias, then remove \
+     the `gemini_cli` section";
+
+/// Why an enabled `[gemini_cli]` tool section is refused, and what to use
+/// instead. The tool implementation is removed; the section still parses so
+/// existing configs load and are told what changed.
+pub const GEMINI_CLI_TOOL_RETIRED: &str = "the `gemini_cli` tool is removed: Google replaced \
+     Gemini CLI with Antigravity CLI, and Gemini CLI stopped serving Google AI free, Pro, and \
+     Ultra accounts on June 18, 2026. Set `[gemini_cli] enabled = false` (or delete the \
+     section) and delegate coding tasks to `claude_code`, `codex_cli`, or `opencode_cli`; an \
+     Antigravity CLI coding tool is tracked in zeroclaw-labs/zeroclaw#11075";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -3156,6 +3252,9 @@ impl ModelEndpoint for GeminiCliEndpoint {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.gemini_cli"]
+/// Retired. Kept so existing configs still parse and fail validation with
+/// [`GEMINI_CLI_PROVIDER_RETIRED`] instead of being dropped silently. Use
+/// `[providers.models.antigravity_cli.<alias>]` instead.
 pub struct GeminiCliModelProviderConfig {
     #[nested]
     #[serde(flatten)]
@@ -3188,7 +3287,9 @@ pub struct GrokCliModelProviderConfig {
     /// at spawn time. The default is empty so unrelated daemon secrets remain
     /// blocked. `XAI_API_KEY` is the sole supported provider-owned name and
     /// enables API-key authentication when explicitly listed and non-empty;
-    /// other `XAI_*` and all `GROK_*` names are rejected.
+    /// other `XAI_*` and all `GROK_*` names are rejected. The typed alias
+    /// `api_key` is the alternative to listing `XAI_API_KEY`; setting both is
+    /// rejected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[credential_class = "legacy_env_path"]
     pub env_passthrough: Vec<String>,
@@ -3206,6 +3307,88 @@ pub struct GrokCliModelProviderConfig {
     /// one ACP request. When unset, ZeroClaw uses 4 MiB. Values must be
     /// between 1 MiB and 64 MiB; the provider rejects invalid values when it
     /// is constructed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_acp_stdout_bytes: Option<usize>,
+}
+
+// ── Antigravity CLI (ACP subprocess) ──
+
+/// How the `agy acp` child authenticates for an `antigravity_cli` alias.
+///
+/// ZeroClaw is an outer harness that injects its own system prompt, so
+/// Google's current Antigravity terms permit only API-key, Agent Platform,
+/// and Gemini Enterprise sign-in for it. Personal Google sign-in is accepted
+/// by the schema but refused when the provider is built.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityCliAuthMethod {
+    /// Gemini Developer API key from this alias's `api_key` secret. The key
+    /// is sent to the child over ACP stdin, never in argv or the environment.
+    #[default]
+    GeminiApiKey,
+    /// Gemini Enterprise Agent Platform (formerly Vertex AI) with Application
+    /// Default Credentials.
+    AgentPlatform,
+    /// Gemini Enterprise sign-in cached in this alias's isolated Antigravity
+    /// state directory. Explicit opt-in; the provider refuses sessions whose
+    /// reported tier is not a business tier.
+    OauthBusiness,
+    /// Personal Google sign-in. Refused: Google's Antigravity terms do not
+    /// currently permit consumer sign-in inside third-party harnesses.
+    OauthPersonal,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.antigravity_cli"]
+pub struct AntigravityCliModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+    /// Absolute path or bare executable name for the Antigravity CLI
+    /// (default: `agy`). Bare names resolve only from absolute PATH
+    /// directories; empty and relative PATH entries are ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    /// Required absolute working directory for the `agy acp` subprocess and
+    /// ACP session boundary. The directory must exist when the provider is
+    /// built.
+    pub working_directory: String,
+    /// Authentication method for the child. Defaults to `gemini_api_key`,
+    /// which requires this alias's `api_key`. `oauth_personal` is refused.
+    #[serde(default)]
+    pub auth_method: AntigravityCliAuthMethod,
+    /// Absolute directory for this alias's Antigravity state (`agy
+    /// --gemini-dir`). Defaults to `<zeroclaw dir>/antigravity_cli/<alias>`
+    /// so a personal sign-in cached in `~/.gemini` is never reused. It must
+    /// be a real directory (not a link) owned by the user running ZeroClaw;
+    /// it is created, or tightened, to owner-only access. For
+    /// `oauth_business`, sign in once with `agy acp --login --gemini-dir
+    /// <this directory>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_directory: Option<String>,
+    /// Extra environment variable names inherited by the `agy` subprocess,
+    /// resolved from the ZeroClaw process environment at spawn time (for
+    /// example `GOOGLE_CLOUD_PROJECT` for `agent_platform`). Gemini API key
+    /// variables are rejected; use the typed `api_key` instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[credential_class = "legacy_env_path"]
+    pub env_passthrough: Vec<String>,
+    /// Extra `agy acp` flags. Only known flags are accepted:
+    /// `--sandbox`, `--dangerously-skip-permissions`,
+    /// `--process-per-session`, `--include-default-customizations=<bool>`,
+    /// `--add-dir <dir>`, and `--agent <name>`. Transport, state, login,
+    /// telemetry, logging, and endpoint flags are reserved.
+    /// `--dangerously-skip-permissions` also authorizes ZeroClaw to approve
+    /// the child's permission requests for this alias.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+    /// Maximum cumulative stdout bytes accepted from `agy acp` for one ACP
+    /// request. When unset, ZeroClaw uses 4 MiB. Values must be between
+    /// 1 MiB and 64 MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_acp_stdout_bytes: Option<usize>,
 }
@@ -3880,6 +4063,7 @@ impl_default_family_endpoint! {
     CloudflareModelProviderConfig,
     AtlasCloudModelProviderConfig,
     CheaperInferenceModelProviderConfig,
+    Bf16ModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -3890,6 +4074,7 @@ impl_default_family_endpoint! {
     GeminiModelProviderConfig,
     GeminiCliModelProviderConfig,
     GrokCliModelProviderConfig,
+    AntigravityCliModelProviderConfig,
     LmstudioModelProviderConfig,
     LlamacppModelProviderConfig,
     SglangModelProviderConfig,
@@ -4533,16 +4718,15 @@ impl Default for AliasedAgentConfig {
 }
 
 impl AliasedAgentConfig {
-    /// True when this agent has the bindings required to dispatch a turn:
-    /// enabled, non-empty `model_provider`, `risk_profile`, and
-    /// `runtime_profile`. `Config::validate()` emits the per-field errors
-    /// that, when all passed, mean this returns `true`.
+    /// True when this agent can take a turn: enabled, with a non-empty
+    /// `model_provider` and `risk_profile`. A `runtime_profile` is optional;
+    /// a turn without one runs on the global runtime defaults, and
+    /// `Config::validate()` accepts an enabled agent that omits one.
     #[must_use]
     pub fn is_dispatchable(&self) -> bool {
         self.enabled
             && !self.model_provider.trim().is_empty()
             && !self.risk_profile.trim().is_empty()
-            && !self.runtime_profile.trim().is_empty()
     }
 }
 
@@ -5734,7 +5918,7 @@ where
     Ok(value.filter(|s| !s.trim().is_empty()))
 }
 
-// ── Hardware Config (wizard-driven) ─────────────────────────────
+// ── Hardware Config ─────────────────────────────
 
 /// Hardware transport mode.
 #[derive(
@@ -5760,7 +5944,7 @@ impl std::fmt::Display for HardwareTransport {
     }
 }
 
-/// Wizard-driven hardware configuration for physical world interaction.
+/// Hardware configuration for physical world interaction.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "hardware"]
@@ -5791,13 +5975,6 @@ pub struct HardwareConfig {
 
 fn default_baud_rate() -> u32 {
     115_200
-}
-
-impl HardwareConfig {
-    /// Return the active transport mode.
-    pub fn transport_mode(&self) -> HardwareTransport {
-        self.transport.clone()
-    }
 }
 
 impl Default for HardwareConfig {
@@ -6019,7 +6196,7 @@ fn mcp_required_by_transport() -> serde_json::Value {
 }
 
 /// Configuration for a single external MCP server.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema-export",
@@ -6090,6 +6267,43 @@ pub struct McpServerConfig {
     /// plaintext URLs and downgrade redirects are rejected. Ignored by stdio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_cert_path: Option<String>,
+    /// Optional working directory for `stdio` transport child processes.
+    /// Must be an existing absolute directory path (no `~` expansion or relative
+    /// paths). When unset, stdio servers inherit ZeroClaw's process working
+    /// directory. Ignored by HTTP/SSE transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    /// Enforce `SecurityPolicy` filesystem and shell path checks on tool,
+    /// resource, and prompt arguments routed to this server (default: `true`).
+    /// Set to `false` for non-filesystem servers (e.g., REST, browser,
+    /// database, or remote-shell integrations) whose arguments carry URL
+    /// paths, XPaths, or remote commands rather than local filesystem paths.
+    #[serde(default = "default_mcp_enforce_path_policy")]
+    pub enforce_path_policy: bool,
+}
+
+fn default_mcp_enforce_path_policy() -> bool {
+    true
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            transport: McpTransport::default(),
+            url: None,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            tool_timeout_secs: None,
+            max_response_bytes: None,
+            pinned_resources: Vec::new(),
+            tls_ca_cert_path: None,
+            working_dir: None,
+            enforce_path_policy: default_mcp_enforce_path_policy(),
+        }
+    }
 }
 
 /// External MCP client configuration (`[mcp]` section).
@@ -6731,6 +6945,14 @@ pub struct LocalWhisperTranscriptionProviderConfig {
     /// Optional language hint (passed through to the local endpoint).
     #[serde(default)]
     pub language: Option<String>,
+    /// Optional model identifier sent to the endpoint as the multipart `model`
+    /// form field. Strict OpenAI-compatible servers (e.g. oMLX hosting a Qwen
+    /// ASR model) require it and rarely host a model literally named
+    /// `"whisper"`. Leave unset for servers that choose their model at startup
+    /// (`whisper.cpp`), which take no selector field and rely on the legacy
+    /// wire shape.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Maximum audio file size in bytes accepted by this endpoint.
     /// Defaults to 25 MB to match the cloud cap; raise as needed.
     #[serde(default = "default_local_whisper_max_audio_bytes")]
@@ -6762,6 +6984,7 @@ impl Default for LocalWhisperTranscriptionProviderConfig {
             uri: String::new(),
             bearer_token: None,
             language: None,
+            model: None,
             max_audio_bytes: default_local_whisper_max_audio_bytes(),
             timeout_secs: default_local_whisper_timeout_secs(),
         }
@@ -6825,7 +7048,12 @@ pub struct ToolFilterGroup {
     pub keywords: Vec<String>,
 }
 
-/// OpenAI Whisper STT model_provider configuration (`[transcription.openai]`).
+/// OpenAI Whisper STT provider configuration (`[transcription.openai]`).
+///
+/// A missing API key can be supplied at config-load time by the native
+/// `TRANSCRIPTION_API_KEY` / `OPENAI_API_KEY` bridge when this table is
+/// configured; the resolved value still uses this typed field and normal
+/// secret masking rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "transcription.openai"]
@@ -6902,6 +7130,12 @@ pub struct LocalWhisperConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub bearer_token: Option<String>,
+    /// Optional model identifier sent to the endpoint as the multipart `model`
+    /// form field. Strict OpenAI-compatible servers (e.g. oMLX hosting a Qwen
+    /// ASR model) require it; leave unset for servers that choose their model
+    /// at startup (`whisper.cpp`).
+    #[serde(default)]
+    pub model: Option<String>,
     /// Maximum audio file size in bytes accepted by this endpoint.
     /// Defaults to 25 MB — matching the cloud API cap for a safe out-of-the-box
     /// experience. Self-hosted endpoints can accept much larger files; raise this
@@ -6938,6 +7172,7 @@ impl Default for LocalWhisperConfig {
         Self {
             url: String::new(),
             bearer_token: None,
+            model: None,
             max_audio_bytes: default_local_whisper_max_audio_bytes(),
             timeout_secs: default_local_whisper_timeout_secs(),
         }
@@ -8156,13 +8391,15 @@ pub struct GatewayConfig {
     #[nested]
     pub tls: Option<GatewayTlsConfig>,
 
-    /// HTTP request timeout (seconds) for gateway routes other than the
-    /// long-running cron-trigger endpoint. Default: 30s.
+    /// HTTP request timeout (seconds) for ordinary gateway routes. Webhook,
+    /// manual cron and A2A task routes use `long_running_request_timeout_secs`.
+    /// Default: 30s.
     #[serde(default = "default_gateway_request_timeout_secs")]
     pub request_timeout_secs: u64,
 
-    /// HTTP request timeout (seconds) for `POST /api/cron/{id}/run`, which
-    /// runs jobs synchronously and routinely exceeds the 30s default.
+    /// HTTP request timeout (seconds) for `POST /webhook`, manual cron runs
+    /// and A2A task routes. Includes request-body extraction and response
+    /// creation, but not the lifetime of an SSE response body.
     /// Default: 600s (10 minutes).
     #[serde(default = "default_gateway_long_running_request_timeout_secs")]
     pub long_running_request_timeout_secs: u64,
@@ -8426,7 +8663,7 @@ pub struct GatewayClientAuthConfig {
     #[serde(default)]
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line). A
-    /// client cert whose fingerprint is listed is refused at the handshake (A5);
+    /// client cert whose fingerprint is listed is refused at the handshake;
     /// the file is re-read when it changes. Empty disables the check.
     #[serde(default)]
     pub crl_path: String,
@@ -8471,7 +8708,7 @@ pub struct WssClientAuthConfig {
     #[serde(default)]
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line). A
-    /// client cert whose fingerprint is listed is refused at the handshake (A5);
+    /// client cert whose fingerprint is listed is refused at the handshake;
     /// the file is re-read when it changes. Empty (default) makes the daemon use
     /// its ledger-materialized list at `<data_dir>/tls/revoked`.
     #[serde(default)]
@@ -9523,7 +9760,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), or "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>)
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -9568,6 +9805,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub keenable_api_key: Option<String>,
+    /// Firecrawl API key (required if search_provider is `"firecrawl"`). Obtain at <https://www.firecrawl.dev/app/api-keys?utm_source=zeroclaw&utm_medium=integration>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub firecrawl_api_key: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -9603,6 +9846,7 @@ impl Default for WebSearchConfig {
             anysearch_api_key: None,
             serply_api_key: None,
             keenable_api_key: None,
+            firecrawl_api_key: None,
             searxng_instance_url: None,
             max_results: default_web_search_max_results(),
             timeout_secs: default_web_search_timeout_secs(),
@@ -10098,6 +10342,13 @@ pub struct PluginEntryConfig {
     /// field, `*` is not accepted here.
     #[serde(default)]
     pub egress_allow_private: Vec<String>,
+    /// Agent aliases this plugin instance may wake via `dispatch.wake`.
+    /// Default empty (`[]` = deny all). `"*"` permits any enabled agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_agents: Vec<String>,
+    /// Optional per-instance wake ceiling per minute (default 30 when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_rate_per_min: Option<u32>,
     /// Named TLS trust and optional client-certificate profiles a transport
     /// may select for a destination. A profile chooses certificates only: its
     /// `hosts` must each be granted by `egress_hosts`, and selecting it never
@@ -11337,9 +11588,9 @@ impl Default for CodexCliConfig {
 
 /// Gemini CLI tool configuration (`[gemini_cli]` section).
 ///
-/// Delegates coding tasks to the `gemini -p` CLI. Authentication uses the
-/// binary's own session by default — no API key needed unless
-/// `env_passthrough` includes `GOOGLE_API_KEY`.
+/// Removed: the tool no longer exists. The section still parses so existing
+/// configs keep loading; `enabled = true` fails validation with
+/// [`GEMINI_CLI_TOOL_RETIRED`].
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "gemini_cli"]
@@ -11654,23 +11905,39 @@ impl ProxyConfig {
         builder
     }
 
-    pub fn apply_to_process_env(&self) {
-        set_proxy_env_pair("HTTP_PROXY", self.http_proxy.as_deref());
-        set_proxy_env_pair("HTTPS_PROXY", self.https_proxy.as_deref());
-        set_proxy_env_pair("ALL_PROXY", self.all_proxy.as_deref());
+    /// # Safety
+    /// Mutates the process environment (`std::env::set_var` / `remove_var`), which is
+    /// undefined behavior in Rust 2024 if called concurrently with any other thread reading
+    /// environment variables. Callers must ensure single-threaded startup before spawning
+    /// background threads or the async runtime.
+    pub unsafe fn apply_to_process_env(&self) {
+        // SAFETY: caller upholds the single-threaded precondition.
+        unsafe {
+            set_proxy_env_pair("HTTP_PROXY", self.http_proxy.as_deref());
+            set_proxy_env_pair("HTTPS_PROXY", self.https_proxy.as_deref());
+            set_proxy_env_pair("ALL_PROXY", self.all_proxy.as_deref());
 
-        let no_proxy_joined = {
-            let list = self.normalized_no_proxy();
-            (!list.is_empty()).then(|| list.join(","))
-        };
-        set_proxy_env_pair("NO_PROXY", no_proxy_joined.as_deref());
+            let no_proxy_joined = {
+                let list = self.normalized_no_proxy();
+                (!list.is_empty()).then(|| list.join(","))
+            };
+            set_proxy_env_pair("NO_PROXY", no_proxy_joined.as_deref());
+        }
     }
 
-    pub fn clear_process_env() {
-        clear_proxy_env_pair("HTTP_PROXY");
-        clear_proxy_env_pair("HTTPS_PROXY");
-        clear_proxy_env_pair("ALL_PROXY");
-        clear_proxy_env_pair("NO_PROXY");
+    /// # Safety
+    /// Mutates the process environment (`std::env::remove_var`), which is undefined
+    /// behavior in Rust 2024 if called concurrently with any other thread reading
+    /// environment variables. Callers must ensure single-threaded startup before
+    /// spawning background threads or the async runtime.
+    pub unsafe fn clear_process_env() {
+        // SAFETY: caller upholds the single-threaded precondition.
+        unsafe {
+            clear_proxy_env_pair("HTTP_PROXY");
+            clear_proxy_env_pair("HTTPS_PROXY");
+            clear_proxy_env_pair("ALL_PROXY");
+            clear_proxy_env_pair("NO_PROXY");
+        }
     }
 
     fn no_proxy_value(&self) -> Option<reqwest::NoProxy> {
@@ -11837,6 +12104,21 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                     anyhow::bail!(
                         "mcp.servers[{i}] with transport=stdio requires non-empty command"
                     );
+                }
+                if let Some(dir) = server.working_dir.as_deref() {
+                    let trimmed = dir.trim();
+                    if trimmed.is_empty() {
+                        validation_bail!(
+                            RequiredFieldEmpty,
+                            format!("mcp.servers[{i}].working_dir"),
+                            "mcp.servers[{i}].working_dir must not be empty"
+                        );
+                    }
+                    if !std::path::Path::new(trimmed).is_absolute() {
+                        anyhow::bail!(
+                            "mcp.servers[{i}].working_dir must be an absolute path (got {trimmed:?}; '~' is not expanded)"
+                        );
+                    }
                 }
             }
             McpTransport::Http | McpTransport::Sse => {
@@ -12008,16 +12290,16 @@ pub(crate) fn validate_required_field(
     Ok(())
 }
 
-fn set_proxy_env_pair(key: &str, value: Option<&str>) {
+unsafe fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     let lowercase_key = key.to_ascii_lowercase();
     if let Some(value) = value.and_then(|candidate| normalize_proxy_url_option(Some(candidate))) {
-        // SAFETY: called during single-threaded config init before async runtime starts.
+        // SAFETY: caller guarantees no other threads are concurrently reading process env.
         unsafe {
             std::env::set_var(key, &value);
             std::env::set_var(lowercase_key, value);
         }
     } else {
-        // SAFETY: called during single-threaded config init before async runtime starts.
+        // SAFETY: caller guarantees no other threads are concurrently reading process env.
         unsafe {
             std::env::remove_var(key);
             std::env::remove_var(lowercase_key);
@@ -12025,8 +12307,8 @@ fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     }
 }
 
-fn clear_proxy_env_pair(key: &str) {
-    // SAFETY: called during single-threaded config init before async runtime starts.
+unsafe fn clear_proxy_env_pair(key: &str) {
+    // SAFETY: caller guarantees no other threads are concurrently reading process env.
     unsafe {
         std::env::remove_var(key);
         std::env::remove_var(key.to_ascii_lowercase());
@@ -13144,6 +13426,9 @@ pub struct MemoryConfig {
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_api_key: Option<String>,
+    /// Text prepended to a search query, and only to the query, before it is embedded. Instruction-tuned embedding models are trained to embed a query and a stored passage differently and expect the query side to carry an instruction, for example `Instruct: Given a user message, retrieve memories that help answer it\nQuery:` for Qwen3-Embedding or `query: ` for E5-style models; without it they rank worse than keyword search. Stored memories are always embedded as they are, so setting or changing this needs no re-embedding. Leave unset for models that embed both sides the same way (OpenAI, Gemini).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_query_prefix: Option<String>,
     /// How heavily vector (semantic) similarity counts when `search_mode = hybrid`. Raise toward 1.0 to favor meaning-based matches; lower it to lean on keyword overlap instead.
     #[serde(default = "default_vector_weight")]
     pub vector_weight: f64,
@@ -13753,6 +14038,7 @@ impl Default for MemoryConfig {
             embedding_dimensions: default_embedding_dims(),
             auto_reindex_on_identity_change: false,
             embedding_api_key: None,
+            embedding_query_prefix: None,
             vector_weight: default_vector_weight(),
             keyword_weight: default_keyword_weight(),
             search_mode: SearchMode::default(),
@@ -15513,6 +15799,12 @@ pub struct RiskProfileConfig {
     /// `<server>__<tool>` MCP names that would otherwise be auto-admitted
     /// by the `allowed_tools` MCP exception described above.
     pub excluded_tools: Vec<String>,
+    /// Glob patterns that `file_read` paths must match (matched against the
+    /// canonicalized absolute path). Empty list disables glob filtering,
+    /// preserving the backward-compatible behaviour where any path inside an
+    /// allowed root is readable. Example: `["**/SKILL.md", "**/references/*.md"]`.
+    #[serde(default)]
+    pub file_read_allowed_patterns: Vec<String>,
     // ── Sandbox (from security.sandbox) ─────────────────────────────
     /// Whether the sandbox is enabled for this profile. `None` inherits global.
     pub sandbox_enabled: Option<bool>,
@@ -15545,6 +15837,7 @@ impl Default for RiskProfileConfig {
             allowed_tools: Vec::new(),
             deny_all_tools: false,
             excluded_tools: Vec::new(),
+            file_read_allowed_patterns: Vec::new(),
             sandbox_enabled: None,
             sandbox_backend: None,
             firejail_args: Vec::new(),
@@ -16819,14 +17112,6 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub gmail_push: HashMap<String, crate::scattered_types::GmailPushConfig>,
-    /// IRC channel instances (`[channels.irc.<alias>]`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[nested]
-    pub irc: HashMap<String, IrcConfig>,
-    /// Twitch chat channel instances (`[channels.twitch.<alias>]`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[nested]
-    pub twitch: HashMap<String, TwitchConfig>,
     /// Lark channel instances (`[channels.lark.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -16921,11 +17206,23 @@ pub struct ChannelsConfig {
     #[serde(default = "default_channel_message_timeout_secs")]
     pub message_timeout_secs: u64,
     /// Per-channel multiplier for the global channel message in-flight budget.
-    /// Runtime multiplies this value by the configured channel count, then
-    /// applies its global minimum and maximum bounds to one shared dispatcher
-    /// semaphore. Default: `4`.
+    /// Effective concurrency = `channel_count × max_concurrent_per_channel`,
+    /// clamped to [`min_in_flight_messages`, `max_in_flight_messages`] on one
+    /// shared dispatcher semaphore. Default: `4`.
     #[serde(default = "default_channel_max_concurrent_per_channel")]
     pub max_concurrent_per_channel: usize,
+    /// Lower bound for the global channel in-flight budget (the dispatcher
+    /// semaphore is never smaller). `0` is not supported: validation rejects
+    /// it and the runtime clamps any bypassed `0` to `1` to avoid a
+    /// zero-permit semaphore deadlock. Low-memory deployments set this below
+    /// the historical floor of `8`. Default: `8`.
+    #[serde(default = "default_channel_min_in_flight_messages")]
+    pub min_in_flight_messages: usize,
+    /// Upper bound (hard cap) for the global channel in-flight budget. Set
+    /// both this and `min_in_flight_messages` to `1` to force fully-serialized
+    /// channel processing. Default: `64`.
+    #[serde(default = "default_channel_max_in_flight_messages")]
+    pub max_in_flight_messages: usize,
     /// Whether to add acknowledgement reactions (👀 on receipt, ✅/⚠️ on
     /// completion) to incoming channel messages. Default: `true`.
     #[serde(default = "default_true")]
@@ -17068,20 +17365,6 @@ impl ChannelsConfig {
                 name: "Gmail Push",
                 desc: "Gmail Pub/Sub push notifications",
                 configured: !self.gmail_push.is_empty(),
-            },
-            ChannelInfo {
-                kind: "twitch",
-                config_key: "twitch",
-                name: "Twitch",
-                desc: "Twitch chat (IRC)",
-                configured: !self.twitch.is_empty(),
-            },
-            ChannelInfo {
-                kind: "irc",
-                config_key: "irc",
-                name: "IRC",
-                desc: "IRC over TLS",
-                configured: !self.irc.is_empty(),
             },
             ChannelInfo {
                 kind: "lark",
@@ -17253,8 +17536,6 @@ impl ChannelsConfig {
             || self.nextcloud_talk.values().any(|c| c.enabled)
             || self.email.values().any(|c| c.enabled)
             || self.gmail_push.values().any(|c| c.enabled)
-            || self.irc.values().any(|c| c.enabled)
-            || self.twitch.values().any(|c| c.enabled)
             || self.lark.values().any(|c| c.enabled)
             || self.line.values().any(|c| c.enabled)
             || self.dingtalk.values().any(|c| c.enabled)
@@ -17285,7 +17566,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 37] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -17301,8 +17582,6 @@ impl ChannelsConfig {
             ("nextcloud_talk", !self.nextcloud_talk.is_empty(), true),
             ("email", !self.email.is_empty(), true),
             ("gmail_push", !self.gmail_push.is_empty(), true),
-            ("irc", !self.irc.is_empty(), true),
-            ("twitch", !self.twitch.is_empty(), true),
             ("lark", !self.lark.is_empty(), true),
             ("line", !self.line.is_empty(), true),
             ("dingtalk", !self.dingtalk.is_empty(), true),
@@ -17366,6 +17645,19 @@ fn default_channel_max_concurrent_per_channel() -> usize {
     4
 }
 
+fn default_channel_min_in_flight_messages() -> usize {
+    8
+}
+
+/// Absolute ceiling for `channels.max_in_flight_messages`. Kept as a shared
+/// constant so schema validation and the orchestrator's defensive clamp stay
+/// in sync when the ceiling is raised.
+pub const CHANNEL_MAX_IN_FLIGHT_MESSAGES: usize = 128;
+
+fn default_channel_max_in_flight_messages() -> usize {
+    64
+}
+
 fn default_session_backend() -> String {
     "sqlite".into()
 }
@@ -17388,8 +17680,6 @@ impl Default for ChannelsConfig {
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
-            irc: HashMap::new(),
-            twitch: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -17413,6 +17703,8 @@ impl Default for ChannelsConfig {
             plugin: HashMap::new(),
             message_timeout_secs: default_channel_message_timeout_secs(),
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
+            min_in_flight_messages: default_channel_min_in_flight_messages(),
+            max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: false,
             model_fallback_notice: ModelFallbackNotice::default(),
@@ -17679,6 +17971,21 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub mention_only: bool,
+    /// Telegram group/supergroup `chat.id` values whose member messages are
+    /// authorized without a matching peer-group sender entry.
+    ///
+    /// This is an additional grant, not a restriction: groups absent from the
+    /// list keep using the normal peer-group sender allowlist. Entries are
+    /// negative numeric chat IDs; positive user IDs and non-numeric values are
+    /// rejected by config validation.
+    ///
+    /// The grant does not bypass `mention_only`, does not override `ignore`
+    /// deny entries, and does not grant approval authority. It applies to
+    /// text, voice, attachment, and media-group updates from groups and
+    /// supergroups only; direct messages are unaffected.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub trusted_groups: Vec<String>,
     /// Notice sent to a sender this channel has not authorized. `{identity}`
     /// expands to the sender's Telegram user ID (or username when no ID is
     /// available) and `{bind_command}` to the `zeroclaw channel bind-telegram`
@@ -17688,6 +17995,14 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub unauthorized_message: Option<String>,
+    /// Send replies with Bot API rich messages (native tables, headings, lists, and quotes).
+    ///
+    /// Some Telegram clients still show rich messages as unsupported, so this
+    /// stays off until every client in use can render them. With it off, tables
+    /// are delivered as preformatted text.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub rich_messages: bool,
     /// When `true` (default), group-chat sessions key on the sender, so
     /// distinct members of the same group (or forum topic) each get an
     /// isolated conversation context (matches the existing behavior). When
@@ -17771,7 +18086,9 @@ impl Default for TelegramConfig {
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: false,
             mention_only: false,
+            trusted_groups: Vec::new(),
             unauthorized_message: None,
+            rich_messages: false,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
@@ -17793,6 +18110,27 @@ impl TelegramConfig {
             self.enabled,
             &self.bot_token,
         )
+    }
+
+    /// Validate `trusted_groups` entries.
+    ///
+    /// The field is a chat-level grant, so a user ID or username here would
+    /// silently authorize nothing. Reject anything that is not a negative
+    /// numeric chat ID instead of accepting a no-op entry.
+    pub fn validate_trusted_groups(&self, alias: &str) -> Result<()> {
+        for (index, entry) in self.trusted_groups.iter().enumerate() {
+            let path = format!("channels.telegram.{alias}.trusted_groups[{index}]");
+            let trimmed = entry.trim();
+            let valid = trimmed.parse::<i64>().is_ok_and(|chat_id| chat_id < 0);
+            if !valid {
+                validation_bail!(
+                    InvalidFormat,
+                    path,
+                    "{path} must be a negative numeric Telegram group chat.id (for example \"-1001234567890\"); a user ID or username is not accepted"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -18769,6 +19107,14 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default = "default_channel_approval_timeout_secs")]
     pub approval_timeout_secs: u64,
+    /// When true (default), approval prompts that offer reactions also show
+    /// the typed `<TOKEN> approve` / `<TOKEN> deny` / `<TOKEN> always`
+    /// commands. When false, they show only the reaction instruction, and the
+    /// typed commands follow in a separate message if any reaction cannot be
+    /// added. Typed replies are accepted either way.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub approval_typed_instructions: bool,
     /// When true (default), replies are sent as thread replies. Starts a new thread from the
     /// incoming message when none exists. When false, only continues existing threads.
     #[tab(Behavior)]
@@ -20272,123 +20618,6 @@ fn default_amqp_durable_ack() -> bool {
     true
 }
 
-/// IRC channel configuration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[prefix = "channels.irc"]
-pub struct IrcConfig {
-    /// Whether this channel is active. The runtime only loads channels whose
-    /// `enabled = true`. Default: `false` so an operator who pastes a partial
-    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
-    /// live before the rest of its config is filled in.
-    #[tab(Behavior)]
-    #[serde(default)]
-    pub enabled: bool,
-    /// IRC server hostname
-    #[tab(Advanced)]
-    pub server: String,
-    /// IRC server port (default: 6697 for TLS)
-    #[tab(Advanced)]
-    #[serde(default = "default_irc_port")]
-    pub port: u16,
-    /// Bot nickname
-    #[tab(Advanced)]
-    pub nickname: String,
-    /// Username (defaults to nickname if not set)
-    #[tab(Connection)]
-    pub username: Option<String>,
-    /// Channels to join on connect
-    #[tab(Advanced)]
-    #[serde(default)]
-    pub channels: Vec<String>,
-    /// Server password (for bouncers like ZNC)
-    #[secret]
-    #[tab(Connection)]
-    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
-    pub server_password: Option<String>,
-    /// NickServ IDENTIFY password
-    #[secret]
-    #[tab(Connection)]
-    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
-    pub nickserv_password: Option<String>,
-    /// SASL PLAIN password (IRCv3)
-    #[secret]
-    #[tab(Connection)]
-    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
-    pub sasl_password: Option<String>,
-    /// Verify TLS certificate (default: true)
-    #[tab(Advanced)]
-    pub verify_tls: Option<bool>,
-    /// When true, only respond to messages that mention the bot.
-    /// Other messages in the channel are silently ignored.
-    #[tab(Behavior)]
-    #[serde(default)]
-    pub mention_only: bool,
-
-    /// Tools excluded from this channel's tool spec. When set, these tools
-    /// are not exposed to the model when responding via this channel.
-    #[tab(Behavior)]
-    #[serde(default)]
-    pub excluded_tools: Vec<String>,
-}
-
-impl ChannelConfig for IrcConfig {
-    fn name() -> &'static str {
-        "IRC"
-    }
-    fn desc() -> &'static str {
-        "IRC over TLS"
-    }
-}
-
-/// Twitch chat channel configuration. A thin adapter over IRC
-/// (`irc.chat.twitch.tv:6697` over TLS); see the `twitch` channel module.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[prefix = "channels.twitch"]
-pub struct TwitchConfig {
-    /// Whether this channel is active. The runtime only loads channels whose
-    /// `enabled = true`. Default: `false`.
-    #[tab(Behavior)]
-    #[serde(default)]
-    pub enabled: bool,
-    /// Twitch login name of the bot account (case-insensitive — lowercased
-    /// before send).
-    #[tab(Connection)]
-    pub bot_username: String,
-    /// Twitch OAuth user-access token. The `oauth:` prefix is added
-    /// automatically if missing, so both `"oauth:abcdef"` and `"abcdef"`
-    /// work. Mint via <https://twitchapps.com/tmi/> or the Twitch CLI.
-    #[secret]
-    #[tab(Connection)]
-    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
-    pub oauth_token: String,
-    /// Twitch channels to join. Each entry receives a `#` prefix if missing
-    /// and is lowercased before send (Twitch channel names are
-    /// case-insensitive). E.g. `["mychannel", "#anotherchannel"]`.
-    #[tab(Advanced)]
-    #[serde(default)]
-    pub channels: Vec<String>,
-    /// When true, only respond to messages that mention the bot's login
-    /// name. Default: `false`.
-    #[tab(Behavior)]
-    #[serde(default)]
-    pub mention_only: bool,
-}
-
-impl ChannelConfig for TwitchConfig {
-    fn name() -> &'static str {
-        "Twitch"
-    }
-    fn desc() -> &'static str {
-        "Twitch chat (IRC)"
-    }
-}
-
-fn default_irc_port() -> u16 {
-    6697
-}
-
 /// How ZeroClaw receives events from Feishu / Lark.
 ///
 /// - `websocket` (default) — persistent WSS long-connection; no public URL required.
@@ -20884,7 +21113,9 @@ pub struct OtpConfig {
     #[serde(default = "default_otp_token_ttl_secs")]
     pub token_ttl_secs: u64,
 
-    /// Reuse window for recently validated OTP codes.
+    /// Minimum in-memory replay-rejection window (in seconds) for recently used
+    /// OTP codes. Retained under the legacy field name for config compatibility;
+    /// each TOTP code is strictly one-time use per validator instance.
     #[serde(default = "default_otp_cache_valid_secs")]
     pub cache_valid_secs: u64,
 
@@ -24515,6 +24746,7 @@ impl Config {
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
         self.collect_compiled_out_tool_warnings(&mut warnings);
+        self.collect_removed_tool_warnings(&mut warnings);
         self.collect_dead_delegate_grant_warnings(&mut warnings);
         warnings.extend(validate_memory_semantics(&self.memory));
         for (alias, wa) in &self.channels.whatsapp {
@@ -25221,6 +25453,45 @@ impl Config {
         }
     }
 
+    /// Report an enabled section for a tool ZeroClaw no longer ships.
+    ///
+    /// `validate_retired_gemini_cli` refuses the same condition, but
+    /// `zeroclaw doctor` and the dashboard read only this list. Without this
+    /// entry they would say nothing, and the tool would vanish from an agent
+    /// without explanation.
+    fn collect_removed_tool_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        if self.gemini_cli.enabled {
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                crate::validation_warnings::TOOL_REMOVED,
+                GEMINI_CLI_TOOL_RETIRED.to_string(),
+                "gemini_cli.enabled".to_string(),
+            ));
+        }
+    }
+
+    /// Refuse the retired `gemini_cli` model provider and tool with their
+    /// migration paths.
+    fn validate_retired_gemini_cli(&self) -> Result<()> {
+        if let Some(alias) = self.providers.models.gemini_cli.keys().min() {
+            validation_bail!(
+                ValidationFailed,
+                format!("providers.models.gemini_cli.{alias}"),
+                "providers.models.gemini_cli.{alias}: {GEMINI_CLI_PROVIDER_RETIRED}"
+            );
+        }
+        if self.gemini_cli.enabled {
+            validation_bail!(
+                ValidationFailed,
+                "gemini_cli.enabled".to_string(),
+                "gemini_cli.enabled: {GEMINI_CLI_TOOL_RETIRED}"
+            );
+        }
+        Ok(())
+    }
+
     /// Validate configuration values that would cause runtime failures.
     ///
     /// Called after TOML deserialization and env-override application to catch
@@ -25426,6 +25697,7 @@ impl Config {
 
         for (alias, tg) in &self.channels.telegram {
             tg.validate_bot_token(alias)?;
+            tg.validate_trusted_groups(alias)?;
             validate_http_base_url(
                 &format!("channels.telegram.{alias}.api_base_url"),
                 &tg.api_base_url,
@@ -25572,6 +25844,27 @@ impl Config {
                 InvalidNumericRange,
                 "channels.max_concurrent_per_channel",
                 "channels.max_concurrent_per_channel must be greater than 0"
+            );
+        }
+        if self.channels.min_in_flight_messages == 0 {
+            validation_bail!(
+                InvalidNumericRange,
+                "channels.min_in_flight_messages",
+                "channels.min_in_flight_messages must be greater than 0"
+            );
+        }
+        if self.channels.min_in_flight_messages > self.channels.max_in_flight_messages {
+            validation_bail!(
+                InvalidNumericRange,
+                "channels.max_in_flight_messages",
+                "channels.max_in_flight_messages must be >= channels.min_in_flight_messages"
+            );
+        }
+        if self.channels.max_in_flight_messages > CHANNEL_MAX_IN_FLIGHT_MESSAGES {
+            validation_bail!(
+                InvalidNumericRange,
+                "channels.max_in_flight_messages",
+                "channels.max_in_flight_messages must be at most 128"
             );
         }
         // Typed-memory producers are a SQLite-only slice: the enabled write
@@ -26124,9 +26417,16 @@ impl Config {
         // on stderr) and via Config::collect_warnings (gateway HTTP returns
         // structured to dashboard callers). Single source of truth lives in
         // collect_warnings; emit them to tracing here so the existing log
-        // behavior is preserved, with the single documented exception below.
+        // behavior is preserved, with the documented exceptions below.
         for w in self.collect_warnings() {
-            // One code is held back from this loop on purpose. The runtime
+            // A removed tool's warning mirrors the error
+            // `validate_retired_gemini_cli` returns at the end of this
+            // function, with the same text. Tracing it here as well would put
+            // two copies of the notice next to each other.
+            if w.code == crate::validation_warnings::TOOL_REMOVED {
+                continue;
+            }
+            // The withheld-capability code is held back on purpose too. The runtime
             // already records the withheld-capability notice itself, with an
             // explicit `System` category and the same code and path, once at
             // every config application. Records emitted here carry no category
@@ -27085,6 +27385,45 @@ impl Config {
         // `zeroclaw_infra::net_guard`, including containment of the private
         // address carveout by the host grant.
         for entry in &self.plugins.entries {
+            // The wake allowlist gates which agents this plugin instance may
+            // wake, so a malformed alias is a hard error rather than a line
+            // silently dropped at dispatch time.
+            if !entry.dispatch_agents.is_empty() {
+                let dispatch_path = format!("plugins.entries.{}.dispatch_agents", entry.name);
+                for target in &entry.dispatch_agents {
+                    // Padding is rejected rather than trimmed so the alias that
+                    // is stored is exactly the alias that is matched at
+                    // dispatch time, matching `egress_hosts` / `net_guard`
+                    // strictness.
+                    if target.trim().is_empty() {
+                        validation_bail!(
+                            InvalidFormat,
+                            dispatch_path.clone(),
+                            "{dispatch_path} lists {target:?}, which must be a 1-64 byte agent alias of letters, digits, '-' or '_' without leading or trailing whitespace"
+                        );
+                    }
+                    let canonical = target.len() <= 64
+                        && target
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+                    if target != "*" && !canonical {
+                        validation_bail!(
+                            InvalidFormat,
+                            dispatch_path.clone(),
+                            "{dispatch_path} lists {target:?}, which is neither '*' nor a 1-64 byte agent alias of letters, digits, '-' or '_'"
+                        );
+                    }
+                }
+            }
+            if entry.dispatch_rate_per_min == Some(0) {
+                let path = format!("plugins.entries.{}.dispatch_rate_per_min", entry.name);
+                validation_bail!(
+                    InvalidNumericRange,
+                    path,
+                    "{path} must be greater than 0; a zero ceiling denies every wake this plugin attempts"
+                );
+            }
+
             let hosts = {
                 let path = format!("plugins.entries.{}.egress_hosts", entry.name);
                 match zeroclaw_infra::net_guard::normalize_egress_patterns(
@@ -27212,6 +27551,11 @@ impl Config {
                 }
             }
         }
+
+        // Retired sections are checked last. Validation stops at the first
+        // error, so checking them earlier would hide every problem in the
+        // checks above, which guard live behavior, behind a removal notice.
+        self.validate_retired_gemini_cli()?;
 
         Ok(())
     }
@@ -27509,14 +27853,11 @@ impl Config {
         let zeroclaw_dir = config_path
             .parent()
             .context("Config path must have a parent directory")?;
-        let store = crate::secrets::SecretStore::new(zeroclaw_dir, self.secrets.encrypt);
 
         // Restore env-overridden paths to their pre-override snapshots before
-        // encryption, so values supplied via `ZEROCLAW_*` env vars never reach
-        // disk. Snapshots were captured at apply time from the post-decrypt
-        // in-memory state, so secrets carry the original plaintext that
-        // `encrypt_secrets()` will re-encrypt to fresh ciphertext that
-        // decrypts back to the same value.
+        // constructing SecretStore or encrypting, so a transient
+        // `ZEROCLAW_secrets__encrypt=false` override never causes secrets to be
+        // written in plaintext while the persisted config declares `encrypt = true`.
         if !self.pre_override_snapshots.is_empty() {
             crate::env_overrides::mask_env_overrides_for_save(
                 &mut config_to_save,
@@ -27528,6 +27869,7 @@ impl Config {
             &self.onepassword_reference_snapshots,
             &self.dirty_paths,
         )?;
+        let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
 
         // Encrypt all #[secret]-annotated fields via Configurable derive
         config_to_save.encrypt_secrets(&store)?;
@@ -27666,7 +28008,6 @@ impl Config {
         let zeroclaw_dir = config_path
             .parent()
             .context("Config path must have a parent directory")?;
-        let store = crate::secrets::SecretStore::new(zeroclaw_dir, self.secrets.encrypt);
 
         if !self.pre_override_snapshots.is_empty() {
             crate::env_overrides::mask_env_overrides_for_save(
@@ -27679,6 +28020,7 @@ impl Config {
             &self.onepassword_reference_snapshots,
             &self.dirty_paths,
         )?;
+        let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
         config_to_save.encrypt_secrets(&store)?;
 
         let full_table: toml::Table = toml::Value::try_from(&config_to_save)
@@ -27944,6 +28286,20 @@ enum PostReplaceSync {
     Real,
     #[cfg(any(test, feature = "test-helpers"))]
     FailForTest,
+    #[cfg(test)]
+    FailBackupDirForTest,
+}
+
+async fn sync_backup_directory(parent_dir: &Path, mode: PostReplaceSync) -> Result<()> {
+    match mode {
+        PostReplaceSync::Real => sync_directory(parent_dir).await,
+        #[cfg(any(test, feature = "test-helpers"))]
+        PostReplaceSync::FailForTest => sync_directory(parent_dir).await,
+        #[cfg(test)]
+        PostReplaceSync::FailBackupDirForTest => {
+            anyhow::bail!("injected backup-directory sync failure")
+        }
+    }
 }
 
 /// Test-only fault injection: when armed for a specific config path, the
@@ -28034,17 +28390,16 @@ async fn write_config_atomically_with_sync(
     let temp_path = parent_dir.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
     let backup_path = parent_dir.join(format!("{file_name}.bak"));
 
-    let mut temp_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp_path)
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to create temporary config file: {}",
-                temp_path.display()
-            )
-        })?;
+    let mut temp_opts = OpenOptions::new();
+    temp_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    temp_opts.mode(0o600);
+    let mut temp_file = temp_opts.open(&temp_path).await.with_context(|| {
+        format!(
+            "Failed to create temporary config file: {}",
+            temp_path.display()
+        )
+    })?;
     temp_file
         .write_all(toml_str.as_bytes())
         .await
@@ -28057,42 +28412,25 @@ async fn write_config_atomically_with_sync(
 
     let had_existing_config = config_path.exists();
     if had_existing_config {
-        fs::copy(config_path, &backup_path).await.with_context(|| {
+        let source = config_path.to_owned();
+        let backup = backup_path.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::migration::replace_private_backup(&source, &backup)
+        })
+        .await
+        .context("Config backup task failed")?
+        .with_context(|| {
             format!(
                 "Failed to create config backup before atomic replace: {}",
                 backup_path.display()
             )
         })?;
-        // The post-rename uncertainty path retains this copy as recovery
-        // material, so make that promise durable before the replacement can
-        // become visible. `copy` alone only establishes an immediately
-        // readable file; syncing both its contents and the parent directory
-        // pins the backup data and directory entry across a crash. Any failure
-        // here is still pre-commit and therefore returns with `config.toml`
-        // unchanged.
-        // The handle must carry write access: on Windows `sync_all` reaches
-        // `FlushFileBuffers`, which rejects a handle opened without
-        // `GENERIC_WRITE`. `write(true)` without `truncate`/`create_new`
-        // keeps the freshly copied bytes intact and only widens the access
-        // rights, so the fsync below is portable rather than Unix-only.
-        let backup_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&backup_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to open config backup for fsync: {}",
-                    backup_path.display()
-                )
-            })?;
-        backup_file
-            .sync_all()
-            .await
-            .with_context(|| format!("Failed to fsync config backup: {}", backup_path.display()))?;
-        sync_directory(parent_dir)
-            .await
-            .context("Failed to fsync config backup directory entry before atomic replace")?;
+        // Preserve the Windows-aware directory durability check after publishing
+        // the backup entry and before replacing the canonical config file.
+        if let Err(err) = sync_backup_directory(parent_dir, post_replace_sync).await {
+            let _ = fs::remove_file(&temp_path).await;
+            return Err(err);
+        }
     }
 
     if let Err(e) = fs::rename(&temp_path, config_path).await {
@@ -28138,6 +28476,8 @@ async fn write_config_atomically_with_sync(
         PostReplaceSync::FailForTest => Err(anyhow::Error::msg(
             "injected post-replace directory sync failure",
         )),
+        #[cfg(test)]
+        PostReplaceSync::FailBackupDirForTest => sync_directory(parent_dir).await,
     };
     if let Err(err) = post_replace_sync_result {
         // The rename is already visible and the replacement file itself was
@@ -34210,6 +34550,7 @@ enabled = true
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: private.iter().map(|h| (*h).to_string()).collect(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -34492,6 +34833,64 @@ custom_ca_secret = "corp_ca"
     }
 
     #[test]
+    async fn plugin_entry_rejects_empty_dispatch_agent_or_zero_rate() {
+        for bad in ["  ", "alpha.beta", "bad target", " alpha ", &"a".repeat(65)] {
+            let mut config = Config::default();
+            let mut entry = plugin_entry_with_egress(&[], &[]);
+            entry.dispatch_agents = vec![bad.to_string()];
+            config.plugins.entries.push(entry);
+            let err = config
+                .validate()
+                .expect_err("a malformed dispatch agent must be rejected");
+            let text = err.to_string();
+            assert!(
+                text.contains("dispatch_agents"),
+                "error must name the offending path for {bad:?}; got: {text}"
+            );
+            let structured = crate::api_error::ConfigApiError::from_validation(err);
+            assert_eq!(
+                structured.code,
+                crate::api_error::ConfigApiCode::InvalidFormat,
+                "padded or oversized alias must classify as InvalidFormat for {bad:?}"
+            );
+        }
+
+        let mut config = Config::default();
+        let mut entry = plugin_entry_with_egress(&[], &[]);
+        entry.dispatch_rate_per_min = Some(0);
+        config.plugins.entries.push(entry);
+        let err = config
+            .validate()
+            .expect_err("a zero dispatch rate must be rejected");
+        assert!(
+            err.to_string().contains("dispatch_rate_per_min"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn plugin_entry_accepts_wildcard_and_valid_dispatch_agents() {
+        let mut config = Config::default();
+        let mut entry = plugin_entry_with_egress(&[], &[]);
+        entry.dispatch_agents = vec!["*".to_string(), "alpha-1_b".to_string()];
+        entry.dispatch_rate_per_min = Some(15);
+        config.plugins.entries.push(entry);
+        config
+            .validate()
+            .expect("wildcard plus a canonical agent alias must validate");
+
+        let default = super::PluginEntryConfig::default();
+        assert!(
+            default.dispatch_agents.is_empty(),
+            "the default must wake no agents"
+        );
+        assert_eq!(
+            default.dispatch_rate_per_min, None,
+            "the default must defer to the host rate ceiling"
+        );
+    }
+
+    #[test]
     async fn validate_rejects_zero_plugin_call_fuel() {
         let mut config = Config::default();
         config.plugins.limits.call_fuel = 0;
@@ -34720,6 +35119,62 @@ custom_ca_secret = "corp_ca"
         config
             .validate()
             .expect("zero depth means default; must pass");
+    }
+
+    #[test]
+    async fn validate_accepts_negative_trusted_group_ids() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["-1001234567890".into(), " -1009876543210 ".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("default".to_string(), tg);
+        config
+            .validate()
+            .expect("negative group chat IDs must be accepted");
+    }
+
+    #[test]
+    async fn validate_rejects_positive_trusted_group_id() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["8734062810".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("a user ID is not a group chat ID");
+        let message = err.to_string();
+        assert!(
+            message.contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {message}"
+        );
+        assert!(
+            message.contains("negative numeric Telegram group chat.id"),
+            "error must explain the expected shape; got: {message}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_non_numeric_trusted_group_id() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["@my_group".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("a username is not a numeric chat ID");
+        assert!(
+            err.to_string()
+                .contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {err}"
+        );
     }
 
     #[test]
@@ -35685,6 +36140,138 @@ auto_save = true
     }
 
     #[test]
+    async fn retired_gemini_cli_provider_fails_validation_with_migration_path() {
+        let mut config = Config::default();
+        config
+            .providers
+            .models
+            .gemini_cli
+            .insert("home".to_string(), GeminiCliModelProviderConfig::default());
+        let error = config
+            .validate()
+            .expect_err("a gemini_cli alias must fail validation")
+            .to_string();
+        assert!(
+            error.contains("providers.models.gemini_cli.home"),
+            "{error}"
+        );
+        assert!(error.contains("retired"), "{error}");
+        assert!(error.contains("antigravity_cli"), "{error}");
+
+        config.providers.models.gemini_cli.clear();
+        config
+            .validate()
+            .expect("removing the gemini_cli alias clears the error");
+    }
+
+    #[test]
+    async fn removed_gemini_cli_tool_fails_validation_only_when_enabled() {
+        let mut config = Config::default();
+        config
+            .validate()
+            .expect("a disabled [gemini_cli] section still loads");
+        config.gemini_cli.enabled = true;
+        let error = config
+            .validate()
+            .expect_err("an enabled [gemini_cli] tool must fail validation")
+            .to_string();
+        assert!(error.contains("gemini_cli.enabled"), "{error}");
+        assert!(error.contains("removed"), "{error}");
+    }
+
+    #[test]
+    async fn enabled_gemini_cli_section_is_reported_by_collect_warnings() {
+        let removed = |config: &Config| -> Vec<crate::validation_warnings::ValidationWarning> {
+            config
+                .collect_warnings()
+                .into_iter()
+                .filter(|w| w.code == crate::validation_warnings::TOOL_REMOVED)
+                .collect()
+        };
+
+        let mut config = Config::default();
+        assert!(
+            removed(&config).is_empty(),
+            "a disabled [gemini_cli] section is not reported"
+        );
+
+        config.gemini_cli.enabled = true;
+        let warnings = removed(&config);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].path, "gemini_cli.enabled");
+        assert_eq!(warnings[0].message, GEMINI_CLI_TOOL_RETIRED);
+    }
+
+    #[test]
+    async fn retired_gemini_cli_sections_do_not_hide_other_validation_errors() {
+        let with_other_error = || {
+            let mut config = Config::default();
+            config.runtime_profiles.insert(
+                "default".to_string(),
+                RuntimeProfileConfig {
+                    max_execution_tree_iterations: Some(0),
+                    ..RuntimeProfileConfig::default()
+                },
+            );
+            config
+        };
+
+        // Each retired trigger on its own still refuses the config, and an
+        // unrelated error elsewhere is the one reported first.
+        let mut tool = with_other_error();
+        tool.gemini_cli.enabled = true;
+        let mut provider = with_other_error();
+        provider
+            .providers
+            .models
+            .gemini_cli
+            .insert("home".to_string(), GeminiCliModelProviderConfig::default());
+
+        for (label, config) in [("tool", tool), ("provider", provider)] {
+            let error = config
+                .validate()
+                .expect_err("the config has an unrelated error")
+                .to_string();
+            assert!(
+                error.contains("max_execution_tree_iterations"),
+                "{label}: the unrelated error must not be hidden by the retired section: {error}"
+            );
+        }
+    }
+
+    #[test]
+    async fn antigravity_cli_alias_requires_working_directory_and_defaults_to_api_key() {
+        let error = toml::from_str::<AntigravityCliModelProviderConfig>(
+            "model = \"gemini-3.8-flash-high\"",
+        )
+        .expect_err("working_directory is required");
+        assert!(error.to_string().contains("working_directory"));
+
+        let parsed: AntigravityCliModelProviderConfig = toml::from_str(
+            r#"
+                model = "gemini-3.8-flash-high"
+                working_directory = "/srv/zeroclaw/workspace"
+            "#,
+        )
+        .expect("minimal Antigravity alias");
+        assert_eq!(parsed.auth_method, AntigravityCliAuthMethod::GeminiApiKey);
+        assert_eq!(parsed.state_directory, None);
+
+        for (raw, expected) in [
+            ("gemini_api_key", AntigravityCliAuthMethod::GeminiApiKey),
+            ("agent_platform", AntigravityCliAuthMethod::AgentPlatform),
+            ("oauth_business", AntigravityCliAuthMethod::OauthBusiness),
+            ("oauth_personal", AntigravityCliAuthMethod::OauthPersonal),
+        ] {
+            let parsed: AntigravityCliModelProviderConfig = toml::from_str(&format!(
+                "working_directory = \"/srv/w\"\nauth_method = \"{raw}\""
+            ))
+            .expect("auth method parses");
+            assert_eq!(parsed.auth_method, expected);
+        }
+    }
+
+    #[test]
     async fn channels_default() {
         let c = ChannelsConfig::default();
         assert!(c.cli);
@@ -35716,6 +36303,30 @@ auto_save = true
     }
 
     #[test]
+    async fn channels_in_flight_bounds_defaults_and_round_trips() {
+        let parsed: ChannelsConfig = toml::from_str("cli = true").unwrap();
+        assert_eq!(
+            parsed.min_in_flight_messages,
+            default_channel_min_in_flight_messages()
+        );
+        assert_eq!(
+            parsed.max_in_flight_messages,
+            default_channel_max_in_flight_messages()
+        );
+
+        let parsed: ChannelsConfig =
+            toml::from_str("cli = true\nmin_in_flight_messages = 1\nmax_in_flight_messages = 2")
+                .unwrap();
+        assert_eq!(parsed.min_in_flight_messages, 1);
+        assert_eq!(parsed.max_in_flight_messages, 2);
+
+        let toml_str = toml::to_string_pretty(&parsed).unwrap();
+        let reparsed: ChannelsConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(reparsed.min_in_flight_messages, 1);
+        assert_eq!(reparsed.max_in_flight_messages, 2);
+    }
+
+    #[test]
     async fn validate_rejects_zero_channel_max_concurrent_per_channel() {
         let mut config = Config::default();
         config.channels.max_concurrent_per_channel = 0;
@@ -35726,6 +36337,69 @@ auto_save = true
         assert!(
             err.to_string()
                 .contains("channels.max_concurrent_per_channel must be greater than 0"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_zero_channel_min_in_flight_messages() {
+        let mut config = Config::default();
+        config.channels.min_in_flight_messages = 0;
+
+        let err = config
+            .validate()
+            .expect_err("zero channel min in-flight budget must fail validate");
+        assert!(
+            err.to_string()
+                .contains("channels.min_in_flight_messages must be greater than 0"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_min_greater_than_max_in_flight() {
+        let mut config = Config::default();
+        config.channels.min_in_flight_messages = 5;
+        config.channels.max_in_flight_messages = 4;
+
+        let err = config
+            .validate()
+            .expect_err("min > max in-flight bounds must fail validate");
+        assert!(
+            err.to_string().contains(
+                "channels.max_in_flight_messages must be >= channels.min_in_flight_messages"
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_accepts_in_flight_boundary_values() {
+        let mut serialized = Config::default();
+        serialized.channels.min_in_flight_messages = 1;
+        serialized.channels.max_in_flight_messages = 1;
+        serialized
+            .validate()
+            .expect("min == max == 1 (fully serialized) must be valid");
+
+        let mut at_ceiling = Config::default();
+        at_ceiling.channels.max_in_flight_messages = CHANNEL_MAX_IN_FLIGHT_MESSAGES;
+        at_ceiling
+            .validate()
+            .expect("max == 128 (the global ceiling) must be valid");
+    }
+
+    #[test]
+    async fn validate_rejects_max_above_global_ceiling() {
+        let mut config = Config::default();
+        config.channels.max_in_flight_messages = CHANNEL_MAX_IN_FLIGHT_MESSAGES + 1;
+
+        let err = config
+            .validate()
+            .expect_err("in-flight ceiling above 128 must fail validate");
+        assert!(
+            err.to_string()
+                .contains("channels.max_in_flight_messages must be at most 128"),
             "got: {err}"
         );
     }
@@ -35810,6 +36484,8 @@ auto_save = true
                             timeout_secs: Some(120),
                             ..Default::default()
                         },
+                        management_api_key: None,
+                        credit_balance_enabled: false,
                     },
                 );
                 p
@@ -35890,6 +36566,7 @@ auto_save = true
                         debounce_ms: None,
                         interrupt_on_new_message: false,
                         mention_only: false,
+                        trusted_groups: vec![],
                         unauthorized_message: None,
                         per_user_session: true,
                         passive_group_context: false,
@@ -35899,6 +36576,8 @@ auto_save = true
                         excluded_tools: vec![],
                         reply_min_interval_secs: 0,
                         reply_queue_depth_max: 0,
+
+                        rich_messages: false,
                     },
                 )]),
                 discord: HashMap::new(),
@@ -35914,8 +36593,6 @@ auto_save = true
                 nextcloud_talk: HashMap::new(),
                 email: HashMap::new(),
                 gmail_push: HashMap::new(),
-                irc: HashMap::new(),
-                twitch: HashMap::new(),
                 lark: HashMap::new(),
                 line: HashMap::new(),
                 dingtalk: HashMap::new(),
@@ -35939,6 +36616,8 @@ auto_save = true
                 plugin: HashMap::new(),
                 message_timeout_secs: 300,
                 max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
+                min_in_flight_messages: default_channel_min_in_flight_messages(),
+                max_in_flight_messages: default_channel_max_in_flight_messages(),
                 ack_reactions: true,
                 show_tool_calls: true,
                 model_fallback_notice: ModelFallbackNotice::default(),
@@ -36990,6 +37669,14 @@ default_temperature = 0.7
             .await
             .unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644))
+                .await
+                .unwrap();
+        }
+
         let result = write_config_atomically_with_sync(
             &config_path,
             "schema_version = 2\n",
@@ -37011,6 +37698,20 @@ default_temperature = 0.7
             "schema_version = 1\n",
             "durability uncertainty must retain the pre-replace backup"
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&backup_path)
+                    .await
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir).await;
     }
@@ -37056,6 +37757,44 @@ default_temperature = 0.7
         assert!(
             !backup_path.exists(),
             "a fully durable save consumes the backup rather than leaving it behind"
+        );
+
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn backup_directory_sync_failure_propagates_before_replacing_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "zeroclaw_test_backup_dir_sync_fail_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).await.unwrap();
+        let config_path = dir.join("config.toml");
+        let backup_path = dir.join("config.toml.bak");
+        fs::write(&config_path, "schema_version = 1\n")
+            .await
+            .unwrap();
+
+        let err = write_config_atomically_with_sync(
+            &config_path,
+            "schema_version = 2\n",
+            PostReplaceSync::FailBackupDirForTest,
+        )
+        .await
+        .expect_err("directory sync failure after backup rename must propagate");
+        assert!(
+            err.to_string().contains("backup-directory sync failure"),
+            "unexpected error: {err}"
+        );
+        // The canonical config must remain untouched because the error propagated
+        // before the second rename.
+        assert_eq!(
+            fs::read_to_string(&config_path).await.unwrap(),
+            "schema_version = 1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&backup_path).await.unwrap(),
+            "schema_version = 1\n"
         );
 
         let _ = fs::remove_dir_all(&dir).await;
@@ -37374,6 +38113,8 @@ default_temperature = 0.7
                     timeout_secs: Some(120),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let config = Config {
@@ -37603,6 +38344,8 @@ default_temperature = 0.7
                     model: Some("model-test".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.agents.insert(
@@ -37910,6 +38653,8 @@ default_temperature = 0.7
                     model: Some("model-a".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.save().await.unwrap();
@@ -37954,6 +38699,7 @@ default_temperature = 0.7
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: true,
             mention_only: false,
+            trusted_groups: vec![],
             unauthorized_message: None,
             per_user_session: true,
             passive_group_context: false,
@@ -37964,6 +38710,8 @@ default_temperature = 0.7
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
             debounce_ms: None,
+
+            rich_messages: false,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -38000,6 +38748,15 @@ stream_mode = "single_message"
     async fn telegram_config_passive_group_context_defaults_off() {
         let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
         assert!(!parsed.passive_group_context);
+    }
+
+    #[test]
+    async fn telegram_config_rich_messages_defaults_off_and_parses_true() {
+        let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
+        assert!(!parsed.rich_messages);
+        let enabled: TelegramConfig =
+            serde_json::from_str(r#"{"bot_token":"t","rich_messages":true}"#).unwrap();
+        assert!(enabled.rich_messages);
     }
 
     #[test]
@@ -38122,6 +38879,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -38162,6 +38920,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -38245,6 +39004,17 @@ allowed_users = ["@u:matrix.org"]
 "#;
         let parsed: MatrixConfig = toml::from_str(toml).unwrap();
         assert!(parsed.reply_in_thread);
+    }
+
+    #[test]
+    async fn matrix_config_approval_typed_instructions_defaults_to_true() {
+        let toml = r#"
+homeserver = "https://matrix.org"
+access_token = "tok"
+"#;
+        let parsed: MatrixConfig = toml::from_str(toml).unwrap();
+        assert!(parsed.approval_typed_instructions);
+        assert!(MatrixConfig::default().approval_typed_instructions);
     }
 
     #[test]
@@ -38349,6 +39119,7 @@ allowed_users = ["@u:matrix.org"]
                     mention_only: false,
                     password: None,
                     approval_timeout_secs: 300,
+                    approval_typed_instructions: true,
                     reply_in_thread: true,
                     ack_reactions: Some(true),
                     excluded_tools: vec![],
@@ -38362,8 +39133,6 @@ allowed_users = ["@u:matrix.org"]
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
-            irc: HashMap::new(),
-            twitch: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -38387,6 +39156,8 @@ allowed_users = ["@u:matrix.org"]
             plugin: HashMap::new(),
             message_timeout_secs: 300,
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
+            min_in_flight_messages: default_channel_min_in_flight_messages(),
+            max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
@@ -38982,8 +39753,6 @@ allowed_numbers = ["+1", "+2"]
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
-            irc: HashMap::new(),
-            twitch: HashMap::new(),
             lark: HashMap::new(),
             line: HashMap::new(),
             dingtalk: HashMap::new(),
@@ -39007,6 +39776,8 @@ allowed_numbers = ["+1", "+2"]
             plugin: HashMap::new(),
             message_timeout_secs: 300,
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
+            min_in_flight_messages: default_channel_min_in_flight_messages(),
+            max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
@@ -39745,6 +40516,8 @@ model = "primary-model"
                     model: Some("primary-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         // resolve_default_model returns the first non-empty model across all model_providers.
@@ -39759,6 +40532,8 @@ model = "primary-model"
                     model: Some("beta-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.providers.models.openrouter.insert(
@@ -39768,6 +40543,8 @@ model = "primary-model"
                     model: Some("aaa-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         assert_eq!(config.resolve_default_model().as_deref(), Some("aaa-model"),);
@@ -41348,6 +42125,8 @@ runtime_profile = "default"
                     temperature: Some(99.0),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let err = config.validate().unwrap_err();
@@ -41368,6 +42147,8 @@ runtime_profile = "default"
                     temperature: Some(-0.5),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let err = config.validate().unwrap_err();
@@ -41387,6 +42168,8 @@ runtime_profile = "default"
                     temperature: Some(0.7),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         assert!(config.validate().is_ok());
@@ -45062,7 +45845,7 @@ high_entropy_tokens = false
 
     // The two `validate_*_transcription_default_provider` tests were removed
     // alongside the deleted `TranscriptionConfig.default_transcription_provider`
-    // field in. there is no global default-provider concept; the equivalent
+    // field. There is no global default-provider concept; the equivalent
     // dangling-reference enforcement now lives on the per-agent
     // `agent.transcription_provider` field (see
     // `Config::validate()` checks for `tts_provider` / `transcription_provider`).
@@ -45093,6 +45876,7 @@ high_entropy_tokens = false
                 multi_message_delay_ms: default_multi_message_delay_ms(),
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -45103,6 +45887,8 @@ high_entropy_tokens = false
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
 
@@ -45468,6 +46254,22 @@ high_entropy_tokens = false
         };
         let err = validate_mcp_config(&cfg).expect_err("invalid url should fail");
         assert!(err.to_string().contains("valid URL"), "got: {err}");
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_non_absolute_working_dir() {
+        for bad_dir in ["~/proj", "relative/dir"] {
+            let mut server = stdio_server("svc", "echo");
+            server.working_dir = Some(bad_dir.to_string());
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![server],
+                ..Default::default()
+            };
+            let err = validate_mcp_config(&cfg)
+                .expect_err(&format!("non-absolute working_dir `{bad_dir}` must fail"));
+            assert!(err.to_string().contains("absolute path"), "got: {err}");
+        }
     }
 
     #[test]
@@ -48800,6 +49602,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -48851,6 +49654,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -48883,6 +49687,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -48916,6 +49721,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -48960,6 +49766,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 mention_only: false,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49003,6 +49810,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 mention_only: false,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49051,6 +49859,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 recovery_key: None,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49167,6 +49976,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49211,6 +50021,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49251,6 +50062,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49298,6 +50110,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49400,6 +50213,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
         let email = crate::scattered_types::EmailConfig::default().prop_fields();
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
+        assert_description(&email, ".quote_original", "quotes the message it answers");
 
         let model_provider = ModelProviderConfig::default().prop_fields();
         assert_description(
@@ -52010,7 +52824,7 @@ allowed_users = []
     ///
     /// Mirrors the production boundary of
     /// `local_whisper_config_init_preserves_transcription_section`
-    /// (crates/zeroclaw-channels/src/transcription.rs) but drives a bare
+    /// (crates/zeroclaw-providers/src/transcription.rs) but drives a bare
     /// full init instead of an exact-prefix one.
     #[test]
     async fn config_init_full_produces_strict_roundtrippable_config() {
@@ -52144,6 +52958,8 @@ allowed_users = []
                     api_key: Some("secret-key".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
 
@@ -52157,7 +52973,6 @@ allowed_users = []
             .as_ref()
             .unwrap();
         assert!(crate::secrets::SecretStore::is_encrypted(encrypted_key));
-
         config.decrypt_secrets(&store).unwrap();
         assert_eq!(
             config
@@ -52168,6 +52983,61 @@ allowed_users = []
                 .api_key
                 .as_deref(),
             Some("secret-key")
+        );
+    }
+
+    #[test]
+    async fn openrouter_balance_settings_round_trip() {
+        let mut provider: OpenRouterModelProviderConfig = toml::from_str("").unwrap();
+        assert!(!provider.credit_balance_enabled);
+        provider.credit_balance_enabled = true;
+        provider.management_api_key = Some("test-management-key".into());
+        let encoded = toml::to_string(&provider).unwrap();
+        let restored: OpenRouterModelProviderConfig = toml::from_str(&encoded).unwrap();
+        assert!(restored.credit_balance_enabled);
+        assert_eq!(
+            restored.management_api_key.as_deref(),
+            Some("test-management-key")
+        );
+    }
+
+    #[test]
+    async fn openrouter_management_key_encrypts_and_decrypts() {
+        let dir = TempDir::new().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let mut config = Config::default();
+        config.providers.models.openrouter.insert(
+            "test".into(),
+            crate::schema::OpenRouterModelProviderConfig {
+                base: ModelProviderConfig::default(),
+                management_api_key: Some("management-secret-key".into()),
+                credit_balance_enabled: false,
+            },
+        );
+
+        config.encrypt_secrets(&store).unwrap();
+        let encrypted = config
+            .providers
+            .models
+            .openrouter
+            .get("test")
+            .expect("entry exists")
+            .management_api_key
+            .as_ref()
+            .unwrap();
+        assert!(crate::secrets::SecretStore::is_encrypted(encrypted));
+
+        config.decrypt_secrets(&store).unwrap();
+        assert_eq!(
+            config
+                .providers
+                .models
+                .openrouter
+                .get("test")
+                .expect("entry exists")
+                .management_api_key
+                .as_deref(),
+            Some("management-secret-key")
         );
     }
 
@@ -56442,6 +57312,36 @@ model_provider = \"ollama.default\"
             ..Default::default()
         };
         assert!(agent.is_dispatchable());
+    }
+
+    #[test]
+    async fn an_enabled_agent_without_a_runtime_profile_is_dispatchable() {
+        let agent = AliasedAgentConfig {
+            enabled: true,
+            risk_profile: "default".into(),
+            runtime_profile: Default::default(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(agent.is_dispatchable());
+    }
+
+    #[test]
+    async fn a_disabled_agent_or_one_missing_risk_profile_is_not_dispatchable() {
+        let disabled = AliasedAgentConfig {
+            enabled: false,
+            risk_profile: "default".into(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(!disabled.is_dispatchable());
+        let no_risk = AliasedAgentConfig {
+            enabled: true,
+            risk_profile: "   ".into(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(!no_risk.is_dispatchable());
     }
 
     fn effort_routing_config() -> super::Config {
