@@ -1,5 +1,5 @@
 //! Immutable batch segments and one atomic commit root. Orphans are never read.
-use super::filesystem::storage;
+use super::filesystem::{storage, sync_directory};
 use super::*;
 use parking_lot::MutexGuard;
 use serde::{Deserialize, Serialize};
@@ -437,21 +437,6 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), AppendError> {
     let mut file = filesystem::file(path, true).map_err(storage)?;
     file.write_all(bytes).map_err(storage)?;
     file.sync_all().map_err(storage)
-}
-pub(super) fn sync_directory(path: &Path) -> Result<(), AppendError> {
-    #[cfg(unix)]
-    {
-        File::open(path)
-            .and_then(|file| file.sync_all())
-            .map_err(storage)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Err(AppendError::StorageUnavailable(
-            "JSONL directory durability is unsupported on this platform".into(),
-        ))
-    }
 }
 fn as_read(error: AppendError) -> ReadError {
     match error {
