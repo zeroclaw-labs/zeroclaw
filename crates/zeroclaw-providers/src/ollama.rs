@@ -525,6 +525,7 @@ impl OllamaModelProvider {
     }
 
     fn response_to_chat_response(&self, response: ApiChatResponse, model: &str) -> ChatResponse {
+        let reasoning_content = response.message.thinking.clone();
         let usage = if response.prompt_eval_count.is_some() || response.eval_count.is_some() {
             Some(TokenUsage {
                 input_tokens: response.prompt_eval_count,
@@ -556,13 +557,14 @@ impl OllamaModelProvider {
                     }
                 })
                 .collect();
+            let output_blocks = response.output_blocks(&tool_calls);
             let text = Self::normalize_response_text(response.message.content);
             return ChatResponse {
                 text,
                 tool_calls,
                 usage,
-                reasoning_content: None,
-                output_blocks: Vec::new(),
+                reasoning_content,
+                output_blocks,
             };
         }
 
@@ -574,12 +576,13 @@ impl OllamaModelProvider {
             Self::fallback_text_for_empty_content(model, response.message.thinking.as_deref())
         });
 
+        let output_blocks = response.output_blocks(&[]);
         ChatResponse {
             text: Some(text),
             tool_calls: vec![],
             usage,
-            reasoning_content: None,
-            output_blocks: Vec::new(),
+            reasoning_content,
+            output_blocks,
         }
     }
 
@@ -749,7 +752,15 @@ impl OllamaModelProvider {
     /// Extract the actual tool name and arguments from potentially nested structures
     fn extract_tool_name_and_args(&self, tc: &OllamaToolCall) -> (String, serde_json::Value) {
         let name = &tc.function.name;
-        let args = &tc.function.arguments;
+        // Decode the execution view at use time; the wire DTO keeps the
+        // original string (including invalid JSON) for durable observation.
+        let decoded;
+        let args = if let Some(encoded) = tc.function.arguments.as_str() {
+            decoded = serde_json::from_str(encoded).unwrap_or_else(|_| serde_json::json!({}));
+            &decoded
+        } else {
+            &tc.function.arguments
+        };
 
         // Pattern 1: Nested tool_call wrapper (various malformed versions)
         // {"name": "tool_call", "arguments": {"name": "shell", "arguments": {"command": "date"}}}
@@ -1607,8 +1618,10 @@ mod tests {
     fn extract_tool_name_handles_nested_tool_call() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let tc = OllamaToolCall {
+            extensions: Default::default(),
             id: Some("call_123".into()),
             function: OllamaFunction {
+                extensions: Default::default(),
                 name: "tool_call".into(),
                 arguments: serde_json::json!({
                     "name": "shell",
@@ -1625,8 +1638,10 @@ mod tests {
     fn extract_tool_name_handles_prefixed_name() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let tc = OllamaToolCall {
+            extensions: Default::default(),
             id: Some("call_123".into()),
             function: OllamaFunction {
+                extensions: Default::default(),
                 name: "tool.shell".into(),
                 arguments: serde_json::json!({"command": "ls"}),
             },
@@ -1640,8 +1655,10 @@ mod tests {
     fn extract_tool_name_handles_normal_call() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let tc = OllamaToolCall {
+            extensions: Default::default(),
             id: Some("call_123".into()),
             function: OllamaFunction {
+                extensions: Default::default(),
                 name: "file_read".into(),
                 arguments: serde_json::json!({"path": "/tmp/test"}),
             },
@@ -1655,8 +1672,10 @@ mod tests {
     fn format_tool_calls_produces_valid_json() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let tool_calls = vec![OllamaToolCall {
+            extensions: Default::default(),
             id: Some("call_abc".into()),
             function: OllamaFunction {
+                extensions: Default::default(),
                 name: "shell".into(),
                 arguments: serde_json::json!({"command": "date"}),
             },
