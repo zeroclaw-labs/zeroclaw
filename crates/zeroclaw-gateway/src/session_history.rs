@@ -865,7 +865,7 @@ pub(crate) async fn list(
         let session_id = summary
             .session_id
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("logical session identity missing"))?
+            .ok_or_else(|| anyhow::Error::msg("logical session identity missing"))?
             .to_string();
         if summary.closed || (running_only && !summary.running) {
             continue;

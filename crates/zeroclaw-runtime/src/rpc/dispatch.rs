@@ -40548,6 +40548,7 @@ mod tests {
             let agent = sessions.get_agent(&sid).await.unwrap();
             {
                 let mut agent = agent.lock().await;
+                agent.clear_history();
                 agent.seed_conversation_history(changed);
                 agent.set_history_has_trim_breadcrumb(false);
             }
@@ -40559,7 +40560,12 @@ mod tests {
                 "regenerated system prompt",
             ))];
             live.extend(messages);
-            agent.lock().await.seed_conversation_history(live);
+            {
+                let mut agent = agent.lock().await;
+                agent.clear_history();
+                agent.seed_conversation_history(live);
+                agent.set_history_has_trim_breadcrumb(false);
+            }
             assert_eq!(retire_orphaned_sessions(&ctx, now).await, vec![sid]);
         }
 
