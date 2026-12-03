@@ -20886,7 +20886,7 @@ Let me check the result."#;
             assert_eq!(children.len(), 2);
             for (index, child) in children.into_iter().enumerate() {
                 let page = store
-                    .read_page(&child, &EventCursor::beginning(child.clone()), None, 256)
+                    .read_page(&child, &EventCursor::beginning(child), None, 256)
                     .unwrap();
                 assert!(
                     page.events
