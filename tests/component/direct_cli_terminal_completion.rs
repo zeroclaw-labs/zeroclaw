@@ -15,8 +15,7 @@ async fn anthropic_output_limit_is_incomplete_at_both_cli_boundaries() {
     use tokio::io::AsyncWriteExt;
 
     const MARKER: &str = "Amber ledger 617 ends here.";
-    const DIAGNOSTIC: &str =
-        "The provider reached its output token limit before completing the response.";
+    const DIAGNOSTIC: &str = "The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.";
 
     for streaming in [false, true] {
         for reason in ["end_turn", "max_tokens"] {
@@ -45,6 +44,7 @@ async fn anthropic_output_limit_is_incomplete_at_both_cli_boundaries() {
                         json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
                         json!({"type":"content_block_stop","index":0}),
                         json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":7}}),
+                        json!({"type":"message_delta","delta":{},"usage":{"output_tokens":8}}),
                         json!({"type":"message_stop"}),
                     ] {
                         sse.push_str(&format!("event: {}\ndata: {frame}\n\n", frame["type"].as_str().unwrap()));

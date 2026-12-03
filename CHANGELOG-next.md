@@ -154,6 +154,7 @@ Plus the dashboard through ZeroRelay, a CLI-only server build, and tighter isola
 | Channels | Telegram withdraws its acknowledgement reaction when a reply finishes (#11739) |
 | Channels | "Reply delivered" is logged only after the platform accepts the reply (#11979, closes #12093) |
 | Runtime | Turns a killed process left marked running are settled (#11523, closes #11432) |
+| Providers | Native Anthropic replies cut short by the output token limit are reported as incomplete. To allow longer replies, raise `max_tokens` on the provider profile (#9447) |
 | MCP | Tool-result images move to a user message for OpenAI-compatible endpoints that reject them in a tool result (#10502, closes #10501) |
 | MCP | Deferred MCP tool names are listed in sorted order, so prompt caching holds (#12177, closes #12176) |
 | Tools | `deliver_file` no longer asks the model to write the attachment URI into its reply (#12179, closes #12178) |

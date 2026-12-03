@@ -3264,8 +3264,12 @@ impl AnthropicModelProvider {
                     {
                         observer.record(Self::incomplete_usage(Some(&incomplete_usage)));
                     }
-                    let reason = event.pointer("/delta/stop_reason");
-                    if !reason.is_some_and(|reason| reason.is_null() || reason.is_string()) {
+                    let delta = event.get("delta").and_then(serde_json::Value::as_object);
+                    let reason = delta.and_then(|delta| delta.get("stop_reason"));
+                    // A well-formed delta can update usage without declaring another stop.
+                    if delta.is_none()
+                        || reason.is_some_and(|reason| !reason.is_null() && !reason.is_string())
+                    {
                         recovery_veto = true;
                         if sse_control == Some(SseControl::Delta) || incomplete.is_some() {
                             incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
@@ -10790,6 +10794,68 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[tokio::test]
+    async fn native_output_limit_json_is_retained_for_abandoned_dispatch() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+
+        let (addr, server) = spawn_messages_server(serde_json::json!({
+            "content": [{"type": "text", "text": "Unfinished sentence"}],
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 6, "cache_read_input_tokens": 4,
+                      "cache_creation_input_tokens": 2, "output_tokens": 3},
+        }))
+        .await;
+        let _server = AbortOnDrop::new(server.abort_handle());
+        let provider = refusal_test_provider(addr);
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let model = "claude-sonnet-4-6";
+        let messages = [ChatMessage::user("hello")];
+
+        for structured in [false, true] {
+            let scope = AccountedChatScope::new();
+            let error = scope
+                .scope(async {
+                    if structured {
+                        dispatch
+                            .chat(
+                                ProviderChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking: None,
+                                },
+                                model,
+                                None,
+                            )
+                            .await
+                            .expect_err("structured response was capped")
+                    } else {
+                        dispatch
+                            .chat_with_system(None, "hello", model, None)
+                            .await
+                            .expect_err("string response was capped")
+                    }
+                })
+                .await;
+            let cap = crate::anthropic_incomplete_from_error(&error).expect("typed cap error");
+            assert_eq!(cap.reason, AnthropicIncompleteReason::OutputLimit);
+
+            // The caller has not taken the ordinary call report.
+            let abandoned = scope.take_abandoned_anthropic_incomplete();
+            let [attempt] = abandoned.as_slice() else {
+                panic!("expected exactly one retained cap attempt: {abandoned:?}");
+            };
+            assert_eq!(attempt.model(), model);
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12) && usage.output_tokens == Some(3)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2)
+            ));
+            assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn native_output_limit_sse_is_not_a_completed_answer() {
         const OPEN: &str = concat!(
             "event: message_start\n",
@@ -10811,11 +10877,33 @@ data: {\"type\":\"message_stop\"}\n\n";
         const LIMIT: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n";
         const MASKED: &str =
             "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n";
+        const USAGE_ONLY: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":3}}\n\n";
+        const NULL_REASON: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":3}}\n\n";
+        const NO_DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\"}\n\n";
+        const BAD_DELTA: &str =
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":null}\n\n";
+        const BAD_REASON: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":42}}\n\n";
+        const NO_DATA: &str = "event: message_delta\n\n";
+        const BAD_DATA: &str = "event: message_delta\ndata: {\n\n";
         const LATE_TOOL: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"input\":{}}}\n\n";
         use AnthropicIncompleteReason::{InvalidTerminal, OutputLimit};
         for (expected, frames, stop) in [
             (None, vec![CLEAN], STOP),
+            (None, vec![USAGE_ONLY, CLEAN], STOP),
+            (None, vec![CLEAN, USAGE_ONLY], STOP),
+            (None, vec![CLEAN, NULL_REASON], STOP),
             (Some((OutputLimit, true)), vec![LIMIT], STOP),
+            (Some((OutputLimit, true)), vec![LIMIT, USAGE_ONLY], STOP),
+            (Some((OutputLimit, true)), vec![LIMIT, NULL_REASON], STOP),
+            (Some((InvalidTerminal, false)), vec![CLEAN, NO_DELTA], STOP),
+            (Some((InvalidTerminal, false)), vec![CLEAN, BAD_DELTA], STOP),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_REASON],
+                STOP,
+            ),
+            (Some((InvalidTerminal, false)), vec![CLEAN, NO_DATA], STOP),
+            (Some((InvalidTerminal, false)), vec![CLEAN, BAD_DATA], STOP),
             (Some((InvalidTerminal, false)), vec![CLEAN, MASKED], STOP),
             (Some((InvalidTerminal, false)), vec![CLEAN, LIMIT], STOP),
             (Some((OutputLimit, false)), vec![LIMIT, LATE_TOOL], STOP),
@@ -11060,7 +11148,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let frames = concat!(
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":2}}}\n\n",
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":7}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":42},\"usage\":{\"output_tokens\":7}}\n\n",
         );
         scope
             .scope(async {
