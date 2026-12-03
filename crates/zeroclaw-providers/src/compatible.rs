@@ -17834,7 +17834,7 @@ mod tests {
 
     #[test]
     fn message_only_bad_request_preserves_http_status_without_prose_classification() {
-        let error: anyhow::Error = super::api_error_from_parts(
+        let error: anyhow::Error = crate::api_error_from_parts(
             "test",
             reqwest::StatusCode::BAD_REQUEST,
             r#"{"error":{"message":"request could not be processed"}}"#,
