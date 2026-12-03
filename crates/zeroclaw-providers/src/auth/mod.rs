@@ -1196,10 +1196,7 @@ impl AuthProviderFlow for OpenaiCodexFlow {
                 import_path,
             )
             .await?;
-            println!(
-                "Imported auth profile from {}",
-                import_path.display().to_string()
-            );
+            println!("Imported auth profile from {}", import_path.display());
             println!("Active profile for openai-codex: {profile}");
             return Ok(());
         }
