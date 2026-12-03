@@ -1,7 +1,7 @@
 use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
 use crate::openai_codex::{
     ResponsesStreamApiError, ResponsesStreamState, ResponsesToolSpec, append_utf8_stream_chunk,
-    build_responses_input, convert_tools, first_nonempty, incomplete_responses_sse_error,
+    build_responses_input, convert_tools, finish_responses_sse, first_nonempty,
     parse_responses_usage, process_sse_chunk,
 };
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
@@ -1123,7 +1123,7 @@ pub(crate) async fn run_responses_sse(
         return;
     }
 
-    if let Some(error) = incomplete_responses_sse_error(&chunk_buf) {
+    if let Err(error) = finish_responses_sse(&chunk_buf, &mut state) {
         let _ = tx.send(Err(error)).await;
         return;
     }

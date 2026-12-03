@@ -1449,12 +1449,21 @@ pub(crate) fn process_sse_chunk(
     Ok(emitted)
 }
 
-pub(crate) fn incomplete_responses_sse_error(buffer: &str) -> Option<StreamError> {
+pub(crate) fn finish_responses_sse(
+    buffer: &str,
+    state: &mut ResponsesStreamState,
+) -> Result<(), StreamError> {
     if buffer.trim().is_empty() {
-        return None;
+        return Ok(());
+    }
+    // The complete sentinel is unambiguous at EOF even without the last
+    // empty line. Do not extend this exception to unfinished JSON frames.
+    if buffer.trim().strip_prefix("data:").map(str::trim) == Some("[DONE]") {
+        state.saw_completion = true;
+        return Ok(());
     }
     let detail = super::scrub_secret_patterns(buffer);
-    Some(StreamError::InvalidSse(format!(
+    Err(StreamError::InvalidSse(format!(
         "Responses stream ended before an SSE frame delimiter: {detail}"
     )))
 }
@@ -1735,9 +1744,7 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
     }
 
     let result = if is_sse {
-        if let Some(error) = incomplete_responses_sse_error(&body) {
-            return Err(error.into());
-        }
+        finish_responses_sse(&body, &mut state)?;
         anyhow::ensure!(state.saw_completion, "stream_eof_without_final");
         ensure_nonempty_responses_turn(responses_turn_from_state(state), || {
             anyhow::Error::msg("codex_empty_sse_response")
@@ -3327,6 +3334,27 @@ mod tests {
         assert_eq!(requests[1]["stream"], true);
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn eof_accepts_only_complete_terminal_sentinels_without_a_frame_delimiter() {
+        for tail in ["data: [DONE]", "data: [DONE]\n", "data: [DONE]\r\n"] {
+            let mut state = ResponsesStreamState::default();
+            finish_responses_sse(tail, &mut state).expect("complete EOF sentinel");
+            assert!(state.saw_completion, "{tail:?}");
+        }
+        for tail in [
+            "data: [DON",
+            "data: [DONE]extra",
+            "data: {\"type\":\"response.completed\"}",
+        ] {
+            let mut state = ResponsesStreamState::default();
+            assert!(matches!(
+                finish_responses_sse(tail, &mut state),
+                Err(StreamError::InvalidSse(_))
+            ));
+            assert!(!state.saw_completion, "{tail:?}");
+        }
     }
 
     #[tokio::test]
