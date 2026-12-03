@@ -451,21 +451,17 @@ impl RpcClient {
             }
         };
         // A daemon that drops the connection mid-handshake must fail the dial
-        // now, not after the ceiling: race the request against transport
-        // closure the same way ordinary requests do. `biased` keeps a reply
-        // that arrived just before EOF (an auth refusal, say) ahead of the
-        // closure. Every early return drops the two guards, which aborts the
+        // now, not after the ceiling. The shared request path keeps a queued
+        // response (an auth refusal, say) ahead of transport closure, just as
+        // for ordinary requests. Every early return drops the two guards, which aborts the
         // transport tasks; only a completed handshake hands them to the client.
-        let response = tokio::time::timeout(handshake_timeout, async {
-            tokio::select! {
-                biased;
-                result = rpc.request_bounded(Method::Initialize.wire_name(), params, MAX_FRAME_BYTES) => Some(result),
-                () = rpc.closed() => None,
-            }
-        })
+        let response = tokio::time::timeout(
+            handshake_timeout,
+            rpc.request_bounded_outcome(Method::Initialize.wire_name(), params, MAX_FRAME_BYTES),
+        )
         .await;
         let handshake = match response {
-            Ok(Some(Ok(value))) => match serde_json::from_value::<InitializeResult>(value) {
+            Ok(Ok(value)) => match serde_json::from_value::<InitializeResult>(value) {
                 Ok(result) => result,
                 Err(e) => {
                     return Err(ClientError::Handshake(format!(
@@ -473,8 +469,8 @@ impl RpcClient {
                     )));
                 }
             },
-            Ok(Some(Err(error))) => return Err(ClientError::Rpc(error)),
-            Ok(None) => {
+            Ok(Err(RpcRequestError::Rpc(error))) => return Err(ClientError::Rpc(error)),
+            Ok(Err(RpcRequestError::Disconnected)) => {
                 let reason = match state.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                     ConnectionState::Disconnected(reason) => reason,
                     ConnectionState::Connected => "connection closed".to_string(),
