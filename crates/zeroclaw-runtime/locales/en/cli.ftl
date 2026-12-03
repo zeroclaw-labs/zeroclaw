@@ -45,6 +45,7 @@ cli-plugin-about = Manage WASM plugins
 cli-sop-about = Manage standard operating procedures (SOPs)
 cli-migrate-about = Migrate data from other agent runtimes
 cli-auth-about = Manage provider subscription authentication profiles
+cli-auth-codex-refresh-reused = This OpenAI Codex refresh token was already used. If you imported your Codex CLI login, run `{$command}` again. For a named profile, add `--profile <name>`. Otherwise, sign in again.
 cli-hardware-about = Discover and introspect USB hardware
 cli-peripheral-about = Manage hardware peripherals
 cli-memory-about = Manage agent memory entries

@@ -22837,7 +22837,7 @@ command = "rm independent-delegate-marker"
                 .strip_prefix("[CURRENT DATE & TIME: ")
                 .and_then(|rest| rest.strip_suffix(']'))
                 .unwrap_or_else(|| panic!("agentic={agentic}: unlabeled stamp {stamp_line:?}"));
-            let stamped = chrono::DateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S %:z")
+            let stamped = chrono::DateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S %:z (%A)")
                 .unwrap_or_else(|error| panic!("agentic={agentic}: {stamp:?}: {error}"));
             assert!(
                 (before..=after).contains(&stamped.timestamp()),

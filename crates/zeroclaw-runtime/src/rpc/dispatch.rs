@@ -29721,6 +29721,7 @@ mod tests {
     fn make_supervised_generation_dispatcher(
         config: zeroclaw_config::schema::Config,
     ) -> (RpcDispatcher, Arc<std::sync::atomic::AtomicUsize>) {
+        crate::agent::loop_::register_approval_channel_map_fn(Box::new(|_| HashMap::new()));
         let (mut dispatcher, _) = make_native_test_dispatcher(config);
         let clears = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = clears.clone();
@@ -32789,14 +32790,7 @@ mod tests {
     }
 
     fn make_config_set_test_dispatcher(config: zeroclaw_config::schema::Config) -> RpcDispatcher {
-        use zeroclaw_infra::session_queue::SessionActorQueue;
-        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
-        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
-        let ctx = RpcContext::minimal(config, Arc::clone(&sessions));
-        let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
-        dispatcher.set_authenticated_for_test();
-        dispatcher
+        make_native_test_dispatcher(config).0
     }
 
     // Like `make_config_set_test_dispatcher`, but arms the test-only
@@ -32899,8 +32893,6 @@ mod tests {
 
     #[test]
     fn agent_delete_rpc_persists_on_default_worker_stack() {
-        use zeroclaw_infra::session_queue::SessionActorQueue;
-
         // Deliberately the DEFAULT 2 MiB worker stack: this regression pins
         // the delete-RPC path to the stack every Tokio worker gets on Windows
         // CI, where the production default applies.
@@ -32919,9 +32911,8 @@ mod tests {
                     .create_map_key("agents", "delete_me")
                     .expect("create disposable agent");
                 config.save().await.expect("seed persisted agent config");
-                let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
-                let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
-                let ctx = RpcContext::minimal(config, sessions);
+                let (fixture, _) = make_native_test_dispatcher(config);
+                let ctx = Arc::clone(&fixture.ctx);
                 let (tx, mut rx) = tokio::sync::mpsc::channel(64);
                 let mut dispatcher =
                     RpcDispatcher::new(ctx, tx, "test-peer-agent-delete-stack:pid=1".into());
@@ -39770,6 +39761,53 @@ mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn session_prompt_refuses_after_admission_when_the_agent_is_disabled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = session_cwd_config(&tmp, 4242, None);
+        let (fixture, sessions) = make_native_test_dispatcher(config);
+        let ctx = Arc::clone(&fixture.ctx);
+        let (alice, mut rx) = roster_peer(&ctx, 4242).await;
+        let sid = "s-prompt-disabled-agent";
+        alice
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent", "session_id": sid, "chat_mode": "chat",
+            }))
+            .await
+            .unwrap();
+        let agent = sessions.get_agent(sid).await.unwrap();
+        agent
+            .lock()
+            .await
+            .set_model_provider(Box::new(FailingProvider));
+        let before = serde_json::to_value(agent.lock().await.history()).unwrap();
+
+        let mut disabled = ctx.config.snapshot();
+        disabled.agents.get_mut("test-agent").unwrap().enabled = false;
+        ctx.config_authority.publish_for_test(disabled);
+
+        let error = alice
+            .handle_session_prompt(&json!({
+                "session_id": sid, "prompt": "must not execute", "client_turn_generation": 3,
+            }))
+            .await
+            .expect_err("disabled agents must refuse an admitted prompt");
+        assert_eq!(error.code, INVALID_PARAMS, "{error:?}");
+        assert!(
+            error.message.contains("not enabled for dispatch"),
+            "{error:?}"
+        );
+        let mut notifications = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            notifications.push(serde_json::from_str::<Value>(&frame).unwrap());
+        }
+        assert_turn_refused(&notifications, sid, 3);
+        assert_eq!(
+            serde_json::to_value(agent.lock().await.history()).unwrap(),
+            before
+        );
+    }
+
     #[test]
     fn config_set_with_an_expired_credential_after_a_long_wait_is_refused() {
         run_on_a_large_stack(|| async move {
@@ -40491,6 +40529,14 @@ mod tests {
             )
             .await
             .unwrap();
+            let messages = ctx
+                .session_repository
+                .as_ref()
+                .unwrap()
+                .load_session(&sid)
+                .unwrap()
+                .unwrap()
+                .messages;
             let mut changed = messages.clone();
             let ConversationMessage::AssistantToolCalls {
                 reasoning_content, ..

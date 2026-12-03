@@ -3294,6 +3294,9 @@ mod tests {
         let released = Arc::new(AtomicBool::new(false));
         let released_for_gateway = released.clone();
         let mut registry = DaemonRegistry::new();
+        registry.register_session_source(Box::new(|config| {
+            Arc::new(zeroclaw_session_host::NativeSessionHub::new(config))
+        }));
         registry.register_socket(Box::new(move |_ctx, cancel, _client_count, readiness| {
             Box::pin(async move {
                 if let Some(readiness) = readiness {
