@@ -24703,7 +24703,9 @@ impl Config {
                 warnings.push(crate::validation_warnings::ValidationWarning::new(
                     "matrix_auth_missing",
                     format!(
-                        "channels.matrix.{alias} is enabled without `access_token` or                          `user_id` + `password`. It can only connect when a saved Matrix                          session is restored; Quickstart requires one of those auth modes."
+                        "channels.matrix.{alias} is enabled without `access_token` or \
+                         `user_id` + `password`. It can only connect when a saved Matrix \
+                         session is restored; Quickstart requires one of those auth modes."
                     ),
                     format!("channels.matrix.{alias}.access_token"),
                 ));
@@ -52639,6 +52641,16 @@ model = "gpt-4o"
         assert!(
             has_matrix_auth_warning(&matrix),
             "an enabled Matrix alias without auth must warn"
+        );
+        let warning = matrix
+            .collect_warnings()
+            .into_iter()
+            .find(|warning| warning.code == "matrix_auth_missing")
+            .expect("Matrix auth warning");
+        assert!(
+            !warning.message.contains("  "),
+            "Matrix auth warning must not carry collapsed indentation: {}",
+            warning.message
         );
 
         for blank in ["", "   ", crate::traits::UNSET_DISPLAY] {
