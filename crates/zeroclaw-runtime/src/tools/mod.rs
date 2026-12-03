@@ -8629,31 +8629,15 @@ permissions = ["http_client"]
         );
     }
 
-    /// Names in the scoped registry assembled with every built-in tool family a
-    /// unit test can switch on. The data, config, and workspace directories, the
-    /// knowledge database, the security playbook and report directories, the
-    /// project report directory, and the plugin directory all point under `tmp`.
-    /// Nothing reaches the network: tool construction only records endpoints and
-    /// placeholder credentials, and the MCP registry is a test stub whose one
-    /// server is never contacted.
-    async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+    /// The root config with every built-in tool family a unit test can switch
+    /// on. The data and config directories, the knowledge database, the security
+    /// playbook and report directories, the project report directory, the SOP
+    /// directory, and the plugin directory all point under `tmp`.
+    fn maximal_config(tmp: &TempDir) -> Config {
         use zeroclaw_config::schema::{
             DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
             OpenAIModelProviderConfig, SkillsPromptInjectionMode,
         };
-
-        let workspace = tmp.path().join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let security = Arc::new(SecurityPolicy {
-            workspace_dir: workspace.clone(),
-            ..SecurityPolicy::default()
-        });
-        let mem_cfg = MemoryConfig {
-            backend: "markdown".into(),
-            ..MemoryConfig::default()
-        };
-        let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
 
         let mut cfg = test_config(tmp);
         cfg.tools.optional = vec!["*".into()];
@@ -8749,6 +8733,40 @@ permissions = ["http_client"]
                 ..Default::default()
             },
         );
+        // The factory takes the browser section, the Composio key and the SOP
+        // engine as arguments. The daemon derives all three from these settings,
+        // and `reserved_builtin_tool_names` reads the same settings.
+        cfg.browser = BrowserConfig {
+            enabled: true,
+            automation_enabled: true,
+            allowed_domains: vec!["example.com".into()],
+            ..BrowserConfig::default()
+        };
+        cfg.composio.enabled = true;
+        cfg.composio.api_key = Some("inventory-placeholder".into());
+        cfg.sop.sops_dir = Some(tmp.path().join("sops").display().to_string());
+        cfg
+    }
+
+    /// Names in the scoped registry assembled from [`maximal_config`], with the
+    /// workspace under `tmp` as well. Nothing reaches the network: tool
+    /// construction only records endpoints and placeholder credentials, and the
+    /// MCP registry is a test stub whose one server is never contacted.
+    async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+        let cfg = maximal_config(tmp);
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
         let delegate_targets = HashMap::from([(
             "researcher".to_string(),
             AliasedAgentConfig {
@@ -8756,12 +8774,6 @@ permissions = ["http_client"]
                 ..Default::default()
             },
         )]);
-        let browser = BrowserConfig {
-            enabled: true,
-            automation_enabled: true,
-            allowed_domains: vec!["example.com".into()],
-            ..BrowserConfig::default()
-        };
         let http = zeroclaw_config::schema::HttpRequestConfig {
             enabled: true,
             ..Default::default()
@@ -8780,9 +8792,9 @@ permissions = ["http_client"]
             "test-agent",
             Arc::new(NativeRuntime::new()),
             mem,
-            Some("inventory-placeholder"),
+            cfg.composio.api_key.as_deref(),
             None,
-            &browser,
+            &cfg.browser,
             &http,
             &web_fetch,
             &workspace,
@@ -8822,6 +8834,68 @@ permissions = ["http_client"]
             .iter()
             .map(|tool| tool.name().to_string())
             .collect()
+    }
+
+    /// The names `register_plugin_tools` refuses to a plugin under `config`: the
+    /// names the factory reserves plus the name of every tool it constructs. The
+    /// factory's arguments are derived from the root config the way the daemon
+    /// derives them, so this and `reserved_builtin_tool_names` read the same
+    /// settings.
+    fn names_refused_to_plugins(
+        tmp: &TempDir,
+        config: &Config,
+        agent_alias: &str,
+    ) -> std::collections::BTreeSet<String> {
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().into(),
+            ..SecurityPolicy::default()
+        });
+        let memory: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new(agent_alias));
+        let (composio_key, composio_entity_id) = if config.composio.enabled {
+            (
+                config.composio.api_key.as_deref(),
+                Some(config.composio.entity_id.as_str()),
+            )
+        } else {
+            (None, None)
+        };
+        let sop_engine = config
+            .sop
+            .runtime_enabled()
+            .then(|| Arc::new(Mutex::new(SopEngine::new(config.sop.clone()))));
+        let built = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            agent_alias,
+            Arc::new(NativeRuntime::new()),
+            memory,
+            composio_key,
+            composio_entity_id,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            tmp.path(),
+            &config.agents,
+            None,
+            config,
+            None,
+            false,
+            None,
+            sop_engine,
+            None,
+            None,
+        )
+        .expect("tool registry builds");
+        let mut names: std::collections::BTreeSet<String> =
+            built.reserved_host_names.iter().cloned().collect();
+        names.extend(
+            built
+                .unfiltered_tool_arcs
+                .iter()
+                .map(|tool| tool.name().to_string()),
+        );
+        names
     }
 
     #[tokio::test]
@@ -8896,6 +8970,79 @@ permissions = ["http_client"]
             "allowlisted tools now register under the maximal config; drop them from the \
              allowlist: {now_constructible:?}"
         );
+    }
+
+    /// `zeroclaw plugin install`, `update`, `list --verify` and `info` answer
+    /// from `reserved_builtin_tool_names`, which restates this factory's gates
+    /// one tool at a time. For each config its set must be exactly the names the
+    /// factory would refuse to a plugin.
+    #[tokio::test]
+    async fn cli_reserved_names_match_the_names_refused_to_plugins() {
+        let default_tmp = TempDir::new().unwrap();
+        let default_config = Config {
+            data_dir: default_tmp.path().join("data"),
+            config_path: default_tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+
+        // No optional tools, one agent, and the families that are on by default
+        // switched off, so every default-on gate is also seen closed.
+        let minimal_tmp = TempDir::new().unwrap();
+        let mut minimal = Config {
+            tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
+                optional: Vec::new(),
+            },
+            data_dir: minimal_tmp.path().join("data"),
+            config_path: minimal_tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        minimal.browser.enabled = false;
+        minimal.http_request.enabled = false;
+        minimal.web_fetch.enabled = false;
+        minimal.web_search.enabled = false;
+        minimal.backup.enabled = false;
+        minimal
+            .providers
+            .models
+            .openai
+            .insert("lean".into(), Default::default());
+        minimal.agents.insert(
+            "lean".into(),
+            AliasedAgentConfig {
+                model_provider: "openai.lean".into(),
+                ..Default::default()
+            },
+        );
+
+        let maximal_tmp = TempDir::new().unwrap();
+        let maximal = maximal_config(&maximal_tmp);
+
+        for (label, tmp, config, agent_alias) in [
+            ("default", &default_tmp, &default_config, "default"),
+            ("minimal", &minimal_tmp, &minimal, "lean"),
+            ("maximal", &maximal_tmp, &maximal, "test-agent"),
+        ] {
+            let refused = names_refused_to_plugins(tmp, config, agent_alias);
+            assert!(
+                refused.contains("shell"),
+                "positive control: the {label} registry must be populated; got {refused:?}"
+            );
+            let reserved: std::collections::BTreeSet<String> =
+                zeroclaw_tools::inventory::reserved_builtin_tool_names(config)
+                    .into_iter()
+                    .map(String::from)
+                    .collect();
+            let cli_only: Vec<&String> = reserved.difference(&refused).collect();
+            let registry_only: Vec<&String> = refused.difference(&reserved).collect();
+            assert!(
+                cli_only.is_empty() && registry_only.is_empty(),
+                "{label} config: `reserved_builtin_tool_names` and the tool factory disagree \
+                 about the names a plugin may not use. Reserved by the CLI only: \
+                 {cli_only:?}. Refused by the registry only: {registry_only:?}. Bring \
+                 `declared_in_this_configuration` in crates/zeroclaw-tools/src/inventory.rs \
+                 back in line with the gates in `all_tools_with_runtime`."
+            );
+        }
     }
 }
 
