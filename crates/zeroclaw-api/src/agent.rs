@@ -134,10 +134,13 @@ pub enum TurnEvent {
         /// `args` value.
         arguments_summary: String,
         /// The call's structured arguments with secret-looking keys redacted,
-        /// for surfaces whose viewer already receives the same call's
-        /// `ToolCall` args, so the approver can see every value before
-        /// answering. Built by `crate::approval::display_arguments`; `None`
-        /// when the arguments are too large or the surface does not send them.
+        /// so the approver can see every value before answering. Only the
+        /// gateway WebSocket approval channel fills it today. The same viewer
+        /// gets a `ToolCall` event with the args only if the call is approved
+        /// and runs; for a denied or timed-out call this is the only full
+        /// view. `None` when the arguments are too large or the surface does
+        /// not send them. Values can hold untrusted text the model copied in,
+        /// so a client renders them as text, never as markup.
         arguments: Option<serde_json::Value>,
         /// How long the channel will wait before auto-denying.
         timeout_secs: u64,

@@ -488,43 +488,6 @@ pub fn looks_like_secret_key(key: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Largest serialized size of arguments shown in full to an approver.
-pub const DISPLAY_ARGUMENTS_MAX_BYTES: usize = 16 * 1024;
-
-/// The call's arguments for an approval surface that renders them in full:
-/// every value under a secret-looking key, at any depth, becomes
-/// `"[redacted]"`. Returns `None` when the redacted arguments serialize to
-/// more than [`DISPLAY_ARGUMENTS_MAX_BYTES`]; the surface then falls back to
-/// the summary. The surface must render values as text, since they can hold
-/// untrusted content the model copied in.
-pub fn display_arguments(args: &serde_json::Value) -> Option<serde_json::Value> {
-    fn redact(value: &serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => serde_json::Value::Object(
-                map.iter()
-                    .map(|(k, v)| {
-                        let v = if looks_like_secret_key(k) {
-                            serde_json::Value::String("[redacted]".to_string())
-                        } else {
-                            redact(v)
-                        };
-                        (k.clone(), v)
-                    })
-                    .collect(),
-            ),
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(redact).collect())
-            }
-            other => other.clone(),
-        }
-    }
-    let redacted = redact(args);
-    let size = serde_json::to_vec(&redacted)
-        .map(|bytes| bytes.len())
-        .ok()?;
-    (size <= DISPLAY_ARGUMENTS_MAX_BYTES).then_some(redacted)
-}
-
 fn truncate_for_summary(input: &str, max_chars: usize) -> String {
     let mut chars = input.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
@@ -540,29 +503,6 @@ fn truncate_for_summary(input: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn display_arguments_redacts_secret_keys_at_any_depth_and_keeps_the_rest() {
-        let args = serde_json::json!({
-            "steps": ["one", "two", "three"],
-            "token": "t",
-            "headers": {"Authorization": "Bearer x", "accept": "json"},
-            "list": [{"client_secret": "s", "name": "n"}],
-        });
-        let shown = display_arguments(&args).expect("small arguments are shown");
-        assert_eq!(shown["steps"], serde_json::json!(["one", "two", "three"]));
-        assert_eq!(shown["token"], "[redacted]");
-        assert_eq!(shown["headers"]["Authorization"], "[redacted]");
-        assert_eq!(shown["headers"]["accept"], "json");
-        assert_eq!(shown["list"][0]["client_secret"], "[redacted]");
-        assert_eq!(shown["list"][0]["name"], "n");
-    }
-
-    #[test]
-    fn display_arguments_refuses_oversized_arguments() {
-        let args = serde_json::json!({"content": "z".repeat(DISPLAY_ARGUMENTS_MAX_BYTES)});
-        assert!(display_arguments(&args).is_none());
-    }
     use zeroclaw_config::schema::RiskProfileConfig;
 
     #[test]

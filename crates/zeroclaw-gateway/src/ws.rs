@@ -67,7 +67,9 @@ pub(crate) fn add_trim_to_done(display: &ContextDisplay, done: &mut serde_json::
 
 /// The `approval_request` frame. `arguments` is present only when the
 /// approval channel attached redacted arguments; clients that predate it
-/// read `arguments_summary` as before.
+/// read `arguments_summary` as before. Clients must render `arguments` as
+/// text, never as markup: the values can hold untrusted content the model
+/// copied in.
 fn approval_request_frame(
     request_id: &str,
     tool_name: &str,
@@ -2726,6 +2728,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, header},
+        routing::{get, post},
+    };
+    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
 
     #[test]
     fn approval_request_frame_adds_arguments_only_when_present() {
@@ -2745,12 +2753,6 @@ mod tests {
         assert_eq!(without["tool"], "file_write");
         assert_eq!(without["timeout_secs"], 30);
     }
-    use axum::{
-        Json, Router,
-        http::{HeaderMap, header},
-        routing::{get, post},
-    };
-    use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
 
     #[test]
     fn ws_terminal_failure_uses_localized_message_without_reclassifying_diagnostic() {

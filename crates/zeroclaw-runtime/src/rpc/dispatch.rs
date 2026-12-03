@@ -32343,6 +32343,10 @@ mod tests {
         assert_eq!(v["params"]["request_id"], "ar_1");
         assert_eq!(v["params"]["tool_name"], "bash");
         assert_eq!(v["params"]["timeout_secs"], 30);
+        assert!(
+            v["params"].get("arguments").is_none(),
+            "the RPC notification carries only the summary"
+        );
     }
 
     #[test]
