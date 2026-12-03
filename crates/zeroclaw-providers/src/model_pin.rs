@@ -1,7 +1,4 @@
 use super::ModelProvider;
-use super::dispatch::accounting::{
-    CapRouteOwner, CapRouteStep, cap_forward, cap_route_stream, with_cap_recovery,
-};
 use super::dispatch::{
     ProviderDispatch, mark_current_dispatch_composite, stream_as_dispatch_composite,
 };
@@ -13,7 +10,6 @@ use futures_util::stream::BoxStream;
 
 pub struct ModelPinnedProvider {
     alias: String,
-    cap_route_owner: CapRouteOwner,
     pinned_model: String,
     inner: Box<dyn ModelProvider>,
 }
@@ -52,7 +48,6 @@ impl ModelPinnedProviderBuilder {
     pub fn build(self) -> ModelPinnedProvider {
         ModelPinnedProvider {
             alias: self.alias,
-            cap_route_owner: CapRouteOwner::default(),
             pinned_model: self
                 .pinned_model
                 .expect("ModelPinnedProviderBuilder: pinned_model() is required"),
@@ -82,8 +77,8 @@ impl ModelPinnedProvider {
 
 #[async_trait]
 impl ModelProvider for ModelPinnedProvider {
-    fn supports_forced_tool_choice(&self, _model: &str) -> bool {
-        self.inner.supports_forced_tool_choice(&self.pinned_model)
+    fn is_dispatch_composite(&self) -> bool {
+        true
     }
 
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, _model: &str) -> bool {
@@ -207,45 +202,14 @@ impl ModelProvider for ModelPinnedProvider {
     async fn chat_with_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
-        model: &str,
+        _model: &str,
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
-        let recovery = cap_forward(&self.cap_route_owner, model, &self.pinned_model, 0)?;
-        with_cap_recovery(
-            recovery,
-            ProviderDispatch::from_ref(&*self.inner).chat_with_tool_round_policy(
-                request,
-                &self.pinned_model,
-                temperature,
-                policy,
-            ),
-        )
-        .await
-    }
-
-    async fn chat_with_attempt_budget(
-        &self,
-        request: ChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
-        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
-    ) -> anyhow::Result<ChatResponse> {
-        mark_current_dispatch_composite();
-        let recovery = cap_forward(&self.cap_route_owner, model, &self.pinned_model, 0)?;
-        with_cap_recovery(
-            recovery,
-            ProviderDispatch::from_ref(&*self.inner).chat_with_attempt_budget(
-                request,
-                &self.pinned_model,
-                temperature,
-                policy,
-                budget,
-            ),
-        )
-        .await
+        ProviderDispatch::from_ref(&*self.inner)
+            .chat_with_tool_round_policy(request, &self.pinned_model, temperature, policy)
+            .await
     }
 
     async fn chat_with_tools(
@@ -316,18 +280,12 @@ impl ModelProvider for ModelPinnedProvider {
     fn stream_chat_with_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
-        model: &str,
+        _model: &str,
         temperature: Option<f64>,
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-        cap_route_stream(
-            CapRouteStep::Forward {
-                owner: self.cap_route_owner.clone(),
-                requested: model.to_owned(),
-                served: self.pinned_model.clone(),
-                entry_index: 0,
-            },
+        stream_as_dispatch_composite(
             ProviderDispatch::from_ref(&*self.inner).stream_chat_with_tool_round_policy(
                 request,
                 &self.pinned_model,
@@ -371,9 +329,6 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for ModelAwareCapabilityProvider {
-        fn supports_forced_tool_choice(&self, model: &str) -> bool {
-            model == "pinned-model"
-        }
         fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
             model == "pinned-model" && request.tools.is_none()
         }
@@ -411,8 +366,6 @@ mod tests {
             .inner(Box::new(ModelAwareCapabilityProvider))
             .build();
 
-        assert!(provider.supports_forced_tool_choice("ignored-request-model"));
-
         assert!(
             provider
                 .capabilities_for_model("ignored-request-model")
@@ -439,7 +392,6 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
-            thinking_level: None,
             thinking: None,
         };
         for (pin, expected) in [("pinned-model", true), ("other-model", false)] {
@@ -515,7 +467,6 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
-                    thinking_level: None,
                     thinking: None,
                 },
                 "requested-model",
