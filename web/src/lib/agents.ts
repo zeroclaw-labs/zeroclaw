@@ -34,6 +34,61 @@ export interface AgentPickerSummary {
   enabled: boolean;
 }
 
+export interface MemoryBackendDisplay {
+  /** True when the agent's own selector overrides `[memory].backend`. */
+  owns: boolean;
+  /** Effective backend kind, or null when the install-wide value is unknown. */
+  effective: string | null;
+  /** Text for the drawer: the kind, `kind (inherited)`, or just the marker. */
+  label: string;
+}
+
+const MEMORY_BACKEND_KINDS = new Set([
+  'sqlite',
+  'postgres',
+  'qdrant',
+  'lucid',
+  'markdown',
+  'none',
+]);
+
+/** The backend kind of a dotted `[memory].backend` reference, or null when
+ * the reference is empty (the lookup failed). Mirrors the daemon, which
+ * resolves an unrecognised install-wide kind to `markdown`. */
+function installWideKind(reference: string): string | null {
+  const kind = reference.split('.')[0]?.trim().toLowerCase();
+  if (!kind) return null;
+  return MEMORY_BACKEND_KINDS.has(kind) ? kind : 'markdown';
+}
+
+/**
+ * Resolve the memory backend the dashboard should show for an agent.
+ *
+ * Mirrors `configured_memory_backend` in `zeroclaw-memory`: only `markdown`
+ * and `none` override the install-wide `[memory].backend`. An empty
+ * install-wide value means the lookup failed, not that the daemon has no
+ * backend, so the label only says the agent inherits.
+ */
+export function memoryBackendDisplay(
+  perAgentBackend: string,
+  installWideBackend: string,
+  inheritedMarker: string,
+): MemoryBackendDisplay {
+  const selector = perAgentBackend.trim().toLowerCase();
+  if (selector === 'markdown' || selector === 'none') {
+    return { owns: true, effective: selector, label: selector };
+  }
+  const kind = installWideKind(installWideBackend);
+  if (!kind) {
+    return { owns: false, effective: null, label: inheritedMarker };
+  }
+  return {
+    owns: false,
+    effective: kind,
+    label: `${kind} (${inheritedMarker})`,
+  };
+}
+
 function entryValue(entry: { populated?: boolean; value?: unknown }): unknown {
   if (!entry.populated) return undefined;
   return entry.value;
