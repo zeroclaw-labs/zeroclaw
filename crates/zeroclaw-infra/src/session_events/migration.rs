@@ -254,7 +254,7 @@ pub(super) fn select_family(
         .collect();
     let mut pending: Vec<_> = payload_streams
         .iter()
-        .flat_map(|(id, owners)| owners.iter().map(move |owner| (id.clone(), owner.clone())))
+        .flat_map(|(id, owners)| owners.iter().map(move |owner| (id.clone(), *owner)))
         .collect();
     while let Some((id, owner)) = pending.pop() {
         let payload = rows
@@ -270,9 +270,9 @@ pub(super) fn select_family(
             if payload_streams
                 .entry(child.payload_id.clone())
                 .or_default()
-                .insert(owner.clone())
+                .insert(owner)
             {
-                pending.push((child.payload_id, owner.clone()));
+                pending.push((child.payload_id, owner));
             }
         }
     }

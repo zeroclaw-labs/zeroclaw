@@ -288,7 +288,6 @@ mod tests {
             ))
             .expect("branch"),
         };
-        let temporary_id = SessionStreamId::from_key("temporary").expect("id");
         catalog
             .commands()
             .create_temporary(SessionCopy {

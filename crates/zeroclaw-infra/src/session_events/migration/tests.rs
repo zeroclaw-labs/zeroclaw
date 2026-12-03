@@ -383,7 +383,7 @@ fn installation_migration_preserves_shared_nested_content() {
             )
             .expect("structure");
             let event = SessionEvent::typed(
-                stream,
+                *stream,
                 EventData::SessionMetadataChanged {
                     field: "description".into(),
                     new_value_ref: StoredPayloadRef::from(&evidence),
@@ -397,7 +397,7 @@ fn installation_migration_preserves_shared_nested_content() {
             }
             store
                 .append_batch(AppendRequest {
-                    stream_id: stream,
+                    stream_id: *stream,
                     expected_head: store.head(stream).expect("head"),
                     idempotency_key: "shared".into(),
                     events: vec![event],

@@ -180,16 +180,16 @@ impl CostLedger {
             Backend::Sqlite => crate::session_events::installation::NativeBackend::Sqlite,
             Backend::Jsonl => crate::session_events::installation::NativeBackend::Jsonl,
         };
-        let streams = crate::session_events::installation::streams(&workspace, backend)
+        let streams = crate::session_events::installation::streams(workspace, backend)
             .map_err(|error| anyhow::Error::msg(error.to_string()))?;
         let store: std::sync::Arc<dyn zeroclaw_api::session_events::SessionEventStore> =
             match backend {
                 crate::session_events::installation::NativeBackend::Sqlite => std::sync::Arc::new(
-                    crate::session_events::SqliteEventStore::open(&workspace)
+                    crate::session_events::SqliteEventStore::open(workspace)
                         .map_err(|error| anyhow::Error::msg(error.to_string()))?,
                 ),
                 crate::session_events::installation::NativeBackend::Jsonl => std::sync::Arc::new(
-                    crate::session_events::JsonlEventStore::open(&workspace)
+                    crate::session_events::JsonlEventStore::open(workspace)
                         .map_err(|error| anyhow::Error::msg(error.to_string()))?,
                 ),
             };
@@ -198,7 +198,7 @@ impl CostLedger {
             let page = store
                 .read_page(
                     &stream,
-                    &zeroclaw_api::session_events::EventCursor::beginning(stream.clone()),
+                    &zeroclaw_api::session_events::EventCursor::beginning(stream),
                     None,
                     256,
                 )

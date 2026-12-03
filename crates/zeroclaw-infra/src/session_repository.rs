@@ -133,10 +133,6 @@ impl SessionRepository {
     }
 
     // Distinguish a missing session from an existing unscoped session.
-    #[expect(
-        clippy::option_option,
-        reason = "outer None means missing session; inner None means an unscoped owner"
-    )]
     pub fn session_principal(&self, session_uuid: &str) -> Result<Option<Option<String>>> {
         let native = self.view()?;
 
@@ -626,7 +622,6 @@ mod tests {
             let catalog = repository.catalog().expect("catalog");
             let original = SessionStreamId::from_key("original").expect("id");
             let copied = SessionStreamId::from_key("copied").expect("id");
-            let nested = SessionStreamId::from_key("nested").expect("id");
             for (target, source) in [("copied", &original), ("nested", &copied)] {
                 let row = catalog
                     .query()
@@ -688,9 +683,9 @@ mod tests {
                     .messages
                     .is_empty()
             );
-            for id in [&copied, &nested] {
+            for id in ["copied", "nested"] {
                 let copy = repository
-                    .load_session(id.as_str())
+                    .load_session(id)
                     .expect("load copy")
                     .expect("copy exists");
                 assert_eq!(copy.principal_id.as_deref(), Some("owner"));

@@ -153,8 +153,7 @@ impl ScopedEventStore {
         }
         if let Some(lease) = &self.cli_state_lease
             && lease.binding().is_none_or(|binding| {
-                SessionStreamId::from_key(binding.session_id.clone())
-                    .map_or(true, |stream| stream != self.stream_id)
+                SessionStreamId::from_key(binding.session_id.clone()) != Ok(self.stream_id)
             })
         {
             return Err(AppendError::InvalidReference(
