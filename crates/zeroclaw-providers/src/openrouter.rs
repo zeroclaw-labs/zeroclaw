@@ -1,5 +1,6 @@
 use crate::compatible::sse_bytes_to_events;
 use crate::multimodal;
+#[cfg(test)]
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
@@ -1120,7 +1121,7 @@ impl ModelProvider for OpenRouterModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
-        let handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = async move {
             let response = match client
                 .post(endpoint_url)
                 .header("Authorization", format!("Bearer {credential}"))
@@ -1165,14 +1166,9 @@ impl ModelProvider for OpenRouterModelProvider {
                     break;
                 }
             }
-        });
+        };
 
-        let guard = AbortOnDrop::new(handle.abort_handle());
-
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 
     async fn chat_with_tools(

@@ -30,6 +30,32 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Parser futures are inert until the stream is first polled. Provider
+/// dispatch commits admission before polling, so creating or dropping an
+/// unpolled stream cannot send a request. The guard still aborts a running
+/// parser immediately when its consumer is dropped.
+pub(crate) fn parser_stream<T, F>(
+    parser: F,
+    rx: tokio::sync::mpsc::Receiver<T>,
+) -> futures_util::stream::BoxStream<'static, T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    use futures_util::StreamExt;
+    futures_util::stream::unfold(
+        (rx, Some(parser), None),
+        |(mut rx, mut parser, mut guard)| async move {
+            if let Some(parser) = parser.take() {
+                let handle = ::zeroclaw_spawn::spawn!(parser);
+                guard = Some(AbortOnDrop::new(handle.abort_handle()));
+            }
+            rx.recv().await.map(|event| (event, (rx, parser, guard)))
+        },
+    )
+    .boxed()
+}
+
 pub(crate) async fn finish_sse_stream(
     tx: &tokio::sync::mpsc::Sender<
         ::zeroclaw_api::model_provider::StreamResult<::zeroclaw_api::model_provider::StreamEvent>,
@@ -70,6 +96,59 @@ pub(crate) async fn finish_sse_stream(
 #[cfg(test)]
 mod tests {
     use ::zeroclaw_api::model_provider::{StreamError, StreamEvent, StreamResult};
+
+    #[tokio::test]
+    async fn unpolled_parser_is_inert_and_polled_parser_is_aborted_on_drop() {
+        use futures_util::StreamExt;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let started = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let running = started.clone();
+        let stop = stopped.clone();
+        let mut stream = super::parser_stream(
+            async move {
+                running.store(true, Ordering::SeqCst);
+                let _stop = Stop(stop);
+                tx.send(1).await.expect("receiver");
+                std::future::pending::<()>().await;
+            },
+            rx,
+        );
+        tokio::task::yield_now().await;
+        assert!(!started.load(Ordering::SeqCst));
+        assert_eq!(stream.next().await, Some(1));
+        assert!(started.load(Ordering::SeqCst));
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !stopped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("parser aborted");
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let running = started.clone();
+        started.store(false, Ordering::SeqCst);
+        drop(super::parser_stream(
+            async move {
+                running.store(true, Ordering::SeqCst);
+                tx.send(1).await.expect("receiver");
+            },
+            rx,
+        ));
+        tokio::task::yield_now().await;
+        assert!(!started.load(Ordering::SeqCst));
+    }
 
     #[tokio::test]
     async fn finish_emits_final_when_completion_seen() {

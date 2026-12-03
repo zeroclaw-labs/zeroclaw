@@ -78,6 +78,7 @@ const DUPLICATE_TOOL_RESULT_PREFIX: &str = "[duplicate result for tool call";
 /// wrapped payload. See [`AnthropicModelProvider::residual_payload_end`].
 const WRAPPED_BASE64_WIDTH_MIN: usize = 16;
 
+#[cfg(test)]
 use crate::stream_guard::AbortOnDrop;
 use std::borrow::Cow;
 
@@ -3730,7 +3731,7 @@ impl ModelProvider for AnthropicModelProvider {
             "stream: spawning detached Anthropic SSE parser task"
         );
 
-        let parser_handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = async move {
             let mut req = client
                 .post(&url)
                 .header("anthropic-version", "2023-06-01")
@@ -3797,17 +3798,9 @@ impl ModelProvider for AnthropicModelProvider {
             }
 
             Self::parse_anthropic_sse(response, &tx, &requested_model).await;
-        });
+        };
 
-        // The guard travels inside the unfold state so it is dropped at the
-        // exact moment the consumer drops the stream — turning a turn cancel
-        // (or normal completion) into an immediate parser-task abort instead
-        // of a leaked socket that lingers until STREAM_IDLE_TIMEOUT.
-        let guard = AbortOnDrop::new(parser_handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 }
 

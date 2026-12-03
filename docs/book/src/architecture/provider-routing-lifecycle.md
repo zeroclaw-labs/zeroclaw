@@ -28,6 +28,15 @@ tools, history, and streaming calls. Untimestamped text is unchanged, and existi
 body text is never parsed or stripped. Channel-side timestamp producers remain on
 their existing path until the dependent entrance cutover.
 
+Streaming parsers share `stream_guard::parser_stream`: constructing or dropping
+an unpolled stream starts no parser task. The first poll starts the task, and
+dropping the returned stream aborts it through the existing guard. Anthropic,
+OpenAI Responses/Codex, OpenRouter and compatible streaming paths use this one
+lifetime boundary. This lets the dependent durable dispatch commit admission
+before a parser can send its request; the helper itself owns no session state,
+storage, permission or retry policy. SSE decoding and completion behavior remain
+with each provider.
+
 | Concern | Current owner | Contract |
 | --- | --- | --- |
 | Provider profiles and fallback graph | `zeroclaw-config` provider schema and validation | A dotted `<family>.<alias>` identifies the endpoint, credentials, optional primary model, capabilities, and ordered fallback declarations for one profile. |
