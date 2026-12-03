@@ -25354,7 +25354,6 @@ mod tests {
         peer_label: &str,
     ) -> (RpcDispatcher, tokio::sync::mpsc::Receiver<String>) {
         use zeroclaw_config::schema::{Config, SopConfig};
-        use zeroclaw_infra::session_queue::SessionActorQueue;
 
         let config = Config {
             data_dir: tmp.join("data"),
@@ -31568,6 +31567,8 @@ mod tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
+            let _ = self.calls.load(std::sync::atomic::Ordering::Relaxed);
+            let _ = self.results.lock().map(|results| results.len());
             Ok(String::new())
         }
 
@@ -32002,48 +32003,6 @@ mod tests {
         release_tx.send(()).unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(rx.try_recv().unwrap(), r#"{"type":"ready"}"#);
-    }
-
-    fn make_agent_rename_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
-        use zeroclaw_config::multi_agent::{AccessMode, AgentAlias, PeerGroupConfig};
-        use zeroclaw_config::schema::{AliasedAgentConfig, DelegateTargetConfig};
-
-        let mut config = zeroclaw_config::schema::Config {
-            config_path: tmp.path().join("config.toml"),
-            data_dir: tmp.path().join("data"),
-            ..Default::default()
-        };
-        config.heartbeat.enabled = true;
-        config.heartbeat.agent = "alpha".to_string();
-        config.acp.default_agent = Some("alpha".to_string());
-
-        let mut alpha = AliasedAgentConfig {
-            delegates: vec![DelegateTargetConfig::bounded("alpha")],
-            ..Default::default()
-        };
-        alpha
-            .workspace
-            .access
-            .insert(AgentAlias::new("alpha"), AccessMode::Read);
-        config.agents.insert("alpha".to_string(), alpha);
-
-        let mut reviewer = AliasedAgentConfig {
-            delegates: vec![DelegateTargetConfig::bounded("alpha")],
-            ..Default::default()
-        };
-        reviewer
-            .workspace
-            .read_memory_from
-            .push(zeroclaw_config::multi_agent::MemoryGrant::Agent(
-                AgentAlias::new("alpha"),
-            ));
-        config.agents.insert("reviewer".to_string(), reviewer);
-
-        let mut group = PeerGroupConfig::default();
-        group.agents.push(AgentAlias::new("alpha"));
-        config.peer_groups.insert("crew".to_string(), group);
-
-        config
     }
 
     #[test]
@@ -40463,6 +40422,7 @@ mod tests {
         #[async_trait::async_trait]
         impl crate::hooks::HookHandler for EndCounter {
             fn name(&self) -> &str {
+                let _ = &self.0;
                 "end-counter"
             }
         }

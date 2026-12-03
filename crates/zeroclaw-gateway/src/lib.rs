@@ -3625,16 +3625,6 @@ static SSE_TEST_EVENTS_DELIVERED: std::sync::Mutex<Vec<(String, usize)>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn sse_test_record_event_delivered(session_id: &str) {
-    let mut delivered = SSE_TEST_EVENTS_DELIVERED
-        .lock()
-        .expect("sse delivery counter mutex poisoned");
-    match delivered.iter_mut().find(|(key, _)| key == session_id) {
-        Some((_, count)) => *count += 1,
-        None => delivered.push((session_id.to_owned(), 1)),
-    }
-}
-
 #[cfg(test)]
 fn sse_test_events_delivered(session_id: &str) -> usize {
     SSE_TEST_EVENTS_DELIVERED
