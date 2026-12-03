@@ -10877,7 +10877,8 @@ data: {\"type\":\"message_stop\"}\n\n";
         const LIMIT: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n";
         const MASKED: &str =
             "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n";
-        const USAGE_ONLY: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":3}}\n\n";
+        const USAGE_ONLY: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":2}}\n\n";
+        const LATE_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":7}}\n\n";
         const NULL_REASON: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":3}}\n\n";
         const NO_DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\"}\n\n";
         const BAD_DELTA: &str =
@@ -10887,28 +10888,50 @@ data: {\"type\":\"message_stop\"}\n\n";
         const BAD_DATA: &str = "event: message_delta\ndata: {\n\n";
         const LATE_TOOL: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"input\":{}}}\n\n";
         use AnthropicIncompleteReason::{InvalidTerminal, OutputLimit};
-        for (expected, frames, stop) in [
-            (None, vec![CLEAN], STOP),
-            (None, vec![USAGE_ONLY, CLEAN], STOP),
-            (None, vec![CLEAN, USAGE_ONLY], STOP),
-            (None, vec![CLEAN, NULL_REASON], STOP),
-            (Some((OutputLimit, true)), vec![LIMIT], STOP),
-            (Some((OutputLimit, true)), vec![LIMIT, USAGE_ONLY], STOP),
-            (Some((OutputLimit, true)), vec![LIMIT, NULL_REASON], STOP),
-            (Some((InvalidTerminal, false)), vec![CLEAN, NO_DELTA], STOP),
-            (Some((InvalidTerminal, false)), vec![CLEAN, BAD_DELTA], STOP),
+        for (expected, frames, stop, expected_output) in [
+            (None, vec![CLEAN], STOP, 3),
+            (None, vec![USAGE_ONLY, CLEAN], STOP, 3),
+            (None, vec![CLEAN, LATE_USAGE], STOP, 7),
+            (None, vec![CLEAN, NULL_REASON], STOP, 3),
+            (Some((OutputLimit, true)), vec![LIMIT], STOP, 3),
+            (Some((OutputLimit, true)), vec![USAGE_ONLY, LIMIT], STOP, 3),
+            (Some((OutputLimit, true)), vec![LIMIT, LATE_USAGE], STOP, 7),
+            (Some((OutputLimit, true)), vec![LIMIT, NULL_REASON], STOP, 3),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, NO_DELTA],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_DELTA],
+                STOP,
+                3,
+            ),
             (
                 Some((InvalidTerminal, false)),
                 vec![CLEAN, BAD_REASON],
                 STOP,
+                3,
             ),
-            (Some((InvalidTerminal, false)), vec![CLEAN, NO_DATA], STOP),
-            (Some((InvalidTerminal, false)), vec![CLEAN, BAD_DATA], STOP),
-            (Some((InvalidTerminal, false)), vec![CLEAN, MASKED], STOP),
-            (Some((InvalidTerminal, false)), vec![CLEAN, LIMIT], STOP),
-            (Some((OutputLimit, false)), vec![LIMIT, LATE_TOOL], STOP),
-            (Some((OutputLimit, false)), vec![LIMIT, MASKED], STOP),
-            (Some((OutputLimit, false)), vec![LIMIT], ""),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, NO_DATA],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_DATA],
+                STOP,
+                3,
+            ),
+            (Some((InvalidTerminal, false)), vec![CLEAN, MASKED], STOP, 3),
+            (Some((InvalidTerminal, false)), vec![CLEAN, LIMIT], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT, LATE_TOOL], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT, MASKED], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT], "", 3),
         ] {
             let body = [OPEN, &frames.concat(), stop].concat();
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -10931,13 +10954,21 @@ data: {\"type\":\"message_stop\"}\n\n";
                 "{events:?}"
             );
             match (expected, events.last()) {
-                (None, Some(Ok(StreamEvent::Final))) => {}
+                (None, Some(Ok(StreamEvent::Final))) => {
+                    assert!(
+                        matches!(
+                            &events[1],
+                            Ok(StreamEvent::Usage(usage)) if usage.output_tokens == Some(expected_output)
+                        ),
+                        "{events:?}"
+                    );
+                }
                 (Some((reason, eligible)), Some(Err(StreamError::AnthropicIncomplete(error)))) => {
                     assert_eq!(error.reason, reason);
                     assert_eq!(error.recovery_eligible, eligible);
                     let usage = error.usage.as_ref().unwrap();
                     assert_eq!(usage.input_tokens, Some(12));
-                    assert_eq!(usage.output_tokens, Some(3));
+                    assert_eq!(usage.output_tokens, Some(expected_output));
                     assert_eq!(usage.cached_input_tokens, Some(4));
                     assert_eq!(usage.cache_creation_input_tokens, Some(2));
                 }
