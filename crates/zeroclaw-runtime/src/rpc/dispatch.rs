@@ -1876,23 +1876,8 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryDiscover
             .id
             .clone();
         let reader = RpcHistoryReader {
-            dispatcher: self.dispatcher.spawn_handle(),
-            agent_alias: summary.owning_agent.clone().ok_or_else(|| {
-                zeroclaw_kernel::session::SessionError::PermissionDenied(
-                    "RPC history agent missing".into(),
-                )
-            })?,
-            record: Some(crate::rpc::session::SessionRecord {
-                live_generation: None,
-                durable: None,
-                owner: summary
-                    .owner_principal_id
-                    .as_ref()
-                    .map(|owner| owner.0.clone()),
-            }),
             principal,
             stream: summary.head.stream_id,
-            method: self.method,
         };
         use zeroclaw_kernel::session::query::SessionAccess;
         reader.authorize_actor(actor, &summary.head.stream_id, SessionAccess::Read)
@@ -1900,12 +1885,8 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryDiscover
 }
 
 struct RpcHistoryReader {
-    dispatcher: RpcDispatcher,
-    agent_alias: String,
-    record: Option<crate::rpc::session::SessionRecord>,
     principal: zeroclaw_api::principal::PrincipalId,
     stream: zeroclaw_api::session_events::SessionStreamId,
-    method: Method,
 }
 impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryReader {
     fn authorize(
@@ -9722,12 +9703,8 @@ impl RpcDispatcher {
             return Ok(None);
         };
         let policy = Arc::new(RpcHistoryReader {
-            dispatcher: self.spawn_handle(),
-            record: record.cloned(),
             principal: principal.clone(),
             stream: descriptor.stream,
-            method,
-            agent_alias: descriptor.owning_agent,
         });
         source
             .query(family.into(), principal, policy)
