@@ -12463,7 +12463,7 @@ data: [DONE]\n\n";
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
-            .get("gw_sse-drop-default")
+            .get("sse-drop-default")
             .cloned()
             .expect("streamed turn must register its cancellation token");
 
@@ -12477,7 +12477,7 @@ data: [DONE]\n\n";
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock poisoned")
-                .contains_key("gw_sse-drop-default"),
+                .contains_key("sse-drop-default"),
             "dropping the SSE body must remove its cancellation token"
         );
     }
@@ -12545,7 +12545,7 @@ data: [DONE]\n\n";
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock poisoned")
-                .contains_key("gw_sse-retry"),
+                .contains_key("sse-retry"),
             "the corrected retry must start a streamed turn"
         );
     }
@@ -12585,7 +12585,7 @@ data: [DONE]\n\n";
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
-            .get("gw_sse-drop")
+            .get("sse-drop")
             .cloned()
             .expect("streamed turn must register its cancellation token");
 
@@ -12602,7 +12602,7 @@ data: [DONE]\n\n";
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock poisoned")
-                .contains_key("gw_sse-drop"),
+                .contains_key("sse-drop"),
             "the detached turn stays abortable while it runs"
         );
         assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -12613,7 +12613,7 @@ data: [DONE]\n\n";
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
-            .contains_key("gw_sse-drop")
+            .contains_key("sse-drop")
         {
             assert!(
                 Instant::now() < deadline,
@@ -12665,7 +12665,7 @@ data: [DONE]\n\n";
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
-            .get("gw_sse-flood")
+            .get("sse-flood")
             .cloned()
             .expect("streamed turn must register its cancellation token");
 
@@ -12677,7 +12677,7 @@ data: [DONE]\n\n";
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
-            .contains_key("gw_sse-flood")
+            .contains_key("sse-flood")
         {
             assert!(
                 Instant::now() < deadline,
@@ -12722,7 +12722,7 @@ data: [DONE]\n\n";
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
-            .get("gw_sse-abort")
+            .get("sse-abort")
             .cloned()
             .expect("streamed turn must register its cancellation token");
         drop(response);
@@ -12735,7 +12735,7 @@ data: [DONE]\n\n";
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
-            .contains_key("gw_sse-abort")
+            .contains_key("sse-abort")
         {
             assert!(
                 Instant::now() < deadline,

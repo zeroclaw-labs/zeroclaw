@@ -1185,7 +1185,7 @@ impl WhatsAppWebChannel {
         // below. It is answered here, against the poll this channel posted.
         if let Some(update) = msg.poll_update_message.as_option() {
             Self::handle_poll_vote(update, info, client, context, &normalized, &reply_target).await;
-            return;
+            return Ok(());
         }
 
         let conversation_scope = Self::group_context_scope(context.passive_group_context, is_group);

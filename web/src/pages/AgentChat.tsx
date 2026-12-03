@@ -42,6 +42,11 @@ const markdownComponents: Components = {
     ),
 };
 
+function fitComposerHeight(field: HTMLTextAreaElement): void {
+  field.style.height = 'auto';
+  field.style.height = `${Math.min(field.scrollHeight, 200)}px`;
+}
+
 /** Format token count with commas (e.g., 12345 -> "12,345"). */
 function fmtTokens(n: number): string {
   return n.toLocaleString();
@@ -190,9 +195,11 @@ export interface AgentChatStatus {
 export function AgentChatInner({
   agentAlias,
   onStatus,
+  takeUrlPrompt,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
+  takeUrlPrompt?: () => string | null;
 }) {
   const {
     messages,
@@ -327,13 +334,36 @@ export function AgentChatInner({
     writeInput(draft);
   }, [draftKey, draft, writeInput]);
 
-  // A message that never reached a conversation comes back to the composer,
-  // ahead of anything typed since.
+  const prependToComposer = useCallback((text: string) => {
+    applyInput((typed) => (typed ? `${text}\n${typed}` : text));
+  }, [applyInput]);
+
+  // A message that never reached a conversation comes back to the composer.
   useEffect(() => {
     if (unsentMessage === null) return;
-    applyInput((typed) => (typed ? `${unsentMessage}\n${typed}` : unsentMessage));
+    prependToComposer(unsentMessage);
     takeUnsentMessage();
-  }, [unsentMessage, applyInput, takeUnsentMessage]);
+  }, [unsentMessage, prependToComposer, takeUnsentMessage]);
+
+  // URL prompts populate the draft; sending still requires an operator action.
+  const [focusComposerWhenReady, setFocusComposerWhenReady] = useState(false);
+  useEffect(() => {
+    const prompt = takeUrlPrompt?.();
+    if (!prompt) return;
+    prependToComposer(prompt);
+    setFocusComposerWhenReady(true);
+  }, [takeUrlPrompt, prependToComposer]);
+
+  useEffect(() => {
+    if (!focusComposerWhenReady || !canSend || typing || !hydrated) return;
+    const field = inputRef.current;
+    if (field) {
+      fitComposerHeight(field);
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+    }
+    setFocusComposerWhenReady(false);
+  }, [focusComposerWhenReady, canSend, typing, hydrated]);
 
   // Report live status (typing + message count) up to the host workspace so it
   // can render streaming / unread indicators in the tab bar. Fires on every
@@ -637,8 +667,7 @@ export function AgentChatInner({
     // the token no longer matches any command.
     const showHint = /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0;
     setShowCommandHint(showHint);
-    e.target.style.height = 'auto';
-    e.target.style.height = `${Math.min(e.target.scrollHeight, 200)}px`;
+    fitComposerHeight(e.target);
   };
 
   // Apply a command from the autocomplete popover: fill the input with the

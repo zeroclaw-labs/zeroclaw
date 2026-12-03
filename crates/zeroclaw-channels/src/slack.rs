@@ -4012,10 +4012,10 @@ impl SlackChannel {
                         })),
                     "Slack block_actions command rejected for unauthorized user"
                 );
-                return true;
+                return Ok(true);
             }
             if tx.send(msg).await.is_err() {
-                return false;
+                return Ok(false);
             }
         }
 
@@ -10496,6 +10496,7 @@ mod tests {
             channel
                 .handle_socket_mode_interactive(&unauthorized, &tx, "U_BOT")
                 .await
+                .expect("interactive command handled")
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())
@@ -10519,6 +10520,7 @@ mod tests {
             channel
                 .handle_socket_mode_interactive(&missing_user, &tx, "U_BOT")
                 .await
+                .expect("interactive command handled")
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())
@@ -10543,6 +10545,7 @@ mod tests {
             channel
                 .handle_socket_mode_interactive(&authorized, &tx, "U_BOT")
                 .await
+                .expect("interactive command handled")
         );
         let msg = rx
             .recv()
