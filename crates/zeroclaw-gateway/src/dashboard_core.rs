@@ -6785,7 +6785,7 @@ mod tests {
     // ── Round-5 follow-ups ───────────────────────────────────────────────
 
     #[tokio::test]
-    async fn a_close_the_writer_refused_locally_is_tried_again() {
+    async fn a_close_on_a_locally_closed_writer_is_tried_again() {
         let fixture = Fixture::new().await;
         let (_, session) = fixture.sign_in("alice").await;
         let mut chat = core_caller_for(&fixture, &session)
@@ -6796,8 +6796,7 @@ mod tests {
         let core_id = chat.core_id.clone();
 
         // The chat's connection loses its writer between the close's state
-        // check and its send: the outbound lane has closed, and the client
-        // reports the refused send as an RPC error, not as a lost connection.
+        // check and its send. This is a transport failure, not a core refusal.
         let client = chat.bound();
         client.shutdown();
         tokio::time::timeout(Duration::from_secs(5), client.closed())
@@ -6807,8 +6806,8 @@ mod tests {
             .call::<Value>(Method::SessionClose, json!({ "session_id": core_id }))
             .await;
         assert!(
-            matches!(&refused, Err(ClientError::Rpc(_))),
-            "the premise: a locally refused send reads as an RPC error: {refused:?}"
+            matches!(&refused, Err(ClientError::Disconnected(_))),
+            "a locally closed writer must report a transport failure: {refused:?}"
         );
 
         // That is not the core refusing the close: it is tried again.
