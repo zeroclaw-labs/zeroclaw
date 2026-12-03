@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 #![allow(
     clippy::to_string_in_format_args,
     clippy::useless_format,
@@ -7,6 +8,10 @@
 //! Core ZeroClaw kernel: agent loop, runtime composition, control plane,
 //! live config authority, hooks, identity, peers, subagent orchestration,
 //! narrow subsystem ports, and core agent-callable tools.
+=======
+//! Session execution owner. Adapters supply capabilities; history never executes effects.
+pub mod session;
+>>>>>>> b6115ffa3d (feat(kernel): add durable session execution coordinator)
 
 pub use zeroclaw_i18n as i18n;
 pub use zeroclaw_infra::cli_input;
@@ -38,3 +43,7 @@ pub mod subagent;
 pub mod tools;
 
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};
+=======
+pub mod approval_gate;
+pub mod tool_execution;
+>>>>>>> b6115ffa3d (feat(kernel): add durable session execution coordinator)
