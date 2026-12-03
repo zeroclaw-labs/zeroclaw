@@ -1697,6 +1697,12 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryAuthorit
     }
 }
 impl zeroclaw_kernel::session::PermissionResolver for RpcHistoryAuthority {
+    fn authorize(
+        &self,
+        intent: &zeroclaw_kernel::session::EffectIntent,
+    ) -> Result<(), zeroclaw_kernel::session::SessionError> {
+        self.check_scope(&intent.stream_id)
+    }
     fn tool_authority_evidence(
         &self,
         stream: &zeroclaw_api::session_events::SessionStreamId,
@@ -1820,6 +1826,26 @@ struct RpcHistoryDiscovery {
     method: Method,
 }
 impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryDiscovery {
+    fn authorize(
+        &self,
+        principal: &zeroclaw_api::principal::PrincipalId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
+        _access: zeroclaw_kernel::session::query::SessionAccess,
+    ) -> Result<(), zeroclaw_kernel::session::SessionError> {
+        let reader = RpcHistoryReader {
+            dispatcher: self.dispatcher.spawn_handle(),
+            agent_alias: self.dispatcher.agent_alias.clone(),
+            record: None,
+            principal: principal.clone(),
+            stream: *stream,
+            method: self.method,
+        };
+        reader.authorize(
+            principal,
+            stream,
+            zeroclaw_kernel::session::query::SessionAccess::Read,
+        )
+    }
     fn authorize_summary(
         &self,
         actor: &zeroclaw_api::session_events::EventActor,
@@ -1869,7 +1895,21 @@ struct RpcHistoryReader {
     stream: zeroclaw_api::session_events::SessionStreamId,
     method: Method,
 }
-impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryReader {}
+impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryReader {
+    fn authorize(
+        &self,
+        principal: &zeroclaw_api::principal::PrincipalId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
+        _access: zeroclaw_kernel::session::query::SessionAccess,
+    ) -> Result<(), zeroclaw_kernel::session::SessionError> {
+        if principal != &self.principal || stream != &self.stream {
+            return Err(zeroclaw_kernel::session::SessionError::PermissionDenied(
+                "RPC history scope mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 fn native_history_read_error(error: anyhow::Error) -> JsonRpcError {
     if error.chain().any(|cause| {
