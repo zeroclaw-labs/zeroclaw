@@ -180,6 +180,8 @@ but cannot be deserialized into a new live authority. Approval responses may
 carry the exact captured reply event ID; it correlates the response and cannot
 authorize an effect by itself. The kernel approval gate accepts terminal input
 through a callback; terminal I/O and Fluent rendering remain in runtime.
+The API owns the cooperative turn-cancellation marker, with its original runtime
+path re-exported. It proves local cooperation, not remote effect cancellation.
 
 The coordinator captures provider attempts and cancellations, tool preparation
 and outcomes, approval decisions, delivery, child executions, model selection,
