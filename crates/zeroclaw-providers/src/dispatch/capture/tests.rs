@@ -2137,28 +2137,16 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
                     let wire = wire.clone();
                     let native_response = native_response.clone();
                     async move {
-                        let mut requests = recorded.lock().await;
-                        requests.push(body);
-                        if requests.len() == 1 && !forced_nonstream {
+                        recorded.lock().await.push(body);
+                        if !forced_nonstream {
                             axum::response::Response::builder()
                                 .header("content-type", "text/event-stream")
                                 .body(axum::body::Body::from(wire))
                                 .unwrap()
-                        } else if requests.len() == 1 {
-                            axum::response::Response::builder()
-                                .header("content-type", "application/json")
-                                .body(axum::body::Body::from(native_response.to_string()))
-                                .unwrap()
                         } else {
                             axum::response::Response::builder()
                                 .header("content-type", "application/json")
-                                .body(axum::body::Body::from(
-                                    serde_json::json!({
-                                        "content":[{"type":"text","text":"continued"}],
-                                        "stop_reason":"end_turn",
-                                    })
-                                    .to_string(),
-                                ))
+                                .body(axum::body::Body::from(native_response.to_string()))
                                 .unwrap()
                         }
                     }
