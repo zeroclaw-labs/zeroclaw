@@ -14316,12 +14316,23 @@ dependencies = [
 name = "zeroclaw-kernel"
 version = "0.9.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "chrono",
+ "futures-util",
  "parking_lot",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+ "zeroclaw-tool-call-parser",
 ]
 
 [[package]]

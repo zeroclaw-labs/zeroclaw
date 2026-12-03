@@ -159,6 +159,35 @@ preserve current session isolation and erasure contracts and remain subject to
 the #10526 plaintext-first amendment and Core boundary decisions tracked in
 #12712. This contract alone does not establish crash recovery or enable replay.
 
+## Session coordinator (entrance wiring pending)
+
+`zeroclaw-kernel::session::SessionCoordinator` owns admission, per-stream
+serialization, effect handles, and recovery decisions. It depends on the API
+event port; physical SQLite/JSONL implementations remain in infra. Provider,
+channel, and tool implementations are supplied through API capabilities rather
+than linked into the coordinator. Existing runtime entrances are switched by
+the dependent host/wiring layer, so these capabilities alone do not enable
+native capture in every entrance.
+
+Current authorization is resolved at admission and dispatch. Long-lived handles
+carry identity and resolver capabilities, not copied live configuration or
+historical permission grants. Config revisions can be serialized as evidence,
+but cannot be deserialized into a new live authority. Approval responses may
+carry the exact captured reply event ID; it correlates the response and cannot
+authorize an effect by itself. The kernel approval gate accepts terminal input
+through a callback; terminal I/O and Fluent rendering remain in runtime.
+
+The coordinator captures provider attempts and cancellations, tool preparation
+and outcomes, approval decisions, delivery, child executions, model selection,
+context transforms, erasure, and interruption through the shared event contract.
+Committed history drives queries and recovery. A previously started tool or an
+unknown effect outcome prevents automatic requeue; reading or reconstructing
+history does not execute effects. Context maintenance freezes its source
+projection before requesting a summary and commits the resulting projection
+before it becomes the continuation context. The caller supplies model-request
+execution through an API callback; retention and context policy stay in the
+coordinator.
+
 ## Structured message contract (consumer transition pending)
 
 `ChatMessage` keeps its literal text in `content`. Explicit fields hold the
