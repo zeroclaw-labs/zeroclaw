@@ -286,6 +286,8 @@ const ANTHROPIC_OAUTH_BETA_FEATURES: &str =
 /// (`thinking.display` controls omitted/updates/summarized thinking blocks).
 const ANTHROPIC_THINKING_DISPLAY_BETA: &str = "thinking-display-updates-2026-08-18";
 
+pub(crate) const SIGNED_REPLAY_REPRESENTATION: &str = "anthropic.signed_replay";
+
 /// Flush an in-flight streaming thinking block as a durable reasoning chunk.
 ///
 /// Emits the accumulated `{"thinking":..,"signature":..}` JSON object in the

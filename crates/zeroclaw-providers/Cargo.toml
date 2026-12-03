@@ -45,6 +45,8 @@ tokio-util = { version = "0.7", default-features = false }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 
 [dev-dependencies]
+zeroclaw-infra.workspace = true
+zeroclaw-kernel.workspace = true
 toml = "1.0"
 wiremock = "0.6"
 tokio = { version = "1.50", features = ["test-util"] }

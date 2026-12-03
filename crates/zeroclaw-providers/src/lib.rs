@@ -7,6 +7,7 @@ pub mod auth;
 pub mod azure_openai;
 pub mod bedrock;
 pub mod catalog;
+mod cli_output;
 pub mod compatible;
 pub mod copilot;
 pub mod decision;

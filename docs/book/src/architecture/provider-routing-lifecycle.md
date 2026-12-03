@@ -28,6 +28,31 @@ tools, history, and streaming calls. Untimestamped text is unchanged, and existi
 body text is never parsed or stripped. Channel-side timestamp producers remain on
 their existing path until the dependent entrance cutover.
 
+## Provider capture boundary
+
+An admitted session injects `ProviderAdmissionPort`; `ProviderDispatch` then
+freezes the original structured request and records the physical attempt before
+polling transport work. The provider adapter receives only an observation port,
+never a session writer, storage handle, actor override, or permission grant.
+Composite dispatches delegate admission to their physical leaves. Retry links
+come from the existing per-call accounting scope and refer to canonical events.
+
+`dispatch::capture` freezes ordered content, reasoning, tool activity, usage and
+finish observations before forwarding them. Typed HTTP and protocol rejections
+remain distinct from incomplete streams, timeouts, adapter panics and uncertain
+outcomes. A capture failure or unresolved outcome stops automatic retries and
+fallback; public string projections happen after structured capture. Limits
+produce a diagnostic and retain already committed partials, rather than publish
+an apparently complete response.
+
+The plain Kilo CLI transport drains stdout and stderr concurrently, checkpoints
+valid UTF-8 segments, and reaps its owned child after failure or timeout. A
+deadline cannot cancel an in-flight checkpoint. It reports absent token usage
+when the process supplies none. Command construction, environment allowlists and
+prompt construction retain their existing owners. HTTP/ACP wire-specific
+observations and native entrance activation arrive in dependent layers; current
+entrances do not inject admission yet and continue their existing storage path.
+
 | Concern | Current owner | Contract |
 | --- | --- | --- |
 | Provider profiles and fallback graph | `zeroclaw-config` provider schema and validation | A dotted `<family>.<alias>` identifies the endpoint, credentials, optional primary model, capabilities, and ordered fallback declarations for one profile. |

@@ -2668,6 +2668,10 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                                return Err(e);
+                            }
+
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
@@ -2974,6 +2978,10 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                                return Err(e);
+                            }
+
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
@@ -3434,6 +3442,10 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                                return Err(e);
+                            }
+
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
@@ -3820,6 +3832,10 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                                return Err(e);
+                            }
+
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
