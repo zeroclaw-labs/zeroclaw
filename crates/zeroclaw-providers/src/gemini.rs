@@ -2293,7 +2293,7 @@ mod tests {
 
         let response: GenerateContentResponse = serde_json::from_str(json).unwrap();
         assert!(response.candidates.is_some());
-        let text = response
+        let part = response
             .candidates
             .unwrap()
             .into_iter()
@@ -2304,9 +2304,8 @@ mod tests {
             .parts
             .into_iter()
             .next()
-            .unwrap()
-            .text;
-        assert_eq!(text, Some("Hello there!".to_string()));
+            .unwrap();
+        assert_eq!(part["text"], "Hello there!");
     }
 
     #[test]
@@ -2335,7 +2334,7 @@ mod tests {
         }"#;
 
         let response: GenerateContentResponse = serde_json::from_str(json).unwrap();
-        let text = response
+        let part = response
             .into_effective_response()
             .candidates
             .unwrap()
@@ -2347,9 +2346,8 @@ mod tests {
             .parts
             .into_iter()
             .next()
-            .unwrap()
-            .text;
-        assert_eq!(text, Some("Hello from internal".to_string()));
+            .unwrap();
+        assert_eq!(part["text"], "Hello from internal");
     }
 
     // ── Thinking model response tests ──────────────────────────────────────
