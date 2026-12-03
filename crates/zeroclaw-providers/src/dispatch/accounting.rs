@@ -245,7 +245,15 @@ impl CallAccountingCollector {
             nodes
                 .iter()
                 .rev()
-                .find(|node| node.finalized && !node.composite && !node.suppressed)
+                .find(|node| {
+                    node.finalized
+                        && !node.composite
+                        && !node.suppressed
+                        && !matches!(
+                            node.outcome,
+                            Some(AttemptUsageOutcome::RejectedBeforeGeneration)
+                        )
+                })
                 .map(|node| (node.provider_ref.clone(), node.model.clone()))
         } else {
             None
@@ -423,6 +431,7 @@ impl AttemptLease {
             AttemptUsageOutcome::Complete(usage) => self.set_unknown_with_observed(Some(usage)),
             AttemptUsageOutcome::Invalid { .. }
             | AttemptUsageOutcome::Missing
+            | AttemptUsageOutcome::RejectedBeforeGeneration
             | AttemptUsageOutcome::OutcomeUnknown { .. } => self.set_unknown_with_observed(None),
         }
     }
@@ -819,6 +828,17 @@ pub(crate) fn finish_current_attempt_after_completed_response(usage: Option<Toke
     });
 }
 
+/// Finalize only the current physical attempt, without creating a usage row.
+/// Transport adapters must have confirmed rejection before generation.
+pub(crate) fn finish_current_attempt_rejected_before_generation() {
+    with_current_open_leaf(|node| {
+        if node.outcome.is_none() && node.chain.is_none() {
+            node.outcome = Some(AttemptUsageOutcome::RejectedBeforeGeneration);
+            node.finalized = true;
+        }
+    });
+}
+
 fn with_current_open_leaf(action: impl FnOnce(&mut Node)) {
     let _ = ACTIVE_COLLECTOR.try_with(|collector| {
         let key = collector_key(collector);
@@ -869,7 +889,9 @@ pub(crate) fn record_stream_interruption_usage(usage: TokenUsage) {
                 AttemptUsageOutcome::Invalid { .. } => {
                     AttemptUsageOutcome::OutcomeUnknown { observed: None }
                 }
-                AttemptUsageOutcome::Missing | AttemptUsageOutcome::OutcomeUnknown { .. } => {
+                AttemptUsageOutcome::Missing
+                | AttemptUsageOutcome::RejectedBeforeGeneration
+                | AttemptUsageOutcome::OutcomeUnknown { .. } => {
                     AttemptUsageOutcome::OutcomeUnknown { observed: None }
                 }
             });
@@ -894,7 +916,9 @@ pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
                     observed: Some(usage),
                 },
                 invalid @ AttemptUsageOutcome::Invalid { .. } => invalid,
-                AttemptUsageOutcome::Missing | AttemptUsageOutcome::OutcomeUnknown { .. } => {
+                AttemptUsageOutcome::Missing
+                | AttemptUsageOutcome::RejectedBeforeGeneration
+                | AttemptUsageOutcome::OutcomeUnknown { .. } => {
                     AttemptUsageOutcome::OutcomeUnknown { observed: None }
                 }
             });

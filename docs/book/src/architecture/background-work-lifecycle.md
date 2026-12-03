@@ -218,9 +218,9 @@ an in-turn model switch. It never affects ZeroCode or verifier turns.
 Including changing context may reduce provider prompt-cache reuse; the effect
 depends on the provider and has not been measured.
 
-Each start or resume epoch also composes one user-role message containing the
-verbatim objective. The two projections serve different purposes: the user
-message admits an otherwise empty session through ordinary turn validation;
+Each start or resume epoch also composes a user-role message containing the
+verbatim objective. The system and user projections serve different purposes:
+the user message admits an otherwise empty session through ordinary turn validation;
 the leading system row retains the objective through ordinary history trimming
 and provider context truncation, including fallback attempts that reuse the
 truncated request. Both derive from the same durable Goal task, not from a
@@ -233,6 +233,11 @@ a leading orphan tool-message span. The epoch objective follows an existing
 leading user row, including a history-trim breadcrumb; otherwise it precedes
 the body. A genuine user message may equal the objective without being moved,
 rejected, or deduplicated.
+
+If the canonical prefix ends with an assistant reply, assembly repeats the
+objective as a trailing user message so the model request does not end with an
+assistant prefill. This additional message is transient and never enters
+canonical session history.
 
 Continuation refreshes the leading system row and preserves the body when its
 first row is already user-role. Otherwise it inserts a user-role objective at

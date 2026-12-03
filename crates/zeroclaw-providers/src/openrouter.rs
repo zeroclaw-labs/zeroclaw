@@ -1367,6 +1367,9 @@ mod tests {
                     observed.cached_input_tokens,
                 ),
                 AttemptUsageOutcome::OutcomeUnknown { .. } => panic!("unexpected unknown outcome"),
+                AttemptUsageOutcome::RejectedBeforeGeneration => {
+                    panic!("unexpected pre-generation rejection")
+                }
             }
         }
 

@@ -35,6 +35,9 @@ pub enum InvalidUsageReason {
 #[derive(Debug, Clone)]
 pub enum AttemptUsageOutcome {
     Complete(crate::traits::TokenUsage),
+    /// The wire owner confirmed the request was rejected before generation.
+    /// There is no usage observation or ledger charge for this attempt.
+    RejectedBeforeGeneration,
     Missing,
     Invalid {
         observed: crate::traits::TokenUsage,
@@ -59,7 +62,7 @@ impl AttemptUsageOutcome {
         match self {
             Self::Complete(usage) => Some(usage.clone()),
             Self::OutcomeUnknown { observed } => observed.clone(),
-            Self::Missing | Self::Invalid { .. } => None,
+            Self::RejectedBeforeGeneration | Self::Missing | Self::Invalid { .. } => None,
         }
     }
 }
@@ -305,7 +308,10 @@ impl AccountedCallReport {
                     }
                     AttemptUsageOutcome::Invalid { .. } => CallAccountingState::Invalid,
                     AttemptUsageOutcome::Missing => CallAccountingState::Missing,
-                    AttemptUsageOutcome::Complete(_) => CallAccountingState::Complete,
+                    AttemptUsageOutcome::Complete(_)
+                    | AttemptUsageOutcome::RejectedBeforeGeneration => {
+                        CallAccountingState::Complete
+                    }
                 };
                 match (state, next) {
                     (CallAccountingState::OutcomeUnknown, _)

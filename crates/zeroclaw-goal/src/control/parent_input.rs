@@ -81,6 +81,8 @@ impl GoalParentTurnInput {
     /// tool span. The objective follows a leading user row (including a trim
     /// breadcrumb); otherwise it precedes the body. Existing rows preserve
     /// their bytes and relative order, even when they repeat the objective.
+    /// If the prefix ends with an assistant reply, repeat the objective at
+    /// the end of this transient request, not as an assistant prefill.
     ///
     /// # Errors
     /// Returns a Goal turn assembly error for a prefix system row or an
@@ -107,6 +109,9 @@ impl GoalParentTurnInput {
             1
         };
         history.insert(insertion, self.objective_message());
+        if history.last().is_some_and(|row| row.role == "assistant") {
+            history.push(self.objective_message());
+        }
         validate_transcript(&history)?;
         Ok(history)
     }
@@ -329,7 +334,9 @@ mod tests {
             let expected = rows(&prefix);
             let history = input.goal_start_transcript(BASE, prefix.clone()).unwrap();
             let engine_index = if prefix[0].role == "user" { 2 } else { 1 };
-            let preserved: Vec<_> = history
+            let tail_is_assistant = prefix.last().is_some_and(|row| row.role == "assistant");
+            let canonical_end = history.len() - usize::from(tail_is_assistant);
+            let preserved: Vec<_> = history[..canonical_end]
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != 0 && *index != engine_index)
@@ -337,6 +344,31 @@ mod tests {
                 .collect();
             assert_eq!(preserved, expected);
             assert_eq!(history[engine_index].content, OBJECTIVE);
+            assert_eq!(history.last().unwrap().role, "user");
+        }
+    }
+
+    #[test]
+    fn start_and_plain_resume_after_an_assistant_reply_end_with_the_objective() {
+        for kind in [GoalParentTurnKind::Start, GoalParentTurnKind::Resume] {
+            let history = input(kind, OBJECTIVE)
+                .goal_start_transcript(
+                    BASE,
+                    vec![
+                        ChatMessage::user("Earlier user message"),
+                        ChatMessage::assistant("Earlier assistant reply"),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                rows(&history[1..]),
+                [
+                    ("user", "Earlier user message"),
+                    ("user", OBJECTIVE),
+                    ("assistant", "Earlier assistant reply"),
+                    ("user", OBJECTIVE),
+                ]
+            );
         }
     }
 

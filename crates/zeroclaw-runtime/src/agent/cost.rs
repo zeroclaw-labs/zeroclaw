@@ -422,7 +422,7 @@ fn goal_accounting_issue_for_attempt(
                 },
             )
         }
-        AttemptUsageOutcome::Complete(_) => None,
+        AttemptUsageOutcome::Complete(_) | AttemptUsageOutcome::RejectedBeforeGeneration => None,
     }?;
     let issue_state = if matches!(outcome, AttemptUsageOutcome::Complete(_)) {
         GoalAccountingState::Invalid
@@ -454,6 +454,7 @@ fn goal_usage_event_for_attempt(
             lower_bound_usage_event(provider_ref, model, model_attributed, usage),
             GoalAccountingState::Complete,
         ),
+        AttemptUsageOutcome::RejectedBeforeGeneration => (None, GoalAccountingState::Complete),
         AttemptUsageOutcome::Missing => (None, GoalAccountingState::Missing),
         AttemptUsageOutcome::Invalid { observed, reason } => (
             lower_bound_usage_event(provider_ref, model, model_attributed, observed).map(
@@ -843,7 +844,8 @@ pub(crate) fn billable_provider_attempts(
             AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(usage),
             } => Some(usage),
-            AttemptUsageOutcome::Missing
+            AttemptUsageOutcome::RejectedBeforeGeneration
+            | AttemptUsageOutcome::Missing
             | AttemptUsageOutcome::Invalid { .. }
             | AttemptUsageOutcome::OutcomeUnknown { observed: None } => None,
         };
@@ -2254,6 +2256,95 @@ mod tests {
 
         assert!(!unattributed.expect("known usage").priceable);
         assert!(attributed.expect("known usage").priceable);
+    }
+
+    #[tokio::test]
+    async fn goal_settlement_accepts_fallback_after_confirmed_pre_generation_rejection() {
+        if crate::agent::turn::run_anthropic_test_in_fresh_process(
+            "agent::cost::tests::goal_settlement_accepts_fallback_after_confirmed_pre_generation_rejection",
+            "ZEROCLAW_GOAL_PREFILL_REJECTION_TEST_CHILD",
+        ) {
+            return;
+        }
+
+        use crate::control_plane::GoalAccountingState;
+        use futures_util::StreamExt;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_providers::{
+            anthropic::AnthropicModelProvider,
+            traits::{StreamError, StreamOptions},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "This model does not support assistant message prefill. The conversation must end with a user message."
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let primary = AnthropicModelProvider::builder("primary")
+            .credential(Some("not-a-real-key"))
+            .base_url(&server.uri())
+            .build();
+        let fallback = PricedLeaf {
+            alias: "fallback",
+            usage: reported_usage(15, 3),
+        };
+        let messages = [
+            ChatMessage::user("test"),
+            ChatMessage::assistant("prior reply"),
+        ];
+        let request = || ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+        };
+        let scope = AccountedChatScope::new();
+        scope
+            .scope(async {
+                let events = ProviderDispatch::from_ref(&primary)
+                    .stream_chat(
+                        request(),
+                        "claude-sonnet-5-5",
+                        None,
+                        StreamOptions::new(true),
+                    )
+                    .collect::<Vec<_>>()
+                    .await;
+                assert!(matches!(
+                    &events[..],
+                    [Err(StreamError::HttpStatus { status: 400, .. })]
+                ));
+                with_exact_dispatch_route(
+                    "openai.fallback".into(),
+                    "fallback-model".into(),
+                    ProviderDispatch::from_ref(&fallback).chat(request(), "fallback-model", None),
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+        scope.mark_logical_success();
+        let report = scope.take();
+        let attempts = report.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert!(matches!(
+            attempts[0].outcome(),
+            AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        let settlement = goal_operation_settlement(attempts);
+        assert_eq!(settlement.accounting_state, GoalAccountingState::Complete);
+        assert!(settlement.issues.is_empty());
+        assert_eq!(settlement.events.len(), 1);
+        assert_eq!(settlement.events[0].provider_ref, "openai.fallback");
+        assert_eq!(settlement.events[0].usage.output_tokens, Some(3));
+        assert_eq!(billable_provider_attempts(attempts).count(), 1);
     }
 
     #[test]

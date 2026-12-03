@@ -18,6 +18,27 @@ use zeroclaw_config::schema::CacheTtl;
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
+
+/// Only this explicit HTTP validation rejection establishes that generation
+/// did not start. Other HTTP errors retain their ordinary accounting outcome.
+fn record_assistant_prefill_rejection(status: u16, body: &str) {
+    if status != 400 {
+        return;
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+        return;
+    };
+    if body["type"].as_str() == Some("error")
+        && body.get("usage").is_none()
+        && body["error"]["type"].as_str() == Some("invalid_request_error")
+        && body["error"]["message"].as_str()
+            == Some(
+                "This model does not support assistant message prefill. The conversation must end with a user message.",
+            )
+    {
+        crate::dispatch::accounting::finish_current_attempt_rejected_before_generation();
+    }
+}
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
@@ -3621,8 +3642,15 @@ impl ModelProvider for AnthropicModelProvider {
 
         if !response.status().is_success() {
             let status = response.status();
-            let error =
-                super::string_wire_api_error::<NativeChatResponse>("Anthropic", response).await;
+            let error = super::api_error_with_body("Anthropic", response, |body| {
+                crate::dispatch::accounting::observe_rejected_string_wire::<NativeChatResponse>(
+                    body.as_bytes(),
+                );
+                record_assistant_prefill_rejection(status.as_u16(), body);
+                crate::dispatch::accounting::finish_current_string_attempt_after_completed_response(
+                );
+            })
+            .await;
             return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
                 status,
                 error.to_string(),
@@ -3803,7 +3831,10 @@ impl ModelProvider for AnthropicModelProvider {
             .await?;
         if !response.status().is_success() {
             let status = response.status();
-            let error = super::api_error("Anthropic", response).await;
+            let error = super::api_error_with_body("Anthropic", response, |body| {
+                record_assistant_prefill_rejection(status.as_u16(), body);
+            })
+            .await;
             return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
                 status,
                 error.to_string(),
@@ -4088,6 +4119,7 @@ impl ModelProvider for AnthropicModelProvider {
                         .text()
                         .await
                         .unwrap_or_else(|_| format!("HTTP error: {status}"));
+                    record_assistant_prefill_rejection(status.as_u16(), &body);
                     return Err(StreamError::HttpStatus {
                         status: status.as_u16(),
                         message: super::sanitize_api_error(&body),
@@ -4286,7 +4318,14 @@ impl ModelProvider for AnthropicModelProvider {
         // of a leaked socket that lingers until STREAM_IDLE_TIMEOUT.
         let guard = AbortOnDrop::new(parser_handle.abort_handle());
         stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
+            let event = rx.recv().await?;
+            // The detached reader emits HttpStatus only for a rejected HTTP
+            // response. Record it on the consuming poll's exact attempt, not
+            // from the reader task or from any later SSE event.
+            if let Err(StreamError::HttpStatus { status, message }) = &event {
+                record_assistant_prefill_rejection(*status, message);
+            }
+            Some((event, (rx, guard)))
         })
         .boxed()
     }
@@ -12109,6 +12148,89 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
             other => panic!(
                 "an accepted stream's error frame must not be tagged ConnectFailed, got {other:?}"
             ),
+        }
+    }
+
+    #[tokio::test]
+    async fn accounted_stream_distinguishes_prefill_rejection_from_unknown_http_errors() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        const PREFILL: &str = "This model does not support assistant message prefill. The conversation must end with a user message.";
+        for (status, message, known_rejection) in [
+            (400, PREFILL, true),
+            (400, "Other failure", false),
+            (500, PREFILL, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "type": "error",
+                        "error": {"type": "invalid_request_error", "message": message}
+                    })),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+            let provider = AnthropicModelProvider::builder("prefill-test")
+                .credential(Some("not-a-real-key"))
+                .base_url(&server.uri())
+                .build();
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let scope = AccountedChatScope::new();
+            let messages = [
+                ChatMessage::user("test"),
+                ChatMessage::assistant("prior reply"),
+            ];
+            let request = ProviderChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            };
+            let events = scope
+                .scope(
+                    dispatch
+                        .stream_chat(request, "claude-sonnet-5-5", None, StreamOptions::new(true))
+                        .collect::<Vec<_>>(),
+                )
+                .await;
+            assert!(
+                matches!(&events[..], [Err(StreamError::HttpStatus { status: got, .. })] if *got == status)
+            );
+            let report = scope.take();
+            assert!(report.accepted_route().is_none());
+            assert_eq!(report.attempts().len(), 1);
+            match report.attempts()[0].outcome() {
+                AttemptUsageOutcome::RejectedBeforeGeneration if known_rejection => {}
+                AttemptUsageOutcome::OutcomeUnknown { observed: None } if !known_rejection => {}
+                other => panic!("unexpected outcome for HTTP {status}: {other:?}"),
+            }
+            let scope = AccountedChatScope::new();
+            assert!(
+                scope
+                    .scope(dispatch.chat(
+                        ProviderChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None
+                        },
+                        "claude-sonnet-5-5",
+                        None,
+                    ))
+                    .await
+                    .is_err()
+            );
+            let report = scope.take();
+            assert!(report.accepted_route().is_none());
+            assert_eq!(report.attempts().len(), 1);
+            match report.attempts()[0].outcome() {
+                AttemptUsageOutcome::RejectedBeforeGeneration if known_rejection => {}
+                AttemptUsageOutcome::OutcomeUnknown { observed: None } if !known_rejection => {}
+                other => panic!("unexpected chat outcome for HTTP {status}: {other:?}"),
+            }
         }
     }
 

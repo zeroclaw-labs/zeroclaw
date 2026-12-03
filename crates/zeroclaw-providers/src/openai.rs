@@ -2134,6 +2134,9 @@ mod tool_round_policy_tests {
                     observed.cached_input_tokens,
                 ),
                 AttemptUsageOutcome::OutcomeUnknown { .. } => panic!("unexpected unknown outcome"),
+                AttemptUsageOutcome::RejectedBeforeGeneration => {
+                    panic!("unexpected pre-generation rejection")
+                }
             }
         }
 
