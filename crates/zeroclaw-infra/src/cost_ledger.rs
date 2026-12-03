@@ -70,8 +70,7 @@ impl CostLedger {
 
     fn initialize(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
         match self.backend {
             Backend::Jsonl => {
