@@ -10529,7 +10529,11 @@ mod tests {
             "incomplete UTF-8 must not emit Final: {events:?}"
         );
         assert!(
-            matches!(events.last(), Some(Err(StreamError::Http(message))) if message.contains("truncated")),
+            matches!(
+                events.last(),
+                Some(Err(StreamError::InvalidSse(message)))
+                    if message.contains("Incomplete UTF-8 sequence")
+            ),
             "expected truncation error: {events:?}"
         );
     }
