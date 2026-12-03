@@ -114,9 +114,12 @@ envelopes retain their typed service failure and original body.
 
 Chat Completions response shapes and their output projection live in
 `zeroclaw-providers/src/output/chat_completions.rs`, independent of transport and credentials.
-OpenRouter consumes this crate-private wire schema; adapters continue to own
+OpenRouter and Azure OpenAI consume this crate-private wire schema; adapters continue to own
 their request policy. The module retains one received representation and
 projects it into the public response DTO without creating another recorder.
+Azure keeps its empty-visible-text projection and request capability fallback
+in the adapter. Its buffered replies retain supplied cached-prompt usage and
+opaque continuation fields without advertising a new prompt-caching capability.
 
 Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
 thinking and inline think-tag representations remain reasoning blocks; inline
