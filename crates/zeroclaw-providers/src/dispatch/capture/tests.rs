@@ -1,0 +1,1706 @@
+use super::*;
+use zeroclaw_api::attribution::{Attributable, Role};
+use zeroclaw_api::session_events::capture::scope_provider_capture;
+use zeroclaw_api::session_events::payloads::{StoredPayload, content_leaf, nested_refs};
+use zeroclaw_infra::session_events::open_event_store;
+use zeroclaw_kernel::session::{
+    EffectIntent, PermissionResolver, SessionCoordinator, SessionError,
+};
+
+struct Allow;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_deadline_cannot_cancel_an_inflight_durable_checkpoint() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct SlowPort {
+        inner: Arc<dyn ProviderObservationPort>,
+        completed: Arc<AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl ProviderObservationPort for SlowPort {
+        fn started_event_id(&self) -> EventId {
+            self.inner.started_event_id()
+        }
+        async fn observe(
+            &self,
+            data: EventData,
+            payloads: Vec<PayloadRecord>,
+        ) -> anyhow::Result<AppendReceipt> {
+            if matches!(data, EventData::ProviderResponseProgressObserved { .. }) {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let receipt = self.inner.observe(data, payloads).await?;
+                self.completed.store(true, Ordering::SeqCst);
+                return Ok(receipt);
+            }
+            self.inner.observe(data, payloads).await
+        }
+    }
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let provider = Leaf {
+            store: h.store.clone(),
+            stream: h.stream,
+            error: false,
+        };
+        let mut recorder = scope_provider_capture(
+            h.admission.clone(),
+            Recorder::begin(
+                &provider,
+                intent(&provider, "fixture", &[], None, None, None),
+            ),
+        )
+        .await
+        .expect("admission");
+        let completed = Arc::new(AtomicBool::new(false));
+        let recording = recorder.as_mut().expect("native recorder");
+        recording.port = Arc::new(SlowPort {
+            inner: recording.port.clone(),
+            completed: completed.clone(),
+        });
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "printf partial; exec sleep 60"])
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("fixture child");
+        let error = scope_adapter_capture(
+            &mut recorder,
+            crate::cli_output::run(
+                child,
+                "",
+                "fixture_cli",
+                std::time::Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect_err("deadline");
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "inflight observation was cancelled"
+        );
+        assert!(error.chain().any(|cause| matches!(
+            cause.downcast_ref::<zeroclaw_api::model_provider::StreamError>(),
+            Some(zeroclaw_api::model_provider::StreamError::ResponseTimeout(
+                _
+            ))
+        )));
+        let recording = recorder.as_mut().expect("recorder restored");
+        recording.error(&error).await.expect("terminal event");
+        let events = h.events();
+        let EventData::InvocationOutcomeUnknown {
+            observed_partial_ref: Some(reference),
+            error_ref: Some(diagnostic_ref),
+            ..
+        } = &events.last().expect("terminal").body.data
+        else {
+            panic!("unknown partial")
+        };
+        let response: ProviderResponsePayload = h.payload(reference);
+        assert_eq!(
+            response
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ResponseBlock::Text { text_ref } => Some(h.bytes(text_ref)),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>(),
+            b"partial"
+        );
+        let diagnostic: ProviderDiagnostic = h.payload(diagnostic_ref);
+        assert_eq!(diagnostic.error_key, "provider_response_timeout");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_reasoning_preserves_original_content_without_signed_adapter_evidence() {
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let provider = Leaf {
+            store: h.store.clone(),
+            stream: h.stream,
+            error: false,
+        };
+        let mut recorder = scope_provider_capture(
+            h.admission.clone(),
+            Recorder::begin(
+                &provider,
+                intent(&provider, "fixture", &[], None, None, None),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let plain = "ordinary token=fixture-secret";
+        let structured = r#"{"thinking":"ordinary","signature":"sk-fixture-signature"}"#;
+        for event in [
+            StreamEvent::ThinkingDelta(plain.into()),
+            StreamEvent::ReasoningFinalized(plain.into()),
+            StreamEvent::ReasoningFinalized(structured.into()),
+        ] {
+            recorder.event(&event).await.unwrap();
+        }
+        recorder.event(&StreamEvent::Final).await.unwrap();
+        assert_eq!(recorder.blocks.len(), 3);
+        for (block, expected) in recorder
+            .blocks
+            .iter()
+            .map(|segment| &segment.block)
+            .zip([plain, plain, structured])
+        {
+            let ResponseBlock::Reasoning { payload_ref, .. } = block else {
+                panic!("reasoning")
+            };
+            let text = String::from_utf8(h.bytes(payload_ref)).unwrap();
+            assert_eq!(text, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn signed_reasoning_projection_is_consumed_once_and_only_when_adjacent() {
+    use zeroclaw_api::model_provider::ProviderOutputBlock;
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let provider = Leaf {
+            store: h.store.clone(),
+            stream: h.stream,
+            error: false,
+        };
+        let mut recorder = scope_provider_capture(
+            h.admission.clone(),
+            Recorder::begin(
+                &provider,
+                intent(&provider, "fixture", &[], None, None, None),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let signed = r#"{"thinking":"ordinary","signature":"sk-fixture-signature"}"#;
+        let typed = StreamEvent::OutputBlock(ProviderOutputBlock::Reasoning {
+            representation: crate::anthropic::SIGNED_REPLAY_REPRESENTATION.into(),
+            bytes: signed.as_bytes().to_vec(),
+            replay_requirement: "provider_defined".into(),
+        });
+        for event in [
+            typed.clone(),
+            StreamEvent::ReasoningFinalized(signed.into()),
+            StreamEvent::ReasoningFinalized(signed.into()),
+            typed,
+            StreamEvent::ProtocolMetadata(serde_json::json!({"kind":"fixture_boundary"})),
+            StreamEvent::ReasoningFinalized(signed.into()),
+            StreamEvent::Final,
+        ] {
+            recorder.event(&event).await.unwrap();
+        }
+        assert_eq!(recorder.blocks.len(), 4);
+        for (index, block) in recorder
+            .blocks
+            .iter()
+            .map(|segment| &segment.block)
+            .enumerate()
+        {
+            let ResponseBlock::Reasoning {
+                representation_kind,
+                payload_ref,
+                ..
+            } = block
+            else {
+                panic!("reasoning block")
+            };
+            let bytes = h.bytes(payload_ref);
+            if index % 2 == 0 {
+                assert_eq!(
+                    representation_kind,
+                    crate::anthropic::SIGNED_REPLAY_REPRESENTATION
+                );
+                assert_eq!(bytes, signed.as_bytes());
+            } else {
+                assert_eq!(representation_kind, "provider_replay");
+                assert_eq!(bytes, signed.as_bytes());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_provider_tool_activity_preserves_real_ids_and_absence() {
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let port = h
+            .admission
+            .admit(ProviderDispatchIntent {
+                requested_route: None,
+                previous_attempt_event_id: None,
+                tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                thinking: None,
+                provider_ref: "fixture".into(),
+                model: "fixture".into(),
+                messages: vec![],
+                tools: None,
+                temperature: None,
+            })
+            .await
+            .expect("admit");
+        let mut recorder = Recorder {
+            port,
+            blocks: vec![],
+            last_progress: None,
+            captured_bytes: 0,
+            usage_ref: None,
+            finish_ref: None,
+            served_ref: None,
+            adapter_response_observed: false,
+            pending_signed_projection: None,
+            pending_position: None,
+        };
+        recorder
+            .event(&StreamEvent::ToolCall(
+                zeroclaw_api::model_provider::ToolCall {
+                    id: "invalid-args".into(),
+                    name: "fixture".into(),
+                    arguments: "{invalid JSON".into(),
+                    extra_content: None,
+                },
+            ))
+            .await
+            .expect("malformed argument evidence must survive");
+        let ResponseBlock::ToolCall { tool_call_ref } = &recorder.blocks[0].block else {
+            panic!("call evidence")
+        };
+        let call: serde_json::Value = h.payload(tool_call_ref);
+        let arguments: StoredPayloadRef =
+            serde_json::from_value(call["arguments_ref"].clone()).expect("argument ref");
+        assert_eq!(h.bytes(&arguments), b"{invalid JSON");
+        for id in [Some("call-1"), Some("call-2"), None] {
+            recorder
+                .event(&StreamEvent::PreExecutedToolCall {
+                    provider_call_id: id.map(str::to_owned),
+                    name: "same-tool".into(),
+                    args: "{}".into(),
+                })
+                .await
+                .expect("call");
+        }
+        recorder.event(&StreamEvent::ProtocolMetadata(serde_json::json!({"kind":"provider_tool_activity","activity":{"type":"response.web_search_call.searching","item_id":"call-2","payload_id":"external-provider-id"}}))).await.expect("activity");
+        let ids = h
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body.data {
+                EventData::ProviderResponseProgressObserved {
+                    observation_ref, ..
+                } => Some(h.payload::<ProviderObservationPayload>(observation_ref)),
+                _ => None,
+            })
+            .flat_map(|p| p.operations)
+            .filter_map(|o| match o {
+                ProviderObservation::ProviderToolActivityObserved {
+                    provider_call_id, ..
+                } => Some(provider_call_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let observation = h
+            .events()
+            .iter()
+            .find_map(|event| match &event.body.data {
+                EventData::ProviderResponseProgressObserved { observation_ref } => {
+                    let value: ProviderObservationPayload = h.payload(observation_ref);
+                    value
+                        .operations
+                        .iter()
+                        .find_map(|operation| match operation {
+                            ProviderObservation::ProviderToolActivityObserved {
+                                provider_call_id: Some(id),
+                                activity_ref,
+                            } if id == "call-2"
+                                && h.bytes(activity_ref)
+                                    .windows(b"external-provider-id".len())
+                                    .any(|part| part == b"external-provider-id") =>
+                            {
+                                Some(activity_ref.clone())
+                            }
+                            _ => None,
+                        })
+                }
+                _ => None,
+            })
+            .expect("opaque external identity survives");
+        assert_eq!(observation.codec, "session.bytes/v1");
+        assert!(content_leaf(&observation.codec));
+        assert_eq!(
+            nested_refs(&StoredPayload {
+                reference: observation.clone(),
+                body: Some(h.bytes(&observation))
+            })
+            .expect("content has no internal edges"),
+            Vec::<StoredPayloadRef>::new()
+        );
+        assert_eq!(
+            ids,
+            vec![
+                Some("call-1".into()),
+                Some("call-2".into()),
+                None,
+                Some("call-2".into())
+            ]
+        );
+    }
+}
+impl PermissionResolver for Allow {
+    fn authorize(&self, _intent: &EffectIntent) -> Result<(), SessionError> {
+        Ok(())
+    }
+}
+struct Harness {
+    _dir: tempfile::TempDir,
+    store: Arc<dyn SessionEventStore>,
+    stream: SessionStreamId,
+    admission: Arc<dyn zeroclaw_api::session_events::capture::ProviderAdmissionPort>,
+}
+impl Harness {
+    fn new(backend: &str) -> Self {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let store = open_event_store(dir.path(), backend).expect("store");
+        let stream = SessionStreamId::new();
+        let branch = BranchId::new();
+        let turn = TurnId::new();
+        let ingress = PayloadRecord::json(
+            "session.ingress/v1",
+            &serde_json::json!({"source":"embedded_test"}),
+        )
+        .expect("ingress");
+        let binding = PayloadRecord::json(
+            "session.execution-binding/v1",
+            &serde_json::json!({"execution":"fixture"}),
+        )
+        .expect("binding");
+        let content = PayloadRecord::json(
+            "session.content/v1",
+            &ContentPayload {
+                message_id: MessageId::new(),
+                parts: vec![],
+            },
+        )
+        .expect("content");
+        let context = PayloadRecord::json(
+            "session.context/v1",
+            &serde_json::json!({"input_ref":StoredPayloadRef::from(&content)}),
+        )
+        .expect("context");
+        let make = |data: EventData, is_turn: bool| {
+            let mut event =
+                SessionEvent::typed(stream, data, EventActor::default()).expect("event");
+            event.branch_id = Some(branch.clone());
+            if is_turn {
+                event.turn_id = Some(turn.clone());
+            }
+            event
+        };
+        let root = make(
+            EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
+                owning_agent: "fixture".into(),
+                capture_mode: CaptureMode::Native,
+                owner_principal_id: None,
+            },
+            false,
+        );
+        let accepted = make(
+            EventData::TurnAccepted {
+                input_ref: StoredPayloadRef::from(&content),
+                ingress_ref: StoredPayloadRef::from(&ingress),
+                reply_route_ref: None,
+            },
+            true,
+        );
+        let started = make(
+            EventData::TurnStarted {
+                accepted_event_id: accepted.event_id.clone(),
+                execution_binding_ref: StoredPayloadRef::from(&binding),
+            },
+            true,
+        );
+        let projection = make(
+            EventData::ContextProjectionCreated {
+                source_ranges: vec![],
+                summary_ref: None,
+                budget: 4096,
+                reason_key: "fixture_context".into(),
+                algorithm_version: "fixture/v1".into(),
+                result_ref: StoredPayloadRef::from(&context),
+                summary_source_refs: vec![],
+                transform_started_event_id: None,
+            },
+            true,
+        );
+        let context_id = projection.event_id.clone();
+        store
+            .append_batch(AppendRequest {
+                stream_id: stream,
+                expected_head: EventCursor::beginning(stream),
+                idempotency_key: "fixture".into(),
+                events: vec![root, accepted, started, projection],
+                payloads: vec![ingress, binding, content, context],
+                erasure_reference_commitment: None,
+            })
+            .expect("fixture commit");
+        let coordinator = Arc::new(SessionCoordinator::new(Arc::clone(&store)));
+        let admission =
+            coordinator.provider_capture(stream, branch, turn, context_id, Arc::new(Allow));
+        Self {
+            _dir: dir,
+            store,
+            stream,
+            admission,
+        }
+    }
+    fn events(&self) -> Vec<SessionEvent> {
+        self.store
+            .read_page(
+                &self.stream,
+                &EventCursor::beginning(self.stream),
+                None,
+                1000,
+            )
+            .expect("events")
+            .events
+    }
+    fn payload<T: serde::de::DeserializeOwned>(&self, reference: &StoredPayloadRef) -> T {
+        let PayloadRead::Present(record) = self
+            .store
+            .read_payload(&reference.payload_id)
+            .expect("payload")
+        else {
+            panic!("present")
+        };
+        serde_json::from_slice(&record.body).expect("decode")
+    }
+    fn bytes(&self, reference: &StoredPayloadRef) -> Vec<u8> {
+        let PayloadRead::Present(record) = self
+            .store
+            .read_payload(&reference.payload_id)
+            .expect("payload")
+        else {
+            panic!("present")
+        };
+        record.body
+    }
+}
+
+struct Leaf {
+    store: Arc<dyn SessionEventStore>,
+    stream: SessionStreamId,
+    error: bool,
+}
+impl Attributable for Leaf {
+    fn role(&self) -> Role {
+        Role::System
+    }
+    fn alias(&self) -> &str {
+        "capture-fixture"
+    }
+}
+#[async_trait::async_trait]
+impl ModelProvider for Leaf {
+    async fn chat_with_system(
+        &self,
+        _system: Option<&str>,
+        _message: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        Ok("answer".into())
+    }
+    async fn chat(
+        &self,
+        _request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> anyhow::Result<ChatResponse> {
+        let events = self.store.read_page(
+            &self.stream,
+            &EventCursor::beginning(self.stream),
+            None,
+            1000,
+        )?;
+        assert_eq!(
+            events
+                .events
+                .last()
+                .expect("started before network")
+                .body
+                .kind(),
+            EventKind::ProviderAttemptStarted
+        );
+        if self.error {
+            return Err(crate::api_error_from_parts(
+                "fixture",
+                reqwest::StatusCode::UNAUTHORIZED,
+                r#"{"error":{"message":"invalid sk-fixture-secret"}}"#,
+            )
+            .into());
+        }
+        Ok(ChatResponse {
+            output_blocks: Vec::new(),
+            text: Some("answer".into()),
+            tool_calls: vec![],
+            usage: None,
+            reasoning_content: Some("opaque signed reasoning fixture".into()),
+        })
+    }
+    fn stream_chat(
+        &self,
+        _request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+        _options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        let events = vec![
+            Ok(StreamEvent::ThinkingDelta("visible thought".into())),
+            Ok(StreamEvent::ReasoningFinalized("signed reasoning".into())),
+            Ok(StreamEvent::TextDelta(
+                zeroclaw_api::model_provider::StreamChunk::delta("answer"),
+            )),
+            Ok(StreamEvent::Final),
+        ];
+        stream::iter(events).boxed()
+    }
+}
+
+#[tokio::test]
+async fn session_capture_forwards_and_freezes_tool_round_policy() {
+    use zeroclaw_api::model_provider::ToolRoundPolicy;
+
+    struct PolicyLeaf(Leaf);
+    impl Attributable for PolicyLeaf {
+        fn role(&self) -> Role {
+            Role::System
+        }
+        fn alias(&self) -> &str {
+            "policy-fixture"
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for PolicyLeaf {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            panic!("policy dispatch must retain its structured entrypoint")
+        }
+        async fn chat_with_tool_round_policy(
+            &self,
+            request: ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+            policy: ToolRoundPolicy,
+        ) -> anyhow::Result<ChatResponse> {
+            assert_eq!(policy, ToolRoundPolicy::Single);
+            self.0.chat(request, model, temperature).await
+        }
+        fn stream_chat_with_tool_round_policy(
+            &self,
+            request: ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+            options: StreamOptions,
+            policy: ToolRoundPolicy,
+        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            assert_eq!(policy, ToolRoundPolicy::Single);
+            self.0.stream_chat(request, model, temperature, options)
+        }
+    }
+
+    for backend in ["sqlite", "jsonl"] {
+        for owned in [false, true] {
+            for streaming in [false, true] {
+                let h = Harness::new(backend);
+                let leaf = Arc::new(PolicyLeaf(Leaf {
+                    store: h.store.clone(),
+                    stream: h.stream,
+                    error: false,
+                }));
+                let messages = [ChatMessage::user("single tool fixture")];
+                let request = ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                };
+                scope_provider_capture(h.admission.clone(), async {
+                    if owned {
+                        let dispatch = ProviderDispatch::new(leaf.clone());
+                        if streaming {
+                            let mut events = dispatch.stream_chat_with_tool_round_policy(
+                                request,
+                                "fixture",
+                                None,
+                                StreamOptions::default(),
+                                ToolRoundPolicy::Single,
+                            );
+                            while let Some(event) = events.next().await {
+                                event.expect("stream event");
+                            }
+                        } else {
+                            dispatch
+                                .chat_with_tool_round_policy(
+                                    request,
+                                    "fixture",
+                                    None,
+                                    ToolRoundPolicy::Single,
+                                )
+                                .await
+                                .expect("response");
+                        }
+                    } else {
+                        // Pass the Arc itself through the blanket implementation.
+                        let dispatch = ProviderDispatch::from_ref(&leaf);
+                        if streaming {
+                            let mut events = dispatch.stream_chat_with_tool_round_policy(
+                                request,
+                                "fixture",
+                                None,
+                                StreamOptions::default(),
+                                ToolRoundPolicy::Single,
+                            );
+                            while let Some(event) = events.next().await {
+                                event.expect("stream event");
+                            }
+                        } else {
+                            dispatch
+                                .chat_with_tool_round_policy(
+                                    request,
+                                    "fixture",
+                                    None,
+                                    ToolRoundPolicy::Single,
+                                )
+                                .await
+                                .expect("response");
+                        }
+                    }
+                })
+                .await;
+                let events = h.events();
+                let requests: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match &event.body.data {
+                        EventData::ProviderRequestPrepared { request_ref, .. } => {
+                            Some(h.payload::<serde_json::Value>(request_ref))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0]["tool_round_policy"], "single");
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| event.body.kind() == EventKind::ProviderAttemptCompleted)
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_capture_preserves_per_request_native_thinking_parameters() {
+    use zeroclaw_api::model_provider::{NativeThinkingParams, ThinkingDisplay};
+    for backend in ["sqlite", "jsonl"] {
+        for owned in [false, true] {
+            for streaming in [false, true] {
+                for thinking in [
+                    None,
+                    Some(NativeThinkingParams {
+                        budget_tokens: 4096,
+                        display: None,
+                    }),
+                    Some(NativeThinkingParams {
+                        budget_tokens: 8192,
+                        display: Some(ThinkingDisplay::Updates),
+                    }),
+                ] {
+                    let h = Harness::new(backend);
+                    let leaf = Arc::new(Leaf {
+                        store: Arc::clone(&h.store),
+                        stream: h.stream,
+                        error: false,
+                    });
+                    let messages = [ChatMessage::user("fixture")];
+                    let request = ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking,
+                    };
+                    scope_provider_capture(h.admission.clone(), async {
+                        if owned {
+                            let dispatch = ProviderDispatch::new(leaf.clone());
+                            if streaming {
+                                let mut stream = dispatch.stream_chat(
+                                    request,
+                                    "fixture",
+                                    Some(0.25),
+                                    StreamOptions::default(),
+                                );
+                                while let Some(event) = stream.next().await {
+                                    event.expect("event");
+                                }
+                            } else {
+                                dispatch
+                                    .chat(request, "fixture", Some(0.25))
+                                    .await
+                                    .expect("response");
+                            }
+                        } else {
+                            let dispatch = ProviderDispatch::from_ref(leaf.as_ref());
+                            if streaming {
+                                let mut stream = dispatch.stream_chat(
+                                    request,
+                                    "fixture",
+                                    Some(0.25),
+                                    StreamOptions::default(),
+                                );
+                                while let Some(event) = stream.next().await {
+                                    event.expect("event");
+                                }
+                            } else {
+                                dispatch
+                                    .chat(request, "fixture", Some(0.25))
+                                    .await
+                                    .expect("response");
+                            }
+                        }
+                    })
+                    .await;
+                    let events = h.events();
+                    let prepared = events
+                        .iter()
+                        .find(|event| event.body.kind() == EventKind::ProviderRequestPrepared)
+                        .expect("prepared");
+                    let EventData::ProviderRequestPrepared { request_ref, .. } =
+                        &prepared.body.data
+                    else {
+                        panic!("request");
+                    };
+                    let payload: serde_json::Value = h.payload(request_ref);
+                    assert!(
+                        payload.get("thinking").is_some(),
+                        "absence must be an explicit dispatch fact"
+                    );
+                    assert_eq!(
+                        payload["thinking"],
+                        serde_json::to_value(thinking).expect("thinking")
+                    );
+                    assert_eq!(payload["temperature"], 0.25);
+                    assert_eq!(payload["tool_round_policy"], "batch");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_capture_commits_start_and_preserves_callless_reasoning() {
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let leaf = Leaf {
+            store: Arc::clone(&h.store),
+            stream: h.stream,
+            error: false,
+        };
+        let messages = [ChatMessage::user("fixture")];
+        scope_provider_capture(
+            Arc::clone(&h.admission),
+            ProviderDispatch::from_ref(&leaf).chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "fixture-model",
+                None,
+            ),
+        )
+        .await
+        .expect("response");
+        let events = h.events();
+        let EventData::ProviderAttemptCompleted { response_ref, .. } =
+            &events.last().expect("completed").body.data
+        else {
+            panic!("completed")
+        };
+        let response: ProviderResponsePayload = h.payload(response_ref);
+        let ResponseBlock::Reasoning { payload_ref, .. } = &response.blocks[0] else {
+            panic!("reasoning block")
+        };
+        assert_eq!(h.bytes(payload_ref), b"opaque signed reasoning fixture");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.body.kind() == EventKind::ProviderAttemptStarted)
+                .count(),
+            1
+        );
+        assert_eq!(response.completion, ContentCompletion::Complete);
+        let evidence: serde_json::Value = h.payload(
+            response
+                .finish_evidence_ref
+                .as_ref()
+                .expect("observed response return"),
+        );
+        assert_eq!(evidence["observed"], "adapter_response_returned");
+    }
+}
+
+#[tokio::test]
+async fn session_capture_http_failure_is_definite_and_secrets_are_scrubbed() {
+    let h = Harness::new("sqlite");
+    let leaf = Leaf {
+        store: Arc::clone(&h.store),
+        stream: h.stream,
+        error: true,
+    };
+    let messages = [ChatMessage::user("fixture")];
+    let result = scope_provider_capture(
+        Arc::clone(&h.admission),
+        ProviderDispatch::from_ref(&leaf).chat(
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            },
+            "fixture-model",
+            None,
+        ),
+    )
+    .await;
+    assert!(result.is_err());
+    let events = h.events();
+    let EventData::ProviderAttemptFailed { error_ref, .. } =
+        &events.last().expect("failed").body.data
+    else {
+        panic!("definite failed")
+    };
+    let diagnostic: ProviderDiagnostic = h.payload(error_ref);
+    assert!(matches!(
+        diagnostic.protocol_evidence.as_slice(),
+        [ProtocolEvidence::Http {
+            status_code: 401,
+            ..
+        }]
+    ));
+    let DiagnosticDetail::Available { detail_ref } = diagnostic.detail else {
+        panic!("error text")
+    };
+    let detail = String::from_utf8(h.bytes(&detail_ref)).expect("text");
+    assert!(detail.contains("[REDACTED]"));
+    assert!(!detail.contains("sk-fixture-secret"));
+}
+
+#[tokio::test]
+async fn session_capture_stream_checkpoints_precede_display() {
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let leaf = Leaf {
+            store: Arc::clone(&h.store),
+            stream: h.stream,
+            error: false,
+        };
+        let messages = [ChatMessage::user("fixture")];
+        scope_provider_capture(Arc::clone(&h.admission), async {
+            let mut output = ProviderDispatch::from_ref(&leaf).stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "fixture-model",
+                None,
+                StreamOptions::default(),
+            );
+            for _ in 0..3 {
+                output.next().await.expect("chunk").expect("success");
+                assert_eq!(
+                    h.events().last().expect("durable progress").body.kind(),
+                    EventKind::ProviderResponseProgressObserved
+                );
+            }
+            assert!(matches!(output.next().await, Some(Ok(StreamEvent::Final))));
+            assert!(output.next().await.is_none());
+        })
+        .await;
+        let events = h.events();
+        let EventData::ProviderAttemptCompleted { response_ref, .. } =
+            &events.last().expect("completed").body.data
+        else {
+            panic!("completed")
+        };
+        let response: ProviderResponsePayload = h.payload(response_ref);
+        assert_eq!(response.blocks.len(), 3);
+        let ResponseBlock::Reasoning {
+            payload_ref,
+            completion: ContentCompletion::Complete,
+            ..
+        } = &response.blocks[1]
+        else {
+            panic!("signed reasoning")
+        };
+        assert_eq!(h.bytes(payload_ref), b"signed reasoning");
+    }
+}
+
+#[tokio::test]
+async fn classified_nested_failures_and_uncertain_streams_retain_distinct_diagnostics() {
+    for backend in ["sqlite", "jsonl"] {
+        for (status, code) in [
+            (401, "invalid_api_key"),
+            (403, "permission_denied"),
+            (429, "rate_limit"),
+            (500, "server_error"),
+            (400, "context_length_exceeded"),
+        ] {
+            let h = Harness::new(backend);
+            let port = h
+                .admission
+                .admit(ProviderDispatchIntent {
+                    requested_route: None,
+                    previous_attempt_event_id: None,
+                    tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                    thinking: None,
+                    provider_ref: "fixture".into(),
+                    model: "fixture-model".into(),
+                    messages: vec![ChatMessage::user("fixture")],
+                    tools: None,
+                    temperature: None,
+                })
+                .await
+                .expect("admit");
+            let mut recorder = Recorder {
+                port,
+                blocks: Vec::new(),
+                last_progress: None,
+                captured_bytes: 0,
+                usage_ref: None,
+                finish_ref: None,
+                served_ref: None,
+                adapter_response_observed: false,
+                pending_signed_projection: None,
+                pending_position: None,
+            };
+            let typed: anyhow::Error = crate::api_error_from_parts(
+                "fixture",
+                reqwest::StatusCode::from_u16(status).expect("status"),
+                &serde_json::json!({"error":{"code":code,"message":"fixture failure"}}).to_string(),
+            )
+            .into();
+            let nested =
+                anyhow::Error::new(zeroclaw_api::model_provider::StreamError::ProtocolFailure(
+                    typed.reallocate_into_boxed_dyn_error_without_backtrace(),
+                ))
+                .context("stream adapter");
+            assert!(recorder.error(&nested).await.expect("capture"));
+            let events = h.events();
+            let EventData::ProviderAttemptFailed { error_ref, .. } =
+                &events.last().expect("terminal").body.data
+            else {
+                panic!("definite failure")
+            };
+            let diagnostic: ProviderDiagnostic = h.payload(error_ref);
+            assert_eq!(
+                diagnostic.error_key,
+                if status == 400 {
+                    "provider_context_limit"
+                } else {
+                    "provider_http_error"
+                }
+            );
+            assert!(
+                matches!(&diagnostic.protocol_evidence[..], [ProtocolEvidence::Http {status_code,provider_error_code:Some(observed),..}] if *status_code==status && observed==code)
+            );
+            assert!(!events.iter().any(|event| matches!(
+                event.body.data,
+                EventData::InvocationOutcomeUnknown { .. }
+            )));
+        }
+        for body in [
+            serde_json::json!({"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"fixture limit"}}}),
+            serde_json::json!({"type":"error","error":{"type":"overloaded_error","message":"fixture overloaded"}}),
+        ] {
+            let h = Harness::new(backend);
+            let port = h
+                .admission
+                .admit(ProviderDispatchIntent {
+                    requested_route: None,
+                    previous_attempt_event_id: None,
+                    tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                    thinking: None,
+                    provider_ref: "fixture".into(),
+                    model: "fixture-model".into(),
+                    messages: vec![ChatMessage::user("fixture")],
+                    tools: None,
+                    temperature: None,
+                })
+                .await
+                .expect("admit");
+            let mut recorder = Recorder {
+                port,
+                blocks: Vec::new(),
+                last_progress: None,
+                captured_bytes: 0,
+                usage_ref: None,
+                finish_ref: None,
+                served_ref: None,
+                adapter_response_observed: false,
+                pending_signed_projection: None,
+                pending_position: None,
+            };
+            let typed = crate::dispatch::ProviderProtocolFailure::new(body);
+            let code = typed.code().expect("actual code");
+            let error = anyhow::Error::new(
+                zeroclaw_api::model_provider::StreamError::ProtocolFailure(Box::new(typed)),
+            );
+            assert!(
+                recorder
+                    .error(&error)
+                    .await
+                    .expect("capture explicit failure")
+            );
+            let events = h.events();
+            let EventData::ProviderAttemptFailed { error_ref, .. } =
+                &events.last().expect("terminal").body.data
+            else {
+                panic!("definite protocol failure")
+            };
+            let diagnostic: ProviderDiagnostic = h.payload(error_ref);
+            assert_eq!(
+                diagnostic.error_key,
+                if code == "context_length_exceeded" {
+                    "provider_context_limit"
+                } else {
+                    "provider_protocol_error"
+                }
+            );
+            assert_eq!(
+                diagnostic.protocol_evidence,
+                vec![ProtocolEvidence::StreamTermination {
+                    evidence: format!("provider_error_code={code}")
+                }]
+            );
+        }
+        for (error, key) in [
+            (
+                anyhow::Error::new(zeroclaw_api::model_provider::StreamError::MissingFinal(
+                    "message_stop".into(),
+                )),
+                "provider_missing_final",
+            ),
+            (
+                anyhow::Error::msg("stream_eof_without_final"),
+                "provider_missing_final",
+            ),
+            (
+                anyhow::Error::new(super::super::ProviderAdapterPanic),
+                "provider_adapter_panicked",
+            ),
+            (
+                anyhow::Error::new(zeroclaw_api::model_provider::StreamError::InvalidSse(
+                    "fixture partial frame".into(),
+                )),
+                "provider_decode_error",
+            ),
+            (
+                anyhow::Error::new(zeroclaw_api::model_provider::StreamError::ResponseTimeout(
+                    "fixture response deadline".into(),
+                )),
+                "provider_response_timeout",
+            ),
+            (
+                anyhow::Error::new(zeroclaw_api::model_provider::StreamError::ConnectFailed(
+                    "fixture connect failure".into(),
+                )),
+                "provider_connect_error",
+            ),
+        ] {
+            let h = Harness::new(backend);
+            let port = h
+                .admission
+                .admit(ProviderDispatchIntent {
+                    requested_route: None,
+                    previous_attempt_event_id: None,
+                    tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                    thinking: None,
+                    provider_ref: "fixture".into(),
+                    model: "fixture-model".into(),
+                    messages: vec![ChatMessage::user("fixture")],
+                    tools: None,
+                    temperature: None,
+                })
+                .await
+                .expect("admit");
+            let mut recorder = Recorder {
+                port,
+                blocks: Vec::new(),
+                last_progress: None,
+                captured_bytes: 0,
+                usage_ref: None,
+                finish_ref: None,
+                served_ref: None,
+                adapter_response_observed: false,
+                pending_signed_projection: None,
+                pending_position: None,
+            };
+            recorder
+                .event(&StreamEvent::TextDelta(
+                    zeroclaw_api::model_provider::StreamChunk::delta("partial"),
+                ))
+                .await
+                .expect("durable partial");
+            assert!(!recorder.error(&error).await.expect("capture"));
+            let events = h.events();
+            let EventData::InvocationOutcomeUnknown {
+                error_ref: Some(error_ref),
+                observed_partial_ref: Some(partial),
+                ..
+            } = &events.last().expect("terminal").body.data
+            else {
+                panic!("uncertain partial")
+            };
+            let diagnostic: ProviderDiagnostic = h.payload(error_ref);
+            assert_eq!(diagnostic.error_key, key);
+            let response: ProviderResponsePayload = h.payload(partial);
+            assert_eq!(response.completion, ContentCompletion::Partial);
+            assert!(!response.blocks.is_empty());
+            if key == "provider_adapter_panicked" {
+                assert!(matches!(
+                    diagnostic.detail,
+                    DiagnosticDetail::Unavailable { .. }
+                ));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_capture_limits_stop_before_publishing_incomplete_response() {
+    use zeroclaw_api::model_provider::ProviderOutputBlock;
+    for backend in ["sqlite", "jsonl"] {
+        for blocks in [
+            vec![ProviderOutputBlock::Text {
+                text: "x".repeat(32 * 1024 * 1024 + 1),
+            }],
+            vec![ProviderOutputBlock::Text { text: "x".into() }; 16_385],
+        ] {
+            let h = Harness::new(backend);
+            let port = h
+                .admission
+                .admit(ProviderDispatchIntent {
+                    requested_route: None,
+                    previous_attempt_event_id: None,
+                    tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                    thinking: None,
+                    provider_ref: "fixture".into(),
+                    model: "fixture".into(),
+                    messages: vec![ChatMessage::user("fixture")],
+                    tools: None,
+                    temperature: None,
+                })
+                .await
+                .expect("admission");
+            let mut recorder = Recorder {
+                port,
+                blocks: vec![],
+                last_progress: None,
+                captured_bytes: 0,
+                usage_ref: None,
+                finish_ref: None,
+                served_ref: None,
+                adapter_response_observed: false,
+                pending_signed_projection: None,
+                pending_position: None,
+            };
+            recorder
+                .event(&StreamEvent::ThinkingDelta("durable reasoning".into()))
+                .await
+                .expect("checkpoint");
+            let response = ChatResponse {
+                text: None,
+                tool_calls: vec![],
+                reasoning_content: None,
+                usage: None,
+                output_blocks: blocks,
+            };
+            let error = recorder
+                .response(&response)
+                .await
+                .expect_err("bounded capture");
+            assert!(
+                !recorder
+                    .error(&error)
+                    .await
+                    .expect("bounded failure diagnostic")
+            );
+            let events = h.events();
+            let EventData::InvocationOutcomeUnknown {
+                observed_partial_ref: Some(partial),
+                error_ref: Some(diagnostic),
+                ..
+            } = &events.last().expect("unknown").body.data
+            else {
+                panic!("typed capture uncertainty")
+            };
+            let diagnostic: ProviderDiagnostic = h.payload(diagnostic);
+            assert_eq!(diagnostic.error_key, "provider_capture_limit");
+            let partial: ProviderResponsePayload = h.payload(partial);
+            assert_eq!(
+                partial.blocks.len(),
+                1,
+                "discard undurable response staging"
+            );
+            assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                &stop(error)
+            ));
+            let events = h.events();
+            assert!(events.iter().any(|event| matches!(
+                event.body.data,
+                EventData::ProviderResponseProgressObserved { .. }
+            )));
+            assert!(!events.iter().any(|event| matches!(
+                event.body.data,
+                EventData::ProviderAttemptCompleted { .. }
+            )));
+        }
+    }
+}
+
+struct OversizedStreamLeaf;
+impl Attributable for OversizedStreamLeaf {
+    fn role(&self) -> Role {
+        Role::System
+    }
+    fn alias(&self) -> &str {
+        "oversized-stream-fixture"
+    }
+}
+#[async_trait::async_trait]
+impl ModelProvider for OversizedStreamLeaf {
+    async fn chat_with_system(
+        &self,
+        _system: Option<&str>,
+        _message: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("unexpected non-streaming fallback")
+    }
+    fn stream_chat_with_system(
+        &self,
+        _system: Option<&str>,
+        _message: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+        _options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<zeroclaw_api::model_provider::StreamChunk>> {
+        use zeroclaw_api::model_provider::StreamChunk;
+        stream::iter([
+            Ok(StreamChunk::reasoning("durable reasoning")),
+            Ok(StreamChunk::delta("x".repeat(32 * 1024 * 1024 + 1))),
+            Ok(StreamChunk::final_chunk()),
+        ])
+        .boxed()
+    }
+}
+
+#[tokio::test]
+async fn streaming_capture_limit_retains_diagnostic_and_partial_before_returning_error() {
+    for backend in ["sqlite", "jsonl"] {
+        for structured in [true, false] {
+            let h = Harness::new(backend);
+            let leaf = OversizedStreamLeaf;
+            let messages = [ChatMessage::user("fixture")];
+            scope_provider_capture(h.admission.clone(), async {
+                let dispatch = ProviderDispatch::from_ref(&leaf);
+                let mut output = if structured {
+                    dispatch.stream_chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "fixture-model",
+                        None,
+                        StreamOptions::default(),
+                    )
+                } else {
+                    dispatch
+                        .stream_chat_with_history(
+                            &messages,
+                            "fixture-model",
+                            None,
+                            StreamOptions::default(),
+                        )
+                        .map(|item| item.map(StreamEvent::TextDelta))
+                        .boxed()
+                };
+                output.next().await.expect("reasoning").expect("checkpoint");
+                let error = output
+                    .next()
+                    .await
+                    .expect("error")
+                    .expect_err("capture limit");
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &anyhow::Error::new(error)
+                ));
+                assert!(
+                    output.next().await.is_none(),
+                    "no final after capture stopped"
+                );
+                let events = h.events();
+                let EventData::InvocationOutcomeUnknown {
+                    error_ref: Some(error),
+                    observed_partial_ref: Some(partial),
+                    ..
+                } = &events.last().expect("terminal before returning").body.data
+                else {
+                    panic!("capture limit must settle with diagnostic and partial")
+                };
+                let diagnostic: ProviderDiagnostic = h.payload(error);
+                assert_eq!(diagnostic.error_key, "provider_capture_limit");
+                assert_eq!(diagnostic.stage, DiagnosticStage::Capture);
+                let DiagnosticDetail::Available { detail_ref } = diagnostic.detail else {
+                    panic!("capture limit detail")
+                };
+                assert_eq!(h.bytes(&detail_ref), b"session_capture_limit_exceeded");
+                let partial: ProviderResponsePayload = h.payload(partial);
+                assert_eq!(partial.completion, ContentCompletion::Partial);
+                assert_eq!(partial.blocks.len(), 1);
+                let ResponseBlock::Reasoning { payload_ref, .. } = &partial.blocks[0] else {
+                    panic!("durable reasoning")
+                };
+                assert_eq!(h.bytes(payload_ref), b"durable reasoning");
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| rules::terminal(&event.body.kind()))
+                        .count(),
+                    1
+                );
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_partial_response_preserves_observed_finish_evidence() {
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let port = h
+            .admission
+            .admit(ProviderDispatchIntent {
+                requested_route: None,
+                previous_attempt_event_id: None,
+                tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                thinking: None,
+                provider_ref: "fixture".into(),
+                model: "fixture".into(),
+                messages: vec![ChatMessage::user("fixture")],
+                tools: None,
+                temperature: None,
+            })
+            .await
+            .expect("admission");
+        let mut recorder = Recorder {
+            port,
+            blocks: vec![],
+            last_progress: None,
+            captured_bytes: 0,
+            usage_ref: None,
+            finish_ref: None,
+            served_ref: None,
+            adapter_response_observed: false,
+            pending_signed_projection: None,
+            pending_position: None,
+        };
+        recorder
+            .event(&StreamEvent::ThinkingDelta("partial reasoning".into()))
+            .await
+            .expect("checkpoint");
+        let evidence = serde_json::json!({"kind":"finish","finish_reason":"length"});
+        recorder
+            .event(&StreamEvent::ProtocolMetadata(evidence.clone()))
+            .await
+            .expect("evidence");
+        recorder
+            .error(&anyhow::Error::new(
+                zeroclaw_api::model_provider::StreamError::MissingFinal("[DONE]".into()),
+            ))
+            .await
+            .expect("unknown");
+        let events = h.events();
+        let EventData::InvocationOutcomeUnknown {
+            observed_partial_ref: Some(reference),
+            ..
+        } = &events.last().expect("terminal").body.data
+        else {
+            panic!("unknown partial")
+        };
+        let response: ProviderResponsePayload = h.payload(reference);
+        assert_eq!(response.completion, ContentCompletion::Partial);
+        let actual: serde_json::Value = h.payload(
+            response
+                .finish_evidence_ref
+                .as_ref()
+                .expect("observed evidence"),
+        );
+        assert_eq!(actual, evidence);
+    }
+}
+
+#[tokio::test]
+async fn native_finish_metadata_is_separate_from_content_and_checkpoint_bytes_are_reused() {
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let port = h
+            .admission
+            .admit(ProviderDispatchIntent {
+                requested_route: None,
+                previous_attempt_event_id: None,
+                tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                thinking: None,
+                provider_ref: "fixture".into(),
+                model: "fixture".into(),
+                messages: vec![ChatMessage::user("fixture")],
+                tools: None,
+                temperature: None,
+            })
+            .await
+            .expect("admission");
+        let mut recorder = Recorder {
+            port,
+            blocks: vec![],
+            last_progress: None,
+            captured_bytes: 0,
+            usage_ref: None,
+            finish_ref: None,
+            served_ref: None,
+            adapter_response_observed: false,
+            pending_signed_projection: None,
+            pending_position: None,
+        };
+        recorder
+            .event(&StreamEvent::TextDelta(
+                zeroclaw_api::model_provider::StreamChunk::delta("字节片段"),
+            ))
+            .await
+            .expect("checkpoint");
+        let event = h.events().last().expect("progress").clone();
+        let EventData::ProviderResponseProgressObserved { observation_ref } = event.body.data
+        else {
+            panic!("progress");
+        };
+        let observation: ProviderObservationPayload = h.payload(&observation_ref);
+        let bytes_ref = observation
+            .operations
+            .iter()
+            .find_map(|operation| match operation {
+                ProviderObservation::BytesAppended {
+                    block_index: 0,
+                    byte_offset: 0,
+                    component,
+                    bytes_ref,
+                } if component == "text" => Some(bytes_ref.clone()),
+                _ => None,
+            })
+            .expect("byte coordinates");
+        assert_eq!(h.bytes(&bytes_ref), "字节片段".as_bytes());
+        let evidence = serde_json::json!({"kind":"finish", "finish_reason":"length"});
+        recorder
+            .event(&StreamEvent::ProtocolMetadata(evidence.clone()))
+            .await
+            .expect("actual finish");
+        recorder
+            .event(&StreamEvent::ProtocolMetadata(
+                serde_json::json!({"kind":"completion_signal", "signal":"[DONE]"}),
+            ))
+            .await
+            .expect("boundary");
+        recorder
+            .event(&StreamEvent::Final)
+            .await
+            .expect("completion");
+        let event = h.events().last().expect("completed").clone();
+        let EventData::ProviderAttemptCompleted { response_ref, .. } = event.body.data else {
+            panic!("completed");
+        };
+        let response: ProviderResponsePayload = h.payload(&response_ref);
+        assert_eq!(response.blocks.len(), 1);
+        assert!(
+            matches!(&response.blocks[0], ResponseBlock::Text { text_ref } if text_ref == &bytes_ref)
+        );
+        assert_eq!(
+            h.payload::<serde_json::Value>(
+                response.finish_evidence_ref.as_ref().expect("evidence")
+            ),
+            evidence
+        );
+
+        let h = Harness::new(backend);
+        let port = h
+            .admission
+            .admit(ProviderDispatchIntent {
+                requested_route: None,
+                previous_attempt_event_id: None,
+                tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                thinking: None,
+                provider_ref: "fixture".into(),
+                model: "fixture".into(),
+                messages: vec![ChatMessage::user("fixture")],
+                tools: None,
+                temperature: None,
+            })
+            .await
+            .expect("admission");
+        let mut recorder = Recorder {
+            port,
+            blocks: vec![],
+            last_progress: None,
+            captured_bytes: 0,
+            usage_ref: None,
+            finish_ref: None,
+            served_ref: None,
+            adapter_response_observed: false,
+            pending_signed_projection: None,
+            pending_position: None,
+        };
+        recorder
+            .response(&ChatResponse {
+                output_blocks: vec![
+                    zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                        metadata: evidence.clone(),
+                    },
+                ],
+                text: Some("legacy content".into()),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: Some("retained reasoning".into()),
+            })
+            .await
+            .expect("response");
+        let event = h.events().last().expect("completed").clone();
+        let EventData::ProviderAttemptCompleted { response_ref, .. } = event.body.data else {
+            panic!("completed");
+        };
+        let response: ProviderResponsePayload = h.payload(&response_ref);
+        assert_eq!(response.blocks.len(), 2);
+        assert_eq!(
+            h.payload::<serde_json::Value>(
+                response.finish_evidence_ref.as_ref().expect("evidence")
+            ),
+            evidence
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_stream_does_not_dispatch_before_durable_admission_or_when_unpolled() {
+    use zeroclaw_api::session_events::capture::ProviderAdmissionPort;
+    struct Gate {
+        admitted: Arc<dyn ProviderAdmissionPort>,
+        ready: tokio::sync::Semaphore,
+    }
+    #[async_trait::async_trait]
+    impl ProviderAdmissionPort for Gate {
+        async fn admit(
+            &self,
+            intent: ProviderDispatchIntent,
+        ) -> anyhow::Result<Arc<dyn ProviderObservationPort>> {
+            self.ready.acquire().await?.forget();
+            self.admitted.admit(intent).await
+        }
+    }
+    let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let store = h.store.clone();
+        let stream = h.stream;
+        let app = axum::Router::new().route("/chat/completions", axum::routing::post(move || {
+            let calls=seen.clone(); let store=store.clone();
+            async move {
+                let events=store.read_page(&stream,&EventCursor::beginning(stream),None,100).expect("history");
+                assert!(events.events.iter().any(|e| e.body.kind()==EventKind::ProviderAttemptStarted), "request must follow durable start");
+                calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                "data: {\"choices\":[{\"delta\":{\"content\":\"fixture\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("server");
+        });
+        let provider = crate::compatible::OpenAiCompatibleModelProvider::builder("fixture")
+            .display_name("fixture")
+            .auth_style(crate::compatible::AuthStyle::Bearer)
+            .base_url(&format!("http://{address}"))
+            .credential(None)
+            .build();
+        let gate = Arc::new(Gate {
+            admitted: h.admission.clone(),
+            ready: tokio::sync::Semaphore::new(0),
+        });
+        let messages = [ChatMessage::user("fixture")];
+        scope_provider_capture(gate.clone(), async {
+            let make = || {
+                ProviderDispatch::from_ref(&provider).stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "fixture",
+                    None,
+                    StreamOptions {
+                        enabled: true,
+                        ..StreamOptions::default()
+                    },
+                )
+            };
+            drop(make());
+            tokio::task::yield_now().await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let mut output = make();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), output.next())
+                    .await
+                    .is_err(),
+                "blocked admission"
+            );
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "no request while waiting for durable admission"
+            );
+            gate.ready.add_permits(1);
+            let mut completed = false;
+            while let Some(event) = output.next().await {
+                completed |= matches!(event.expect("event"), StreamEvent::Final);
+            }
+            assert!(completed);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        })
+        .await;
+        server.abort();
+    }
+}

@@ -9,6 +9,7 @@ pub mod azure_openai;
 pub mod bedrock;
 mod bounded;
 pub mod catalog;
+mod cli_output;
 pub mod compatible;
 mod conversation_affinity;
 pub mod copilot;

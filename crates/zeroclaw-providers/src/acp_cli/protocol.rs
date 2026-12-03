@@ -148,6 +148,13 @@ pub(crate) enum AcpError {
 }
 
 impl AcpError {
+    pub(crate) fn protocol_failure(&self) -> Option<&crate::dispatch::ProviderProtocolFailure> {
+        match self {
+            Self::Remote { failure, .. } => Some(failure),
+            _ => None,
+        }
+    }
+
     pub(crate) fn error_key(&self) -> &'static str {
         match self {
             Self::Write { .. } => "acp_write_failed",
