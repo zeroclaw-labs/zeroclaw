@@ -1151,6 +1151,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_whose_name_has_other_characters_cannot_be_frozen_by_name() {
+        // Gateway node tools are named `node:<id>:<capability>`: the name is
+        // refused, nothing is frozen, and `kill-all` is what covers them.
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("estop-state.json");
+        let authority = EstopAuthority::new(&estop_config(&state_path), dir.path(), None).unwrap();
+
+        let error = authority
+            .engage(EstopLevel::ToolFreeze(vec!["node:lab:camera".into()]))
+            .expect_err("a name outside letters, digits, `_` and `-` is refused");
+        assert!(
+            error.to_string().contains("invalid characters"),
+            "{error:#}"
+        );
+        assert!(authority.check_tool("node:lab:camera").is_ok());
+        assert!(authority.status().state.frozen_tools.is_empty());
+
+        authority.engage(EstopLevel::KillAll).unwrap();
+        assert!(authority.check_tool("node:lab:camera").is_err());
+    }
+
+    #[test]
     fn a_hand_edited_state_file_with_mixed_case_names_still_freezes_the_tool() {
         let dir = tempdir().unwrap();
         let state_path = dir.path().join("estop-state.json");

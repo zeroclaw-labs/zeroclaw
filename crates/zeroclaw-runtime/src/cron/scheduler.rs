@@ -2583,6 +2583,57 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn a_manual_trigger_the_stop_refuses_reports_it_and_records_an_error_run() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["touch".into()];
+        let marker = config.data_dir.join("manual-ran.flag");
+        let job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("manual-refused".into()),
+            Schedule::Cron {
+                expr: "*/5 * * * *".into(),
+                tz: None,
+            },
+            &format!("touch {}", marker.display()),
+            None,
+            true,
+        )
+        .expect("test job should be persisted");
+
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            Box::pin(run_manual_job(
+                &config,
+                &job,
+                CronDeliveryContext::RpcManual,
+                &None,
+            )),
+        )
+        .await;
+
+        assert!(!result.success, "{}", result.output);
+        assert_eq!(result.status, "error");
+        assert!(
+            result.output.contains("refused by test gate"),
+            "the operator is told why: {}",
+            result.output
+        );
+        assert!(!marker.exists(), "the refused job must not run");
+
+        let runs = cron::list_runs(&config, &job.id, 10).expect("run history should list");
+        assert_eq!(runs.len(), 1, "an explicit request leaves one history row");
+        assert_eq!(runs[0].status, "error");
+    }
+
+    #[tokio::test]
     async fn run_manual_job_records_but_does_not_broadcast_a_quiet_result() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;

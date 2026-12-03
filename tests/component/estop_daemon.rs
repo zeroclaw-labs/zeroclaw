@@ -755,8 +755,17 @@ fn resume_with_otp_asks_for_a_code_refuses_wrong_and_replayed_ones_and_locks_aft
     let mut daemon = spawn_daemon(dir.path(), port, "first");
     wait_until_ready(&mut daemon, dir.path(), "first");
     let mut authenticator = Authenticator::enrolled_in(dir.path());
-    let engaged =
-        |dir: &Path| stdout_of(&estop(dir, &["status"])).contains("kill_all:        true");
+    // A status call that fails must fail the test: reading it as "not engaged"
+    // would let the `!engaged(..)` checks pass with the daemon not answering.
+    let engaged = |dir: &Path| {
+        let status = estop(dir, &["status"]);
+        assert!(
+            status.status.success(),
+            "estop status failed: {}",
+            stderr_of(&status)
+        );
+        stdout_of(&status).contains("kill_all:        true")
+    };
 
     assert_ok(&estop(dir.path(), &[]), "estop");
     assert!(engaged(dir.path()));

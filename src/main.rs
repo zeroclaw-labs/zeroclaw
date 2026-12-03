@@ -14486,6 +14486,18 @@ fn estop_standalone_command(command: &Commands) -> Option<&'static str> {
             // An operator's one-off message; it does not start the agent loop.
             | ChannelCommands::Send { .. } => None,
         },
+        // Runs a skill's `TEST.sh` with `sh -c` in this process: code the skill
+        // author wrote, started outside the daemon that owns the stop.
+        Commands::Skills { skill_command } => match skill_command {
+            SkillCommands::Test { .. } => Some("skills test"),
+            SkillCommands::List { .. }
+            | SkillCommands::Add { .. }
+            | SkillCommands::Edit { .. }
+            | SkillCommands::Bundle { .. }
+            | SkillCommands::Audit { .. }
+            | SkillCommands::Install { .. }
+            | SkillCommands::Remove { .. } => None,
+        },
         // Replays a recorded trace through an agent that has real tools.
         Commands::Eval { eval_command } => match eval_command {
             EvalCommands::Run { .. } => Some("eval run"),
@@ -14511,7 +14523,6 @@ fn estop_standalone_command(command: &Commands) -> Option<&'static str> {
         | Commands::Agents { .. }
         | Commands::Channels { .. }
         | Commands::Integrations { .. }
-        | Commands::Skills { .. }
         | Commands::Browse { .. }
         | Commands::Sop { .. }
         | Commands::Migrate { .. }
@@ -20808,6 +20819,9 @@ mod tests {
             ),
             // `eval run` replays a trace through an agent with real tools.
             (&["zeroclaw", "eval", "run"][..], Some("eval run")),
+            // `skills test` runs the skill's own TEST.sh in this process.
+            (&["zeroclaw", "skills", "test"][..], Some("skills test")),
+            (&["zeroclaw", "skills", "list"][..], None),
             (&["zeroclaw", "daemon"][..], None),
             (&["zeroclaw", "estop", "status"][..], None),
             (&["zeroclaw", "cron", "list"][..], None),
