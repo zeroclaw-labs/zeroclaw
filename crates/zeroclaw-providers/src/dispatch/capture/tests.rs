@@ -161,7 +161,7 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
             if mode == "tools" {
                 message["tool_calls"] = serde_json::json!([
                     {"function":{"name":"tool.fixture","arguments":"not-json","future_function":7},"future_call":7},
-                    {"function":{"name":"tool_call","arguments":"{\"name\":\"second\",\"arguments\":{\"value\":7}}"}}
+                    {"function":{"name":"tool_call","arguments":" { \"name\": \"second\", \"arguments\": { \"value\": 7 } } \n"}}
                 ]);
             }
             axum::Json(serde_json::json!({
@@ -279,7 +279,7 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                                 "not-json"
                             } else {
                                 assert_eq!(value["name"], "second");
-                                r#"{"name":"second","arguments":{"value":7}}"#
+                                " { \"name\": \"second\", \"arguments\": { \"value\": 7 } } \n"
                             };
                             assert_eq!(h.bytes(&args), original.as_bytes());
                             assert!(
