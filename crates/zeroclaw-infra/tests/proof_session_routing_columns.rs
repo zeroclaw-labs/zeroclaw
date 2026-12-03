@@ -73,8 +73,12 @@ fn legacy_routing_metadata_is_imported_to_the_native_catalog() {
                 assert_eq!(record.metadata["channel_id"], "discord.fixture");
                 assert_eq!(record.metadata["room_id"], "fixture-room");
                 assert_eq!(record.metadata["sender_id"], "fixture-sender");
-                assert_eq!(record.metadata["principal_id"], "fixture-owner");
             }
+            assert_eq!(
+                record.owner_principal_id.as_ref().map(|id| id.as_str()),
+                routing_columns.then_some("fixture-owner")
+            );
+            assert!(record.metadata.get("principal_id").is_none());
         }
     }
 }
