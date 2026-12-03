@@ -848,15 +848,14 @@ mod tests {
     }
 
     #[test]
-    fn capture_stop_survives_context_and_boxed_stream_error_bridges() {
+    fn capture_stop_survives_context_and_boxed_error_bridges() {
         let legacy = anyhow::Error::msg("fixture uncertainty").context(SessionCaptureStopped);
         assert!(is_capture_stopped(&legacy));
         let error = capture_stopped(anyhow::Error::msg("fixture unresolved effect"));
         assert!(error.is::<SessionCaptureStopped>());
-        let error = anyhow::Error::new(crate::model_provider::StreamError::Terminal(
-            error.reallocate_into_boxed_dyn_error_without_backtrace(),
-        ))
-        .context("stream executor");
+        let error =
+            anyhow::Error::from_boxed(error.reallocate_into_boxed_dyn_error_without_backtrace())
+                .context("stream executor");
         assert!(is_capture_stopped(&error));
         assert!(format!("{error:#}").contains("fixture unresolved effect"));
         assert!(!is_capture_stopped(&anyhow::Error::msg("ordinary error")));
