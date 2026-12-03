@@ -4478,6 +4478,11 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
     } else {
         crate::composition::RegistryConstruction::SuppliedOnly
     };
+    let live_config = live_config.or_else(|| {
+        execution_admission
+            .as_ref()
+            .map(|admission| admission.capability().config_handle())
+    });
     let built = match selected_recipe {
         Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
             request: &tool_request,

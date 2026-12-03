@@ -169,7 +169,10 @@ impl Agent {
         new_model_provider: &str,
         new_model: &str,
     ) -> Result<Option<SessionModelProvider>> {
-        if new_model_provider == self.model_provider_name && new_model == current_effective_model {
+        if new_model_provider == self.model_provider_name
+            && new_model == self.model_name
+            && new_model == current_effective_model
+        {
             return Ok(None);
         }
         let config = self.provider_switch_config.as_ref()
