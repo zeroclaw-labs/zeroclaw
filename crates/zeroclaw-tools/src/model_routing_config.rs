@@ -949,13 +949,25 @@ impl ModelRoutingConfigTool {
         // rejects any temperature but serves the alias's turns fine.
         let probe_temperature = probe_entry.and_then(|e| e.temperature);
 
-        let model_provider =
-            zeroclaw_providers::create_model_provider_from_ref(&effective, provider_name).map_err(
-                |error| ProbeFailure::Construction {
-                    model: Some(probe_model_name.clone()),
-                    error,
-                },
-            )?;
+        let effective_for_build = effective.clone();
+        let provider_name_for_build = provider_name.to_string();
+        let model_provider = tokio::task::spawn_blocking(move || {
+            zeroclaw_providers::create_model_provider_from_ref(
+                &effective_for_build,
+                &provider_name_for_build,
+            )
+        })
+        .await
+        .map_err(|join_error| ProbeFailure::Construction {
+            model: Some(probe_model_name.clone()),
+            error: anyhow::Error::msg(format!(
+                "model provider construction task failed: {join_error}"
+            )),
+        })?
+        .map_err(|error| ProbeFailure::Construction {
+            model: Some(probe_model_name.clone()),
+            error,
+        })?;
 
         ProviderDispatch::from_ref(&*model_provider)
             .chat_with_system(
