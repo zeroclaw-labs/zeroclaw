@@ -774,7 +774,7 @@ impl Recorder {
                     "provider_process_exit"
                 } else if http.is_some() || stream_http.is_some() {
                     "provider_http_error"
-                } else if protocol.is_some() || acp.is_some() {
+                } else if protocol.is_some() || acp_rejection {
                     "provider_protocol_error"
                 } else {
                     "provider_outcome_unresolved"
