@@ -2938,21 +2938,19 @@ impl RpcDispatcher {
         }
         let mut chat_durable: Option<DurableSession> = None;
         let mut has_acp = false;
-        if let Some(source) = &self.ctx.native_sessions {
-            if let Some(meta) = source
+        if let Some(source) = &self.ctx.native_sessions
+            && let Some(meta) = source
                 .describe(session_id.to_owned())
                 .await
                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?
-            {
-                owners.push(meta.owner);
-                if live.as_ref().map(|(_, _, mode)| mode).or(selected_mode) == Some(&ChatMode::Acp)
-                {
-                    has_acp = true;
-                } else {
-                    chat_durable = Some(DurableSession::Chat {
-                        key: session_id.to_owned(),
-                    });
-                }
+        {
+            owners.push(meta.owner);
+            if live.as_ref().map(|(_, _, mode)| mode).or(selected_mode) == Some(&ChatMode::Acp) {
+                has_acp = true;
+            } else {
+                chat_durable = Some(DurableSession::Chat {
+                    key: session_id.to_owned(),
+                });
             }
         }
         if let Some(store) = self.ctx.session_repository.as_ref() {
@@ -6003,30 +6001,26 @@ impl RpcDispatcher {
 
             if matches!(chat_mode, crate::rpc::types::ChatMode::Acp)
                 && let Some(port) = &native_restore
-            {
-                if let Some(context) = port
+                && let Some(context) = port
                     .restore_context()
                     .await
                     .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?
-                {
-                    agent.set_history_has_trim_breadcrumb(
-                        context.history_has_trim_breadcrumb.unwrap_or(false),
-                    );
-                    message_count = context.messages.len();
-                    seed_event = agent.seed_conversation_history_with_event(context.messages);
-                    if seed_event.is_some() {
-                        port.replace_context(
-                            zeroclaw_api::session_events::capture::ContextSnapshot {
-                                messages: agent.history().to_vec(),
-                                history_has_trim_breadcrumb: Some(
-                                    agent.history_has_trim_breadcrumb(),
-                                ),
-                            },
-                            "session_restore_trim",
-                        )
-                        .await
-                        .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
-                    }
+            {
+                agent.set_history_has_trim_breadcrumb(
+                    context.history_has_trim_breadcrumb.unwrap_or(false),
+                );
+                message_count = context.messages.len();
+                seed_event = agent.seed_conversation_history_with_event(context.messages);
+                if seed_event.is_some() {
+                    port.replace_context(
+                        zeroclaw_api::session_events::capture::ContextSnapshot {
+                            messages: agent.history().to_vec(),
+                            history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
+                        },
+                        "session_restore_trim",
+                    )
+                    .await
+                    .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
                 }
             }
             Ok::<_, JsonRpcError>((message_count, seed_event, plan))
@@ -31852,10 +31846,10 @@ mod tests {
         ));
     }
 
-    /// The representative parity shape both count-parity tests replay: a
-    /// user chat, a batch with text and two calls, a folded and a duplicate
-    /// result, a reused call id, a degenerate empty batch, and results
-    /// including an orphan. Projects to 7 entries.
+    //// The representative parity shape both count-parity tests replay: a
+    //// user chat, a batch with text and two calls, a folded and a duplicate
+    //// result, a reused call id, a degenerate empty batch, and results
+    //// including an orphan. Projects to 7 entries.
     fn parity_fixture() -> Vec<ConversationMessage> {
         use zeroclaw_api::model_provider::{ToolCall, ToolResultMessage};
 
@@ -32550,10 +32544,10 @@ mod tests {
 
     // ── config/set secret-routing ────────────────────────────────
 
-    /// Test stand-in for the raw handle write the RPC context no longer
-    /// exposes: mutate a clone of the published config and publish it as
-    /// the next pair. Unsynchronized on purpose: tests that exercise
-    /// writer serialization hold real admitted commits instead.
+    //// Test stand-in for the raw handle write the RPC context no longer
+    //// exposes: mutate a clone of the published config and publish it as
+    //// the next pair. Unsynchronized on purpose: tests that exercise
+    //// writer serialization hold real admitted commits instead.
     fn publish_test_config(ctx: &Arc<RpcContext>, mutate: impl FnOnce(&mut Config)) {
         let mut next = ctx.config.snapshot();
         mutate(&mut next);
@@ -32571,10 +32565,10 @@ mod tests {
         dispatcher
     }
 
-    /// Like `make_config_set_test_dispatcher`, but arms the test-only
-    /// config-commit pause so a regression can drive `session/configure`
-    /// deterministically inside the prepared-and-skipped window (after the
-    /// refresh prepare phase, before the candidate config is committed).
+    //// Like `make_config_set_test_dispatcher`, but arms the test-only
+    //// config-commit pause so a regression can drive `session/configure`
+    //// deterministically inside the prepared-and-skipped window (after the
+    //// refresh prepare phase, before the candidate config is committed).
     fn make_config_set_test_dispatcher_with_commit_pause(
         config: zeroclaw_config::schema::Config,
         pause: Arc<crate::rpc::context::ConfigCommitPause>,
@@ -32592,11 +32586,11 @@ mod tests {
         dispatcher
     }
 
-    /// Another connection's dispatcher on `first`'s daemon: it shares the
-    /// session store and the config write lock, as every connection shares
-    /// the daemon's one context in production, so it queues behind a
-    /// transaction `first` holds open. Its config is its own, so a successor
-    /// it builds stays distinguishable from stale work built from `first`'s.
+    //// Another connection's dispatcher on `first`'s daemon: it shares the
+    //// session store and the config write lock, as every connection shares
+    //// the daemon's one context in production, so it queues behind a
+    //// transaction `first` holds open. Its config is its own, so a successor
+    //// it builds stays distinguishable from stale work built from `first`'s.
     fn make_second_connection_dispatcher(
         first: &RpcContext,
         config: zeroclaw_config::schema::Config,
@@ -34827,17 +34821,17 @@ mod tests {
         );
     }
 
-    /// The Aug 13 review's specifically-requested boundary: a route-affecting
-    /// `config/set` (here, `model_routes.*`) followed immediately by the next
-    /// prompt on an already-running live session must dispatch AND report
-    /// context limits from the SAME refreshed generation. Before this fix,
-    /// only `providers.models.*` and `agents.<alias>.model_provider` edits
-    /// rebuilt a live session's `ModelRouteResolver`; a `model_routes.*` edit
-    /// landed in shared config but the session's resolver kept mapping the
-    /// hint to the pre-edit provider until a restart. This drives the real
-    /// `config/set` -> live-session-refresh path (not a manually-mutated
-    /// `Agent` lock), so it also proves the refresh actually reaches a
-    /// running session's resolver and reported limits together.
+    //// The Aug 13 review's specifically-requested boundary: a route-affecting
+    //// `config/set` (here, `model_routes.*`) followed immediately by the next
+    //// prompt on an already-running live session must dispatch AND report
+    //// context limits from the SAME refreshed generation. Before this fix,
+    //// only `providers.models.*` and `agents.<alias>.model_provider` edits
+    //// rebuilt a live session's `ModelRouteResolver`; a `model_routes.*` edit
+    //// landed in shared config but the session's resolver kept mapping the
+    //// hint to the pre-edit provider until a restart. This drives the real
+    //// `config/set` -> live-session-refresh path (not a manually-mutated
+    //// `Agent` lock), so it also proves the refresh actually reaches a
+    //// running session's resolver and reported limits together.
     #[tokio::test]
     async fn config_set_model_routes_refreshes_live_session_resolver_and_limits() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -35039,12 +35033,12 @@ mod tests {
             .expect("session/configure must succeed after the update boundary is released");
     }
 
-    /// `session/configure` takes the daemon-wide config writer lock and then
-    /// the session's `model_provider_update` guard, which a running turn holds
-    /// until it ends. Configuring a mid-turn session must fail with a
-    /// retryable `SESSION_BUSY` inside the client's RPC budget rather than
-    /// park the issuing connection's sequential dispatcher — and, through the
-    /// writer lock, every config writer on the daemon — for the whole turn.
+    //// `session/configure` takes the daemon-wide config writer lock and then
+    //// the session's `model_provider_update` guard, which a running turn holds
+    //// until it ends. Configuring a mid-turn session must fail with a
+    //// retryable `SESSION_BUSY` inside the client's RPC budget rather than
+    //// park the issuing connection's sequential dispatcher — and, through the
+    //// writer lock, every config writer on the daemon — for the whole turn.
     #[tokio::test]
     async fn session_configure_on_busy_session_fails_busy_instead_of_hanging() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -35115,12 +35109,12 @@ mod tests {
         );
     }
 
-    /// Deterministic regression for the queued config-mutation → prompt race.
-    ///
-    /// This queues the real `config/set` transaction behind a held session
-    /// generation lock, then queues `session/prompt` behind that transaction.
-    /// The mock records the dispatched model, proving the prompt could not slip
-    /// past before the queued transaction rebuilt and published the provider.
+    //// Deterministic regression for the queued config-mutation → prompt race.
+    ////
+    //// This queues the real `config/set` transaction behind a held session
+    //// generation lock, then queues `session/prompt` behind that transaction.
+    //// The mock records the dispatched model, proving the prompt could not slip
+    //// past before the queued transaction rebuilt and published the provider.
     #[tokio::test]
     async fn session_prompt_waits_for_queued_provider_update_transaction() {
         use wiremock::matchers::method;
@@ -35230,29 +35224,29 @@ mod tests {
         }
     }
 
-    /// Deterministic regression for the prepared-and-skipped config-transaction
-    /// race between `config/set` and `session/configure`.
-    ///
-    /// A route-affecting `config/set` prepares its live-session refresh under
-    /// the config writer gate and SKIPS a session whose effective provider
-    /// override points away from the edited provider, dropping that session's
-    /// ordering guard before the candidate config commits. A
-    /// `session/configure` that selects the edited provider inside that window
-    /// must not build it from the still-installed old config: the transaction
-    /// then commits without rebuilding the skipped session, and the next
-    /// prompt dispatches through an old-generation provider box while
-    /// `sync_config_generation` publishes the committed config into the limits
-    /// cell. Holding the writer gate across the configure build closes both
-    /// orderings.
-    ///
-    /// The test-only commit pause parks `config/set` between prepare and
-    /// commit, so the configure runs deterministically inside the window
-    /// rather than by timing luck. While the commit is parked the configure
-    /// task is polled through a bounded yield loop and asserted unfinished —
-    /// the pre-fix code completes there (it does not take the writer gate),
-    /// so the regression fails deterministically at that point instead of
-    /// depending on the scheduler polling the configure before the released
-    /// commit resumes.
+    //// Deterministic regression for the prepared-and-skipped config-transaction
+    //// race between `config/set` and `session/configure`.
+    ////
+    //// A route-affecting `config/set` prepares its live-session refresh under
+    //// the config writer gate and SKIPS a session whose effective provider
+    //// override points away from the edited provider, dropping that session's
+    //// ordering guard before the candidate config commits. A
+    //// `session/configure` that selects the edited provider inside that window
+    //// must not build it from the still-installed old config: the transaction
+    //// then commits without rebuilding the skipped session, and the next
+    //// prompt dispatches through an old-generation provider box while
+    //// `sync_config_generation` publishes the committed config into the limits
+    //// cell. Holding the writer gate across the configure build closes both
+    //// orderings.
+    ////
+    //// The test-only commit pause parks `config/set` between prepare and
+    //// commit, so the configure runs deterministically inside the window
+    //// rather than by timing luck. While the commit is parked the configure
+    //// task is polled through a bounded yield loop and asserted unfinished —
+    //// the pre-fix code completes there (it does not take the writer gate),
+    //// so the regression fails deterministically at that point instead of
+    //// depending on the scheduler polling the configure before the released
+    //// commit resumes.
     #[tokio::test]
     async fn session_configure_waits_for_prepared_and_skipped_config_transaction() {
         use wiremock::matchers::method;
@@ -35459,13 +35453,13 @@ mod tests {
         drop(blocked_guard);
     }
 
-    /// Editing agent B's `model_provider` must not queue behind agent A's
-    /// running turn. `handle_session_prompt` holds the session's
-    /// `model_provider_update` guard for the whole turn; if the refresh
-    /// transaction locked every session before checking scope, a config
-    /// edit for an idle agent would stall until an unrelated busy agent
-    /// finished — and the issuing TUI's `config/list` would time out and
-    /// exit (observed 2026-10-07 on the experiment daemon).
+    //// Editing agent B's `model_provider` must not queue behind agent A's
+    //// running turn. `handle_session_prompt` holds the session's
+    //// `model_provider_update` guard for the whole turn; if the refresh
+    //// transaction locked every session before checking scope, a config
+    //// edit for an idle agent would stall until an unrelated busy agent
+    //// finished — and the issuing TUI's `config/list` would time out and
+    //// exit (observed 2026-10-07 on the experiment daemon).
     #[tokio::test]
     async fn config_set_for_other_agent_does_not_wait_on_busy_session() {
         use zeroclaw_config::schema::AliasedAgentConfig;
@@ -35518,13 +35512,13 @@ mod tests {
         drop(busy_guard);
     }
 
-    /// Editing a setting that a mid-turn session is actively using must fail
-    /// with a retryable `SESSION_BUSY` error inside the client's RPC budget,
-    /// not park forever. `config/set` runs inline on the connection's
-    /// sequential dispatcher, so an unbounded wait here froze the issuing
-    /// TUI: every later frame from it — including the reply to a tool
-    /// approval the busy turn was itself waiting on — queued behind the
-    /// parked transaction, which held the global config writer lock too.
+    //// Editing a setting that a mid-turn session is actively using must fail
+    //// with a retryable `SESSION_BUSY` error inside the client's RPC budget,
+    //// not park forever. `config/set` runs inline on the connection's
+    //// sequential dispatcher, so an unbounded wait here froze the issuing
+    //// TUI: every later frame from it — including the reply to a tool
+    //// approval the busy turn was itself waiting on — queued behind the
+    //// parked transaction, which held the global config writer lock too.
     #[tokio::test]
     async fn config_set_in_scope_of_busy_session_fails_busy_instead_of_hanging() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -36009,13 +36003,13 @@ mod tests {
         );
     }
 
-    /// A session that pinned its provider through `session/configure` holds
-    /// that reference in transient `SessionOverrides`, which the config
-    /// rename cascade does not reach. Scoping the refresh on the new
-    /// reference alone skips exactly these sessions: they keep the pre-rename
-    /// provider box and resolver while `sync_config_generation` publishes the
-    /// post-rename config, so dispatch and reported limits straddle
-    /// generations and the override itself dangles at a removed alias.
+    //// A session that pinned its provider through `session/configure` holds
+    //// that reference in transient `SessionOverrides`, which the config
+    //// rename cascade does not reach. Scoping the refresh on the new
+    //// reference alone skips exactly these sessions: they keep the pre-rename
+    //// provider box and resolver while `sync_config_generation` publishes the
+    //// post-rename config, so dispatch and reported limits straddle
+    //// generations and the override itself dangles at a removed alias.
     #[tokio::test]
     async fn provider_alias_rename_migrates_explicit_session_override() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -36403,9 +36397,9 @@ mod tests {
         assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// Authenticated capture dispatcher over a TempDir-rooted config that
-    /// has one permission profile for roster entries to reference. The config
-    /// is saved first so a rejected batch can be checked byte-for-byte on disk.
+    //// Authenticated capture dispatcher over a TempDir-rooted config that
+    //// has one permission profile for roster entries to reference. The config
+    //// is saved first so a rejected batch can be checked byte-for-byte on disk.
     async fn make_set_many_test_dispatcher(
         tmp: &tempfile::TempDir,
     ) -> (RpcDispatcher, tokio::sync::mpsc::Receiver<String>) {
@@ -36423,10 +36417,10 @@ mod tests {
         (dispatcher, rx)
     }
 
-    /// A limit raised through `config/set` must bind the daemon's cost
-    /// tracker at its next budget check. The tracker keeps its own copy of
-    /// `[cost]`; before the accepted section was handed to it, RPC turns kept
-    /// enforcing the startup limit until the daemon restarted.
+    //// A limit raised through `config/set` must bind the daemon's cost
+    //// tracker at its next budget check. The tracker keeps its own copy of
+    //// `[cost]`; before the accepted section was handed to it, RPC turns kept
+    //// enforcing the startup limit until the daemon restarted.
     #[tokio::test]
     async fn config_set_cost_limit_applies_to_live_cost_tracker() {
         use zeroclaw_config::cost::types::{BudgetCheck, TokenUsage};
@@ -36496,10 +36490,10 @@ mod tests {
         );
     }
 
-    /// The inverse control: a limit lowered through `config/set` below the
-    /// spend already recorded today must make the next budget check refuse,
-    /// and the recorded usage must survive the swap untouched. Together with
-    /// the raised-limit case this pins both directions of the live refresh.
+    //// The inverse control: a limit lowered through `config/set` below the
+    //// spend already recorded today must make the next budget check refuse,
+    //// and the recorded usage must survive the swap untouched. Together with
+    //// the raised-limit case this pins both directions of the live refresh.
     #[tokio::test]
     async fn config_set_lowered_cost_limit_refuses_next_check_and_keeps_usage() {
         use zeroclaw_config::cost::types::{BudgetCheck, TokenUsage, UsagePeriod};
@@ -36581,12 +36575,12 @@ mod tests {
         assert_eq!(tracker.get_daily_cost(today).unwrap(), 3.0);
     }
 
-    /// `config/set` hands a string value to `set_prop` as typed, the same
-    /// parse `zeroclaw config set` text reaches. Text that `str::parse` reads
-    /// as infinity or NaN is refused for a float field, and the value already
-    /// set is unchanged in the daemon and on disk. A finite string still
-    /// stores. Covers a plain float (`memory.vector_weight`) and an optional
-    /// one (`runtime.docker.cpu_limit`).
+    //// `config/set` hands a string value to `set_prop` as typed, the same
+    //// parse `zeroclaw config set` text reaches. Text that `str::parse` reads
+    //// as infinity or NaN is refused for a float field, and the value already
+    //// set is unchanged in the daemon and on disk. A finite string still
+    //// stores. Covers a plain float (`memory.vector_weight`) and an optional
+    //// one (`runtime.docker.cpu_limit`).
     #[tokio::test]
     async fn config_set_refuses_non_finite_float_text_and_keeps_the_stored_value() {
         use zeroclaw_infra::session_queue::SessionActorQueue;
@@ -36666,8 +36660,8 @@ mod tests {
         assert!(written.contains("cpu_limit = 2.5"), "{written}");
     }
 
-    /// Send one request through `process_line` (the wire dispatch path, not
-    /// the handler) and return the parsed response frame.
+    //// Send one request through `process_line` (the wire dispatch path, not
+    //// the handler) and return the parsed response frame.
     async fn rpc_roundtrip(
         dispatcher: &mut RpcDispatcher,
         rx: &mut tokio::sync::mpsc::Receiver<String>,
@@ -36680,10 +36674,10 @@ mod tests {
         serde_json::from_str(&frame).expect("response frame is valid JSON")
     }
 
-    /// `config/validate` checks an opt-in tool's own settings only in a build
-    /// that carries the tool. A build without project intelligence accepts an
-    /// enabled section whose templates directory does not exist here; a
-    /// build with it still reports the config invalid.
+    //// `config/validate` checks an opt-in tool's own settings only in a build
+    //// that carries the tool. A build without project intelligence accepts an
+    //// enabled section whose templates directory does not exist here; a
+    //// build with it still reports the config invalid.
     #[tokio::test]
     async fn config_validate_checks_an_opt_in_tool_only_where_it_is_compiled() {
         use zeroclaw_config::opt_in_tools::OptInTool;
@@ -36891,8 +36885,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), disk_before);
     }
 
-    /// The cap is inclusive: a batch of exactly the maximum commits, one more
-    /// is refused before the lock is taken and nothing reaches disk.
+    //// The cap is inclusive: a batch of exactly the maximum commits, one more
+    //// is refused before the lock is taken and nothing reaches disk.
     #[tokio::test]
     async fn config_set_many_rejects_a_batch_over_the_entry_cap() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -36950,8 +36944,8 @@ mod tests {
         );
     }
 
-    /// The batch's only commit point is `save_and_publish_config`: when that
-    /// refuses (here, an unwritable config path), nothing staged is installed.
+    //// The batch's only commit point is `save_and_publish_config`: when that
+    //// refuses (here, an unwritable config path), nothing staged is installed.
     #[tokio::test]
     async fn config_set_many_installs_nothing_when_the_commit_is_refused() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -37051,8 +37045,8 @@ mod tests {
         assert_eq!(limits.model_context_window, 32000);
     }
 
-    /// A roster principal bound through the real local handshake (peer
-    /// credential `uid`), over a TempDir-rooted config so a commit can save.
+    //// A roster principal bound through the real local handshake (peer
+    //// credential `uid`), over a TempDir-rooted config so a commit can save.
     async fn authenticated_roster_dispatcher(
         tmp: &tempfile::TempDir,
         mut config: zeroclaw_config::schema::Config,
@@ -37074,9 +37068,9 @@ mod tests {
         (dispatcher, rx)
     }
 
-    /// Every entry is checked against the caller's config-path selector
-    /// before the first is staged: one refused path refuses the batch
-    /// wholesale, even when the entries before it are individually allowed.
+    //// Every entry is checked against the caller's config-path selector
+    //// before the first is staged: one refused path refuses the batch
+    //// wholesale, even when the entries before it are individually allowed.
     #[tokio::test]
     async fn config_set_many_refuses_wholesale_when_any_path_is_outside_the_selector() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -37144,10 +37138,10 @@ mod tests {
         assert_eq!(dispatcher.ctx.config.read().gateway.port, port_before + 1);
     }
 
-    /// The motivating case: `save_and_publish_config` validates the auth
-    /// sections before persisting, so a `[users.<name>]` entry cannot be
-    /// authored one field at a time in either order — each single
-    /// `config/set` is refused. The same two writes in one batch commit.
+    //// The motivating case: `save_and_publish_config` validates the auth
+    //// sections before persisting, so a `[users.<name>]` entry cannot be
+    //// authored one field at a time in either order — each single
+    //// `config/set` is refused. The same two writes in one batch commit.
     #[tokio::test]
     async fn config_set_many_authors_a_user_whose_fields_are_refused_one_at_a_time() {
         use zeroclaw_config::schema::{PermissionProfileConfig, UserConfig};
@@ -37227,84 +37221,84 @@ mod tests {
         assert_eq!(bob.permission_profiles, vec!["operator".to_string()]);
     }
 
-    /// The representative parity shape both count-parity tests replay: a
-    /// user chat, a batch with text and two calls, a folded and a duplicate
-    /// result, a reused call id, a degenerate empty batch, and results
-    /// including an orphan. Projects to 7 entries.
+    //// The representative parity shape both count-parity tests replay: a
+    //// user chat, a batch with text and two calls, a folded and a duplicate
+    //// result, a reused call id, a degenerate empty batch, and results
+    //// including an orphan. Projects to 7 entries.
     // ── config/set secret-routing ────────────────────────────────
 
-    /// Test stand-in for the raw handle write the RPC context no longer
-    /// exposes: mutate a clone of the published config and publish it as
-    /// the next pair. Unsynchronized on purpose: tests that exercise
-    /// writer serialization hold real admitted commits instead.
-    /// Like `make_config_set_test_dispatcher`, but arms the test-only
-    /// config-commit pause so a regression can drive `session/configure`
-    /// deterministically inside the prepared-and-skipped window (after the
-    /// refresh prepare phase, before the candidate config is committed).
-    /// Another connection's dispatcher on `first`'s daemon: it shares the
-    /// session store and the config write lock, as every connection shares
-    /// the daemon's one context in production, so it queues behind a
-    /// transaction `first` holds open. Its config is its own, so a successor
-    /// it builds stays distinguishable from stale work built from `first`'s.
+    //// Test stand-in for the raw handle write the RPC context no longer
+    //// exposes: mutate a clone of the published config and publish it as
+    //// the next pair. Unsynchronized on purpose: tests that exercise
+    //// writer serialization hold real admitted commits instead.
+    //// Like `make_config_set_test_dispatcher`, but arms the test-only
+    //// config-commit pause so a regression can drive `session/configure`
+    //// deterministically inside the prepared-and-skipped window (after the
+    //// refresh prepare phase, before the candidate config is committed).
+    //// Another connection's dispatcher on `first`'s daemon: it shares the
+    //// session store and the config write lock, as every connection shares
+    //// the daemon's one context in production, so it queues behind a
+    //// transaction `first` holds open. Its config is its own, so a successor
+    //// it builds stays distinguishable from stale work built from `first`'s.
     // `make_config_set_test_dispatcher` takes the `Config` by value and adds no
     // isolation of its own, and a successful `config/set` persists through the
     // retained commit's `save_dirty()`. Always hand it a TempDir-rooted config
     // (`make_secret_test_config`), never a bare `Config::default()`.
 
-    /// The Aug 13 review's specifically-requested boundary: a route-affecting
-    /// `config/set` (here, `model_routes.*`) followed immediately by the next
-    /// prompt on an already-running live session must dispatch AND report
-    /// context limits from the SAME refreshed generation. Before this fix,
-    /// only `providers.models.*` and `agents.<alias>.model_provider` edits
-    /// rebuilt a live session's `ModelRouteResolver`; a `model_routes.*` edit
-    /// landed in shared config but the session's resolver kept mapping the
-    /// hint to the pre-edit provider until a restart. This drives the real
-    /// `config/set` -> live-session-refresh path (not a manually-mutated
-    /// `Agent` lock), so it also proves the refresh actually reaches a
-    /// running session's resolver and reported limits together.
-    /// Deterministic regression for the queued config-mutation → prompt race.
-    ///
-    /// This queues the real `config/set` transaction behind a held session
-    /// generation lock, then queues `session/prompt` behind that transaction.
-    /// The mock records the dispatched model, proving the prompt could not slip
-    /// past before the queued transaction rebuilt and published the provider.
-    /// Deterministic regression for the prepared-and-skipped config-transaction
-    /// race between `config/set` and `session/configure`.
-    ///
-    /// A route-affecting `config/set` prepares its live-session refresh under
-    /// the config writer gate and SKIPS a session whose effective provider
-    /// override points away from the edited provider, dropping that session's
-    /// ordering guard before the candidate config commits. A
-    /// `session/configure` that selects the edited provider inside that window
-    /// must not build it from the still-installed old config: the transaction
-    /// then commits without rebuilding the skipped session, and the next
-    /// prompt dispatches through an old-generation provider box while
-    /// `sync_config_generation` publishes the committed config into the limits
-    /// cell. Holding the writer gate across the configure build closes both
-    /// orderings.
-    ///
-    /// The test-only commit pause parks `config/set` between prepare and
-    /// commit, so the configure runs deterministically inside the window
-    /// rather than by timing luck. While the commit is parked the configure
-    /// task is polled through a bounded yield loop and asserted unfinished —
-    /// the pre-fix code completes there (it does not take the writer gate),
-    /// so the regression fails deterministically at that point instead of
-    /// depending on the scheduler polling the configure before the released
-    /// commit resumes.
-    /// Editing agent B's `model_provider` must not queue behind agent A's
-    /// running turn. `handle_session_prompt` holds the session's
-    /// `model_provider_update` guard for the whole turn; if the refresh
-    /// transaction locked every session before checking scope, a config
-    /// edit for an idle agent would stall until an unrelated busy agent
-    /// finished — and the issuing TUI's `config/list` would time out and
-    /// exit (observed 2026-10-07 on the experiment daemon).
-    /// A session that pinned its provider through `session/configure` holds
-    /// that reference in transient `SessionOverrides`, which the config
-    /// rename cascade does not reach. Scoping the refresh on the new
-    /// reference alone skips exactly these sessions: they keep the pre-rename
-    /// provider box and resolver while `sync_config_generation` publishes the
-    /// post-rename config, so dispatch and reported limits straddle
-    /// generations and the override itself dangles at a removed alias.
+    //// The Aug 13 review's specifically-requested boundary: a route-affecting
+    //// `config/set` (here, `model_routes.*`) followed immediately by the next
+    //// prompt on an already-running live session must dispatch AND report
+    //// context limits from the SAME refreshed generation. Before this fix,
+    //// only `providers.models.*` and `agents.<alias>.model_provider` edits
+    //// rebuilt a live session's `ModelRouteResolver`; a `model_routes.*` edit
+    //// landed in shared config but the session's resolver kept mapping the
+    //// hint to the pre-edit provider until a restart. This drives the real
+    //// `config/set` -> live-session-refresh path (not a manually-mutated
+    //// `Agent` lock), so it also proves the refresh actually reaches a
+    //// running session's resolver and reported limits together.
+    //// Deterministic regression for the queued config-mutation → prompt race.
+    ////
+    //// This queues the real `config/set` transaction behind a held session
+    //// generation lock, then queues `session/prompt` behind that transaction.
+    //// The mock records the dispatched model, proving the prompt could not slip
+    //// past before the queued transaction rebuilt and published the provider.
+    //// Deterministic regression for the prepared-and-skipped config-transaction
+    //// race between `config/set` and `session/configure`.
+    ////
+    //// A route-affecting `config/set` prepares its live-session refresh under
+    //// the config writer gate and SKIPS a session whose effective provider
+    //// override points away from the edited provider, dropping that session's
+    //// ordering guard before the candidate config commits. A
+    //// `session/configure` that selects the edited provider inside that window
+    //// must not build it from the still-installed old config: the transaction
+    //// then commits without rebuilding the skipped session, and the next
+    //// prompt dispatches through an old-generation provider box while
+    //// `sync_config_generation` publishes the committed config into the limits
+    //// cell. Holding the writer gate across the configure build closes both
+    //// orderings.
+    ////
+    //// The test-only commit pause parks `config/set` between prepare and
+    //// commit, so the configure runs deterministically inside the window
+    //// rather than by timing luck. While the commit is parked the configure
+    //// task is polled through a bounded yield loop and asserted unfinished —
+    //// the pre-fix code completes there (it does not take the writer gate),
+    //// so the regression fails deterministically at that point instead of
+    //// depending on the scheduler polling the configure before the released
+    //// commit resumes.
+    //// Editing agent B's `model_provider` must not queue behind agent A's
+    //// running turn. `handle_session_prompt` holds the session's
+    //// `model_provider_update` guard for the whole turn; if the refresh
+    //// transaction locked every session before checking scope, a config
+    //// edit for an idle agent would stall until an unrelated busy agent
+    //// finished — and the issuing TUI's `config/list` would time out and
+    //// exit (observed 2026-10-07 on the experiment daemon).
+    //// A session that pinned its provider through `session/configure` holds
+    //// that reference in transient `SessionOverrides`, which the config
+    //// rename cascade does not reach. Scoping the refresh on the new
+    //// reference alone skips exactly these sessions: they keep the pre-rename
+    //// provider box and resolver while `sync_config_generation` publishes the
+    //// post-rename config, so dispatch and reported limits straddle
+    //// generations and the override itself dangles at a removed alias.
     #[tokio::test]
     async fn native_provider_alias_rename_and_delete_preserve_persisted_selection() {
         use zeroclaw_api::session_events::capture::{ModelOverrideSelection, ModelRouteMode};
