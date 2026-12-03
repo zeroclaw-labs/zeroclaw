@@ -608,6 +608,8 @@ impl Recorder {
         let acp = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::acp_cli::protocol::LabeledAcpError>());
+        let protocol =
+            protocol.or_else(|| acp.and_then(|failure| failure.error.protocol_failure()));
         let process = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::cli_output::ProcessFailure>());

@@ -54,7 +54,7 @@ pub(crate) enum AcpSubprocessError {
     /// The ACP exchange failed.
     Protocol(AcpError),
     /// The complete request exceeded its deadline.
-    Timeout,
+    Timeout(crate::traits::StreamError),
     /// The request completed but the child could not be reaped.
     Reap,
 }
@@ -225,9 +225,9 @@ async fn terminate_child_tree(child: &mut ManagedChild, guard: &mut ProcessTreeG
 /// Spawn the prepared command and run one bounded ACP prompt against it.
 ///
 /// `cmd` must already carry the program, argv, cwd, and environment. This
-/// function configures stdio and process-tree containment, applies
-/// `deadline` to the complete exchange, and always terminates and reaps the
-/// child before returning.
+/// function configures stdio and process-tree containment, applies the shared
+/// deadline to wire I/O, and always terminates and reaps the child before
+/// returning. Durable observations settle before the next I/O budget check.
 pub(crate) async fn run_oneshot_subprocess<A>(
     mut cmd: Command,
     deadline: Duration,
@@ -276,7 +276,7 @@ where
     };
     let stderr_drain = StderrDrain::start(stderr);
 
-    let request_result = timeout(
+    let request_result = protocol::scope_deadline(
         deadline,
         protocol::run_oneshot_prompt(&mut stdin, stdout, request, select_auth),
     )
@@ -291,10 +291,10 @@ where
     let stderr = stderr_drain.finish().await;
 
     let result = match request_result {
-        Ok(Ok(text)) if reaped => Ok(text),
-        Ok(Ok(_)) => Err(AcpSubprocessError::Reap),
-        Ok(Err(error)) => Err(AcpSubprocessError::Protocol(error)),
-        Err(_) => Err(AcpSubprocessError::Timeout),
+        Ok(text) if reaped => Ok(text),
+        Ok(_) => Err(AcpSubprocessError::Reap),
+        Err(AcpError::Timeout { source }) => Err(AcpSubprocessError::Timeout(source)),
+        Err(error) => Err(AcpSubprocessError::Protocol(error)),
     };
     AcpSubprocessOutcome { result, stderr }
 }

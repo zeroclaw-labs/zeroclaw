@@ -671,9 +671,9 @@ impl AntigravityCliModelProvider {
                 log_acp_failure(FLAVOR, "protocol", &error.error_key(), outcome.stderr);
                 Err(anyhow::Error::new(error))
             }
-            Err(AcpSubprocessError::Timeout) => {
+            Err(AcpSubprocessError::Timeout(source)) => {
                 log_acp_failure(FLAVOR, "timeout", "antigravity_cli_timeout", outcome.stderr);
-                Err(anyhow::Error::msg(format!(
+                Err(anyhow::Error::new(source).context(format!(
                     "Antigravity CLI ACP request timed out after {}s",
                     self.timeout.as_secs()
                 )))
@@ -990,14 +990,16 @@ impl ModelProvider for AntigravityCliModelProvider {
         let text = self
             .chat_with_history(request.messages, model, temperature)
             .await?;
-        Ok(ChatResponse {
+        let response = ChatResponse {
             output_blocks: Vec::new(),
             text: Some(text),
             tool_calls: Vec::new(),
             // ACP one-shot path does not surface reliable token accounting.
             usage: None,
             reasoning_content: None,
-        })
+        };
+        crate::dispatch::capture::observe_adapter_response(&response, true).await?;
+        Ok(response)
     }
 }
 

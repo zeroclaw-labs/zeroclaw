@@ -485,7 +485,7 @@ async fn grok_captures_native_activity_and_interrupted_thoughts_both_backends() 
             assert!(!format!("{content:?}").contains("FOREIGN_THOUGHT"));
             let (_, plan) = content
                 .iter()
-                .find(|(kind, _)| kind == "grok_acp.plan")
+                .find(|(kind, _)| kind == "acp.plan")
                 .expect("plan");
             assert_eq!(
                 serde_json::from_slice::<Value>(plan).expect("plan JSON")["token"],
