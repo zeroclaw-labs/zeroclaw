@@ -194,17 +194,6 @@ impl FileEditTool {
 
         let resolved_target = resolved_parent.join(file_name);
 
-        if !self.security.is_resolved_path_allowed(&resolved_target) {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(
-                    self.security
-                        .resolved_path_violation_message(&resolved_target),
-                ),
-            });
-        }
-
         if self.security.is_runtime_config_path(&full_path)
             || self.security.is_runtime_config_path(&resolved_target)
         {
@@ -218,20 +207,8 @@ impl FileEditTool {
             });
         }
 
-        // Editing reads existing content, including when only a match diagnostic
-        // is returned. A write-only grant must not expose that content.
-        if !self.security.is_resolved_path_readable(&resolved_target) {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(
-                    self.security
-                        .resolved_path_violation_message(&resolved_target),
-                ),
-            });
-        }
-
         // ── 7. Bind parent handle and perform no-follow read + atomic replace ──
+        let security = Arc::clone(&self.security);
         let file_name = file_name.to_os_string();
         let display_path = path.to_owned();
         let old_string = old_string.to_owned();
@@ -258,8 +235,9 @@ impl FileEditTool {
                 }
             };
 
-            // Explicit symlink check on the bound handle before opening so
-            // symlink targets get a consistent, actionable refusal across OSes.
+            // Explicit symlink check on the bound handle before readability/target
+            // checks so symlink targets get a consistent, actionable refusal and
+            // are never followed to probe out-of-scope targets.
             match parent_dir.symlink_metadata(&file_name) {
                 Ok(meta) if meta.is_symlink() => {
                     return Ok(ToolResult {
@@ -286,6 +264,24 @@ impl FileEditTool {
                         error: Some(format!("Failed to read file: {e}")),
                     });
                 }
+            }
+
+            if !security.is_resolved_path_allowed(&resolved_target) {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(security.resolved_path_violation_message(&resolved_target)),
+                });
+            }
+
+            // Editing reads existing content, including when only a match diagnostic
+            // is returned. A write-only grant must not expose that content.
+            if !security.is_resolved_path_readable(&resolved_target) {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(security.resolved_path_violation_message(&resolved_target)),
+                });
             }
 
             let mut file = match open_file_nofollow(&parent_dir, Path::new(&file_name)) {
