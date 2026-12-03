@@ -2483,9 +2483,54 @@ pub async fn handle_api_session_abort(
             "session abort requested"
         );
         Json(serde_json::json!({ "status": "aborted" })).into_response()
+    } else if settle_stale_running_state(&state, &id) {
+        Json(serde_json::json!({ "status": "aborted" })).into_response()
     } else {
         Json(serde_json::json!({ "status": "no_active_response" })).into_response()
     }
+}
+
+/// Clear a stored `running` row that no registered turn owns, so a Stop request
+/// can end a session whose terminal state write was lost.
+///
+/// Returns true when the row was settled to `idle`. Only a row this process
+/// can address is touched, the cancel-token map is read again under its lock
+/// right before the write (a turn that registered in between keeps its row),
+/// and a write that fails is left to the log from `record_session_state`.
+fn settle_stale_running_state(state: &AppState, id: &str) -> bool {
+    let Some(ref backend) = state.session_backend else {
+        return false;
+    };
+    let session_key = resolve_gateway_session_key(id, |key| backend.session_exists(key));
+    let running = matches!(
+        backend.get_session_state(&session_key),
+        Ok(Some(ref stored)) if stored.state == "running"
+    );
+    if !running {
+        return false;
+    }
+    {
+        let tokens = state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned");
+        if tokens.contains_key(&session_key) {
+            return false;
+        }
+    }
+    if backend
+        .record_session_state(&session_key, "idle", None)
+        .is_err()
+    {
+        return false;
+    }
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+            .with_attrs(::serde_json::json!({"session_key": session_key})),
+        "session abort settled a stale running state"
+    );
+    true
 }
 
 // ── Claude Code hook endpoint ────────────────────────────────────
@@ -4649,6 +4694,158 @@ pub(crate) mod tests {
             "underscore display ids must resolve to gw_ + id, not the bare id"
         );
         assert!(token.is_cancelled());
+    }
+
+    /// A backend that keeps one row's state in memory, so the abort route can
+    /// be exercised without a SQLite file.
+    struct StateOnlyBackend {
+        state: std::sync::Mutex<Option<zeroclaw_infra::session_backend::SessionState>>,
+    }
+
+    impl StateOnlyBackend {
+        fn with_state(state: &str) -> Self {
+            Self {
+                state: std::sync::Mutex::new(Some(zeroclaw_infra::session_backend::SessionState {
+                    state: state.to_string(),
+                    turn_id: Some("turn-1".to_string()),
+                    turn_started_at: None,
+                })),
+            }
+        }
+
+        fn state(&self) -> String {
+            self.state
+                .lock()
+                .expect("state lock")
+                .as_ref()
+                .expect("row still exists")
+                .state
+                .clone()
+        }
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for StateOnlyBackend {
+        fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            Vec::new()
+        }
+        fn append(
+            &self,
+            _session_key: &str,
+            _message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn session_exists(&self, _session_key: &str) -> bool {
+            self.state.lock().expect("state lock").is_some()
+        }
+        fn get_session_state(
+            &self,
+            _session_key: &str,
+        ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>> {
+            Ok(self.state.lock().expect("state lock").clone())
+        }
+        fn set_session_state(
+            &self,
+            _session_key: &str,
+            state: &str,
+            turn_id: Option<&str>,
+        ) -> std::io::Result<()> {
+            if let Some(stored) = self.state.lock().expect("state lock").as_mut() {
+                stored.state = state.to_string();
+                stored.turn_id = turn_id.map(str::to_owned);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn session_abort_settles_a_stale_running_row() {
+        // No turn is registered, but the row still says `running`: the
+        // terminal state write of an earlier turn was lost. Stop must clear it
+        // rather than answer `no_active_response` and leave every reader
+        // locked until the next start recovers the row.
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("running"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert_eq!(backend.state(), "idle", "the stale running row is cleared");
+    }
+
+    #[tokio::test]
+    async fn session_abort_leaves_an_idle_row_alone() {
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("idle"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "no_active_response");
+        assert_eq!(backend.state(), "idle");
+    }
+
+    #[tokio::test]
+    async fn session_abort_does_not_settle_a_row_whose_turn_is_registered() {
+        // A live turn owns its row: the abort cancels it and leaves the state
+        // write to the turn, which is what clears `running` when it ends.
+        let backend = std::sync::Arc::new(StateOnlyBackend::with_state("running"));
+        let state = AppState {
+            session_backend: Some(backend.clone()),
+            ..test_state(zeroclaw_config::schema::Config::default())
+        };
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                "gw_operator-1".to_string(),
+                std::sync::Arc::new(token.clone()),
+            );
+
+        let response = handle_api_session_abort(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        )
+        .await
+        .into_response();
+
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "aborted");
+        assert!(token.is_cancelled());
+        assert_eq!(
+            backend.state(),
+            "running",
+            "the running turn, not the abort route, ends the turn's state"
+        );
     }
 
     #[tokio::test]

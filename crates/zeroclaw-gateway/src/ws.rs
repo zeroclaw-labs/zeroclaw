@@ -1983,7 +1983,7 @@ async fn process_chat_message(
     // Set session state to running
     let turn_id = uuid::Uuid::new_v4().to_string();
     if let Some(ref backend) = state.session_backend {
-        let _ = backend.set_session_state(session_key, "running", Some(&turn_id));
+        let _ = backend.record_session_state(session_key, "running", Some(&turn_id));
     }
 
     // ── Cancellation token lifecycle ─────────────────────────────
@@ -2394,7 +2394,7 @@ async fn process_chat_message(
         if let Some(ref backend) = state.session_backend
             && backend.session_exists(session_key)
         {
-            let _ = backend.set_session_state(session_key, "idle", None);
+            let _ = backend.record_session_state(session_key, "idle", None);
         }
 
         // Broadcast agent_end event
@@ -2567,7 +2567,7 @@ async fn process_chat_message(
 
             // Set session state to idle
             if let Some(ref backend) = state.session_backend {
-                let _ = backend.set_session_state(session_key, "idle", None);
+                let _ = backend.record_session_state(session_key, "idle", None);
             }
 
             // Broadcast agent_end event
@@ -2608,7 +2608,7 @@ async fn process_chat_message(
 
             // Set session state to error
             if let Some(ref backend) = state.session_backend {
-                let _ = backend.set_session_state(session_key, "error", Some(&turn_id));
+                let _ = backend.record_session_state(session_key, "error", Some(&turn_id));
             }
 
             ::zeroclaw_log::record!(
