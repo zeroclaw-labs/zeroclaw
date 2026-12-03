@@ -115,8 +115,22 @@ pub fn build_session_model_provider(
     })
 }
 
-/// Rebuild a selected route using live profile and route credentials. Bare
-/// family requests preserve the legacy current-agent profile fallback.
+/// Resolve a selected model's credential from the current route configuration.
+/// A hint or a differently cased profile/model does not identify this route.
+pub fn selected_route_api_key<'a>(
+    config: &'a zeroclaw_config::schema::Config,
+    provider_ref: &str,
+    model: &str,
+) -> Option<&'a str> {
+    config
+        .model_routes
+        .iter()
+        .find(|route| route.model_provider == provider_ref && route.model == model)
+        .and_then(|route| route.api_key.as_deref())
+}
+
+/// Construct a selected model using its current profile and exact route.
+/// Bare family requests preserve the current-agent profile fallback.
 pub fn build_switched_model_provider(
     config: &zeroclaw_config::schema::Config,
     agent_alias: &str,
@@ -138,11 +152,7 @@ pub fn build_switched_model_provider(
 
     // Prefer a route-specific api_key when the switched
     // provider/model matches a configured model_route entry.
-    let route_api_key = config
-        .model_routes
-        .iter()
-        .find(|route| route.model_provider == new_model_provider && route.model == new_model)
-        .and_then(|r| r.api_key.as_deref());
+    let route_api_key = selected_route_api_key(config, new_model_provider, new_model);
     let api_key = route_api_key.or(default_api_key);
 
     let runtime_options = switch_runtime_options(config, new_model_provider);
@@ -2284,6 +2294,34 @@ impl FamilyProviderFactory for zeroclaw_config::schema::ModelProviderConfig {
 mod tests {
     use super::*;
     use zeroclaw_config::schema::{ModelProviderConfig, WireApi};
+
+    #[test]
+    fn selected_route_credentials_match_profile_and_model_exactly() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.model_routes = vec![zeroclaw_config::schema::ModelRouteConfig {
+            hint: "fast".into(),
+            model_provider: "custom.other".into(),
+            model: "fast-model".into(),
+            api_key: Some("fixture-route-credential".into()),
+        }];
+        assert_eq!(
+            selected_route_api_key(&config, "custom.other", "fast-model"),
+            Some("fixture-route-credential")
+        );
+        for (provider, model) in [
+            ("custom.Other", "fast-model"),
+            ("custom.other", "Fast-Model"),
+            ("custom.other", "fast"),
+        ] {
+            assert_eq!(selected_route_api_key(&config, provider, model), None);
+        }
+        config.model_routes[0].api_key = None;
+        assert_eq!(
+            selected_route_api_key(&config, "custom.other", "fast-model"),
+            None
+        );
+    }
+
     #[test]
     fn model_switch_options_carry_the_configured_policy_for_bare_families() {
         // A live switch to a bare family rebuilds the provider from the

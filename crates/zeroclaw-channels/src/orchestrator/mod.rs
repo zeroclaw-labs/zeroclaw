@@ -9262,16 +9262,12 @@ async fn process_channel_message_body_inner(
                         route_mode,
                     } => {
                         let snapshot = runtime_defaults_snapshot(ctx.as_ref());
-                        let api_key = snapshot
-                            .config
-                            .model_routes
-                            .iter()
-                            .find(|route| {
-                                route.model_provider.eq_ignore_ascii_case(&provider_ref)
-                                    && (route.model.eq_ignore_ascii_case(&model)
-                                        || route.hint.eq_ignore_ascii_case(&model))
-                            })
-                            .and_then(|route| route.api_key.clone());
+                        let api_key = zeroclaw_providers::factory::selected_route_api_key(
+                            snapshot.config.as_ref(),
+                            &provider_ref,
+                            &model,
+                        )
+                        .map(ToOwned::to_owned);
                         ctx.route_overrides
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
@@ -10698,14 +10694,12 @@ async fn process_channel_message_body_inner(
                     }
                 };
 
-                let resolved_api_key = runtime_defaults
-                    .config
-                    .model_routes
-                    .iter()
-                    .find(|route| {
-                        route.model_provider == new_model_provider && route.model == new_model
-                    })
-                    .and_then(|r| r.api_key.clone());
+                let resolved_api_key = zeroclaw_providers::factory::selected_route_api_key(
+                    runtime_defaults.config.as_ref(),
+                    &new_model_provider,
+                    &new_model,
+                )
+                .map(ToOwned::to_owned);
 
                 match get_or_create_provider(
                     ctx.as_ref(),
@@ -17995,7 +17989,11 @@ pub async fn deliver_announcement_message(
         &config.security.leak_detection,
         outbound_content_format_for_channel(config, channel),
     );
-    let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
+    let safe_output = if message.attachments.is_empty() && message.locations.is_empty() {
+        ensure_nonempty_channel_reply(safe_output, output, channel, target)
+    } else {
+        safe_output
+    };
 
     let make_msg = |s: &str| {
         let mut message = message.clone();

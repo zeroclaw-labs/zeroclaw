@@ -1408,7 +1408,14 @@ impl AcpServer {
                             ("principal_id", serde_json::Value::Null),
                         ],
                     );
-                    if created.is_err() && store.contains_session(&sid)? {
+                    if created.is_err()
+                        && catalog
+                            .query()
+                            .summary(&zeroclaw_api::session_events::SessionStreamId::from_key(
+                                sid.clone(),
+                            )?)?
+                            .is_some()
+                    {
                         return Err(anyhow::Error::new(RequestedSessionIdConflict));
                     }
                     created?;
