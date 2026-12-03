@@ -75,6 +75,35 @@ pub(crate) enum AcpPromptContent {
     Image { data: String, mime_type: String },
 }
 
+/// Render deliberate attachments only; body text is never parsed as media.
+pub(crate) fn prompt_content(
+    system: Option<&str>,
+    message: &zeroclaw_api::model_provider::ChatMessage,
+    vision: bool,
+) -> anyhow::Result<Vec<AcpPromptContent>> {
+    let text = match system.filter(|system| !system.is_empty()) {
+        Some(system) if !message.content.is_empty() => format!("{system}\n\n{}", message.content),
+        Some(system) => system.to_owned(),
+        None => message.content.clone(),
+    };
+    let mut content = Vec::new();
+    if !text.is_empty() {
+        content.push(AcpPromptContent::Text(text));
+    }
+    if vision {
+        for attachment in &message.attachments {
+            if attachment.kind == zeroclaw_api::media::AttachmentKind::Image {
+                content.push(
+                    AcpPromptContent::image_from_data_uri(&attachment.target).ok_or_else(|| {
+                        anyhow::anyhow!("ACP image attachment was not normalized")
+                    })?,
+                );
+            }
+        }
+    }
+    Ok(content)
+}
+
 impl AcpPromptContent {
     pub(crate) fn image_from_data_uri(data_uri: &str) -> Option<Self> {
         let (header, data) = data_uri.trim().split_once(',')?;
@@ -99,6 +128,43 @@ impl AcpPromptContent {
                 json!({ "type": "image", "data": data, "mimeType": mime_type })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_content_tests {
+    use super::*;
+    use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+    use zeroclaw_api::model_provider::ChatMessage;
+
+    #[test]
+    fn only_structured_attachments_become_image_blocks() {
+        let literal = "Explain [IMAGE:data:image/png;base64,quoted]";
+        let message = ChatMessage::user(literal).with_attachments(vec![AttachmentReference {
+            kind: AttachmentKind::Image,
+            target: "data:image/png;base64,cG5n".into(),
+        }]);
+        assert_eq!(
+            prompt_content(Some("system"), &message, true).unwrap(),
+            vec![
+                AcpPromptContent::Text(format!("system\n\n{literal}")),
+                AcpPromptContent::Image {
+                    data: "cG5n".into(),
+                    mime_type: "image/png".into()
+                },
+            ]
+        );
+        assert_eq!(message.content, literal);
+    }
+
+    #[test]
+    fn unnormalized_image_is_rejected_without_exposing_its_target() {
+        let message = ChatMessage::user("inspect").with_attachments(vec![AttachmentReference {
+            kind: AttachmentKind::Image,
+            target: "/private/not-normalized.png".into(),
+        }]);
+        let error = prompt_content(None, &message, true).unwrap_err();
+        assert_eq!(error.to_string(), "ACP image attachment was not normalized");
     }
 }
 

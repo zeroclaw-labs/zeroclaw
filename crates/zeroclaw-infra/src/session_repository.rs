@@ -133,7 +133,10 @@ impl SessionRepository {
     }
 
     // Distinguish a missing session from an existing unscoped session.
-    #[allow(clippy::option_option)]
+    #[expect(
+        clippy::option_option,
+        reason = "outer None means missing session; inner None means an unscoped owner"
+    )]
     pub fn session_principal(&self, session_uuid: &str) -> Result<Option<Option<String>>> {
         let native = self.view()?;
 

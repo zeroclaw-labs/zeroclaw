@@ -602,11 +602,12 @@ impl Recorder {
         let http = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<super::ProviderHttpFailure>());
-        let protocol = error.chain().find_map(|cause| {
-            cause
-                .downcast_ref::<super::ProviderProtocolFailure>()
-                .or_else(|| crate::grok_cli::protocol_failure(cause))
-        });
+        let protocol = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<super::ProviderProtocolFailure>());
+        let acp = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::acp_cli::protocol::LabeledAcpError>());
         let process = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::cli_output::ProcessFailure>());
@@ -635,7 +636,19 @@ impl Recorder {
         ) || error
             .chain()
             .any(|cause| cause.is::<zeroclaw_api::model_provider::ModelRefusalError>());
-        let definite = http.is_some() || stream_http.is_some() || protocol.is_some() || refusal;
+        let acp_rejection = acp.is_some_and(|failure| {
+            matches!(
+                failure.error,
+                crate::acp_cli::protocol::AcpError::Remote { .. }
+                    | crate::acp_cli::protocol::AcpError::StopReason
+                    | crate::acp_cli::protocol::AcpError::SessionPolicy { .. }
+            )
+        });
+        let definite = http.is_some()
+            || stream_http.is_some()
+            || protocol.is_some()
+            || refusal
+            || acp_rejection;
         let connect = transport.is_some_and(reqwest::Error::is_connect)
             || matches!(
                 stream_error,
@@ -759,7 +772,7 @@ impl Recorder {
                     "provider_process_exit"
                 } else if http.is_some() || stream_http.is_some() {
                     "provider_http_error"
-                } else if protocol.is_some() {
+                } else if protocol.is_some() || acp.is_some() {
                     "provider_protocol_error"
                 } else {
                     "provider_outcome_unresolved"

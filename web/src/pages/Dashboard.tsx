@@ -729,7 +729,7 @@ function OverviewTab({
           </div>
           {/* The card stretches to the tallest card in its row, so on wide
               screens the list fills the card and scrolls inside it. Size
-              containment keeps a long list from making the row taller (#4178);
+              containment keeps a long list from making the row taller;
               stacked on narrow screens it keeps the fixed cap. */}
           <div className="space-y-2 overflow-y-auto max-h-48 pr-1 lg:flex-1 lg:min-h-48 lg:max-h-none lg:[contain:size]">
             {Object.entries(status.channels).length === 0 ? (

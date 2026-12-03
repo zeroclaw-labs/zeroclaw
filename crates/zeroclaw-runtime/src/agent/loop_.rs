@@ -2865,7 +2865,7 @@ async fn run_inner(
                                     suppress: suppress_memory_inject,
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
-                                        crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                                        config.effective_memory_recall_limit(agent_alias),
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -3654,7 +3654,7 @@ async fn run_inner(
                                         suppress: suppress_memory_inject,
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
-                                            crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                                            config.effective_memory_recall_limit(agent_alias),
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -4941,7 +4941,7 @@ async fn process_message_inner(
                         suppress: false,
                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                             &config.memory,
-                            crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                            config.effective_memory_recall_limit(agent_alias),
                         ),
                     }),
                     Some(agent_alias),

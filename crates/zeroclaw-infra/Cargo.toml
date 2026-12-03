@@ -34,3 +34,7 @@ tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 # Explicit old-schema fixtures for migration and protocol compatibility tests.
 # Runtime constructors never use this path.
 test-util = []
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

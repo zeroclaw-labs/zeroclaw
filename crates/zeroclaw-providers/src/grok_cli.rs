@@ -578,10 +578,10 @@ impl GrokCliModelProvider {
     async fn invoke_acp(
         &self,
         system: Option<&str>,
-        message: &str,
+        message: impl Into<crate::traits::ChatMessage>,
         model: &str,
     ) -> anyhow::Result<String> {
-        let prompt = self.acp_prompt_content(system, message);
+        let prompt = self.acp_prompt_content(system, message)?;
         let args = Self::build_cli_args(model, &self.extra_args);
         let permission_policy = Self::acp_permission_policy(&self.extra_args);
         let mut cmd = Command::new(&self.binary_path);
@@ -664,78 +664,10 @@ impl GrokCliModelProvider {
     fn acp_prompt_content(
         &self,
         system: Option<&str>,
-        message: &str,
-    ) -> Vec<acp::AcpPromptContent> {
-        let system_text = system.filter(|system| !system.is_empty());
-        if !self.vision_enabled {
-            return vec![acp::AcpPromptContent::Text(joined_prompt_text(
-                system_text,
-                message,
-            ))];
-        }
-
-        // TODO(grok-cli-vision): Grok Build through 0.2.118 still advertises
-        // `promptCapabilities.image = false`. With `vision = true`, ZeroClaw
-        // sends ACP image blocks anyway. Live smoke on 0.2.118: session/prompt
-        // accepts the blocks (no protocol error) but the model does not use
-        // the image content. Keep this path experimental until advertise is
-        // true *and* a live recognition smoke passes; then prefer following
-        // the advertise bit instead of a local override.
-        //
-        // The user content is parsed BEFORE the system prompt is prepended: a
-        // prompt-mode carrier is only recognizable while the string still
-        // starts with the carrier prefix. Flattening first destroyed that
-        // prefix and dropped the helper onto its whole-string marker-scan
-        // fallback, which lifted a data URI quoted in a carrier body as an
-        // image block and removed it from the text.
-        let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(message);
-        if image_refs.is_empty() {
-            return vec![acp::AcpPromptContent::Text(joined_prompt_text(
-                system_text,
-                message,
-            ))];
-        }
-
-        let Some(images) = image_refs
-            .iter()
-            .map(|image_ref| acp::AcpPromptContent::image_from_data_uri(image_ref))
-            .collect::<Option<Vec<_>>>()
-        else {
-            // The runtime normally normalizes all provider-bound images into
-            // data URIs. Preserve the original text on atypical direct calls
-            // rather than silently dropping an image reference we cannot send.
-            return vec![acp::AcpPromptContent::Text(joined_prompt_text(
-                system_text,
-                message,
-            ))];
-        };
-
-        let mut text_part = String::new();
-        if let Some(system) = system_text {
-            text_part.push_str(system);
-        }
-        if !text.is_empty() {
-            if !text_part.is_empty() {
-                text_part.push_str("\n\n");
-            }
-            text_part.push_str(&text);
-        }
-        let mut prompt = Vec::with_capacity(images.len() + usize::from(!text_part.is_empty()));
-        if !text_part.is_empty() {
-            prompt.push(acp::AcpPromptContent::Text(text_part));
-        }
-        prompt.extend(images);
-        prompt
-    }
-}
-
-/// `{system}\n\n{message}`, or `message` alone when there is no system text:
-/// the exact shape the flattened path always sent, kept for the vision-off
-/// and no-image branches so only the carrier path changes behavior.
-fn joined_prompt_text(system: Option<&str>, message: &str) -> String {
-    match system {
-        Some(system) => format!("{system}\n\n{message}"),
-        None => message.to_string(),
+        message: impl Into<crate::traits::ChatMessage>,
+    ) -> anyhow::Result<Vec<acp::AcpPromptContent>> {
+        // Vision remains an explicit experimental provider capability.
+        acp::prompt_content(system, &message.into(), self.vision_enabled)
     }
 }
 
@@ -807,9 +739,28 @@ impl ModelProvider for GrokCliModelProvider {
             Self::validate_temperature(temperature)?;
         }
 
-        // The system prompt rides separately: `acp_prompt_content` must parse
-        // the user content before any prefix flattens it (see its comment).
         self.invoke_acp(system_prompt, message, model).await
+    }
+
+    async fn chat_with_history(
+        &self,
+        messages: &[crate::traits::ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        if let Some(temperature) = temperature {
+            Self::validate_temperature(temperature)?;
+        }
+        let system = messages
+            .iter()
+            .find(|message| message.role == "system")
+            .map(|message| message.content.as_str());
+        let message = messages
+            .iter()
+            .rfind(|message| message.role == "user")
+            .cloned()
+            .unwrap_or_else(|| crate::traits::ChatMessage::user(""));
+        self.invoke_acp(system, message, model).await
     }
 
     async fn chat(
@@ -1218,7 +1169,17 @@ mod tests {
 
         assert!(model_provider.capabilities().vision);
         assert_eq!(
-            model_provider.acp_prompt_content(None, "Describe [IMAGE:data:image/png;base64,cG5n]"),
+            model_provider
+                .acp_prompt_content(
+                    None,
+                    crate::traits::ChatMessage::user("Describe").with_attachments(vec![
+                        zeroclaw_api::media::AttachmentReference {
+                            kind: zeroclaw_api::media::AttachmentKind::Image,
+                            target: "data:image/png;base64,cG5n".into(),
+                        }
+                    ])
+                )
+                .expect("structured image"),
             vec![
                 acp::AcpPromptContent::Text("Describe".to_string()),
                 acp::AcpPromptContent::Image {
@@ -1230,13 +1191,15 @@ mod tests {
     }
 
     #[test]
-    fn disabled_vision_override_keeps_image_marker_as_text() {
+    fn disabled_vision_override_keeps_literal_text() {
         let temp = TempDir::new().expect("tempdir");
         let model_provider = provider(None, temp.path(), vec![], None);
         let message = "Describe [IMAGE:data:image/png;base64,cG5n]";
 
         assert_eq!(
-            model_provider.acp_prompt_content(None, message),
+            model_provider
+                .acp_prompt_content(None, message)
+                .expect("literal text"),
             vec![acp::AcpPromptContent::Text(message.to_string())]
         );
     }

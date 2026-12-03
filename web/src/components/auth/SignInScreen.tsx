@@ -24,11 +24,6 @@ export function PairingDialog({
   // the copy-able CLI command.
   const [showCliFallback, setShowCliFallback] = useState(false);
 
-  // Offer Generate on localhost only, since the mint endpoint is localhost-only.
-  // A 403 switches the form to the CLI command.
-  const isLocalhost = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(
-    window.location.hostname,
-  );
   const gatewayPort = window.location.port;
   const cliRecoveryCommand = `zeroclaw gateway get-paircode --new${gatewayPort ? ` --port ${gatewayPort}` : ""}`;
 

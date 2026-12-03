@@ -585,11 +585,11 @@ impl AntigravityCliModelProvider {
     async fn invoke_acp(
         &self,
         system: Option<&str>,
-        message: &str,
+        message: impl Into<crate::traits::ChatMessage>,
         model: &str,
     ) -> anyhow::Result<String> {
         self.ensure_state_directory().await?;
-        let prompt = self.acp_prompt_content(message);
+        let prompt = self.acp_prompt_content(message)?;
         let session_meta = Self::session_meta(system);
         let wants_system_prompt = session_meta.is_some();
         let args = Self::build_cli_args(&self.state_directory, &self.extra_args);
@@ -681,29 +681,11 @@ impl AntigravityCliModelProvider {
         }
     }
 
-    fn acp_prompt_content(&self, message: &str) -> Vec<acp::AcpPromptContent> {
-        if !self.vision_enabled {
-            return vec![acp::AcpPromptContent::Text(message.to_string())];
-        }
-        let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(message);
-        if image_refs.is_empty() {
-            return vec![acp::AcpPromptContent::Text(message.to_string())];
-        }
-        let Some(images) = image_refs
-            .iter()
-            .map(|image_ref| acp::AcpPromptContent::image_from_data_uri(image_ref))
-            .collect::<Option<Vec<_>>>()
-        else {
-            // Preserve the original text rather than silently dropping an
-            // image reference that cannot be sent as an ACP block.
-            return vec![acp::AcpPromptContent::Text(message.to_string())];
-        };
-        let mut prompt = Vec::with_capacity(images.len() + 1);
-        if !text.is_empty() {
-            prompt.push(acp::AcpPromptContent::Text(text));
-        }
-        prompt.extend(images);
-        prompt
+    fn acp_prompt_content(
+        &self,
+        message: impl Into<crate::traits::ChatMessage>,
+    ) -> anyhow::Result<Vec<acp::AcpPromptContent>> {
+        acp::prompt_content(None, &message.into(), self.vision_enabled)
     }
 }
 
@@ -978,6 +960,27 @@ impl ModelProvider for AntigravityCliModelProvider {
         self.invoke_acp(system_prompt, message, model).await
     }
 
+    async fn chat_with_history(
+        &self,
+        messages: &[crate::traits::ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        if let Some(temperature) = temperature {
+            Self::validate_temperature(temperature)?;
+        }
+        let system = messages
+            .iter()
+            .find(|message| message.role == "system")
+            .map(|message| message.content.as_str());
+        let message = messages
+            .iter()
+            .rfind(|message| message.role == "user")
+            .cloned()
+            .unwrap_or_else(|| crate::traits::ChatMessage::user(""));
+        self.invoke_acp(system, message, model).await
+    }
+
     async fn chat(
         &self,
         request: ChatRequest<'_>,
@@ -988,6 +991,7 @@ impl ModelProvider for AntigravityCliModelProvider {
             .chat_with_history(request.messages, model, temperature)
             .await?;
         Ok(ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(text),
             tool_calls: Vec::new(),
             // ACP one-shot path does not surface reliable token accounting.
@@ -1516,7 +1520,16 @@ mod tests {
             .expect("vision provider");
         assert!(provider.capabilities().vision);
         assert_eq!(
-            provider.acp_prompt_content("Describe [IMAGE:data:image/png;base64,cG5n]"),
+            provider
+                .acp_prompt_content(
+                    crate::traits::ChatMessage::user("Describe").with_attachments(vec![
+                        zeroclaw_api::media::AttachmentReference {
+                            kind: zeroclaw_api::media::AttachmentKind::Image,
+                            target: "data:image/png;base64,cG5n".into(),
+                        }
+                    ])
+                )
+                .expect("structured image"),
             vec![
                 acp::AcpPromptContent::Text("Describe".to_string()),
                 acp::AcpPromptContent::Image {

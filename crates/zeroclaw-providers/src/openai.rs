@@ -1118,7 +1118,7 @@ pub(crate) async fn run_responses_sse(
             chunk_buf.drain(..cursor);
         }
         if stop_stream {
-            break 'stream;
+            break;
         }
     }
 

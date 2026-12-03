@@ -10592,7 +10592,8 @@ async fn process_channel_message_body_inner(
                         min_relevance_score: ctx.min_relevance_score,
                         ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                             &ctx.prompt_config.memory,
-                            zeroclaw_runtime::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                            ctx.prompt_config
+                                .effective_memory_recall_limit(&ctx.agent_alias),
                         )
                     },
                 }),
@@ -19136,6 +19137,9 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 }
 
 #[cfg(test)]
+mod turn_characterization;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -24958,7 +24962,7 @@ api_key = "anthropic-key"
     /// lifecycle test focused on the real post-tool transition rather than an
     /// approval-path short circuit.
     #[allow(clippy::too_many_arguments)]
-    fn test_runtime_ctx_with_observer_and_tools(
+    pub(super) fn test_runtime_ctx_with_observer_and_tools(
         channel: Arc<dyn Channel>,
         model_provider: Arc<dyn ModelProvider>,
         prompt_config: zeroclaw_config::schema::Config,

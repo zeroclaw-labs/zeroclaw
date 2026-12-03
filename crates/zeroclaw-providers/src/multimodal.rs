@@ -1009,6 +1009,8 @@ async fn normalize_image_references(
     }
 }
 
+const SKIPPED_IMAGE_NOTE_TAIL: &str = "attached image(s) could not be loaded";
+
 fn append_skipped_image_note(text: &str, skipped_count: usize, total_refs: usize) -> String {
     if skipped_count == 0 {
         return text.to_string();
