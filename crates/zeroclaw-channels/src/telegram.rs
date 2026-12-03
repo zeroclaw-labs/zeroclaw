@@ -7990,18 +7990,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 )
                 .await
             }
-            TelegramAttachmentKind::Voice => {
-                self.send_media_bytes(
-                    chat_id,
-                    thread_id,
-                    opened.bytes,
-                    &opened.file_name,
-                    "voice",
-                    "sendVoice",
-                    None,
-                )
-                .await
-            }
             TelegramAttachmentKind::Video => self.send_video(chat_id, thread_id, path, None).await,
             TelegramAttachmentKind::Audio => self.send_audio(chat_id, thread_id, path, None).await,
         }
@@ -19896,6 +19884,8 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "trusted-approval".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                audit: crate::util::ApprovalAudit::current(),
                 sender: tx,
                 destination: "-100200300".to_string(),
                 tool_name: "shell".to_string(),
@@ -19912,7 +19902,7 @@ mod tests {
         .await;
 
         assert_eq!(
-            resolution,
+            resolution.expect("approval resolution should be recorded"),
             crate::util::PendingApprovalResolution::Rejected,
             "trusted-group admission must not grant approval authority"
         );

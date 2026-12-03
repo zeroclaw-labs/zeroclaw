@@ -21564,7 +21564,6 @@ model_provider = "custom.only"
 
         let switched = agent.try_apply_model_switch(
             "large-v1",
-            None,
             "custom.large".to_string(),
             "large-v2".to_string(),
         );
@@ -21686,7 +21685,6 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
-            None,
             "openai".to_string(),
             "gpt-4o-mini".to_string(),
         );
@@ -21699,7 +21697,6 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
-            None,
             "anthropic".to_string(),
             "claude-haiku".to_string(),
         );
@@ -22342,7 +22339,6 @@ model_provider = "custom.only"
 
         let switched = agent.try_apply_model_switch(
             "current-model",
-            None,
             "hailo_ollama.edge".to_string(),
             "edge-model".to_string(),
         );
@@ -22457,12 +22453,8 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
-        let result = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "ollama".to_string(),
-            "llama3".to_string(),
-        );
+        let result =
+            agent.try_apply_model_switch("gpt-4o-mini", "ollama".to_string(), "llama3".to_string());
 
         assert_eq!(
             result.as_deref(),
@@ -22523,7 +22515,6 @@ model_provider = "custom.only"
         // Apply in-turn switch
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
-            None,
             "ollama.provider-b".to_string(),
             "llama3".to_string(),
         );
@@ -22555,7 +22546,6 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "shared-name", Some(switch_cfg));
         let result = agent.try_apply_model_switch(
             "shared-name",
-            None,
             "ollama".to_string(),
             "shared-name".to_string(),
         );
@@ -22606,12 +22596,8 @@ model_provider = "custom.only"
         }));
 
         assert_eq!(agent.context_limits().context_token_budget, 180_000);
-        let switched = agent.try_apply_model_switch(
-            "large",
-            None,
-            "ollama.small".to_string(),
-            "small".to_string(),
-        );
+        let switched =
+            agent.try_apply_model_switch("large", "ollama.small".to_string(), "small".to_string());
 
         assert_eq!(switched.as_deref(), Some("small"));
         let selected = agent.model_route_resolver.resolve("small");
@@ -22651,7 +22637,6 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
-            None,
             "ollama".to_string(),
             "tinyllama".to_string(),
         );
@@ -25100,12 +25085,7 @@ mod capability_construction_tests {
         // The route and the requested switch may use the same model string on
         // different provider profiles. This still rebuilds the session handle.
         assert_eq!(
-            agent.try_apply_model_switch(
-                "local-model",
-                Some("openai.smart"),
-                "openai.fast".into(),
-                "local-model".into()
-            ),
+            agent.try_apply_model_switch("local-model", "openai.fast".into(), "local-model".into()),
             Some("local-model".into())
         );
         assert_eq!(agent.model_provider.alias(), "switched");
@@ -25150,12 +25130,8 @@ mod capability_construction_tests {
 
         // A model switch asks the same source through its switch entry, still
         // for the same principal.
-        let switched = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "openai.smart".into(),
-            "gpt-4o".into(),
-        );
+        let switched =
+            agent.try_apply_model_switch("gpt-4o-mini", "openai.smart".into(), "gpt-4o".into());
         assert_eq!(switched.as_deref(), Some("gpt-4o"));
         assert_eq!(
             *providers.switches.lock(),
@@ -25329,7 +25305,6 @@ mod capability_construction_tests {
         for agent in [&mut supplied, &mut adapter] {
             let switched = agent.try_apply_model_switch(
                 "gpt-4o-mini",
-                None,
                 "ollama".to_string(),
                 "tinyllama".to_string(),
             );
@@ -25509,12 +25484,8 @@ mod capability_construction_tests {
         );
         agent.sync_config_generation();
 
-        let switched = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "openai.smart".into(),
-            "gpt-4.1".into(),
-        );
+        let switched =
+            agent.try_apply_model_switch("gpt-4o-mini", "openai.smart".into(), "gpt-4.1".into());
         assert_eq!(switched.as_deref(), Some("gpt-4.1"));
         assert_eq!(
             *providers.switch_target_models.lock(),

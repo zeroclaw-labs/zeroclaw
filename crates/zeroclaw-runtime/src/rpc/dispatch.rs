@@ -15717,7 +15717,11 @@ pub(crate) mod connection_test_support {
 
     struct DropSignal(Arc<AtomicBool>);
 
-    impl Drop for DropSignal {}
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     struct PendingProvider {
         started: Arc<Notify>,
@@ -15753,16 +15757,51 @@ pub(crate) mod connection_test_support {
     struct CountingProvider(Arc<AtomicUsize>);
 
     #[async_trait]
-    impl ModelProvider for CountingProvider {}
+    impl ModelProvider for CountingProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Ok("unexpected queued provider call".to_string())
+        }
+    }
 
-    impl Attributable for CountingProvider {}
+    impl Attributable for CountingProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "connection-counting"
+        }
+    }
 
     struct ImmediateProvider;
 
     #[async_trait]
-    impl ModelProvider for ImmediateProvider {}
+    impl ModelProvider for ImmediateProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("done".to_string())
+        }
+    }
 
-    impl Attributable for ImmediateProvider {}
+    impl Attributable for ImmediateProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "connection-immediate"
+        }
+    }
 
     /// Install a session whose provider answers immediately.
     pub(crate) async fn insert_immediate_session(ctx: &Arc<RpcContext>, path: &Path) {
@@ -15853,9 +15892,54 @@ mod tests {
     // 16-thread gate; semantic ordering still uses explicit signals.
     const RPC_TEST_DEADLOCK_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
+    async fn response_and_notifications(
+        rx: &mut tokio::sync::mpsc::Receiver<String>,
+        id: u64,
+    ) -> (Value, Vec<Value>) {
+        let mut notifications = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("a response within 10s")
+                .expect("writer channel open");
+            let value: Value = serde_json::from_str(&frame).expect("valid JSON-RPC frame");
+            if value.get("id") == Some(&json!(id)) {
+                return (value, notifications);
+            }
+            notifications.push(value);
+        }
+    }
+
+    async fn send_prompt(
+        dispatcher: &mut RpcDispatcher,
+        id: u64,
+        session_id: &str,
+        client_turn_generation: u64,
+    ) {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": {
+                "session_id": session_id,
+                "prompt": "hello",
+                "client_turn_generation": client_turn_generation,
+            },
+        })
+        .to_string();
+        dispatcher.process_line(&line).await;
+    }
+
     struct SessionFactoryStubChannel;
 
-    impl zeroclaw_api::attribution::Attributable for SessionFactoryStubChannel {}
+    impl zeroclaw_api::attribution::Attributable for SessionFactoryStubChannel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(zeroclaw_api::attribution::ChannelKind::Cli)
+        }
+        fn alias(&self) -> &str {
+            "stub"
+        }
+    }
 
     #[async_trait::async_trait]
     impl zeroclaw_api::channel::Channel for SessionFactoryStubChannel {
@@ -16348,7 +16432,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let sid = "cfg-restored-during-admission";
         let (dispatcher, sessions) = make_reaped_acp_session_for_configure(&tmp, sid).await;
-        let pending_waiting = sessions.pending_generation_waiting();
+        let pending_waiting = sessions.model_provider_update_waiting();
 
         let admission = sessions.session_queue.acquire(sid).await.unwrap();
         let configure_dispatcher = Arc::clone(&dispatcher);
@@ -16431,7 +16515,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let sid = "cfg-restored-before-lookup";
         let (dispatcher, sessions) = make_reaped_acp_session_for_configure(&tmp, sid).await;
-        let pending_waiting = sessions.pending_generation_waiting();
+        let pending_waiting = sessions.model_provider_update_waiting();
 
         let lookup_entered = Arc::new(tokio::sync::Notify::new());
         let lookup_release = Arc::new(tokio::sync::Notify::new());
@@ -21649,6 +21733,16 @@ mod tests {
     #[cfg(unix)]
     #[async_trait]
     impl zeroclaw_api::model_provider::ModelProvider for ShellEnvironmentProbe {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("environment checked".to_string())
+        }
+
         async fn chat(
             &self,
             request: zeroclaw_providers::ChatRequest<'_>,
@@ -21686,7 +21780,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    impl zeroclaw_api::attribution::Attributable for ShellEnvironmentProbe {}
+    impl zeroclaw_api::attribution::Attributable for ShellEnvironmentProbe {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "shell-environment-probe"
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -23099,7 +23204,6 @@ mod tests {
         dispatcher
     }
 
-    #[tokio::test]
     #[tokio::test]
     async fn native_queued_effects_resolve_current_owner_and_authority() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -24832,7 +24936,11 @@ mod tests {
         }
     }
 
-    impl<G> Drop for PersistedLog<G> {}
+    impl<G> Drop for PersistedLog<G> {
+        fn drop(&mut self) {
+            zeroclaw_log::init_from_config(&persisted_log_config("none"), self.dir.path());
+        }
+    }
 
     /// [`cron_roster_config_in`] plus readers of the persisted log: `alice`,
     /// scoped to `alpha`, also holds `Logs:Read`; `zeroclaw_user` (uid 4747)
@@ -25621,7 +25729,28 @@ mod tests {
         denied_shell_command: String,
     }
 
-    impl wiremock::Respond for ScriptedSopToolResponder {}
+    impl wiremock::Respond for ScriptedSopToolResponder {
+        fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            use std::sync::atomic::Ordering;
+            let (message, finish_reason) = match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => (
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"id":"denied-shell-call","type":"function","function":{"name":"shell","arguments":serde_json::json!({"command":self.denied_shell_command.clone()}).to_string()}}]
+                    }),
+                    "tool_calls",
+                ),
+                _ => (
+                    serde_json::json!({"role":"assistant","content":"recovered"}),
+                    "stop",
+                ),
+            };
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": message, "finish_reason": finish_reason}],
+            }))
+        }
+    }
 
     fn manual_sop(
         name: &str,
@@ -27470,6 +27599,15 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl PreparedToolPort for Audit {
+            async fn verify_action(&self, _: &str, _: &Value) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn request_approval(
+                &self,
+                _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
             async fn record_approval_reply(
                 &self,
                 actor: EventActor,
@@ -27490,6 +27628,21 @@ mod tests {
                 Ok(zeroclaw_api::session_events::EventId::parse(
                     "fixture-recorded-reply",
                 )?)
+            }
+            async fn resolve_approval(
+                &self,
+                _: zeroclaw_api::channel::ChannelApprovalResponse,
+                _: &str,
+                _: Option<zeroclaw_api::session_events::EventId>,
+                _: Value,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn start(&self) -> anyhow::Result<Arc<dyn ToolObservationPort>> {
+                unreachable!()
             }
         }
         for case in ["delivered", "failed", "receiver_closed", "replacement"] {
@@ -31416,10 +31569,31 @@ mod tests {
         results: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
-    impl zeroclaw_api::attribution::Attributable for PrincipalHistoryProbe {}
+    impl zeroclaw_api::attribution::Attributable for PrincipalHistoryProbe {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "principal-history-probe"
+        }
+    }
 
     #[async_trait]
     impl zeroclaw_api::model_provider::ModelProvider for PrincipalHistoryProbe {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
         fn supports_native_tools(&self) -> bool {
             true
         }
@@ -37122,11 +37296,6 @@ mod tests {
     /// user chat, a batch with text and two calls, a folded and a duplicate
     /// result, a reused call id, a degenerate empty batch, and results
     /// including an orphan. Projects to 7 entries.
-    #[tokio::test]
-    #[test]
-    #[test]
-    #[test]
-    #[test]
     // ── config/set secret-routing ────────────────────────────────
 
     /// Test stand-in for the raw handle write the RPC context no longer
@@ -37147,37 +37316,6 @@ mod tests {
     // retained commit's `save_dirty()`. Always hand it a TempDir-rooted config
     // (`make_secret_test_config`), never a bare `Config::default()`.
 
-    #[tokio::test]
-    #[test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
     /// The Aug 13 review's specifically-requested boundary: a route-affecting
     /// `config/set` (here, `model_routes.*`) followed immediately by the next
     /// prompt on an already-running live session must dispatch AND report
@@ -37189,16 +37327,12 @@ mod tests {
     /// `config/set` -> live-session-refresh path (not a manually-mutated
     /// `Agent` lock), so it also proves the refresh actually reaches a
     /// running session's resolver and reported limits together.
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
     /// Deterministic regression for the queued config-mutation → prompt race.
     ///
     /// This queues the real `config/set` transaction behind a held session
     /// generation lock, then queues `session/prompt` behind that transaction.
     /// The mock records the dispatched model, proving the prompt could not slip
     /// past before the queued transaction rebuilt and published the provider.
-    #[tokio::test]
     /// Deterministic regression for the prepared-and-skipped config-transaction
     /// race between `config/set` and `session/configure`.
     ///
@@ -37222,8 +37356,6 @@ mod tests {
     /// so the regression fails deterministically at that point instead of
     /// depending on the scheduler polling the configure before the released
     /// commit resumes.
-    #[tokio::test]
-    #[tokio::test]
     /// Editing agent B's `model_provider` must not queue behind agent A's
     /// running turn. `handle_session_prompt` holds the session's
     /// `model_provider_update` guard for the whole turn; if the refresh
@@ -37231,14 +37363,6 @@ mod tests {
     /// edit for an idle agent would stall until an unrelated busy agent
     /// finished — and the issuing TUI's `config/list` would time out and
     /// exit (observed 2026-10-07 on the experiment daemon).
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
     /// A session that pinned its provider through `session/configure` holds
     /// that reference in transient `SessionOverrides`, which the config
     /// rename cascade does not reach. Scoping the refresh on the new
@@ -37246,8 +37370,6 @@ mod tests {
     /// provider box and resolver while `sync_config_generation` publishes the
     /// post-rename config, so dispatch and reported limits straddle
     /// generations and the override itself dangles at a removed alias.
-    #[tokio::test]
-    #[tokio::test]
     async fn native_provider_alias_rename_and_delete_preserve_persisted_selection() {
         use zeroclaw_api::session_events::capture::{ModelOverrideSelection, ModelRouteMode};
         use zeroclaw_api::session_events::{EventCursor, SessionStreamId};
@@ -37456,7 +37578,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     #[tokio::test]
     async fn session_configure_preserves_canonical_thinking_for_applied_and_rejected_models() {
         use wiremock::matchers::{body_partial_json, method, path};
@@ -37755,10 +37876,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
     /// Authenticated capture dispatcher over a TempDir-rooted config that
     /// has one permission profile for roster entries to reference. The config
     /// is saved first so a rejected batch can be checked byte-for-byte on disk.
@@ -37766,50 +37883,35 @@ mod tests {
     /// tracker at its next budget check. The tracker keeps its own copy of
     /// `[cost]`; before the accepted section was handed to it, RPC turns kept
     /// enforcing the startup limit until the daemon restarted.
-    #[tokio::test]
     /// The inverse control: a limit lowered through `config/set` below the
     /// spend already recorded today must make the next budget check refuse,
     /// and the recorded usage must survive the swap untouched. Together with
     /// the raised-limit case this pins both directions of the live refresh.
-    #[tokio::test]
     /// `config/set` hands a string value to `set_prop` as typed, the same
     /// parse `zeroclaw config set` text reaches. Text that `str::parse` reads
     /// as infinity or NaN is refused for a float field, and the value already
     /// set is unchanged in the daemon and on disk. A finite string still
     /// stores. Covers a plain float (`memory.vector_weight`) and an optional
     /// one (`runtime.docker.cpu_limit`).
-    #[tokio::test]
     /// Send one request through `process_line` (the wire dispatch path, not
     /// the handler) and return the parsed response frame.
     /// `config/validate` checks an opt-in tool's own settings only in a build
     /// that carries the tool. A build without project intelligence accepts an
     /// enabled section whose templates directory does not exist here; a
     /// build with it still reports the config invalid.
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
-    #[tokio::test]
     /// The cap is inclusive: a batch of exactly the maximum commits, one more
     /// is refused before the lock is taken and nothing reaches disk.
-    #[tokio::test]
     /// The batch's only commit point is `save_and_publish_config`: when that
     /// refuses (here, an unwritable config path), nothing staged is installed.
-    #[tokio::test]
-    #[test]
-    #[tokio::test]
     /// A roster principal bound through the real local handshake (peer
     /// credential `uid`), over a TempDir-rooted config so a commit can save.
     /// Every entry is checked against the caller's config-path selector
     /// before the first is staged: one refused path refuses the batch
     /// wholesale, even when the entries before it are individually allowed.
-    #[tokio::test]
     /// The motivating case: `save_and_publish_config` validates the auth
     /// sections before persisting, so a `[users.<name>]` entry cannot be
     /// authored one field at a time in either order — each single
     /// `config/set` is refused. The same two writes in one batch commit.
-    #[tokio::test]
-    #[tokio::test]
     async fn config_set_many_blocks_while_config_write_lock_held() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (mut dispatcher, mut rx) = make_set_many_test_dispatcher(&tmp).await;
@@ -38223,6 +38325,9 @@ mod tests {
 
     #[async_trait]
     impl crate::hooks::HookHandler for EndCountingHook {
+        fn name(&self) -> &str {
+            "end-counter"
+        }
         fn priority(&self) -> i32 {
             0
         }
@@ -38347,9 +38452,30 @@ mod tests {
     struct DummyModelProvider;
 
     #[async_trait]
-    impl zeroclaw_api::model_provider::ModelProvider for DummyModelProvider {}
+    impl zeroclaw_api::model_provider::ModelProvider for DummyModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
 
-    impl zeroclaw_api::attribution::Attributable for DummyModelProvider {}
+    impl zeroclaw_api::attribution::Attributable for DummyModelProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "dummy-model-provider"
+        }
+    }
 
     fn minimal_test_agent() -> crate::agent::agent::Agent {
         crate::agent::agent::Agent::builder()
@@ -39678,9 +39804,30 @@ mod tests {
     struct FailingProvider;
 
     #[async_trait]
-    impl zeroclaw_api::model_provider::ModelProvider for FailingProvider {}
+    impl zeroclaw_api::model_provider::ModelProvider for FailingProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Err(anyhow::anyhow!("test provider failure"))
+        }
+    }
 
-    impl zeroclaw_api::attribution::Attributable for FailingProvider {}
+    impl zeroclaw_api::attribution::Attributable for FailingProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "failing-provider"
+        }
+    }
 
     // ── generation-gated stale-refresh in-flight race tests ──
     //
@@ -40376,7 +40523,11 @@ mod tests {
         struct EndCounter(Arc<std::sync::atomic::AtomicUsize>);
 
         #[async_trait::async_trait]
-        impl crate::hooks::HookHandler for EndCounter {}
+        impl crate::hooks::HookHandler for EndCounter {
+            fn name(&self) -> &str {
+                "end-counter"
+            }
+        }
 
         /// `context(None)` with a session-end counter installed.
         fn context_counting_ends() -> (

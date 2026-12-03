@@ -3256,23 +3256,6 @@ fn apply_model_ref(
     }
 }
 
-/// The credential a model-issued switch to `model` on `provider_ref` carries:
-/// that of a route whose stored profile reference and stored model both equal
-/// the switch target exactly. A chat command's route lookup is looser: it
-/// folds case and accepts a hint. A model id that only equals a route's hint
-/// is a literal model on the profile, not that route, so the profile's own
-/// credential applies.
-fn route_api_key_for_switch<'a>(
-    model_routes: &'a [zeroclaw_config::schema::ModelRouteConfig],
-    provider_ref: &str,
-    model: &str,
-) -> Option<&'a str> {
-    model_routes
-        .iter()
-        .find(|route| route.model_provider == provider_ref && route.model == model)
-        .and_then(|route| route.api_key.as_deref())
-}
-
 fn apply_model_issued_route_switch(
     route: &mut ChannelRouteSelection,
     model_provider: String,
@@ -31416,6 +31399,7 @@ api_key = "other-key"
                     startup_uri,
                     config.reliability.clone(),
                     zeroclaw_providers::ModelProviderRuntimeOptions::default(),
+                    None,
                 )
                 .await
                 .expect("startup provider must build"),

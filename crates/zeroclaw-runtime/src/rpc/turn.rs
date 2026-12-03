@@ -1116,7 +1116,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                Ok(self.first)
+                Ok(self.first.clone())
             } else {
                 Ok(self.second.clone())
             }

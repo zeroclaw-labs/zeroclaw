@@ -8148,7 +8148,9 @@ mod tests {
                 attachments: vec![reference.clone()],
             }]),
         ] {
-            let notifications = history_notifications_for_message("session", &message);
+            let mut tool_titles = std::collections::HashMap::new();
+            let notifications =
+                history_notifications_for_message("session", &message, &mut tool_titles);
             let serialized = serde_json::to_value(&notifications).unwrap();
             let encoded = serialized.to_string();
             assert!(encoded.contains("literal [IMAGE:/example]"));
