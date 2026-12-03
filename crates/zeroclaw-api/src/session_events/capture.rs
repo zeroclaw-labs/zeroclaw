@@ -853,7 +853,7 @@ mod tests {
         assert!(is_capture_stopped(&legacy));
         let error = capture_stopped(anyhow::Error::msg("fixture unresolved effect"));
         assert!(error.is::<SessionCaptureStopped>());
-        let error = anyhow::Error::new(crate::model_provider::StreamError::CaptureStopped(
+        let error = anyhow::Error::new(crate::model_provider::StreamError::Terminal(
             error.reallocate_into_boxed_dyn_error_without_backtrace(),
         ))
         .context("stream executor");
