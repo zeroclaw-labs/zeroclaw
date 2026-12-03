@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import { t } from '@/lib/i18n';
 import { loadConfigSearchItems, type ConfigSearchItem } from '@/lib/configSearch';
+import { useAuth } from '@/hooks/useAuth';
+import { navAccessFor, pathAccess, type NavAccess } from '@/lib/navAccess';
 
 // Navigation destinations mirror the Sidebar's grouped nav. They're
 // re-declared locally (rather than imported from Sidebar) to keep the palette
@@ -54,7 +56,7 @@ type ResultKind = 'page' | 'section' | 'entry';
 // A unified, keyboard-navigable result row. Nav destinations and config items
 // are normalized into this single shape so the filter / selection / render
 // pipeline treats them identically.
-interface PaletteItem {
+export interface PaletteItem {
   kind: ResultKind;
   /** Navigated to on select. */
   to: string;
@@ -101,6 +103,25 @@ function toPaletteItem(c: ConfigSearchItem): PaletteItem {
     searchExtra: c.url,
     icon: KIND_ICON[kind],
   };
+}
+
+/**
+ * Every searchable item `access` lets the caller open: the pages first, then
+ * the config sections and entries. Both go through `pathAccess`. Config results
+ * load once and stay cached, so ones loaded while the account could read config
+ * drop out as soon as its session says it no longer can.
+ */
+export function paletteItemsFor(access: NavAccess, configItems: ConfigSearchItem[]): PaletteItem[] {
+  const allowed = (to: string) => pathAccess(to, access) === 'allowed';
+  const pages: PaletteItem[] = DESTINATIONS.filter((d) => allowed(d.to)).map((d) => ({
+    kind: 'page',
+    to: d.to,
+    label: t(d.labelKey),
+    sublabel: t(d.groupKey),
+    searchExtra: d.to,
+    icon: d.icon,
+  }));
+  return [...pages, ...configItems.map(toPaletteItem).filter((item) => allowed(item.to))];
 }
 
 // Substring (case-insensitive) match across label + sublabel + path. Returns a
@@ -168,19 +189,15 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
     };
   }, [open]);
 
+  // Only pages the signed-in account can use; every page when paired.
+  const { session } = useAuth();
+
   // All searchable items in one flat list: static pages first, then config
   // sections, then config entries (toPaletteItem assigns the bucket/icon).
-  const allItems = useMemo<PaletteItem[]>(() => {
-    const pages: PaletteItem[] = DESTINATIONS.map((d) => ({
-      kind: 'page',
-      to: d.to,
-      label: t(d.labelKey),
-      sublabel: t(d.groupKey),
-      searchExtra: d.to,
-      icon: d.icon,
-    }));
-    return [...pages, ...configItems.map(toPaletteItem)];
-  }, [configItems]);
+  const allItems = useMemo<PaletteItem[]>(
+    () => paletteItemsFor(navAccessFor(session), configItems),
+    [configItems, session],
+  );
 
   // Filter + sort + bucket + cap. The flat `results` list (header rows
   // interleaved) is what we render; `items` (no headers) is the keyboard-
@@ -317,7 +334,6 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
       className="fixed inset-0 z-[200] flex items-start justify-center px-4 pt-[12vh] animate-fade-in"
       onKeyDown={onKeyDown}
     >
-      {/* Backdrop */}
       <button
         type="button"
         aria-label={t('nav.cmdk.close')}
@@ -326,7 +342,6 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
         tabIndex={-1}
       />
 
-      {/* Dialog */}
       <div
         ref={dialogRef}
         role="dialog"
@@ -334,7 +349,6 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
         aria-label={t('nav.cmdk.title')}
         className="relative w-full max-w-xl overflow-hidden rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface shadow-[var(--pc-shadow-md)]"
       >
-        {/* Search input */}
         <div className="flex items-center gap-2.5 border-b border-pc-border px-3.5">
           <Search className="h-4 w-4 shrink-0 text-pc-text-muted" aria-hidden="true" />
           <input
@@ -355,7 +369,6 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
           )}
         </div>
 
-        {/* Results */}
         <div
           ref={listRef}
           role="listbox"
@@ -419,7 +432,6 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
           )}
         </div>
 
-        {/* Footer hint */}
         <div className="flex items-center gap-3 border-t border-pc-border px-3.5 py-2 text-[11px] text-pc-text-faint">
           <span className="flex items-center gap-1">
             <kbd className="rounded-[var(--radius-sm)] border border-pc-border bg-pc-elevated px-1.5 py-0.5 font-mono">↑</kbd>
