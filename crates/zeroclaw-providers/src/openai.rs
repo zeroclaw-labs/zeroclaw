@@ -1056,6 +1056,10 @@ pub(crate) async fn run_responses_sse(
             None => break,
         };
 
+        // Normalize complete CRLF pairs after appending so a pair split across
+        // network reads is handled before scanning for the blank-line delimiter.
+        chunk_buf = chunk_buf.replace("\r\n", "\n");
+
         // Cursor-based SSE framing: scan all complete records in `chunk_buf`
         // without shifting on each event, then compact once per read.
         let mut cursor = 0;

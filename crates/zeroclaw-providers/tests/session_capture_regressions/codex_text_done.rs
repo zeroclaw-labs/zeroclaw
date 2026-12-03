@@ -491,7 +491,9 @@ async fn audit(backend: &str, mode: &'static str, ending: &str, streaming: bool)
                     || unfinished_frame
             );
             (
-                observed_partial_ref.as_ref().expect("partial response"),
+                observed_partial_ref.as_ref().unwrap_or_else(|| {
+                    panic!("partial response: {backend} {mode} {ending} streaming={streaming}")
+                }),
                 error_ref.as_ref(),
             )
         }
