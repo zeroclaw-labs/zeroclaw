@@ -6,6 +6,19 @@ Use this page when a change touches `model_routes`, session or in-turn model sel
 
 ## Ownership map
 
+The provider API distinguishes configured dispatch identity from logging
+attribution. `ModelProvider::dispatch_reference()` borrows the canonical provider
+alias; a reliability decorator returns its own configured route alias while its
+logging attribution may continue to describe the inner provider. No second
+identity registry is introduced. Dispatch accounting uses this explicit reference.
+
+Routers, reliability wrappers, model pins, and vision decorators report
+`is_dispatch_composite()`: they delegate physical work through child dispatch
+boundaries. This classification lets the dependent capture layer admit only
+physical leaves rather than record each wrapper as another model invocation.
+`Arc<dyn ModelProvider>` forwards both properties. Existing dynamic accounting
+settlement, retry behavior, grants, and route selection remain in their owners.
+
 | Concern | Current owner | Contract |
 | --- | --- | --- |
 | Provider profiles and fallback graph | `zeroclaw-config` provider schema and validation | A dotted `<family>.<alias>` identifies the endpoint, credentials, optional primary model, capabilities, and ordered fallback declarations for one profile. |

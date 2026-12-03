@@ -2494,6 +2494,14 @@ impl ReliableModelProvider {
 
 #[async_trait]
 impl ModelProvider for ReliableModelProvider {
+    fn dispatch_reference(&self) -> &str {
+        &self.alias
+    }
+
+    fn is_dispatch_composite(&self) -> bool {
+        true
+    }
+
     fn has_stable_request_identity(&self, model: &str) -> bool {
         if self.model_providers.len() != 1
             || self

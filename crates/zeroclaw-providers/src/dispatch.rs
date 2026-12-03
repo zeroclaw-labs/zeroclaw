@@ -507,7 +507,7 @@ pub struct ProviderDispatchRef<'a> {
 }
 
 fn provider_reference(provider: &dyn ModelProvider) -> String {
-    zeroclaw_api::attribution::Attributable::alias(provider).to_string()
+    provider.dispatch_reference().to_string()
 }
 
 fn accounted_chat_call<'a, F>(
@@ -1840,6 +1840,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ModelProvider for AccountingStreamFake {
+        fn dispatch_reference(&self) -> &str {
+            if matches!(self.mode, AccountingStreamMode::TypedEvidence) {
+                "configured.physical"
+            } else {
+                self.alias()
+            }
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -1954,7 +1962,10 @@ mod tests {
         assert_eq!(metadata["request_id"], "request-1");
         assert_eq!(call_id.as_deref(), Some("call-1"));
         assert_eq!(result_id, call_id);
-        assert!(scope.take().accepted_route().is_some());
+        let report = scope.take();
+        assert!(report.accepted_route().is_some());
+        assert_eq!(report.attempts()[0].provider_ref(), "configured.physical");
+        assert_eq!(provider.alias(), "configured.stream");
     }
 
     #[tokio::test]

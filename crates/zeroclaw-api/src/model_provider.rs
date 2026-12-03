@@ -1251,6 +1251,18 @@ pub struct ModelInfo {
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
+    /// Configured dispatch identity. A decorator's logging attribution may
+    /// describe its inner provider; its requested route remains its own alias.
+    fn dispatch_reference(&self) -> &str {
+        self.alias()
+    }
+
+    /// A composition node dispatches physical work through child dispatch
+    /// boundaries. Durable capture admission belongs to those physical leaves.
+    fn is_dispatch_composite(&self) -> bool {
+        false
+    }
+
     /// Preserve candidate-specific sampling while applying a per-call native
     /// tool-round policy. Composite providers forward both controls together.
     async fn chat_with_sampling_and_tool_round_policy(
@@ -1711,6 +1723,14 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
 /// boilerplate in test and production code.
 #[async_trait]
 impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
+    fn dispatch_reference(&self) -> &str {
+        self.as_ref().dispatch_reference()
+    }
+
+    fn is_dispatch_composite(&self) -> bool {
+        self.as_ref().is_dispatch_composite()
+    }
+
     async fn chat_with_sampling_and_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
@@ -2118,6 +2138,14 @@ mod sampling_input_tests {
 
     #[async_trait]
     impl ModelProvider for SamplingOverrideProvider {
+        fn dispatch_reference(&self) -> &str {
+            "configured.overlay"
+        }
+
+        fn is_dispatch_composite(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -2172,6 +2200,15 @@ mod sampling_input_tests {
         assert_eq!(request.messages.len(), 1);
         assert!(request.tools.unwrap().is_empty());
         assert!(request.thinking.is_none());
+    }
+
+    #[test]
+    fn arc_forwards_dispatch_identity_and_composition_without_changing_attribution() {
+        let provider: Arc<dyn ModelProvider> = Arc::new(SamplingOverrideProvider);
+        assert_eq!(provider.dispatch_reference(), "configured.overlay");
+        assert!(provider.is_dispatch_composite());
+        assert_eq!(provider.alias(), SamplingOverrideProvider.alias());
+        assert_ne!(provider.dispatch_reference(), provider.alias());
     }
 
     #[tokio::test]

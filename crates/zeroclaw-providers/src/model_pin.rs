@@ -77,6 +77,10 @@ impl ModelPinnedProvider {
 
 #[async_trait]
 impl ModelProvider for ModelPinnedProvider {
+    fn is_dispatch_composite(&self) -> bool {
+        true
+    }
+
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, _model: &str) -> bool {
         self.inner
             .supports_exact_request_replay(request, &self.pinned_model)
