@@ -55,9 +55,16 @@ fn redact_response_body(
     body: String,
     redact: &impl Fn(&str) -> String,
     contains_credentials: bool,
+    truncated: bool,
 ) -> String {
     if !contains_credentials {
         return redact(&body);
+    }
+    // A partial credential cannot be removed by an exact-value scrub.
+    if truncated {
+        return crate::i18n::get_required_tool_string(
+            "tool-http-request-authenticated-response-truncated",
+        );
     }
 
     // Validate without materializing numbers, preserving integers larger than
@@ -670,14 +677,14 @@ impl HttpRequestTool {
         &self,
         response: reqwest::Response,
         method: reqwest::Method,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(String, bool)> {
         let limit = (self.max_response_size != 0).then_some(self.max_response_size);
         let (mut text, overflowed) =
             crate::http_decode::read_decoded_text(response, limit, Some(method)).await?;
         if overflowed {
             text.push_str("\n\n... [Response truncated due to size limit] ...");
         }
-        Ok(text)
+        Ok((text, overflowed))
     }
 }
 
@@ -947,27 +954,19 @@ impl Tool for HttpRequestTool {
                 // decoder failure (e.g. a 2xx advertising gzip with malformed
                 // bytes) is an operational failure, not a successful execution,
                 // so track it separately from the HTTP status.
-                let (response_text, body_error) =
+                let (response_text, truncated, body_error) =
                     match self.read_response_text(response, method).await {
-                        Ok(text) => (text, None),
+                        Ok((text, truncated)) => (text, truncated, None),
                         Err(e) => (
                             format!("[Failed to read response body: {e}]"),
+                            false,
                             Some(e.to_string()),
                         ),
                     };
 
                 let headers_text = redact(&headers_text);
-                // An exact-value scrub cannot match the partial credential
-                // left when a decoded body is cut across the secret.
-                let response_text = if !sensitive.is_empty()
-                    && response_text.ends_with("... [Response truncated due to size limit] ...")
-                {
-                    crate::i18n::get_required_tool_string(
-                        "tool-http-request-authenticated-response-truncated",
-                    )
-                } else {
-                    redact_response_body(response_text, &redact, !sensitive.is_empty())
-                };
+                let response_text =
+                    redact_response_body(response_text, &redact, !sensitive.is_empty(), truncated);
                 let body_error = body_error.as_deref().map(redact);
                 let output = format!(
                     "Status: {} {}\nResponse Headers: {}\n\nResponse Body:\n{}",
@@ -1210,6 +1209,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authenticated_response_truncation_uses_reader_state_not_body_text() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let complete = "payload\n... [Response truncated due to size limit] ...";
+        for (body, limit, expected) in [
+            (complete, 4096, complete.to_owned()),
+            (
+                "Bearer fixture-secret-value",
+                8,
+                crate::i18n::get_required_tool_string(
+                    "tool-http-request-authenticated-response-truncated",
+                ),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let tool = HttpRequestTool::new(
+                Arc::new(SecurityPolicy::default()),
+                vec!["127.0.0.1".into()],
+                limit,
+                5,
+                true,
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            let response = reqwest::Client::new()
+                .get(server.uri())
+                .send()
+                .await
+                .unwrap();
+            let (text, truncated) = tool
+                .read_response_text(response, reqwest::Method::GET)
+                .await
+                .unwrap();
+            let output = redact_response_body(
+                text,
+                &|value| value.replace("Bearer fixture-secret-value", "[REDACTED]"),
+                true,
+                truncated,
+            );
+            assert_eq!(output, expected);
+            assert!(!output.contains("Bearer f"));
+        }
+    }
+
+    #[tokio::test]
     async fn response_limit_truncates_a_chunked_body_during_streaming() {
         let tool = HttpRequestTool::new(
             Arc::new(SecurityPolicy::default()),
@@ -1223,11 +1275,12 @@ mod tests {
         .unwrap();
         let response = chunked_response(&[b"hello", b" world", b" ignored"]).await;
 
-        let text = tool
+        let (text, truncated) = tool
             .read_response_text(response, reqwest::Method::GET)
             .await
             .unwrap();
 
+        assert!(truncated);
         assert!(text.starts_with("hello wo"));
         assert!(text.contains("[Response truncated due to size limit]"));
         assert!(!text.contains("ignored"));
@@ -1251,7 +1304,7 @@ mod tests {
             tool.read_response_text(response, reqwest::Method::GET)
                 .await
                 .unwrap(),
-            "hello world"
+            ("hello world".to_owned(), false)
         );
     }
 
@@ -2294,11 +2347,12 @@ api_token = "Bearer from-secret"
             .build()
             .expect("reqwest client");
         let response = client.get(&url).send().await.expect("request succeeds");
-        let text = tool
+        let (text, truncated) = tool
             .read_response_text(response, reqwest::Method::GET)
             .await
             .expect("body reads");
 
+        assert!(truncated);
         // The read stops at the 128-byte cap, nowhere near the 10 KiB decoded
         // body, and the over-limit marker is appended.
         assert!(
@@ -2590,7 +2644,7 @@ api_token = "Bearer from-secret"
     fn authenticated_escaped_quote_runs_are_processed_without_suffix_rescans() {
         let escaped = r#"\""#.repeat(200_000);
         for body in [format!("\"{escaped}"), format!("callback(\"{escaped}\")")] {
-            let output = redact_response_body(body.clone(), &str::to_owned, true);
+            let output = redact_response_body(body.clone(), &str::to_owned, true, false);
             if body.starts_with("callback") {
                 assert_eq!(output, body);
             } else {
@@ -2606,8 +2660,12 @@ api_token = "Bearer from-secret"
             r#""\q\"\u0073ecret123 ""#,
             r#"log: "\u0073ecret123"#,
         ] {
-            let output =
-                redact_response_body(body.into(), &|s| s.replace("secret123", "[REDACTED]"), true);
+            let output = redact_response_body(
+                body.into(),
+                &|s| s.replace("secret123", "[REDACTED]"),
+                true,
+                false,
+            );
             assert!(!output.contains("secret123"));
             assert!(!output.contains(r"\u0073ecret123"));
             assert!(output.contains("[REDACTED]"));
@@ -2626,6 +2684,7 @@ api_token = "Bearer from-secret"
                 body.into(),
                 &|text| text.replace(secret, "[REDACTED]"),
                 true,
+                false,
             );
             assert!(!output.contains(secret));
             assert!(!output.contains(r"\u0073ecret123"));
@@ -2641,6 +2700,7 @@ api_token = "Bearer from-secret"
             body.into(),
             &|text| text.replace(secret, "[REDACTED]"),
             true,
+            false,
         );
         let rows: Vec<serde_json::Value> = output
             .lines()
@@ -2656,6 +2716,7 @@ api_token = "Bearer from-secret"
             r#"{"city":"\u6771\u4eac"}"#.into(),
             &|text| text.replace("u", "[REDACTED]"),
             true,
+            false,
         );
         let structured: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(structured["city"], "東京");
@@ -2665,8 +2726,12 @@ api_token = "Bearer from-secret"
     fn authenticated_scalar_credentials_preserve_valid_json() {
         for scalar in ["true", "false", "null", "-123.45e+2"] {
             let body = format!("{{\"value\":{scalar}}}");
-            let output =
-                redact_response_body(body, &|text| text.replace(scalar, "[REDACTED]"), true);
+            let output = redact_response_body(
+                body,
+                &|text| text.replace(scalar, "[REDACTED]"),
+                true,
+                false,
+            );
             let structured: serde_json::Value = serde_json::from_str(&output).unwrap();
             assert_eq!(structured["value"], "[REDACTED]");
         }
@@ -2676,8 +2741,12 @@ api_token = "Bearer from-secret"
     fn authenticated_text_redacts_secret_containing_quotes() {
         let secret = "abc\"def";
         for body in [format!("credential: {secret}"), format!("<p>{secret}</p>")] {
-            let output =
-                redact_response_body(body, &|text| text.replace(secret, "[REDACTED]"), true);
+            let output = redact_response_body(
+                body,
+                &|text| text.replace(secret, "[REDACTED]"),
+                true,
+                false,
+            );
             assert!(!output.contains(secret));
             assert!(output.contains("[REDACTED]"));
         }
@@ -2689,6 +2758,7 @@ api_token = "Bearer from-secret"
             r#"{"count":123456,"ok":true,"large":18446744073709551617}"#.into(),
             &|text| text.replace("123456", "[REDACTED]"),
             true,
+            false,
         );
         let structured: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(structured["count"], "[REDACTED]");
@@ -2703,6 +2773,7 @@ api_token = "Bearer from-secret"
             body.into(),
             &|text| text.replace("fixture-key", "[REDACTED]"),
             true,
+            false,
         );
         assert!(output.contains("18446744073709551617"));
         assert!(output.contains("-9223372036854775809"));
@@ -2715,7 +2786,12 @@ api_token = "Bearer from-secret"
     fn authenticated_json_body_redacts_decoded_values_and_keys() {
         let secret = r#"token\"with\escapes"#;
         let body = json!({"nested": [{"credential": secret}], (secret): "key"}).to_string();
-        let output = redact_response_body(body, &|text| text.replace(secret, "[REDACTED]"), true);
+        let output = redact_response_body(
+            body,
+            &|text| text.replace(secret, "[REDACTED]"),
+            true,
+            false,
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&output).unwrap(),
             json!({"nested": [{"credential": "[REDACTED]"}], "[REDACTED]": "key"})

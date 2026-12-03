@@ -289,6 +289,7 @@ pub fn build_spec() -> serde_json::Value {
                         },
                         "permissions": {
                             "type": "object",
+                            "required": ["http_allowed"],
                             "properties": {
                                 "http_allowed": {"type": "boolean"}
                             }
@@ -1196,6 +1197,9 @@ mod tests {
         for name in ["value", "password", "username"] {
             assert_eq!(auth[name]["writeOnly"], true);
         }
+        let permissions = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["permissions"];
+        assert_eq!(permissions["required"], serde_json::json!(["http_allowed"]));
     }
 
     #[cfg(all(feature = "schema-export", feature = "a2a"))]
