@@ -160,12 +160,18 @@ struct NativeToolCall {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
     function: NativeFunctionCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra_content: Option<serde_json::Value>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct NativeFunctionCall {
     name: String,
     arguments: String,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +179,65 @@ struct NativeChatResponse {
     choices: Vec<NativeChoice>,
     #[serde(default)]
     usage: Option<UsageInfo>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
+}
+
+impl NativeChatResponse {
+    fn into_response(self) -> anyhow::Result<ProviderChatResponse> {
+        use zeroclaw_api::model_provider::ProviderOutputBlock;
+        let message = self
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "openrouter: empty choices in response"
+                );
+                anyhow::Error::msg("No response from OpenRouter")
+            })?
+            .into_message();
+        let mut response = OpenRouterModelProvider::parse_native_response(message);
+        if let Some(model) = self.model {
+            response.output_blocks.push(ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"served_attribution", "protocol":"chat_completions", "model":model, "source":"provider_response"}),
+            });
+        }
+        if !self.extensions.is_empty() {
+            response.output_blocks.push(ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"content_metadata", "type_name":"response_metadata", "protocol":"chat_completions", "fields":self.extensions}),
+            });
+        }
+        if let Some(usage) = self.usage {
+            let mut details = usage.extensions;
+            let (cached_input_tokens, cache_creation_input_tokens) =
+                if let Some(prompt) = usage.prompt_tokens_details {
+                    if !prompt.extensions.is_empty() {
+                        details.insert("prompt_tokens_details".into(), prompt.extensions.into());
+                    }
+                    (prompt.cached_tokens, prompt.cache_write_tokens)
+                } else {
+                    (None, None)
+                };
+            response.usage = Some(TokenUsage {
+                input_tokens: usage.prompt_tokens,
+                output_tokens: usage.completion_tokens,
+                cached_input_tokens,
+                cache_creation_input_tokens,
+            });
+            if !details.is_empty() {
+                response.output_blocks.push(ProviderOutputBlock::ProtocolMetadata {
+                    metadata: serde_json::json!({"kind":"content_metadata", "type_name":"usage_details", "protocol":"chat_completions", "fields":details}),
+                });
+            }
+        }
+        Ok(response)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -186,28 +251,109 @@ struct UsageInfo {
     /// do not support prompt caching.
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct NativeChoice {
     message: NativeResponseMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
+}
+impl NativeChoice {
+    fn into_message(mut self) -> NativeResponseMessage {
+        if let Some(reason) = self.finish_reason {
+            self.message.output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"finish", "protocol":"chat_completions", "finish_reason":reason}),
+            });
+        }
+        if !self.extensions.is_empty() {
+            self.message.output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"content_metadata", "type_name":"choice_metadata", "protocol":"chat_completions", "fields":self.extensions}),
+            });
+        }
+        self.message
+    }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(from = "RawNativeResponseMessage")]
 struct NativeResponseMessage {
-    #[serde(default)]
     content: Option<String>,
+    reasoning_content: Option<String>,
+    tool_calls: Option<Vec<NativeToolCall>>,
+    output_blocks: Vec<zeroclaw_api::model_provider::ProviderOutputBlock>,
+}
+#[derive(Debug, Deserialize)]
+struct RawNativeResponseMessage {
+    #[serde(default)]
+    content: Option<serde_json::Value>,
     /// Reasoning/thinking models may return output in `reasoning_content`.
     #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<NativeToolCall>>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
+}
+impl From<RawNativeResponseMessage> for NativeResponseMessage {
+    fn from(raw: RawNativeResponseMessage) -> Self {
+        use zeroclaw_api::model_provider::ProviderOutputBlock;
+        let (content, mut output_blocks) = crate::output::assistant_content(raw.content.as_ref());
+        if let Some(reasoning) = &raw.reasoning_content {
+            output_blocks.insert(
+                0,
+                ProviderOutputBlock::Reasoning {
+                    representation: "reasoning_content".into(),
+                    bytes: reasoning.to_owned().into_bytes(),
+                    replay_requirement: "provider_defined".into(),
+                },
+            );
+        }
+        if let Some(calls) = &raw.tool_calls {
+            for call in calls {
+                output_blocks.extend(crate::output::chat_tool_metadata(
+                    call.id.as_deref(),
+                    &call.extensions,
+                    Some(&call.function.extensions),
+                ));
+            }
+        }
+        for (name, content) in raw.extensions {
+            if name == "role" {
+                continue;
+            }
+            if name == "audio" {
+                output_blocks.extend(crate::output::content_blocks(
+                    &serde_json::json!({"type":"audio","source":content}),
+                ));
+            } else {
+                output_blocks.push(ProviderOutputBlock::Other {
+                    type_name: format!("assistant.{name}"),
+                    content,
+                });
+            }
+        }
+        Self {
+            content,
+            reasoning_content: raw.reasoning_content,
+            tool_calls: raw.tool_calls,
+            output_blocks,
+        }
+    }
 }
 
 /// Typed builder for [`OpenRouterModelProvider`].
@@ -268,7 +414,7 @@ impl OpenRouterBuilder {
     }
 
     #[cfg(test)]
-    fn test_base_url(mut self, base_url: &str) -> Self {
+    pub(crate) fn test_base_url(mut self, base_url: &str) -> Self {
         self.test_base_url = Some(base_url.trim_end_matches('/').to_string());
         self
     }
@@ -349,9 +495,12 @@ impl OpenRouterModelProvider {
                         .map(|tc| {
                             let name = tc.name;
                             NativeToolCall {
+                                extensions: Default::default(),
+                                extra_content: tc.extra_content,
                                 id: Some(tc.id),
                                 kind: Some("function".to_string()),
                                 function: NativeFunctionCall {
+                                    extensions: Default::default(),
                                     arguments: crate::compatible::sanitize_tool_arguments(
                                         &name,
                                         &tc.arguments,
@@ -639,24 +788,39 @@ impl OpenRouterModelProvider {
 
     fn parse_native_response(message: NativeResponseMessage) -> ProviderChatResponse {
         let reasoning_content = message.reasoning_content.clone();
+        let mut output_blocks = message.output_blocks;
         let tool_calls = message
             .tool_calls
             .unwrap_or_default()
             .into_iter()
-            .map(|tc| ProviderToolCall {
-                id: tc.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: tc.function.name,
-                arguments: tc.function.arguments,
-                extra_content: None,
+            .map(|tc| {
+                let id = tc.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                if tc.id.is_none() {
+                    output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                        metadata: serde_json::json!({"kind":"content_metadata", "type_name":"tool_call_identity", "fields":{"call_id":id, "provider_call_id":tc.id}}),
+                    });
+                }
+                ProviderToolCall {
+                    id,
+                    name: tc.function.name,
+                    arguments: tc.function.arguments,
+                    extra_content: tc.extra_content,
+                }
             })
             .collect::<Vec<_>>();
 
+        output_blocks.extend(
+            tool_calls
+                .iter()
+                .cloned()
+                .map(|call| zeroclaw_api::model_provider::ProviderOutputBlock::ToolCall { call }),
+        );
         ProviderChatResponse {
+            output_blocks,
             text: message.content,
             tool_calls,
             usage: None,
             reasoning_content,
-            output_blocks: Vec::new(),
         }
     }
 
@@ -694,7 +858,7 @@ impl OpenRouterModelProvider {
         body: &str,
         kind: &str,
     ) -> anyhow::Result<T> {
-        serde_json::from_str::<T>(body).map_err(|error| {
+        let invalid_payload = |error: serde_json::Error| {
             let snippet = Self::compact_sanitized_body_snippet(body);
             ::zeroclaw_log::record!(
                 ERROR,
@@ -708,10 +872,16 @@ impl OpenRouterModelProvider {
                     })),
                 "openrouter: unexpected response payload"
             );
-            anyhow::Error::msg(format!(
+            let display = format!(
                 "{provider_name} API returned an unexpected {kind} payload: {error}; body={snippet}"
-            ))
-        })
+            );
+            anyhow::Error::new(error).context(display)
+        };
+        let value: serde_json::Value = serde_json::from_str(body).map_err(&invalid_payload)?;
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(crate::dispatch::ProviderProtocolFailure::new(value).into());
+        }
+        serde_json::from_value(value).map_err(invalid_payload)
     }
 
     /// Serialize `request` to JSON, merge `self.extra_body` keys at the top
@@ -1025,33 +1195,7 @@ impl ModelProvider for OpenRouterModelProvider {
             &resp_body,
             "native chat",
         )?;
-        // OpenRouter surfaces cached-token accounting via
-        // `usage.prompt_tokens_details.cached_tokens` when the upstream
-        // provider supports prompt caching. For providers without caching
-        // the field is absent and we report `None`.
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "openrouter: empty choices in response"
-                );
-                anyhow::Error::msg("No response from OpenRouter")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+        native_response.into_response()
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -1261,33 +1405,7 @@ impl ModelProvider for OpenRouterModelProvider {
             &resp_body,
             "native chat",
         )?;
-        // OpenRouter surfaces cached-token accounting via
-        // `usage.prompt_tokens_details.cached_tokens` when the upstream
-        // provider supports prompt caching. For providers without caching
-        // the field is absent and we report `None`.
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "openrouter: empty choices in response"
-                );
-                anyhow::Error::msg("No response from OpenRouter")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+        native_response.into_response()
     }
 }
 
@@ -1949,6 +2067,31 @@ data: [DONE]
         assert!(msg.contains("body="));
         assert!(msg.contains("[REDACTED]"));
         assert!(!msg.contains("sk-another-secret"));
+        assert!(err.chain().any(|cause| cause.is::<serde_json::Error>()));
+    }
+
+    #[test]
+    fn native_output_keeps_absent_provider_id_separate_from_generated_call_identity() {
+        use zeroclaw_api::model_provider::ProviderOutputBlock;
+        let raw = r#"{"choices":[{"message":{"tool_calls":[{"type":"function","function":{"name":"fixture","arguments":"null"}}]}}]}"#;
+        let response = OpenRouterModelProvider::parse_response_body::<NativeChatResponse>(
+            "OpenRouter",
+            raw,
+            "native chat",
+        )
+        .expect("wire response")
+        .into_response()
+        .expect("response");
+        let call = &response.tool_calls[0];
+        assert!(!call.id.is_empty());
+        assert_eq!(call.arguments, "null");
+        assert!(response.output_blocks.iter().any(|block| matches!(
+            block,
+            ProviderOutputBlock::ProtocolMetadata { metadata }
+                if metadata["type_name"] == "tool_call_identity"
+                && metadata["fields"]["call_id"] == call.id
+                && metadata["fields"]["provider_call_id"].is_null()
+        )));
     }
 
     #[tokio::test]
@@ -2028,12 +2171,16 @@ data: [DONE]
     #[test]
     fn parse_native_response_converts_to_chat_response() {
         let message = NativeResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("Here you go.".into()),
             reasoning_content: None,
             tool_calls: Some(vec![NativeToolCall {
+                extra_content: None,
+                extensions: Default::default(),
                 id: Some("call_789".into()),
                 kind: Some("function".into()),
                 function: NativeFunctionCall {
+                    extensions: Default::default(),
                     name: "file_read".into(),
                     arguments: r#"{"path":"test.txt"}"#.into(),
                 },
@@ -2277,13 +2424,9 @@ data: [DONE]
         }"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let usage = resp
+            .into_response()
+            .expect("response")
             .usage
-            .map(|u| TokenUsage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_input_tokens: None,
-            })
             .expect("usage should be Some");
         assert_eq!(usage.input_tokens, Some(25000));
         assert_eq!(usage.output_tokens, Some(500));
@@ -2298,13 +2441,9 @@ data: [DONE]
         }"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let usage = resp
+            .into_response()
+            .expect("response")
             .usage
-            .map(|u| TokenUsage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_input_tokens: None,
-            })
             .expect("usage should be Some");
         assert!(
             usage.cached_input_tokens.is_none(),
@@ -2319,12 +2458,16 @@ data: [DONE]
     #[test]
     fn parse_native_response_captures_reasoning_content() {
         let message = NativeResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("answer".into()),
             reasoning_content: Some("thinking step".into()),
             tool_calls: Some(vec![NativeToolCall {
+                extra_content: None,
+                extensions: Default::default(),
                 id: Some("call_1".into()),
                 kind: Some("function".into()),
                 function: NativeFunctionCall {
+                    extensions: Default::default(),
                     name: "shell".into(),
                     arguments: "{}".into(),
                 },
@@ -2338,6 +2481,7 @@ data: [DONE]
     #[test]
     fn parse_native_response_none_reasoning_content_for_normal_model() {
         let message = NativeResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("hello".into()),
             reasoning_content: None,
             tool_calls: None,

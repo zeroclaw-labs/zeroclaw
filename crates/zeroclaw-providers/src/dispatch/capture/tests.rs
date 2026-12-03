@@ -10,6 +10,184 @@ use zeroclaw_kernel::session::{
 struct Allow;
 
 #[tokio::test]
+async fn openrouter_wire_output_retains_native_content_usage_and_service_failures() {
+    let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+    let app = axum::Router::new().route("/{mode}/chat/completions", axum::routing::post(
+        |axum::extract::Path(mode): axum::extract::Path<String>| async move {
+            if mode == "error" {
+                return axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({"error":{"code":"context_length_exceeded","message":"fixture limit","future":7}})));
+            }
+            let content = serde_json::json!([
+                {"type":"text","text":"answer"},
+                {"type":"image_url","image_url":{"url":"https://fixture.invalid/image"}},
+                {"type":"future_content","result":"retained"}
+            ]);
+            let usage = serde_json::json!({"prompt_tokens":120,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":50,"cache_write_tokens":20,"future":7},"completion_tokens_details":{"reasoning_tokens":9},"cost":0.01});
+            if mode == "stream" {
+                let frames = [
+                    serde_json::json!({"model":"fixture-served","choices":[{"index":0,"delta":{"content":content,"reasoning_content":"consider"}}]}),
+                    serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":usage}),
+                ];
+                let wire = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+                return axum::response::IntoResponse::into_response(([("content-type", "text/event-stream")], wire));
+            }
+            axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({
+                "id":"fixture-response","model":"fixture-served","future_root":7,
+                "choices":[{"index":0,"finish_reason":"tool_calls","message":{
+                    "role":"assistant","content":content,"reasoning_content":"consider",
+                    "tool_calls":[{"id":"call_fixture","type":"function","extra_content":{"signature":"fixture-signature"},"function":{"name":"fixture","arguments":"null","future":7}}]
+                }}],"usage":usage
+            })))
+        }
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = ::zeroclaw_spawn::spawn!(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    for backend in ["sqlite", "jsonl"] {
+        for mode in [
+            "structured",
+            "tools",
+            "system",
+            "history",
+            "stream",
+            "error",
+        ] {
+            let h = Harness::new(backend);
+            let provider = crate::openrouter::OpenRouterModelProvider::builder("fixture")
+                .credential(Some("fixture-credential"))
+                .test_base_url(&format!("http://{address}/{mode}"))
+                .build();
+            let messages = [ChatMessage::user("fixture")];
+            scope_provider_capture(h.admission.clone(), async {
+                let dispatch = ProviderDispatch::from_ref(&provider);
+                let request = || ChatRequest { messages: &messages, tools: None, thinking: None };
+                match mode {
+                    "error" => {
+                        let error = dispatch.chat(request(), "fixture", None).await.expect_err("service failure");
+                        assert!(error.chain().any(|cause| cause.is::<crate::dispatch::ProviderProtocolFailure>()));
+                    }
+                    "stream" => {
+                        let events = dispatch.stream_chat(request(), "fixture", None, StreamOptions::new(true)).collect::<Vec<_>>().await;
+                        assert!(events.iter().all(Result::is_ok));
+                        assert!(events.iter().any(|event| matches!(event, Ok(StreamEvent::Final))));
+                    }
+                    "system" => assert_eq!(dispatch.chat_with_system(None, "fixture", "fixture", None).await.expect("text"), "answer"),
+                    "history" => assert_eq!(dispatch.chat_with_history(&messages, "fixture", None).await.expect("text"), "answer"),
+                    _ => {
+                        let response = if mode == "tools" {
+                            dispatch.chat_with_tools(&messages, &[], "fixture", None).await
+                        } else {
+                            dispatch.chat(request(), "fixture", None).await
+                        }.expect("response");
+                        assert_eq!(response.tool_calls[0].arguments, "null");
+                        assert_eq!(response.tool_calls[0].extra_content, Some(serde_json::json!({"signature":"fixture-signature"})));
+                    }
+                }
+            }).await;
+            let events = h.events();
+            if mode == "error" {
+                let EventData::ProviderAttemptFailed { error_ref, .. } =
+                    &events.last().expect("terminal").body.data
+                else {
+                    panic!("definite failure")
+                };
+                let diagnostic: ProviderDiagnostic = h.payload(error_ref);
+                assert_eq!(diagnostic.error_key, "provider_context_limit");
+                continue;
+            }
+            let EventData::ProviderAttemptCompleted {
+                response_ref,
+                served_attribution_ref: Some(served_ref),
+                ..
+            } = &events.last().expect("terminal").body.data
+            else {
+                panic!("complete with model")
+            };
+            let served: serde_json::Value = h.payload(served_ref);
+            assert_eq!(served["model"], "fixture-served");
+            let stored: ProviderResponsePayload = h.payload(response_ref);
+            let usage: serde_json::Value = h.payload(stored.usage_ref.as_ref().expect("usage"));
+            assert_eq!(usage["input_tokens"], 120);
+            assert_eq!(
+                usage["output_tokens"], 40,
+                "reasoning is a breakdown, not extra output"
+            );
+            assert_eq!(usage["cached_input_tokens"], 50);
+            assert_eq!(usage["cache_creation_input_tokens"], 20);
+            assert!(
+                stored
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, ResponseBlock::Media { .. }))
+            );
+            assert!(
+                stored
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, ResponseBlock::Reasoning { .. }))
+            );
+            let finish: serde_json::Value =
+                h.payload(stored.finish_evidence_ref.as_ref().expect("finish"));
+            assert_eq!(
+                finish["finish_reason"],
+                if mode == "stream" {
+                    "stop"
+                } else {
+                    "tool_calls"
+                }
+            );
+            if mode != "stream" {
+                let metadata = stored
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ResponseBlock::Other {
+                            classified_body_ref,
+                            ..
+                        } => Some(h.payload::<serde_json::Value>(classified_body_ref)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    metadata
+                        .iter()
+                        .any(|value| value["type_name"] == "usage_details"
+                            && value["fields"]["cost"] == 0.01
+                            && value["fields"]["prompt_tokens_details"]["future"] == 7)
+                );
+                assert!(
+                    metadata
+                        .iter()
+                        .any(|value| value["type_name"] == "response_metadata"
+                            && value["fields"]["future_root"] == 7)
+                );
+                let call_ref = stored
+                    .blocks
+                    .iter()
+                    .find_map(|block| match block {
+                        ResponseBlock::ToolCall { tool_call_ref } => Some(tool_call_ref),
+                        _ => None,
+                    })
+                    .expect("tool call");
+                let call: serde_json::Value = h.payload(call_ref);
+                let arguments_ref: StoredPayloadRef =
+                    serde_json::from_value(call["arguments_ref"].clone()).expect("arguments");
+                assert_eq!(h.bytes(&arguments_ref), b"null");
+                let extension_ref: StoredPayloadRef =
+                    serde_json::from_value(call["extension_ref"].clone()).expect("extension");
+                let extension: serde_json::Value = h.payload(&extension_ref);
+                assert_eq!(extension["signature"], "fixture-signature");
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_tool_deltas() {
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
     let app = axum::Router::new().route("/{mode}/chat/completions", axum::routing::post(

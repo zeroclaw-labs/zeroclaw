@@ -2018,9 +2018,12 @@ struct UsageInfo {
 struct PromptTokensDetails {
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cached_tokens: Option<u64>,
-    /// Cache-write tokens reported by translating gateways that forward
-    /// Anthropic usage (`prompt_tokens_details.cache_creation_input_tokens`).
-    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    /// Cache writes reported by translating gateways or OpenRouter.
+    #[serde(
+        default,
+        alias = "cache_write_tokens",
+        deserialize_with = "deserialize_optional_token_count"
+    )]
     cache_creation_input_tokens: Option<u64>,
 }
 

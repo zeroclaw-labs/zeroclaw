@@ -103,6 +103,15 @@ identity in supplemental metadata. Native text-returning dispatch already uses
 the structured response path before projection, so this adapter adds no second
 capture owner. Input marker and tool-result rendering remain unchanged here.
 
+OpenRouter uses the same streaming decoder and one buffered response projection
+for both native tool entrypoints. Buffered observations retain structured content,
+opaque tool continuation data, served model, finish reason and unknown response
+fields. Cached prompt reads and cache writes remain distinct usage counters;
+reasoning-token breakdowns do not increase the reported completion total. Extra
+buffered usage facts, including provider-reported cost, remain protocol metadata
+rather than replacing the application's cost accounting. HTTP-success error
+envelopes retain their typed service failure and original body.
+
 The shared SSE completion guard reports `MissingFinal` when its adapter's
 required completion signal is absent. Anthropic read deadlines report
 `ResponseTimeout`; other reader errors keep their original I/O cause. These
