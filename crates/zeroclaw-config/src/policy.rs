@@ -5160,9 +5160,14 @@ impl SecurityPolicy {
             // any `Some`, and guessing which later command runs is the bypass.
             return Some("unreadable heredoc delimiter".into());
         }
+        // A token that contains `://` gets no exemption as a URL. It is judged
+        // like every other token: `x://../../outside` is an ordinary relative
+        // path once a directory named `x:` exists, and `C://Windows` is a drive
+        // path. A real URL read as a relative path stays inside the workspace
+        // unless it has a `..` segment.
         let forbidden_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
-            if candidate.is_empty() || candidate.contains("://") {
+            if candidate.is_empty() {
                 return None;
             }
             if !looks_like_path_for_shell(candidate, dialect) {
@@ -5205,11 +5210,16 @@ impl SecurityPolicy {
         };
         let forbidden_non_redirect_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
-            if candidate.is_empty() || candidate.contains("://") {
+            if candidate.is_empty() {
                 return None;
             }
             if candidate.starts_with('-') {
-                if let Some((_, value)) = candidate.split_once('=')
+                // A `=` that follows `://` belongs to a URL's query string
+                // (`-Lhttps://host/?next=/home`), not to an option assignment.
+                let assignment = candidate
+                    .split_once('=')
+                    .filter(|(name, _)| !name.contains("://"));
+                if let Some((_, value)) = assignment
                     && let Some(blocked) = forbidden_candidate(value)
                 {
                     return Some(blocked);
@@ -5284,10 +5294,6 @@ impl SecurityPolicy {
                     if let Some(blocked) = forbidden_candidate(candidate) {
                         return Some(blocked);
                     }
-                    continue;
-                }
-
-                if candidate.contains("://") {
                     continue;
                 }
 
@@ -12278,6 +12284,139 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A token that contains `://` gets the same path checks as any other
+    /// token. With a directory named `x:` in the workspace, `x://../../outside`
+    /// is an ordinary relative path that leaves it, and `x://link/o.txt` leaves
+    /// it through a symlink. A URL read as a relative path stays inside the
+    /// workspace, so ordinary URL arguments still pass.
+    #[cfg(unix)]
+    #[test]
+    fn forbidden_path_argument_judges_url_like_tokens_as_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "zeroclaw_test_shell_url_like_token_{}",
+            std::process::id()
+        ));
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(workspace.join("x:")).unwrap();
+        std::fs::create_dir_all(workspace.join("secret")).unwrap();
+        std::fs::create_dir_all(outside.join("y:")).unwrap();
+        // `x:/link` and `s:` are symlinks that leave the workspace.
+        symlink(&outside, workspace.join("x:").join("link")).unwrap();
+        symlink(&outside, workspace.join("s:")).unwrap();
+
+        let policy = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        };
+
+        // Traversal: refused by both scans.
+        let through_workspace = format!("cat {}/x://../../outside/o.txt", workspace.display());
+        let outside_absolute = format!("cat {}/y://o.txt", outside.display());
+        for command in [
+            "cat x://../../outside/o.txt",
+            "echo hi > x://../../outside/new.txt",
+            "echo hi >x://../../outside/new.txt",
+            "grep --file=x://../../outside/o.txt needle ok.txt",
+            "grep -fx://../../outside/o.txt needle ok.txt",
+            through_workspace.as_str(),
+            outside_absolute.as_str(),
+        ] {
+            assert!(
+                policy.forbidden_workspace_path_argument(command).is_some(),
+                "a path outside the workspace must be blocked behind `://`: {command}"
+            );
+            assert!(
+                policy.forbidden_path_argument(command).is_some(),
+                "the scan that does not resolve symlinks must block it too: {command}"
+            );
+        }
+
+        // Symlinks: refused by the scan that resolves them.
+        for command in [
+            "cat x://link/o.txt",
+            "cat s://o.txt",
+            "grep --file=x://link/o.txt needle ok.txt",
+            "grep -fx://link/o.txt needle ok.txt",
+        ] {
+            assert!(
+                policy.forbidden_workspace_path_argument(command).is_some(),
+                "a symlink that leaves the workspace must be followed behind `://`: {command}"
+            );
+        }
+
+        let forbidding = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            forbidden_paths: vec![workspace.join("secret").display().to_string()],
+            ..SecurityPolicy::default()
+        };
+        assert!(
+            forbidding
+                .forbidden_workspace_path_argument("cat x://../secret/s.txt")
+                .is_some(),
+            "a forbidden directory reached behind `://` must be blocked"
+        );
+
+        // Ordinary URL arguments still pass both scans.
+        for command in [
+            "git clone https://example.invalid/owner/repo.git dst",
+            "git clone https://example.invalid/~user/repo dst",
+            "git fetch ssh://git@example.invalid/owner/repo.git",
+            "curl --url=https://example.invalid/a/b -o out.txt",
+            "curl -Lhttps://example.invalid/login?next=/home",
+            "pip install git+https://example.invalid/owner/repo.git@main",
+            "scp host://etc/motd .",
+        ] {
+            assert_eq!(
+                policy.forbidden_workspace_path_argument(command),
+                None,
+                "a URL without a `..` segment must still pass: {command}"
+            );
+            assert_eq!(
+                policy.forbidden_path_argument(command),
+                None,
+                "a URL without a `..` segment must still pass: {command}"
+            );
+        }
+        assert_eq!(
+            policy
+                .forbidden_workspace_path_argument("curl https://example.invalid/a/../b")
+                .as_deref(),
+            Some("https://example.invalid/a/../b"),
+            "a URL with a `..` segment is refused like any path with one"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Under the Windows dialects `C://Windows/win.ini` is a drive path
+    /// spelled with two slashes, not a URL.
+    #[test]
+    fn windows_dialect_path_guard_blocks_drive_path_with_two_slashes() {
+        let policy = SecurityPolicy {
+            workspace_dir: tp_ws(),
+            workspace_only: true,
+            ..SecurityPolicy::default()
+        };
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell(
+                "cat C://Windows/win.ini",
+                ShellDialect::PowerShell,
+            ),
+            Some("C://Windows/win.ini".to_string())
+        );
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell(
+                "curl https://example.invalid/a/b",
+                ShellDialect::PowerShell,
+            ),
+            None
+        );
     }
 
     /// Regression for the shell workspace-boundary bypass: a direct path-shaped
