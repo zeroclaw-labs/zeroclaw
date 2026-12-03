@@ -2634,6 +2634,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_manual_trigger_the_stop_refuses_leaves_a_one_shot_job_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["touch".into()];
+        let marker = config.data_dir.join("one-shot-ran.flag");
+        let job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("one-shot-refused".into()),
+            Schedule::At {
+                at: Utc::now() + ChronoDuration::hours(1),
+            },
+            &format!("touch {}", marker.display()),
+            None,
+            true,
+        )
+        .expect("test job should be persisted");
+
+        let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            Box::pin(run_manual_job(
+                &config,
+                &job,
+                CronDeliveryContext::RpcManual,
+                &None,
+            )),
+        )
+        .await;
+
+        assert!(!result.success, "{}", result.output);
+        assert!(!marker.exists(), "the refused job must not run");
+        let after = cron::get_job(&config, &job.id).expect("the one-shot job is still stored");
+        assert!(
+            after.enabled,
+            "an explicit trigger the stop refuses must not disable a one-shot job"
+        );
+    }
+
+    #[tokio::test]
     async fn run_manual_job_records_but_does_not_broadcast_a_quiet_result() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
