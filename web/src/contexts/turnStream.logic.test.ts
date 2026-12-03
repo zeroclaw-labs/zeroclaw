@@ -6,6 +6,7 @@ import {
   errorEndsTurn,
   initialTurnStreamState,
   reduceTurnFrame,
+  visibleStreamText,
   type CompletionOutcome,
   type TurnStreamFrame,
 } from './turnStream.logic.ts';
@@ -88,6 +89,23 @@ test('whitespace-only content with a tool call skips (issue #6702)', () => {
   ]);
   assert.equal(completions.length, 1);
   assert.deepEqual(completions[0], { kind: 'skip' });
+});
+
+// ── The live bubble must not paint the stream's edge whitespace ─────────────
+// The committed bubble trims on `done`; this is the same guard for the
+// in-flight bubble, which renders the raw stream with `whitespace-pre-wrap`.
+
+test('visibleStreamText drops whitespace-only and edge whitespace', () => {
+  // A tool-call-only segment's whole content: no bubble text, no blank lines.
+  assert.equal(visibleStreamText('\n\n'), '');
+  assert.equal(visibleStreamText('  \n\t '), '');
+  // Whitespace the model leaves at a segment edge.
+  assert.equal(visibleStreamText('\n\nChecking the registry.'), 'Checking the registry.');
+  assert.equal(visibleStreamText('Checking the registry.\n\n'), 'Checking the registry.');
+  // Leading indentation is meaningful and kept; only blank lines are dropped.
+  assert.equal(visibleStreamText('\n\n  indented code'), '  indented code');
+  // Blank lines inside the prose are meaningful and kept.
+  assert.equal(visibleStreamText('Title\n\nBody'), 'Title\n\nBody');
 });
 
 // ── A nameless telemetry tool_call must not flip hadToolCall ────────────────
