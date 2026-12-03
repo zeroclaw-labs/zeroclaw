@@ -733,7 +733,7 @@ pub struct LarkChannel {
     /// blocks are folded into `[channels.lark]` with `use_feishu = true`.)
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Bot open_id resolved at runtime via `/bot/v3/info`.
     resolved_bot_open_id: Arc<StdRwLock<Option<String>>>,

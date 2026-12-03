@@ -13,6 +13,7 @@ import {
   type ChatTab,
   type PersistedState,
 } from '@/pages/chatWorkspace.state';
+import { splitUrlPrompt } from '@/pages/chatUrlPrompt.logic';
 
 interface PaneStatus {
   /** Last message count the workspace has "seen" while this alias was visible. */
@@ -68,6 +69,25 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
       tabs.find((tb) => tb.alias === initialAlias);
     return match?.key ?? tabs[0]?.key ?? '';
   });
+  // A prompt the page URL carried (`/agent/<alias>?q=…`), for the pane the link
+  // opened: the one active on mount. It is read once here and handed over once
+  // by `takeUrlPrompt`, which also drops the parameter from the address bar, so
+  // neither a reload nor StrictMode's second effect run puts the text in twice.
+  const [urlPrompt] = useState(() => ({
+    paneKey: activeKey,
+    text: splitUrlPrompt(window.location.search).prompt,
+  }));
+  const urlPromptTakenRef = useRef(false);
+  const takeUrlPrompt = useCallback((): string | null => {
+    if (urlPromptTakenRef.current) return null;
+    urlPromptTakenRef.current = true;
+    const { search } = splitUrlPrompt(window.location.search);
+    if (search !== window.location.search) {
+      const rest = `${window.location.pathname}${search}${window.location.hash}`;
+      try { window.history.replaceState(window.history.state, '', rest); } catch { /* noop */ }
+    }
+    return urlPrompt.text;
+  }, [urlPrompt]);
   const [layout, setLayout] = useState<WorkspaceLayout>(persisted.current.layout ?? 'tabs');
   const [splitKeys, setSplitKeys] = useState<[string, string | null]>(
     persisted.current.splitKeys ?? ['', null],
@@ -366,7 +386,11 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
                 reservedSessionIds={reservedByKey[tab.key]}
                 onSessionChange={onSessionChangeFor(tab.key)}
               >
-                <AgentChatInner agentAlias={tab.alias} onStatus={onStatusFor(tab.key)} />
+                <AgentChatInner
+                  agentAlias={tab.alias}
+                  onStatus={onStatusFor(tab.key)}
+                  takeUrlPrompt={tab.key === urlPrompt.paneKey ? takeUrlPrompt : undefined}
+                />
               </AgentProvider>
             </div>
           );

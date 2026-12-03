@@ -605,6 +605,33 @@ const LEGACY_LAYOUT_PATHS: &[&[&str]] = &[
     &["channels", "feishu"],
 ];
 
+/// Channel types the V3 layout had that were retired later, so
+/// [`crate::schema::v2::V3_CHANNEL_TYPES`] no longer lists them. Their aliases
+/// (`[channels.irc.lobby]`) are still sections only the V3 layout has, and
+/// [`unversioned_shape`] reads them as V3 evidence; the current layout then
+/// drops them with a notice (see [`RETIRED_KEYS`]). Listed by hand: not every
+/// retired `[channels.<key>]` was a channel type (`notion` never was). A type
+/// listed here that `V3_CHANNEL_TYPES` still has is read as a live type.
+const RETIRED_V3_CHANNEL_TYPES: &[&str] = &["wati", "irc", "twitch", "voice_duplex"];
+
+/// The first section of a [`RETIRED_V3_CHANNEL_TYPES`] type, under any
+/// spelling of `channels`, that holds aliases and nothing else, or `None`.
+/// One that is empty or holds fields directly is evidence of neither layout:
+/// either reading drops it.
+fn retired_channel_aliases(table: &toml::Table) -> Option<String> {
+    spellings_of(&["channels"])
+        .into_iter()
+        .find_map(|spelling| {
+            let root = spelling[0];
+            let channels = table.get(root)?.as_table()?;
+            RETIRED_V3_CHANNEL_TYPES.iter().find_map(|kind| {
+                let section = channels.get(*kind)?.as_table()?;
+                (!section.is_empty() && section.values().all(toml::Value::is_table))
+                    .then(|| format!("{root}.{kind}"))
+            })
+        })
+}
+
 /// How a config with no `schema_version` key is to be read.
 ///
 /// A missing key historically meant V1, since V1 files predate the key. But a
@@ -623,7 +650,8 @@ const LEGACY_LAYOUT_PATHS: &[&[&str]] = &[
 /// - an alias-keyed section, `providers.models.<family>` or `channels.<type>`
 ///   (also under `channels_config`, a spelling the current schema accepts),
 ///   meaning a table whose every value is a table
-///   (`[providers.models.ollama.default]`, `[channels.discord.work]`);
+///   (`[providers.models.ollama.default]`, `[channels.discord.work]`), for a
+///   current channel type or one in [`RETIRED_V3_CHANNEL_TYPES`];
 /// - a child table of a section holding V2 fields that is not one of those
 ///   fields with what it actually holds (see [`holds_a_v2_field`]), so a V3
 ///   alias beside them;
@@ -739,6 +767,11 @@ fn unversioned_shape(table: &toml::Table) -> UnversionedShape {
     }
     if current.is_none() {
         current = v3_only_destination(table);
+    }
+    // Weighed last, so a file with other V3 evidence is described by it.
+    if current.is_none() {
+        current =
+            retired_channel_aliases(table).map(|path| format!("`[{path}]` is in the V3 layout"));
     }
 
     match (current, legacy) {
@@ -1530,7 +1563,7 @@ pub struct GenerateOptions<'a> {
     /// Encrypt secret-bearing string values in the output. Works at every
     /// schema version via [`encrypt_secret_strings`], which walks the TOML
     /// and ChaCha20-Poly1305-encrypts any leaf whose key name appears in
-    /// `SECRET_KEY_NAMES`.
+    /// `secret_key_names()`.
     pub encrypt_secrets: bool,
     /// Directory containing (or to receive) the `.secret_key` used for
     /// `enc2:` encryption. Required when `encrypt_secrets` is true. The
@@ -2054,18 +2087,21 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     let backup_path = parent.join(format!("{file_name}.backup"));
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
 
-    // 1. Write migrated content to temp + fsync.
+    // 1. Write migrated content to temp with owner-only permissions + fsync.
     {
-        let mut temp = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)
-            .with_context(|| {
-                format!(
-                    "failed to create temporary migrated config at {}",
-                    temp_path.display()
-                )
-            })?;
+        let mut temp_opts = std::fs::OpenOptions::new();
+        temp_opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            temp_opts.mode(0o600);
+        }
+        let mut temp = temp_opts.open(&temp_path).with_context(|| {
+            format!(
+                "failed to create temporary migrated config at {}",
+                temp_path.display()
+            )
+        })?;
         std::io::Write::write_all(&mut temp, migrated.as_bytes()).with_context(|| {
             format!(
                 "failed to write migrated config to {}",
@@ -2080,15 +2116,14 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         })?;
     }
 
-    // 2. Backup original BEFORE touching the destination. Copy gets a fresh inode.
-    std::fs::copy(path, &backup_path).with_context(|| {
+    // 2. Publish a private backup before touching the destination.
+    replace_private_backup(path, &backup_path).with_context(|| {
         format!(
             "failed to write backup {} before migration (temp file intact at {})",
             backup_path.display().to_string(),
             temp_path.display().to_string(),
         )
     })?;
-
     // 3. Atomic rename. On failure, restore from backup so the operator
     //    never observes a partial write.
     if let Err(rename_err) = std::fs::rename(&temp_path, path) {
@@ -2330,6 +2365,18 @@ struct PrivateCopy {
 }
 
 impl PrivateCopy {
+    fn create(path: std::path::PathBuf) -> std::io::Result<(Self, std::fs::File)> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        Ok((Self { path }, file))
+    }
+
     fn write(config_path: &Path, version: u32, original: &[u8]) -> Result<Self> {
         use std::io::Write as _;
         let file_name = config_file_name(config_path)?;
@@ -2338,15 +2385,7 @@ impl PrivateCopy {
             uuid::Uuid::new_v4()
         ));
         let failed = || backup_failed(config_path, &path);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path).with_context(failed)?;
-        let copy = Self { path: path.clone() };
+        let (copy, mut file) = Self::create(path.clone()).with_context(failed)?;
         #[cfg(test)]
         tests::run_version_backup_hook(config_path, tests::BackupStage::Copying);
         file.write_all(original)
@@ -2354,6 +2393,18 @@ impl PrivateCopy {
             .with_context(failed)?;
         Ok(copy)
     }
+}
+
+/// Publish a durable backup without inheriting the source file's permissions.
+pub(crate) fn replace_private_backup(source: &Path, backup: &Path) -> Result<()> {
+    let temp_path = backup.with_extension(format!("backup.tmp-{}", uuid::Uuid::new_v4()));
+    let mut original = std::fs::File::open(source)?;
+    let (copy, mut file) = PrivateCopy::create(temp_path)?;
+    std::io::copy(&mut original, &mut file)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&copy.path, backup)?;
+    sync_parent(backup)
 }
 
 impl Drop for PrivateCopy {
@@ -2416,7 +2467,9 @@ fn hard_link_for_backup(original: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 /// Fsync the directory entry so a subsequent rename inside it is durable.
-/// No-op on platforms where directory fsync isn't a meaningful primitive.
+/// Uses `FILE_FLAG_BACKUP_SEMANTICS` on Windows, tolerating the expected
+/// `ERROR_ACCESS_DENIED` (5) from `FlushFileBuffers` on directory handles while
+/// propagating directory-open and all other flush errors.
 #[allow(clippy::unused_async)] // kept sync to mirror Config::save()'s helper
 fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -2431,12 +2484,36 @@ fn sync_directory(path: &Path) -> Result<()> {
             format!("failed to fsync directory: {}", path.display().to_string())
         })?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Best-effort: open + drop. Windows doesn't provide a portable
-        // directory-fsync primitive in std; the rename itself is durable
-        // on NTFS.
-        let _ = std::fs::File::open(path);
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "failed to open directory for fsync: {}",
+                    path.display().to_string()
+                )
+            })?;
+        if let Err(e) = dir.sync_all() {
+            if e.raw_os_error() != Some(5) {
+                return Err(e).with_context(|| {
+                    format!("failed to fsync directory: {}", path.display().to_string())
+                });
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = std::fs::File::open(path).with_context(|| {
+            format!(
+                "failed to open directory for fsync: {}",
+                path.display().to_string()
+            )
+        })?;
     }
     Ok(())
 }
@@ -5804,10 +5881,28 @@ enabled = "not-a-bool"
         // Minimal V1 input (no schema_version) so migration runs.
         std::fs::write(&path, "default_model_provider = \"openai\"\nfoo = 1\n").unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
         let report = migrate_file_in_place(&path)
             .expect("migration succeeds")
             .expect("migration ran (V1 input)");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&report.backup_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         // Backup retains the original content verbatim.
         let backup = std::fs::read_to_string(&report.backup_path).unwrap();
         assert!(
@@ -6080,6 +6175,96 @@ mention_only = false
             !notices.contains(&MigrationNotice::AssumedV1),
             "a V3 reading is not the V1 assumption"
         );
+    }
+
+    /// A file whose only V3 evidence is an alias of a retired channel type.
+    /// Read as V1, the empty `[channels.matrix]` beside it became a `default`
+    /// alias with no homeserver.
+    #[test]
+    fn a_retired_channel_alias_is_still_v3_evidence() {
+        for (root, kind, reason_id) in [
+            ("channels", "irc", "cli-config-retired-reason-irc"),
+            ("channels", "twitch", "cli-config-retired-reason-twitch"),
+            ("channels", "wati", "cli-config-retired-reason-wati"),
+            ("channels_config", "irc", "cli-config-retired-reason-irc"),
+        ] {
+            let raw = format!("[{root}.matrix]\n\n[{root}.{kind}.lobby]\nenabled = true\n");
+            let v: toml::Value = toml::from_str(&raw).unwrap();
+            assert_eq!(
+                detect_version(&v).unwrap(),
+                INFERRED_SCHEMA_VERSION,
+                "{raw}"
+            );
+
+            let (migrated, notices) = migrate_file_with_notices(&raw).unwrap().unwrap();
+            assert_eq!(notices.first(), Some(&MigrationNotice::InferredV3), "{raw}");
+            let removed: Vec<(&str, Option<&str>)> = notices
+                .iter()
+                .filter_map(|notice| match notice {
+                    MigrationNotice::Removed { path, reason } => {
+                        Some((path.as_str(), retirement_reason_id(reason)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let path = format!("{root}.{kind}");
+            assert_eq!(removed, [(path.as_str(), Some(reason_id))], "{raw}");
+            assert!(!migrated.contains(kind), "{migrated}");
+            let config = migrate_to_current(&migrated).unwrap();
+            assert!(config.channels.matrix.is_empty(), "{migrated}");
+
+            let load = migrate_to_current_salvaged(&raw);
+            assert_eq!(load.notices.first(), Some(&MigrationNotice::InferredV3));
+            assert!(
+                load.dropped.is_empty() && load.dropped_security.is_empty(),
+                "{raw}: {:?} {:?}",
+                load.dropped,
+                load.dropped_security
+            );
+            assert!(load.config.channels.matrix.is_empty(), "{raw}");
+        }
+
+        // Beside a setting only an older layout has, the file mixes layouts
+        // and is refused, as with the aliases of a live channel type.
+        let raw = "api_key = \"legacy\"\n\n[channels.irc.lobby]\nenabled = true\n";
+        let err = detect_version(&toml::from_str(raw).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mixes layouts") && err.contains("`[channels.irc]`"),
+            "{err}"
+        );
+    }
+
+    /// An empty retired channel section, or one holding fields directly (the
+    /// V1 and V2 shape), is evidence of neither layout: either reading drops
+    /// it. Only its aliases are V3 evidence.
+    #[test]
+    fn an_empty_or_flat_retired_channel_section_is_no_layout_evidence() {
+        for (raw, expected) in [
+            ("[channels.matrix]\n\n[channels.irc]\n", 1),
+            ("[channels.irc]\nserver = \"irc.example\"\n", 1),
+            (
+                "[channels.matrix]\n\n[channels.irc]\nserver = \"irc.example\"\n",
+                1,
+            ),
+            ("[channels_config.twitch]\nbot_username = \"bot\"\n", 1),
+            (
+                "[channels.irc]\nserver = \"irc.example\"\n\n\
+                 [channels.irc.lobby]\nserver = \"irc.example\"\n",
+                1,
+            ),
+            (
+                "[channels.telegram.main]\nbot_token = \"t\"\n\n\
+                 [channels.wati]\napi_token = \"t\"\n",
+                INFERRED_SCHEMA_VERSION,
+            ),
+            // Retired too, but never a channel type.
+            ("[channels.notion.main]\ntoken = \"t\"\n", 1),
+        ] {
+            let v: toml::Value = toml::from_str(raw).unwrap();
+            assert_eq!(detect_version(&v).unwrap(), expected, "{raw}");
+        }
     }
 
     #[test]
@@ -8056,6 +8241,38 @@ mention_only = false
                     "`{channel_type}` is a live channel type and cannot be retired"
                 );
             }
+        }
+    }
+
+    /// A retired channel type stays V3 evidence in a file with no
+    /// `schema_version`, so retiring one lists it in
+    /// `RETIRED_V3_CHANNEL_TYPES`; `notion` was never a channel type. Every
+    /// type listed there is retired or still live, and the scan finds an alias
+    /// of each, whether or not the live scan also does.
+    #[test]
+    fn every_retired_channel_type_is_listed_as_v3_evidence() {
+        for key in RETIRED_KEYS {
+            if let ["channels", channel_type] = key.path {
+                assert!(
+                    RETIRED_V3_CHANNEL_TYPES.contains(channel_type) || *channel_type == "notion",
+                    "`channels.{channel_type}` is retired but not in RETIRED_V3_CHANNEL_TYPES"
+                );
+            }
+        }
+        for channel_type in RETIRED_V3_CHANNEL_TYPES {
+            assert!(
+                retired_key_covering(&["channels", *channel_type]).is_some()
+                    || crate::schema::v2::V3_CHANNEL_TYPES.contains(channel_type),
+                "`{channel_type}` is neither retired nor a channel type"
+            );
+        }
+        for channel_type in ["wati", "irc", "twitch", "voice_duplex"] {
+            let section: toml::Table =
+                toml::from_str(&format!("[channels.{channel_type}.main]\n")).unwrap();
+            assert_eq!(
+                retired_channel_aliases(&section),
+                Some(format!("channels.{channel_type}"))
+            );
         }
     }
 

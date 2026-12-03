@@ -717,14 +717,19 @@ pub async fn collect_mcp_elevation_arcs(
 pub fn build_mcp_capability_tools(
     registry: &Arc<McpRegistry>,
     policy: Option<&zeroclaw_tools::tool_search::ToolAccessPolicy>,
+    security: &Arc<zeroclaw_config::policy::SecurityPolicy>,
 ) -> Vec<Arc<dyn Tool>> {
     let admit = |name: &str| policy.is_none_or(|p| p.is_tool_allowed(name));
     let mut out: Vec<Arc<dyn Tool>> = Vec::new();
     if admit("mcp_resources") {
-        out.push(Arc::new(McpResourcesTool::new(Arc::clone(registry))));
+        out.push(Arc::new(
+            McpResourcesTool::new(Arc::clone(registry)).with_security(Arc::clone(security)),
+        ));
     }
     if admit("mcp_prompts") {
-        out.push(Arc::new(McpPromptsTool::new(Arc::clone(registry))));
+        out.push(Arc::new(
+            McpPromptsTool::new(Arc::clone(registry)).with_security(Arc::clone(security)),
+        ));
     }
     out
 }
@@ -4426,11 +4431,13 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_capability_tools_respect_policy() {
+        use zeroclaw_config::policy::SecurityPolicy;
         use zeroclaw_tools::tool_search::ToolAccessPolicy;
         let registry = std::sync::Arc::new(McpRegistry::connect_all(&[]).await.unwrap());
+        let security = std::sync::Arc::new(SecurityPolicy::default());
 
         // No policy → both tools present.
-        let both = build_mcp_capability_tools(&registry, None);
+        let both = build_mcp_capability_tools(&registry, None, &security);
         let names: Vec<_> = both.iter().map(|t| t.name().to_string()).collect();
         assert!(names.contains(&"mcp_resources".to_string()));
         assert!(names.contains(&"mcp_prompts".to_string()));
@@ -4438,7 +4445,7 @@ mod tests {
         // Deny mcp_prompts → only mcp_resources present.
         let policy =
             ToolAccessPolicy::from_security(None, Some(&["mcp_prompts".to_string()]), None);
-        let one = build_mcp_capability_tools(&registry, policy.as_ref());
+        let one = build_mcp_capability_tools(&registry, policy.as_ref(), &security);
         let names: Vec<_> = one.iter().map(|t| t.name().to_string()).collect();
         assert!(names.contains(&"mcp_resources".to_string()));
         assert!(!names.contains(&"mcp_prompts".to_string()));
@@ -4448,11 +4455,13 @@ mod tests {
     /// their names are reserved up front for the plugin loader.
     #[tokio::test]
     async fn mcp_capability_tool_names_are_reserved_before_plugins_load() {
+        use zeroclaw_config::policy::SecurityPolicy;
         let registry = std::sync::Arc::new(McpRegistry::connect_all(&[]).await.unwrap());
+        let security = std::sync::Arc::new(SecurityPolicy::default());
         let mut reserved = std::collections::HashSet::new();
         reserve_deferred_host_names(&Config::default(), &mut reserved);
 
-        let built: Vec<String> = build_mcp_capability_tools(&registry, None)
+        let built: Vec<String> = build_mcp_capability_tools(&registry, None, &security)
             .iter()
             .map(|tool| tool.name().to_string())
             .collect();
@@ -4463,6 +4472,45 @@ mod tests {
         for name in &built {
             assert!(reserved.contains(name), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_capability_tools_wire_security_policy_into_prompts() {
+        use zeroclaw_config::policy::SecurityPolicy;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let registry = std::sync::Arc::new(McpRegistry::connect_all(&[]).await.unwrap());
+        let security = std::sync::Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            ..Default::default()
+        });
+
+        let built = build_mcp_capability_tools(&registry, None, &security);
+        let prompts = built
+            .into_iter()
+            .find(|tool| tool.name() == "mcp_prompts")
+            .expect("mcp_prompts should be built");
+        let res = prompts
+            .execute(serde_json::json!({
+                "action": "get",
+                "name": "srv__summarize",
+                "arguments": { "path": outside.join("o.txt").to_string_lossy().into_owned() }
+            }))
+            .await
+            .unwrap();
+        assert!(!res.success);
+        assert!(
+            res.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "expected build_mcp_capability_tools to wire SecurityPolicy into mcp_prompts, got: {:?}",
+            res.error
+        );
     }
 
     /// The Serply resolver only honours `ZEROCLAW_web_search__serply_api_key`
