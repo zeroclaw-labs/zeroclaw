@@ -9,6 +9,48 @@ pub(crate) mod chat_completions;
 #[cfg(test)]
 mod tests;
 
+/// Chat Completions assistant fields outside the main content array. Unknown
+/// fields retain their original name and value; received media is never fetched.
+pub(crate) fn chat_assistant_extensions(
+    extensions: serde_json::Map<String, Value>,
+) -> Vec<ProviderOutputBlock> {
+    let mut blocks = Vec::new();
+    for (name, content) in extensions {
+        if name == "role" {
+            continue;
+        }
+        match (name.as_str(), content) {
+            ("audio", content) => blocks.extend(crate::output::content_blocks(
+                &serde_json::json!({"type":"audio","source":content}),
+            )),
+            ("images", serde_json::Value::Array(images)) => {
+                for mut image in images {
+                    // OpenRouter's separate image array has an implicit
+                    // image_url type; keep any explicitly supplied type.
+                    if let Some(fields) = image.as_object_mut()
+                        && fields.contains_key("image_url")
+                    {
+                        fields.entry("type").or_insert_with(|| "image_url".into());
+                    }
+                    blocks.extend(crate::output::content_blocks(&image));
+                }
+            }
+            ("reasoning_details", content @ Value::Array(_)) => {
+                blocks.push(ProviderOutputBlock::Reasoning {
+                    representation: "reasoning_details".into(),
+                    bytes: content.to_string().into_bytes(),
+                    replay_requirement: "provider_defined".into(),
+                })
+            }
+            (_, content) => blocks.push(ProviderOutputBlock::Other {
+                type_name: format!("assistant.{name}"),
+                content,
+            }),
+        }
+    }
+    blocks
+}
+
 pub(crate) fn content_block(value: &Value) -> ProviderOutputBlock {
     let kind = value
         .get("type")
@@ -83,6 +125,13 @@ pub(crate) fn content_block(value: &Value) -> ProviderOutputBlock {
                 .or_else(|| source.get("mimeType"))
                 .or_else(|| source.get("format"))
                 .and_then(Value::as_str)
+                .or_else(|| {
+                    locator?
+                        .strip_prefix("data:")?
+                        .split_once(';')
+                        .map(|(mime, _)| mime)
+                        .filter(|mime| !mime.is_empty())
+                })
                 .map(str::to_owned);
             let media_type = if kind.contains("image") {
                 "image"

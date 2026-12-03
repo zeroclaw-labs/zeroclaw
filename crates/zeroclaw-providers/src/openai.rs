@@ -294,21 +294,7 @@ impl From<RawNativeResponseMessage> for NativeResponseMessage {
                 ));
             }
         }
-        for (name, content) in raw.extensions {
-            if name == "role" {
-                continue;
-            }
-            if name == "audio" {
-                output_blocks.extend(crate::output::content_blocks(
-                    &serde_json::json!({"type":"audio","source":content}),
-                ));
-            } else {
-                output_blocks.push(ProviderOutputBlock::Other {
-                    type_name: format!("assistant.{name}"),
-                    content,
-                });
-            }
-        }
+        output_blocks.extend(crate::output::chat_assistant_extensions(raw.extensions));
         Self {
             content,
             reasoning_content: raw.reasoning_content,
