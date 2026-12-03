@@ -3844,6 +3844,14 @@ data: {\"type\":\"message_stop\"}\n\n",
     async fn operator_chat_refuses_a_prompt_after_the_agent_is_disabled() {
         let mut fixture = ParkedTurnFixture::spawn().await;
         let (mut client, _) = fixture.connect("ws-disabled-after-open").await;
+        // The greeting precedes asynchronous history restoration. Finish one
+        // turn so this tests revoking an established conversation, rather than
+        // revoking its setup (which closes the socket before it can be reused).
+        fixture
+            .start_parked_turn(&mut client, "establish the conversation")
+            .await;
+        fixture.release_next();
+        next_frame_of(&mut client, "done").await;
 
         let mut disabled = fixture.state.config.snapshot();
         disabled
