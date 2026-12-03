@@ -72,7 +72,11 @@ pub struct EstopState {
     ///   does not write it: the number is persisted by the next engage or
     ///   resume. Two starts with no engage or resume between them hand out the
     ///   same number, and for the same contents, because the file did not
-    ///   change. A start with no state file counts from `1`.
+    ///   change. A start with no state file counts from `1`. The one start
+    ///   that does write is the one that replaces an unreadable or unparsable
+    ///   file with the fail-closed state: it writes that state with the number
+    ///   it hands out, so the next start hands out one more, for the same
+    ///   contents.
     /// - A snapshot with `durable == true` means the file holds its state. A
     ///   snapshot with `durable == false` means the daemon could not confirm
     ///   that: usually the write failed and the file holds an older state, so
@@ -996,6 +1000,88 @@ mod tests {
         assert_eq!(again.status().state, status.state);
     }
 
+    /// A write that failed is not lost for good: the stop it engaged is live in
+    /// memory, so the next transaction whose write succeeds saves it too, is
+    /// acknowledged as durable again, and a restart then recovers both.
+    #[test]
+    fn a_write_that_failed_is_covered_by_the_next_one_that_succeeds() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("estop-state.json");
+        let cfg = estop_config(&state_path);
+        let first = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let before = first
+            .engage(EstopLevel::ToolFreeze(vec!["shell".into()]))
+            .unwrap();
+        assert!(before.durable);
+
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        let lost = first.engage(EstopLevel::KillAll).unwrap();
+        assert!(!lost.durable && lost.state.kill_all);
+
+        fs::remove_dir(&state_path).unwrap();
+        let saved = first
+            .engage(EstopLevel::ToolFreeze(vec!["file_write".into()]))
+            .unwrap();
+        assert!(saved.durable, "{:?}", saved.persist_error);
+        assert!(saved.persist_error.is_none());
+        assert!(saved.revision > lost.revision);
+        let on_disk: EstopState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert!(
+            on_disk.kill_all,
+            "the engage whose own write failed is saved by the next one"
+        );
+        assert_eq!(on_disk.revision, saved.revision);
+        drop(first);
+
+        let restarted = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let status = restarted.status();
+        assert!(status.state.kill_all, "the stop survives the restart");
+        assert_eq!(
+            status.state.frozen_tools,
+            vec!["file_write".to_string(), "shell".to_string()]
+        );
+        assert!(status.revision > saved.revision);
+    }
+
+    /// The start that replaces an unparsable file writes the replacement with
+    /// the number it hands out, so the next start hands out one more for the
+    /// same contents; from then on starts that change nothing share a number.
+    #[test]
+    fn a_start_that_replaces_an_unparsable_file_is_followed_by_a_higher_number() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("estop-state.json");
+        let cfg = estop_config(&state_path);
+        fs::write(&state_path, r#"{"kill_all": "yes", "revision": 41}"#).unwrap();
+
+        let first = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let first_status = first.status();
+        assert_eq!(first_status.revision, 42);
+        assert!(first_status.durable, "{:?}", first_status.persist_error);
+        drop(first);
+        let written: EstopState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(written.revision, 42, "the replacement carries its number");
+
+        let second = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let second_status = second.status();
+        assert_eq!(second_status.revision, 43);
+        assert_eq!(second_status.state.kill_all, first_status.state.kill_all);
+        assert_eq!(
+            second_status.state.frozen_tools,
+            first_status.state.frozen_tools
+        );
+        drop(second);
+
+        let third = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        assert_eq!(
+            third.status().revision,
+            43,
+            "a start that recovered the file intact does not write it"
+        );
+    }
+
     /// A file that no longer parses still says how far the numbering got;
     /// recovery continues from it instead of starting over.
     #[test]
@@ -1099,6 +1185,10 @@ mod tests {
             !status.durable && status.persist_error.is_some(),
             "the replacement state could not be saved, and the snapshot says so"
         );
+        assert_eq!(
+            status.revision, 1,
+            "a file that cannot be read gives no number to continue from"
+        );
     }
 
     #[test]
@@ -1139,6 +1229,22 @@ mod tests {
         assert!(engaged.state.kill_all);
         assert_eq!(engaged.revision, u64::MAX);
         assert!(authority.check_tool("shell").is_err());
+    }
+
+    /// At the top of the range the states after it share the last number: the
+    /// counter does not wrap to a number already handed out.
+    #[test]
+    fn a_saturated_revision_is_shared_by_the_states_after_it() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("estop-state.json");
+        fs::write(&state_path, format!(r#"{{"revision": {}}}"#, u64::MAX)).unwrap();
+        let authority = EstopAuthority::new(&estop_config(&state_path), dir.path(), None).unwrap();
+
+        let engaged = authority.engage(EstopLevel::KillAll).unwrap();
+        let resumed = authority.resume(ResumeSelector::KillAll, None).unwrap();
+        assert_eq!(engaged.revision, u64::MAX);
+        assert_eq!(resumed.revision, u64::MAX);
+        assert!(!resumed.state.kill_all);
     }
 
     #[test]
@@ -1189,12 +1295,17 @@ mod tests {
         let state_path = dir.path().join("estop-state.json");
         let cfg = estop_config(&state_path);
         let authority = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
-        authority.engage(EstopLevel::KillAll).unwrap();
+        let engaged = authority.engage(EstopLevel::KillAll).unwrap();
 
         fs::remove_file(&state_path).unwrap();
         fs::create_dir(&state_path).unwrap();
         assert!(authority.resume(ResumeSelector::KillAll, None).is_err());
         assert!(authority.check_tool("shell").is_err());
+        assert_eq!(
+            authority.status().revision,
+            engaged.revision,
+            "a resume that was not saved publishes no revision"
+        );
     }
 
     /// The file is replaced but its directory cannot be opened to sync: the
@@ -1235,6 +1346,46 @@ mod tests {
         let on_disk: EstopState =
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert!(!on_disk.kill_all, "memory and file must agree");
+    }
+
+    /// The same for an engage: the file is replaced but its directory cannot
+    /// be opened to sync, so the stop is live and the file holds it, and the
+    /// snapshot still reports that it is not known to be durable.
+    #[cfg(unix)]
+    #[test]
+    fn an_engage_whose_directory_sync_fails_is_applied_and_reported_not_durable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let state_path = state_dir.join("estop-state.json");
+        let cfg = estop_config(&state_path);
+        let authority = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let can_open = fs::File::open(&state_dir).is_ok();
+        let result = if can_open {
+            None
+        } else {
+            Some(authority.engage(EstopLevel::KillAll))
+        };
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(result) = result else {
+            return;
+        };
+
+        let snapshot = result.expect("an engage always applies in memory");
+        assert!(snapshot.state.kill_all);
+        assert!(!snapshot.durable);
+        assert!(snapshot.persist_error.is_some());
+        assert!(authority.check_tool("shell").is_err());
+        let on_disk: EstopState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert!(
+            on_disk.kill_all,
+            "the file was replaced, so it holds the stop"
+        );
     }
 
     #[cfg(unix)]
