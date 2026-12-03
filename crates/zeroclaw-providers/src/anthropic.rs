@@ -4977,7 +4977,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn should_cache_conversation_short() {
-        let messages = vec![
+        let messages = [
             ChatMessage {
                 timestamp: None,
                 tool_calls: Vec::new(),
