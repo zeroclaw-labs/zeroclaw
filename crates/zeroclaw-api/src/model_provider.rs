@@ -982,6 +982,12 @@ impl StreamChunk {
 /// agent loops can preserve native tool semantics without parsing payload text.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    /// Protocol position of the immediately following semantic segment.
+    /// Offsets refer to the original content observed by capture.
+    ContentPosition(ProviderContentPosition),
+    /// A complete non-text/opaque content block. Text and tool
+    /// deltas retain their existing streaming variants; this is never flattened.
+    OutputBlock(ProviderOutputBlock),
     /// Text delta from the assistant.
     TextDelta(StreamChunk),
     /// Transient, human-readable thinking progress. Surfaced to the user
@@ -997,12 +1003,24 @@ pub enum StreamEvent {
     ToolCall(ToolCall),
     /// A tool call that was already executed by the model_provider (e.g. Claude Code proxy).
     /// Emitted for observability only — not re-executed by the agent's dispatcher.
-    PreExecutedToolCall { name: String, args: String },
+    PreExecutedToolCall {
+        /// Actual provider identity; absence must not be replaced by a name.
+        provider_call_id: Option<String>,
+        name: String,
+        args: String,
+    },
     /// The result of a pre-executed tool call.
-    PreExecutedToolResult { name: String, output: String },
+    PreExecutedToolResult {
+        provider_call_id: Option<String>,
+        name: String,
+        output: String,
+    },
     /// Token usage reported by the provider, typically just before [`StreamEvent::Final`].
     /// Providers that do not surface usage in streaming responses simply omit this event.
     Usage(TokenUsage),
+    /// Adapter-classified protocol evidence, separate from message content.
+    /// Authentication headers and credentials must never enter this value.
+    ProtocolMetadata(serde_json::Value),
     /// Stream has completed.
     Final,
 }

@@ -110,6 +110,15 @@ An empty list means only the existing projections were supplied, not that a
 response contained no content. Typed text, tool calls, or media count as terminal
 content; reasoning, protocol evidence, and unknown blocks alone do not.
 
+The streaming contract has matching `ContentPosition`, `OutputBlock`, and
+`ProtocolMetadata` events. Dispatch wrappers forward these unchanged; they are
+not rendered as text or executed as tool calls. `PreExecutedToolCall` and
+`PreExecutedToolResult` also carry an optional original `provider_call_id`; an
+absent ID must not be replaced with a tool name. Existing adapters leave it absent
+until their decoder supplies the original identity. Existing visible-progress
+correlation remains separate from durable provider identity. These are staged
+capture capabilities; active protocol decoding is connected in dependent layers.
+
 ## Code references
 
 - `crates/zeroclaw-api/src/model_provider.rs`: `ModelProvider` trait, `StreamEvent` enum

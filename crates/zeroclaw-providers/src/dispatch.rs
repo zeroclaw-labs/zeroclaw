@@ -1821,6 +1821,7 @@ mod tests {
         Error,
         Eof,
         Pending,
+        TypedEvidence,
     }
 
     struct AccountingStreamFake {
@@ -1866,8 +1867,94 @@ mod tests {
                 }
                 AccountingStreamMode::Eof => stream::empty().boxed(),
                 AccountingStreamMode::Pending => stream::pending().boxed(),
+                AccountingStreamMode::TypedEvidence => {
+                    use crate::traits::{ProviderContentPosition, ProviderOutputBlock};
+                    stream::iter(vec![
+                        Ok(StreamEvent::ContentPosition(ProviderContentPosition {
+                            output_index: 7,
+                            content_index: Some(2),
+                        })),
+                        Ok(StreamEvent::OutputBlock(ProviderOutputBlock::Reasoning {
+                            representation: "signed_thinking".into(),
+                            bytes: vec![0, 255, 13, 10],
+                            replay_requirement: "provider_defined".into(),
+                        })),
+                        Ok(StreamEvent::OutputBlock(ProviderOutputBlock::Other {
+                            type_name: "vendor.future".into(),
+                            content: serde_json::json!({"alpha": [0, 1]}),
+                        })),
+                        Ok(StreamEvent::ProtocolMetadata(
+                            serde_json::json!({"request_id": "request-1"}),
+                        )),
+                        Ok(StreamEvent::PreExecutedToolCall {
+                            provider_call_id: Some("call-1".into()),
+                            name: "shell".into(),
+                            args: "{}".into(),
+                        }),
+                        Ok(StreamEvent::PreExecutedToolResult {
+                            provider_call_id: Some("call-1".into()),
+                            name: "shell".into(),
+                            output: "ok".into(),
+                        }),
+                        Ok(StreamEvent::Final),
+                    ])
+                    .boxed()
+                }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn direct_stream_preserves_typed_evidence_order_and_provider_call_identity() {
+        use crate::traits::ProviderOutputBlock;
+
+        let scope = AccountedChatScope::new();
+        let provider = AccountingStreamFake {
+            mode: AccountingStreamMode::TypedEvidence,
+        };
+        let messages = [ChatMessage::user("hello")];
+        let events = scope
+            .scope(async {
+                ProviderDispatch::from_ref(&provider)
+                    .stream_chat(
+                        ChatRequest::new(&messages),
+                        "served-model",
+                        None,
+                        StreamOptions::new(true),
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await;
+        let [
+            Ok(StreamEvent::ContentPosition(position)),
+            Ok(StreamEvent::OutputBlock(ProviderOutputBlock::Reasoning { bytes, .. })),
+            Ok(StreamEvent::OutputBlock(ProviderOutputBlock::Other { type_name, content })),
+            Ok(StreamEvent::ProtocolMetadata(metadata)),
+            Ok(StreamEvent::PreExecutedToolCall {
+                provider_call_id: call_id,
+                ..
+            }),
+            Ok(StreamEvent::PreExecutedToolResult {
+                provider_call_id: result_id,
+                ..
+            }),
+            Ok(StreamEvent::Final),
+        ] = events.as_slice()
+        else {
+            panic!("dispatch changed typed stream order or content: {events:?}");
+        };
+        assert_eq!(
+            (position.output_index, position.content_index),
+            (7, Some(2))
+        );
+        assert_eq!(bytes, &[0, 255, 13, 10]);
+        assert_eq!(type_name, "vendor.future");
+        assert_eq!(content, &serde_json::json!({"alpha": [0, 1]}));
+        assert_eq!(metadata["request_id"], "request-1");
+        assert_eq!(call_id.as_deref(), Some("call-1"));
+        assert_eq!(result_id, call_id);
+        assert!(scope.take().accepted_route().is_some());
     }
 
     #[tokio::test]

@@ -285,6 +285,12 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
         };
         match event {
             StreamEvent::Final => break,
+            // Structured evidence belongs to the provider capture boundary.
+            // This projection consumes only the existing visible/tool events;
+            // current adapters do not emit ordered blocks in this layer.
+            StreamEvent::ContentPosition(_)
+            | StreamEvent::OutputBlock(_)
+            | StreamEvent::ProtocolMetadata(_) => {}
             StreamEvent::Usage(usage) => {
                 outcome.usage = Some(usage);
             }
@@ -322,7 +328,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
             // Pre-executed tool events are for observability only: they are
             // relayed as TurnEvents but do not affect the agent's tool
             // dispatch loop.
-            StreamEvent::PreExecutedToolCall { name, args } => {
+            StreamEvent::PreExecutedToolCall { name, args, .. } => {
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = Uuid::new_v4().to_string();
@@ -341,7 +347,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
                         .await;
                 }
             }
-            StreamEvent::PreExecutedToolResult { name, output } => {
+            StreamEvent::PreExecutedToolResult { name, output, .. } => {
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = pre_executed_ids

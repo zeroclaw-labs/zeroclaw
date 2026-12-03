@@ -48448,12 +48448,14 @@ mod tests {
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolCall {
                         name: "read".into(),
                         args: "{}".into(),
+                        provider_call_id: None,
                     },
                 ));
                 initial.push(Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolResult {
                         name: "read".into(),
                         output: "streamed tool result".into(),
+                        provider_call_id: None,
                     },
                 ));
             }
