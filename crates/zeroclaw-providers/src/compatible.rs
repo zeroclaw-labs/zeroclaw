@@ -3395,7 +3395,7 @@ fn parse_chat_response_body(name: &str, body: &str) -> anyhow::Result<ApiChatRes
                     })),
                 "compatible: unexpected chat-completions payload"
             );
-            anyhow::Error::msg(format!(
+            anyhow::Error::new(error).context(format!(
                 "{name} API returned an unexpected chat-completions payload; body={sanitized}"
             ))
         })
