@@ -32,9 +32,43 @@ fn regular_file(file: File) -> std::io::Result<File> {
     Ok(file)
 }
 
-/// Convert an I/O failure at the common filesystem boundary.
+/// Convert a physical storage failure at the shared filesystem boundary.
 pub(super) fn storage(error: impl std::fmt::Display) -> AppendError {
     AppendError::StorageUnavailable(error.to_string())
+}
+
+/// Sync control-file publication using the same platform contract as config
+/// publication. Windows cannot flush directory handles (ERROR_ACCESS_DENIED);
+/// files must be synced before rename. JSONL commits use their stricter path.
+pub(super) fn sync_directory(path: &Path) -> Result<(), AppendError> {
+    #[cfg(unix)]
+    {
+        File::open(path)
+            .and_then(|directory| directory.sync_all())
+            .map_err(storage)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .map_err(storage)?;
+        match directory.sync_all() {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(5) => Ok(()),
+            Err(error) => Err(storage(error)),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(AppendError::StorageUnavailable(
+            "session publication unsupported on this platform".into(),
+        ))
+    }
 }
 
 /// Read access never creates a missing object or follows a substituted link.
@@ -49,22 +83,6 @@ pub(super) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader(path)?.read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-pub(super) fn sync_directory(path: &Path) -> Result<(), AppendError> {
-    #[cfg(unix)]
-    {
-        File::open(path)
-            .and_then(|file| file.sync_all())
-            .map_err(storage)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Err(AppendError::StorageUnavailable(
-            "JSONL directory durability is unsupported on this platform".into(),
-        ))
-    }
 }
 
 pub(super) fn directory(path: &Path) -> Result<(), AppendError> {

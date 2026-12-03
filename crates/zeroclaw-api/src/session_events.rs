@@ -20,6 +20,7 @@ pub mod projection;
 mod provider_observation;
 pub mod rules;
 pub mod search;
+pub mod transcript;
 pub mod views;
 pub use codec::*;
 pub use provider_observation::order_provider_segments;

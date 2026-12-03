@@ -1,5 +1,5 @@
 //! Immutable batch segments and one atomic commit root. Orphans are never read.
-use super::filesystem::{storage, sync_directory};
+use super::filesystem::storage;
 use super::*;
 use parking_lot::MutexGuard;
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,340 @@ pub struct JsonlEventStore {
     index: Mutex<Snapshot>,
 }
 impl JsonlEventStore {
+    pub(super) fn temporary_sessions(&self) -> Result<Vec<SessionStreamId>, AppendError> {
+        let _guard = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let mut sessions = std::collections::BTreeSet::new();
+        for (_, id) in snapshot.rows.values().flatten() {
+            let event = snapshot
+                .history
+                .get_event(id)
+                .ok_or_else(|| AppendError::Corrupt("event index missing".into()))?;
+            if let zeroclaw_api::session_events::EventData::SessionMetadataChanged {
+                field,
+                new_value_ref,
+            } = &event.body.data
+                && field == "session_kind"
+            {
+                let value: serde_json::Value = serde_json::from_slice(
+                    &filesystem::read(&self.payload_path(&new_value_ref.payload_id)?)
+                        .map_err(storage)?,
+                )
+                .map_err(|error| AppendError::Corrupt(error.to_string()))?;
+                if value.as_str() == Some("temporary") {
+                    sessions.insert(event.stream_id);
+                }
+            }
+        }
+        Ok(sessions.into_iter().collect())
+    }
+    /// Publish a compacted history without temporary sessions. Existing event
+    /// bytes and receipts stay unchanged; publication replaces the root atomically.
+    pub(super) fn replace_native(
+        &self,
+        image: &super::migration::NativeImage,
+    ) -> Result<(), AppendError> {
+        image.validate()?;
+        let _guard = self.lock()?;
+        let mut tip = None;
+        let mut payloads = image
+            .payloads
+            .iter()
+            .map(|payload| PayloadMeta {
+                payload_id: payload.reference.payload_id.clone(),
+                codec: payload.reference.codec.clone(),
+            })
+            .collect::<Vec<_>>();
+        for batch in &image.batches {
+            let mut raw = Vec::new();
+            for event in &batch.raw {
+                raw.extend(event);
+                raw.push(b'\n');
+            }
+            let first = parse_event(
+                batch
+                    .raw
+                    .first()
+                    .ok_or_else(|| AppendError::Corrupt("empty retained batch".into()))?,
+            )
+            .map_err(super::filesystem::storage)?
+            .sequence;
+            let last = parse_event(
+                batch
+                    .raw
+                    .last()
+                    .ok_or_else(|| AppendError::Corrupt("empty retained batch".into()))?,
+            )
+            .map_err(super::filesystem::storage)?
+            .sequence;
+            let segment = self.write_file("segments", "jsonl", &raw)?;
+            let commit = Commit {
+                previous: tip,
+                segment,
+                stream_id: batch.stream,
+                idempotency_key: batch.key.clone(),
+                commitment: batch.commitment.clone(),
+                first,
+                last,
+                payloads: std::mem::take(&mut payloads),
+            };
+            let reference = self.write_file("commits", "json", &canonical_json(&commit)?)?;
+            tip = Some(reference);
+        }
+        self.publish_root(&Root { version: 1, tip })?;
+        *self.index.lock() = Snapshot::default();
+        // Root publication precedes reclamation. If cleanup is interrupted,
+        // an open can safely retry removal of unreachable files.
+        let snapshot = self.snapshot()?;
+        self.reclaim_unreachable(&snapshot)?;
+        Ok(())
+    }
+    pub(super) fn session_streams(&self) -> Result<Vec<SessionStreamId>, AppendError> {
+        let _guard = self.lock()?;
+        let snapshot = self.snapshot()?;
+        snapshot
+            .rows
+            .keys()
+            .map(|stream| SessionStreamId::parse(stream).map_err(AppendError::from))
+            .collect()
+    }
+
+    pub(super) fn root_sessions(&self) -> Result<Vec<SessionStreamId>, AppendError> {
+        let _guard = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let mut result = Vec::new();
+        for rows in snapshot.rows.values() {
+            if let Some((_, id)) = rows.first() {
+                let event = snapshot
+                    .history
+                    .get_event(id)
+                    .ok_or_else(|| AppendError::Corrupt("family root absent".into()))?;
+                self.verify_events(&snapshot, std::iter::once(event))?;
+                if matches!(
+                    event.body.data,
+                    zeroclaw_api::session_events::EventData::SessionStarted { .. }
+                ) {
+                    result.push(event.stream_id);
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn export_native(
+        &self,
+        root: Option<&SessionStreamId>,
+    ) -> Result<super::migration::NativeImage, AppendError> {
+        use super::migration::*;
+        let _guard = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let mut chain = Vec::new();
+        let mut tip = snapshot.tip.clone();
+        while let Some(reference) = tip {
+            let commit: Commit = decode(&self.read_file("commits", &reference, "json")?)?;
+            let raw = self
+                .read_file("segments", &commit.segment, "jsonl")?
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            chain.push(NativeBatch {
+                stream: commit.stream_id,
+                key: commit.idempotency_key,
+                commitment: commit.commitment,
+                raw,
+            });
+            tip = commit.previous;
+        }
+        chain.reverse();
+        let mut payloads = Vec::new();
+        for meta in snapshot.payloads.values() {
+            let body = if zeroclaw_api::session_events::payloads::content_leaf(&meta.codec) {
+                None
+            } else {
+                match filesystem::read(&self.payload_path(&meta.payload_id)?) {
+                    Ok(body) => Some(body),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && snapshot.erased.contains_key(&meta.payload_id) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(AppendError::Corrupt(error.to_string())),
+                }
+            };
+            payloads.push(NativePayload {
+                reference: zeroclaw_api::session_events::StoredPayloadRef {
+                    payload_id: meta.payload_id.clone(),
+                    codec: meta.codec.clone(),
+                },
+                body,
+            });
+        }
+        let mut selected = select_family(
+            NativeImage {
+                batches: chain,
+                payloads,
+            },
+            root,
+        )?;
+        for payload in &mut selected.payloads {
+            if zeroclaw_api::session_events::payloads::content_leaf(&payload.reference.codec) {
+                payload.body =
+                    match filesystem::read(&self.payload_path(&payload.reference.payload_id)?) {
+                        Ok(body) => Some(body),
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound
+                                && snapshot.erased.contains_key(&payload.reference.payload_id) =>
+                        {
+                            None
+                        }
+                        Err(error) => return Err(AppendError::Corrupt(error.to_string())),
+                    };
+            }
+        }
+        selected.validate()?;
+        Ok(selected)
+    }
+
+    pub(super) fn import_native(
+        &self,
+        image: &super::migration::NativeImage,
+    ) -> Result<(), AppendError> {
+        image.validate()?;
+        let _guard = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let mut tip = snapshot.tip.clone();
+        let mut payloads = Vec::new();
+        for payload in &image.payloads {
+            let r = &payload.reference;
+            if let Some(existing) = snapshot.payloads.get(r.payload_id.as_str()) {
+                if existing.codec != r.codec {
+                    return Err(AppendError::Corrupt(
+                        "migration target payload conflict".into(),
+                    ));
+                }
+                let existing_body = match filesystem::read(&self.payload_path(&r.payload_id)?) {
+                    Ok(body) => Some(body),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(storage(error)),
+                };
+                if existing_body != payload.body {
+                    return Err(AppendError::Corrupt(
+                        "migration target payload bytes differ".into(),
+                    ));
+                }
+                continue;
+            }
+            if let Some(body) = &payload.body {
+                let path = self.payload_path(&r.payload_id)?;
+                let tmp = self.path("staging", &EventId::new(), "tmp")?;
+                write_synced(&tmp, body)?;
+                fs::rename(tmp, path).map_err(storage)?;
+            }
+            payloads.push(PayloadMeta {
+                payload_id: r.payload_id.clone(),
+                codec: r.codec.clone(),
+            });
+        }
+        sync_directory(&self.root.join("payloads"))?;
+        let mut expected = BTreeMap::new();
+        for batch in &image.batches {
+            let first = parse_event(
+                batch
+                    .raw
+                    .first()
+                    .ok_or_else(|| AppendError::Corrupt("empty migration batch".into()))?,
+            )
+            .map_err(|error| AppendError::Corrupt(error.to_string()))?;
+            let last = parse_event(
+                batch
+                    .raw
+                    .last()
+                    .ok_or_else(|| AppendError::Corrupt("empty migration batch".into()))?,
+            )
+            .map_err(|error| AppendError::Corrupt(error.to_string()))?;
+            expected.insert(batch.stream, last.sequence);
+            if let Some((commitment, receipt)) = snapshot
+                .receipts
+                .get(&(batch.stream.to_string(), batch.key.clone()))
+            {
+                if *commitment != batch.commitment
+                    || receipt.first.sequence != first.sequence
+                    || receipt.last.sequence != last.sequence
+                {
+                    return Err(AppendError::Corrupt(
+                        "migration target receipt differs".into(),
+                    ));
+                }
+                for raw in &batch.raw {
+                    let event = parse_event(raw)
+                        .map_err(|error| AppendError::Corrupt(error.to_string()))?;
+                    let (_, _, segment, _) =
+                        snapshot.positions.get(&event.event_id).ok_or_else(|| {
+                            AppendError::Corrupt("migration target event missing".into())
+                        })?;
+                    let stored = self.read_file("segments", segment, "jsonl")?;
+                    if !stored.split(|byte| *byte == b'\n').any(|line| line == raw) {
+                        return Err(AppendError::Corrupt(
+                            "migration target raw event differs".into(),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if snapshot
+                .rows
+                .get(&batch.stream.to_string())
+                .is_some_and(|rows| rows.len() as u64 >= first.sequence)
+            {
+                return Err(AppendError::Corrupt(
+                    "migration target overlaps unverified events".into(),
+                ));
+            }
+            let mut raw = Vec::new();
+            for event in &batch.raw {
+                raw.extend(event);
+                raw.push(b'\n');
+            }
+            if raw.len() > MAX_BATCH_BYTES {
+                return Err(AppendError::Corrupt("migration segment too large".into()));
+            }
+            let segment = self.write_file("segments", "jsonl", &raw)?;
+            let commit = Commit {
+                previous: tip,
+                segment,
+                stream_id: batch.stream,
+                idempotency_key: batch.key.clone(),
+                commitment: batch.commitment.clone(),
+                first: first.sequence,
+                last: last.sequence,
+                payloads: std::mem::take(&mut payloads),
+            };
+            tip = Some(self.write_file("commits", "json", &canonical_json(&commit)?)?);
+        }
+        for (stream, sequence) in expected {
+            if snapshot
+                .rows
+                .get(&stream.to_string())
+                .is_some_and(|rows| rows.len() as u64 > sequence)
+            {
+                return Err(AppendError::Corrupt(
+                    "migration target has additional events".into(),
+                ));
+            }
+        }
+        if !payloads.is_empty() {
+            return Err(AppendError::Corrupt(
+                "migration has payloads without new batches".into(),
+            ));
+        }
+        // All family batches appear through one root publication, never a
+        // partly imported family. A crash leaves only unreachable orphans.
+        self.publish_root(&Root { version: 1, tip })?;
+        drop(snapshot);
+        drop(self.snapshot()?);
+        Ok(())
+    }
     pub fn open(data_dir: &Path) -> Result<Self, AppendError> {
         if !cfg!(unix) {
             return Err(AppendError::StorageUnavailable(
@@ -427,7 +761,7 @@ impl JsonlEventStore {
         Ok(())
     }
 }
-fn unknown(error: impl std::fmt::Display) -> AppendError {
+fn unknown(error: std::io::Error) -> AppendError {
     AppendError::CommitOutcomeUnknown(error.to_string())
 }
 fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, AppendError> {
@@ -437,6 +771,21 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), AppendError> {
     let mut file = filesystem::file(path, true).map_err(storage)?;
     file.write_all(bytes).map_err(storage)?;
     file.sync_all().map_err(storage)
+}
+pub(super) fn sync_directory(path: &Path) -> Result<(), AppendError> {
+    #[cfg(unix)]
+    {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(storage)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(AppendError::StorageUnavailable(
+            "JSONL directory durability is unsupported on this platform".into(),
+        ))
+    }
 }
 fn as_read(error: AppendError) -> ReadError {
     match error {

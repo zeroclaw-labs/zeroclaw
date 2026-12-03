@@ -18,6 +18,7 @@ pub mod session_backend;
 pub mod session_events;
 pub mod session_prompts;
 pub mod session_queue;
+pub mod session_repository;
 pub mod session_sqlite;
 pub mod session_store;
 pub mod shell_output;
