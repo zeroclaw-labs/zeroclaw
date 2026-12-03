@@ -1741,37 +1741,13 @@ mod tests {
         );
     }
 
-    struct FreezeNamedTool(&'static str);
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for FreezeNamedTool {
-        fn check_tool(
-            &self,
-            tool_name: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            if tool_name == self.0 {
-                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(
-                    "emergency stop is engaged",
-                ))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn check_work(
-            &self,
-            _what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-    }
-
     /// A supervised call the dispatch gate refuses is answered as execution
     /// would answer it, and nobody is asked to approve it.
     #[tokio::test]
     async fn a_prompted_call_the_dispatch_gate_refuses_is_answered_without_asking() {
         let registry = stub_tools(&["cron_list"]);
         let call = parsed_call("cron_list", serde_json::json!({"n": 1}), "call-1");
-        let gate = || std::sync::Arc::new(FreezeNamedTool("cron_list"));
+        let gate = || std::sync::Arc::new(crate::test_gates::FrozenTools::named(&["cron_list"]));
 
         let run = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate(),
@@ -1783,7 +1759,7 @@ mod tests {
         let outcome = outcome_at(&run.prepared, 0);
         assert!(!outcome.success);
         assert!(
-            outcome.output.contains("emergency stop is engaged"),
+            outcome.output.contains("frozen by test gate"),
             "{}",
             outcome.output
         );
@@ -1815,7 +1791,7 @@ mod tests {
         let call = parsed_call("cron_list", serde_json::json!({"n": 1}), "call-1");
 
         let run = zeroclaw_api::dispatch_gate::with_scoped_gate(
-            std::sync::Arc::new(FreezeNamedTool("some_other_tool")),
+            std::sync::Arc::new(crate::test_gates::FrozenTools::named(&["some_other_tool"])),
             prepare_supervised(&registry, &[], std::slice::from_ref(&call)),
         )
         .await;

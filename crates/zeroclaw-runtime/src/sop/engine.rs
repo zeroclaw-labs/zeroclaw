@@ -17747,23 +17747,6 @@ type = "manual"
         assert_eq!(run.status, SopRunStatus::Completed);
     }
 
-    struct DenyAllWorkGate;
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for DenyAllWorkGate {
-        fn check_tool(&self, _: &str) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-
-        fn check_work(
-            &self,
-            what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
-                "{what}: refused by the emergency stop"
-            )))
-        }
-    }
-
     #[tokio::test]
     async fn forge_comment_refused_by_the_stop_leaves_no_attempt_marker() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -17775,7 +17758,7 @@ type = "manual"
             .unwrap();
         let run_id = extract_run_id(&first).to_string();
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyAllWorkGate);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
         // The shape of the result is not what is under test: the markers are.
         let _ = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
             engine.resolve_via_broker_inline(
@@ -17800,34 +17783,6 @@ type = "manual"
         );
     }
 
-    /// Counts the work checks, allows the first and refuses every later one.
-    struct AllowFirstWorkCheckGate {
-        checks: std::sync::atomic::AtomicUsize,
-    }
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for AllowFirstWorkCheckGate {
-        fn check_tool(&self, _: &str) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-
-        fn check_work(
-            &self,
-            what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            if self
-                .checks
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                == 0
-            {
-                Ok(())
-            } else {
-                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
-                    "{what}: refused by the emergency stop"
-                )))
-            }
-        }
-    }
-
     /// Admission and the attempt record are one decision: the stop is asked
     /// once for a `forge.comment`, and a step it admits has both its attempt
     /// marker and its completed marker. A second, later question would be a
@@ -17843,9 +17798,7 @@ type = "manual"
             .unwrap();
         let run_id = extract_run_id(&first).to_string();
 
-        let gate = Arc::new(AllowFirstWorkCheckGate {
-            checks: std::sync::atomic::AtomicUsize::new(0),
-        });
+        let gate = crate::test_gates::WorkDeniedAfter::new(1);
         let scoped: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = gate.clone();
         let _ = zeroclaw_api::dispatch_gate::with_scoped_gate(scoped, async {
             engine.resolve_via_broker_inline(
@@ -17857,7 +17810,7 @@ type = "manual"
         .await;
 
         assert_eq!(
-            gate.checks.load(std::sync::atomic::Ordering::SeqCst),
+            gate.checks(),
             1,
             "the stop is asked once for the forge.comment step"
         );

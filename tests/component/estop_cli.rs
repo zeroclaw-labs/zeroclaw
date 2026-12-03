@@ -211,13 +211,12 @@ fn commands_that_run_tools_outside_the_daemon_refuse_to_start_while_estop_is_ena
     let state_file = dir.path().join("estop-state.json");
     write_config(dir.path(), &state_file, true);
 
+    // The unit test over `estop_standalone_command` covers every command; this
+    // one proves the refusal is wired into start-up, for a plain and a nested
+    // command.
     for (args, shown) in [
         (&["agent", "--agent", "default"][..], "zeroclaw agent"),
-        (&["gateway"][..], "zeroclaw gateway"),
-        (&["gateway", "start"][..], "zeroclaw gateway"),
         (&["gateway", "restart"][..], "zeroclaw gateway restart"),
-        (&["channel", "start"][..], "zeroclaw channel start"),
-        (&["eval", "run"][..], "zeroclaw eval run"),
     ] {
         let output = run_command_with_timeout(dir.path(), args, std::time::Duration::from_secs(60));
         let stderr = String::from_utf8_lossy(&output.stderr);

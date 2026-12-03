@@ -2607,7 +2607,7 @@ mod tests {
         )
         .expect("test job should be persisted");
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
         let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             Box::pin(run_manual_job(
@@ -2982,89 +2982,6 @@ mod tests {
         assert!(output.contains("recovered"));
     }
 
-    struct DenyWorkGate;
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for DenyWorkGate {
-        fn check_tool(
-            &self,
-            _tool_name: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-
-        fn check_work(
-            &self,
-            what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
-                "{what} refused by test gate"
-            )))
-        }
-    }
-
-    /// Allows the first `allowed` work checks, then refuses every later one:
-    /// the stop is engaged between two of the scheduler's own questions.
-    struct DenyWorkAfterGate {
-        allowed: std::sync::atomic::AtomicUsize,
-    }
-
-    impl DenyWorkAfterGate {
-        fn after(allowed: usize) -> Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> {
-            Arc::new(Self {
-                allowed: std::sync::atomic::AtomicUsize::new(allowed),
-            })
-        }
-    }
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for DenyWorkAfterGate {
-        fn check_tool(
-            &self,
-            _tool_name: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-
-        fn check_work(
-            &self,
-            what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            use std::sync::atomic::Ordering;
-            let left = self.allowed.load(Ordering::SeqCst);
-            if left > 0 {
-                self.allowed.store(left - 1, Ordering::SeqCst);
-                Ok(())
-            } else {
-                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
-                    "{what} refused by test gate"
-                )))
-            }
-        }
-    }
-
-    struct FreezeShellGate;
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for FreezeShellGate {
-        fn check_tool(
-            &self,
-            tool_name: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            if tool_name == "shell" {
-                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(
-                    "tool `shell` is frozen by the test gate",
-                ))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn check_work(
-            &self,
-            _what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn shell_job_is_refused_while_the_shell_tool_is_frozen() {
         let tmp = TempDir::new().unwrap();
@@ -3075,7 +2992,8 @@ mod tests {
         let marker = config.data_dir.join("ran.flag");
         let job = test_job(&format!("touch {}", marker.display()));
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(FreezeShellGate);
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
+            Arc::new(crate::test_gates::FrozenTools::named(&["shell"]));
         let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             Box::pin(execute_job_with_retry(
@@ -3091,7 +3009,7 @@ mod tests {
         )
         .await;
         assert!(!success, "{output}");
-        assert!(output.contains("frozen by the test gate"), "{output}");
+        assert!(output.contains("frozen by test gate"), "{output}");
         assert!(
             !marker.exists(),
             "a frozen shell tool must also stop the scheduled shell job"
@@ -3108,7 +3026,7 @@ mod tests {
         let marker = config.data_dir.join("ran.flag");
         let job = test_job(&format!("touch {}", marker.display()));
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
         let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             Box::pin(execute_job_with_retry(
@@ -3505,7 +3423,7 @@ mod tests {
             Arc::new(NoTools),
         );
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
         let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             Box::pin(run_agent_job_with_capabilities(
@@ -3850,7 +3768,7 @@ mod tests {
         .unwrap();
         assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
         let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             execute_and_persist_job(
@@ -3900,7 +3818,7 @@ mod tests {
         .unwrap();
         assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
         let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             execute_and_persist_job(
@@ -3958,7 +3876,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::broadcast::channel(8);
         let events: EventBroadcast = Some(tx);
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
         zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             process_due_jobs(&config, vec![job.clone()], "quiet-cron", &events, None),
@@ -4008,7 +3926,7 @@ mod tests {
         let config = test_config(&tmp).await;
         let job = one_shot_agent_job(&config, "attempt-gate");
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
         let run = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             Box::pin(run_job_attempts(
@@ -4049,7 +3967,7 @@ mod tests {
         // Work checks: selection (1), `execute_and_persist_job` (2) pass; the
         // first attempt (3) is refused.
         zeroclaw_api::dispatch_gate::with_scoped_gate(
-            DenyWorkAfterGate::after(2),
+            crate::test_gates::WorkDeniedAfter::after(2),
             process_due_jobs(&config, vec![job.clone()], "late-stop-cron", &events, None),
         )
         .await;
@@ -4099,7 +4017,7 @@ mod tests {
 
         // Only the first attempt's work check passes.
         let run = zeroclaw_api::dispatch_gate::with_scoped_gate(
-            DenyWorkAfterGate::after(1),
+            crate::test_gates::WorkDeniedAfter::after(1),
             Box::pin(run_job_attempts(
                 &config, &security, TEST_AGENT, &job, None, false, None, None,
             )),
@@ -4153,7 +4071,7 @@ mod tests {
         // Work checks: `execute_and_persist_job` (1) and the first attempt (2)
         // pass; the retry after the backoff (3) is refused.
         let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
-            DenyWorkAfterGate::after(2),
+            crate::test_gates::WorkDeniedAfter::after(2),
             execute_and_persist_job(
                 &config,
                 &test_security(&config),
@@ -4223,7 +4141,8 @@ mod tests {
         assert_eq!(plain.len(), 1);
         assert_eq!(plain[0].id, older_shell.id);
 
-        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(FreezeShellGate);
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
+            Arc::new(crate::test_gates::FrozenTools::named(&["shell"]));
         let frozen = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
             select_due_jobs(&config, later)
         })

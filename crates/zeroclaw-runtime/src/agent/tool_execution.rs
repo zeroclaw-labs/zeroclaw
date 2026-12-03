@@ -2386,30 +2386,6 @@ mod tests {
         );
     }
 
-    struct FreezeNamedTool(&'static str);
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for FreezeNamedTool {
-        fn check_tool(
-            &self,
-            tool_name: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            if tool_name == self.0 {
-                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(
-                    "emergency stop is engaged",
-                ))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn check_work(
-            &self,
-            _what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-    }
-
     /// Approval preparation asks this before it prompts: a call the dispatch
     /// gate refuses gets its refusal at once, so nobody approves a call that
     /// would run nothing.
@@ -2442,21 +2418,23 @@ mod tests {
         );
 
         let denied = zeroclaw_api::dispatch_gate::with_scoped_gate(
-            Arc::new(FreezeNamedTool("configurable_failing_tool")),
+            Arc::new(crate::test_gates::FrozenTools::named(&[
+                "configurable_failing_tool",
+            ])),
             async { ask() },
         )
         .await
         .expect("a refused call is answered before approval");
         assert!(!denied.success);
         assert!(
-            denied.output.contains("emergency stop is engaged"),
+            denied.output.contains("frozen by test gate"),
             "{}",
             denied.output
         );
         assert_eq!(denied.duration, Duration::ZERO);
 
         let other = zeroclaw_api::dispatch_gate::with_scoped_gate(
-            Arc::new(FreezeNamedTool("some_other_tool")),
+            Arc::new(crate::test_gates::FrozenTools::named(&["some_other_tool"])),
             async { ask() },
         )
         .await;

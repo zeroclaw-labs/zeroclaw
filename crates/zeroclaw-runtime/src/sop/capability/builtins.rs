@@ -332,26 +332,6 @@ mod tests {
         assert_eq!(output, CapabilityResult::success(json!({"ok": true})));
     }
 
-    struct DenyWorkGate;
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for DenyWorkGate {
-        fn check_tool(
-            &self,
-            _tool_name: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-
-        fn check_work(
-            &self,
-            what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
-                "{what} refused by test gate"
-            )))
-        }
-    }
-
     #[tokio::test]
     async fn capability_step_is_refused_while_the_dispatch_gate_denies_work() {
         let registry = SopCapabilityRegistry::with_builtins();
@@ -371,7 +351,7 @@ mod tests {
         );
 
         let gate: std::sync::Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
-            std::sync::Arc::new(DenyWorkGate);
+            crate::test_gates::WorkDeniedAfter::all();
         let error = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
             registry.execute_step(context(), &step, json!({"ok": true}))
         })

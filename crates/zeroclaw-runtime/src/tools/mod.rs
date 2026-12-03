@@ -9005,23 +9005,6 @@ mod wrapper_spec_forwarding_tests {
         );
     }
 
-    struct DenyThisToolGate;
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for DenyThisToolGate {
-        fn check_tool(
-            &self,
-            tool_name: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
-                "{tool_name} is frozen"
-            )))
-        }
-
-        fn check_work(&self, _: &str) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-    }
-
     /// The gate is asked by the default `execute_with_context` of the tool
     /// at the bottom of a wrapper chain, so a wrapper must forward
     /// `execute_with_context`, not call `execute` itself.
@@ -9046,7 +9029,7 @@ mod wrapper_spec_forwarding_tests {
             assert!(allowed.is_ok(), "{label} without a gate must run the tool");
 
             let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
-                Arc::new(DenyThisToolGate);
+                Arc::new(crate::test_gates::FrozenTools::every());
             let denied = zeroclaw_api::dispatch_gate::with_scoped_gate(
                 gate,
                 wrapper.execute_with_context(serde_json::json!({}), &context),

@@ -1019,30 +1019,6 @@ mod tests {
         assert_eq!(tool.name(), "my_skill__use_shell");
     }
 
-    struct FrozenNamesGate(Vec<&'static str>);
-
-    impl zeroclaw_api::dispatch_gate::DispatchGate for FrozenNamesGate {
-        fn check_tool(
-            &self,
-            tool_name: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            if self.0.contains(&tool_name) {
-                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
-                    "{tool_name} frozen by test gate"
-                )))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn check_work(
-            &self,
-            _what: &str,
-        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn skill_alias_is_refused_when_the_alias_or_its_target_is_frozen() {
         let alias = SkillBuiltinTool::new(
@@ -1059,7 +1035,7 @@ mod tests {
 
         // Freezing the delegated target's canonical name stops the alias.
         let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
-            Arc::new(FrozenNamesGate(vec!["shell"]));
+            Arc::new(crate::test_gates::FrozenTools::named(&["shell"]));
         let denied = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             alias.execute_with_context(args.clone(), &context),
@@ -1070,7 +1046,9 @@ mod tests {
 
         // Freezing the alias's own name stops it too.
         let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
-            Arc::new(FrozenNamesGate(vec!["my_skill__use_shell"]));
+            Arc::new(crate::test_gates::FrozenTools::named(&[
+                "my_skill__use_shell",
+            ]));
         let denied = zeroclaw_api::dispatch_gate::with_scoped_gate(
             gate,
             alias.execute_with_context(args, &context),

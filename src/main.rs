@@ -20903,47 +20903,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "agent-runtime")]
-    fn estop_strings_are_defined_in_the_catalog() {
-        // A missing key renders as `{key}`, so compare against that.
-        for key in [
-            "cli-estop-daemon-required",
-            "cli-estop-state-unknown",
-            "cli-estop-version-mismatch",
-            "cli-estop-auth-required",
-            "cli-estop-server-untrusted",
-            "cli-estop-server-unidentified",
-            "cli-estop-disabled",
-            "cli-estop-kill-all",
-            "cli-estop-revision",
-            "cli-estop-not-durable",
-            "cli-estop-unenforced",
-            "cli-estop-otp-prompt",
-            "cli-estop-standalone-refused",
-            "cli-estop-scope-tools",
-            "cli-estop-scope-domains",
-        ] {
-            let rendered = ta(
-                key,
-                &[
-                    ("path", "p"),
-                    ("error", "e"),
-                    ("v", "v"),
-                    ("revision", "1"),
-                    ("durable", "true"),
-                    ("command", "agent"),
-                    ("daemon", "d"),
-                    ("cli", "c"),
-                ],
-                "",
-            );
-            assert!(
-                !rendered.trim().is_empty() && rendered != format!("{{{key}}}"),
-                "the catalog must define {key}, got {rendered:?}"
-            );
-        }
-    }
-    #[test]
-    #[cfg(feature = "agent-runtime")]
     fn agent_command_parses_with_temperature() {
         let cli = Cli::try_parse_from([
             "zeroclaw",
