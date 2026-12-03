@@ -190,6 +190,13 @@ enum FilterEditAction {
     CursorDown,
 }
 
+enum PendingConfirmation {
+    DiscardKey(KeyEvent),
+    DiscardMouse(MouseEvent),
+    ExternalPersonality,
+    ExternalSkill,
+}
+
 // ── Config section sub-tabs ──────────────────────────────────────
 
 /// Which pane of the zeroclaw split holds keyboard focus. The section list
@@ -254,16 +261,21 @@ fn editor_key(action: crate::keymap::ConfigEditorAction) -> String {
         .unwrap_or_default()
 }
 
+fn editor_save_keys() -> String {
+    use crate::keymap::ConfigEditorAction as E;
+    [editor_key(E::Save), editor_key(E::Confirm)].join("/")
+}
+
 fn scalar_validation_status_key(kind: PropKind, value: &str) -> Option<&'static str> {
     match kind {
         PropKind::Integer => value
             .parse::<i64>()
             .err()
             .map(|_| "zc-config-status-invalid-integer"),
-        PropKind::Float => value
-            .parse::<f64>()
-            .err()
-            .map(|_| "zc-config-status-invalid-float"),
+        // The daemon refuses `inf`, `NaN` and out-of-range text such as
+        // `1e999`, which `str::parse` reads as non-finite floats.
+        PropKind::Float => (!value.parse::<f64>().is_ok_and(f64::is_finite))
+            .then_some("zc-config-status-invalid-float"),
         _ => None,
     }
 }
@@ -482,10 +494,17 @@ pub(crate) struct App {
     /// Two-step add on a `PropKind::SecretMap` row: `None` while the user
     /// types the entry key, `Some(key)` while they type its (masked) value.
     secret_map_entry_key: Option<String>,
+    /// Original draft identity for this edit attempt, not a second dirty flag.
+    field_draft_loaded: String,
+    pending_confirmation: Option<PendingConfirmation>,
+    confirmation_buttons: Option<(Rect, Rect)>,
     // Enum/bool select state
     select_cursor: usize,
     select_items: Vec<String>,
     status_msg: Option<String>,
+    /// The daemon's reason for refusing this principal its config sections
+    /// (it lacks `config:read`), shown in place of the section list.
+    refused: Option<String>,
     application_feedback: crate::config_application::ApplicationFeedback,
     // Filter state: None = inactive, Some(buf) = active filter
     filter: Option<String>,
@@ -560,9 +579,13 @@ impl App {
             edit_buf: String::new(),
             edit_cursor: 0,
             secret_map_entry_key: None,
+            field_draft_loaded: String::new(),
+            pending_confirmation: None,
+            confirmation_buttons: None,
             select_cursor: 0,
             select_items: Vec::new(),
             status_msg: None,
+            refused: None,
             application_feedback: crate::config_application::ApplicationFeedback::new(),
             filter: None,
             filter_cursor: 0,
@@ -607,7 +630,20 @@ impl App {
 
     /// Load initial data from the daemon. Call once before draw/handle_key.
     pub(crate) async fn init(&mut self) -> Result<()> {
-        self.sections = self.rpc.config_sections().await?;
+        self.sections = match self.rpc.config_sections().await {
+            Ok(sections) => sections,
+            Err(error) => {
+                // A principal without `config:read` still gets the rest of
+                // the TUI; this pane says why it is empty.
+                return match crate::client::forbidden_reason(&error).map(str::to_string) {
+                    Some(reason) => {
+                        self.refused = Some(reason);
+                        Ok(())
+                    }
+                    None => Err(error),
+                };
+            }
+        };
         for section in &mut self.sections {
             localize_section_metadata(section);
         }
@@ -756,6 +792,177 @@ impl App {
                 self.draw_field_edit(frame, right, &bc, fi);
             }
         }
+        self.draw_confirmation(frame, body);
+    }
+
+    fn field_draft(&self) -> &str {
+        if self.is_select_edit() {
+            let idx = if self.filter.is_some() {
+                self.filtered_indices(&self.select_items)
+                    .get(self.filter_cursor)
+                    .copied()
+            } else {
+                Some(self.select_cursor)
+            };
+            idx.and_then(|idx| self.select_items.get(idx))
+                .map(String::as_str)
+                .unwrap_or_default()
+        } else {
+            &self.edit_buf
+        }
+    }
+
+    fn has_pending_edits(&self) -> bool {
+        (matches!(self.screen, Screen::FieldEdit { .. })
+            && (self.field_draft() != self.field_draft_loaded
+                || self.secret_map_entry_key.is_some()))
+            || (self.personality_active_file.is_some()
+                && self.personality_content != self.personality_loaded)
+            || (self.skills_active.is_some() && self.skills_body != self.skills_body_loaded)
+    }
+
+    fn editor_owns_key(&self, key: &KeyEvent) -> bool {
+        use crate::keymap::ConfigEditorAction as E;
+        let editing = match self.section {
+            ConfigSection::Zeroclaw => {
+                matches!(self.screen, Screen::FieldEdit { .. })
+                    || self.personality_active_file.is_some()
+                    || self.skills_active.is_some()
+            }
+            ConfigSection::Zerocode => self.zerocode.wants_text_input(),
+        };
+        editing && matches!(E::from_chord(key), Some(E::Save | E::Confirm | E::Cancel))
+    }
+
+    fn discard_drafts(&mut self) {
+        if matches!(self.screen, Screen::FieldEdit { .. }) {
+            if self.is_select_edit() {
+                self.select_cursor = self
+                    .select_items
+                    .iter()
+                    .position(|item| item == &self.field_draft_loaded)
+                    .unwrap_or(0);
+            } else {
+                self.edit_buf = self.field_draft_loaded.clone();
+                self.edit_cursor = self.edit_buf.len();
+            }
+            self.secret_map_entry_key = None;
+        }
+        self.deactivate_filter();
+        self.personality_content = self.personality_loaded.clone();
+        self.personality_active_file = None;
+        self.skills_body = self.skills_body_loaded.clone();
+        self.skills_frontmatter = self.skills_frontmatter_loaded.clone();
+        self.skills_active = None;
+    }
+
+    fn draw_confirmation(&mut self, frame: &mut Frame, area: Rect) {
+        self.confirmation_buttons = None;
+        let Some(pending) = &self.pending_confirmation else {
+            return;
+        };
+        let external = matches!(
+            pending,
+            PendingConfirmation::ExternalPersonality | PendingConfirmation::ExternalSkill
+        );
+        let width = area.width.min(76);
+        let height = area.height.min(7);
+        let dialog = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(ratatui::widgets::Clear, dialog);
+        let block = theme::panel_block(&crate::i18n::t(if external {
+            "zc-config-external-editor-title"
+        } else {
+            "zc-config-discard-title"
+        }));
+        let inner = block.inner(dialog);
+        frame.render_widget(block, dialog);
+        frame.render_widget(
+            Paragraph::new(crate::i18n::t(if external {
+                "zc-config-external-editor-explanation"
+            } else {
+                "zc-config-discard-explanation"
+            }))
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
+        let buttons = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            inner.height.min(1),
+        );
+        let stay = Rect::new(buttons.x, buttons.y, buttons.width / 2, buttons.height);
+        let proceed = Rect::new(
+            stay.right(),
+            buttons.y,
+            buttons.width - stay.width,
+            buttons.height,
+        );
+        use crate::keymap::ConfigEditorAction as E;
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}={}",
+                editor_key(E::Cancel),
+                crate::i18n::t(if external {
+                    "zc-config-footer-action-cancel"
+                } else {
+                    "zc-config-action-stay"
+                })
+            )),
+            stay,
+        );
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}={}",
+                editor_key(E::Confirm),
+                crate::i18n::t(if external {
+                    "zc-config-action-launch-editor"
+                } else {
+                    "zc-config-action-discard"
+                })
+            )),
+            proceed,
+        );
+        self.confirmation_buttons = Some((stay, proceed));
+    }
+
+    async fn handle_confirmation(&mut self, key: KeyEvent, term: &mut Term) -> Result<()> {
+        use crate::keymap::ConfigEditorAction as E;
+        match E::from_chord(&key) {
+            Some(E::Cancel) => {
+                self.pending_confirmation = None;
+            }
+            Some(E::Confirm) if key.kind == KeyEventKind::Press => {
+                self.confirm_pending(term).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn confirm_pending(&mut self, term: &mut Term) -> Result<()> {
+        if let Some(pending) = self.pending_confirmation.take() {
+            match pending {
+                PendingConfirmation::DiscardKey(key) => {
+                    self.discard_drafts();
+                    Box::pin(self.handle_key(key, term)).await?;
+                }
+                PendingConfirmation::DiscardMouse(mouse) => {
+                    self.discard_drafts();
+                    Box::pin(self.handle_mouse(mouse, Rect::default(), term)).await?;
+                }
+                PendingConfirmation::ExternalPersonality => {
+                    self.launch_personality_editor(term).await?
+                }
+                PendingConfirmation::ExternalSkill => self.launch_skill_editor(term).await?,
+            }
+        }
+        Ok(())
     }
 
     fn can_view_application_status(&self) -> bool {
@@ -782,7 +989,7 @@ impl App {
         }
         let default = || format!(" ?={}", crate::i18n::t("zc-config-footer-action-help"));
 
-        match &self.screen {
+        let hint = match &self.screen {
             Screen::AliasList { .. }
                 if self.zeroclaw_pane == ZeroclawPane::Detail && self.alias_add_selected() =>
             {
@@ -890,18 +1097,18 @@ impl App {
                         format!(
                             " {}  {}={}  {}={}  ?={}",
                             nav_keys(),
-                            tab_key(T::Enter),
+                            editor_save_keys(),
                             crate::i18n::t("zc-config-footer-action-save"),
-                            tab_key(T::Back),
+                            editor_key(E::Cancel),
                             crate::i18n::t("zc-config-footer-action-clear-filter"),
                             help,
                         )
                     } else {
                         format!(
                             " {}={}  {}={}",
-                            tab_key(T::Enter),
+                            editor_save_keys(),
                             crate::i18n::t("zc-config-footer-action-save"),
-                            tab_key(T::Back),
+                            editor_key(E::Cancel),
                             crate::i18n::t("zc-config-footer-action-cancel"),
                         )
                     }
@@ -918,7 +1125,7 @@ impl App {
                 } else {
                     format!(
                         " {}={}  {}={}",
-                        editor_key(E::Confirm),
+                        editor_save_keys(),
                         crate::i18n::t("zc-config-footer-action-save"),
                         editor_key(E::Cancel),
                         crate::i18n::t("zc-config-footer-action-cancel"),
@@ -926,6 +1133,21 @@ impl App {
                 }
             }
             _ => default(),
+        };
+        if matches!(self.screen, Screen::FieldEdit { .. })
+            || self.personality_active_file.is_some()
+            || self.skills_active.is_some()
+        {
+            format!(
+                "{hint}  {}",
+                crate::i18n::t(if self.has_pending_edits() {
+                    "zc-config-draft-pending"
+                } else {
+                    "zc-config-draft-unchanged"
+                })
+            )
+        } else {
+            hint
         }
     }
 
@@ -1009,6 +1231,10 @@ impl App {
     }
 
     async fn handle_key_inner(&mut self, key: KeyEvent, term: &mut Term) -> Result<bool> {
+        if self.pending_confirmation.is_some() {
+            self.handle_confirmation(key, term).await?;
+            return Ok(false);
+        }
         if self.section == ConfigSection::Zeroclaw {
             if self.application_feedback.handle_key(key) {
                 return Ok(false);
@@ -1026,7 +1252,14 @@ impl App {
         // Tab / Shift+Tab cycle the outer Config section (zeroclaw ↔
         // zerocode) from anywhere — neither is bound inside the daemon
         // editor or the zerocode pane, so there is no shadowing.
-        if let Some(action) = crate::keymap::ConfigTabAction::from_chord(&key) {
+        if !self.editor_owns_key(&key)
+            && !(self.wants_text_input()
+                && matches!(key.code, KeyCode::Char(_)) // keyguard: literal text must not trigger a list navigation binding.
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT))
+            && let Some(action) = crate::keymap::ConfigTabAction::from_chord(&key)
+        {
             use crate::keymap::ConfigTabAction;
             if action == ConfigTabAction::SectionNext {
                 self.cycle_section(1);
@@ -1059,6 +1292,29 @@ impl App {
             return Ok(false);
         }
 
+        // Composite tab departures replace the active editor. Character keys
+        // remain literal input, even when the list keymap binds h/l navigation.
+        if self.filter.is_none()
+            && !self.editor_owns_key(&key)
+            && self.is_composite_tab()
+            && (self.personality_active_file.is_some() || self.skills_active.is_some())
+            && !matches!(key.code, KeyCode::Char(_)) // keyguard: printable characters belong to the multiline draft, not tab navigation.
+            && match crate::keymap::ConfigTabAction::from_chord(&key) {
+                Some(crate::keymap::ConfigTabAction::TabLeft) => true,
+                Some(crate::keymap::ConfigTabAction::TabRight) => {
+                    self.active_tab + 1 < self.tab_names.len()
+                }
+                _ => false,
+            }
+        {
+            if self.has_pending_edits() {
+                self.pending_confirmation = Some(PendingConfirmation::DiscardKey(key));
+                return Ok(false);
+            }
+            self.personality_active_file = None;
+            self.skills_active = None;
+        }
+
         // Focus on the section list: keys drive the list (which eagerly loads
         // the highlighted section into the right pane for preview). Focus on the
         // detail: keys drive whatever drill screen is loaded.
@@ -1076,6 +1332,7 @@ impl App {
                 Some(ConfigTabAction::Back | ConfigTabAction::TabLeft)
             ) && self.at_section_top_level()
                 && self.filter.is_none()
+                && !self.wants_text_input()
             {
                 self.zeroclaw_pane = ZeroclawPane::Sections;
                 return Ok(false);
@@ -1136,6 +1393,19 @@ impl App {
             return Ok(());
         }
 
+        if self.pending_confirmation.is_some() {
+            if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                && let Some((stay, proceed)) = self.confirmation_buttons
+            {
+                if mouse::in_rect(mouse.column, mouse.row, stay) {
+                    self.pending_confirmation = None;
+                } else if mouse::in_rect(mouse.column, mouse.row, proceed) {
+                    self.confirm_pending(term).await?;
+                }
+            }
+            return Ok(());
+        }
+
         // Section tab-bar click switches sub-tab in either section.
         if let MouseEventKind::Down(crossterm::event::MouseButton::Left) = mouse.kind
             && let Some(bar) = self.section_tab_area
@@ -1162,6 +1432,11 @@ impl App {
             || (self.loaded_section != Some(self.section_cursor)
                 && !mouse::in_rect(mouse.column, mouse.row, self.last_section_pane_area))
         {
+            return Ok(());
+        }
+
+        if self.has_pending_edits() && self.mouse_replaces_draft(mouse) {
+            self.pending_confirmation = Some(PendingConfirmation::DiscardMouse(mouse));
             return Ok(());
         }
 
@@ -1387,6 +1662,72 @@ impl App {
             self.preview_section(orig).await?;
         }
         Ok(())
+    }
+
+    fn mouse_replaces_draft(&self, mouse: MouseEvent) -> bool {
+        use crate::mouse::in_rect;
+        match mouse.kind {
+            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                if let Some(idx) = self
+                    .last_breadcrumb_areas
+                    .iter()
+                    .position(|&area| in_rect(mouse.column, mouse.row, area))
+                {
+                    let current = match &self.screen {
+                        Screen::FieldEdit { breadcrumb, .. } => breadcrumb.len(),
+                        Screen::FieldList { breadcrumb, .. } => breadcrumb.len().saturating_sub(1),
+                        _ => return false,
+                    };
+                    return idx < current;
+                }
+                if in_rect(mouse.column, mouse.row, self.last_section_pane_area) {
+                    return crate::mouse::list_click_index(
+                        mouse.row,
+                        self.last_section_list_area,
+                        self.last_section_list_offset,
+                        self.last_section_rows.len(),
+                    )
+                    .and_then(|pos| self.last_section_rows.get(pos))
+                    .is_some_and(Option::is_some);
+                }
+                if matches!(self.screen, Screen::FieldList { .. })
+                    && let Some(area) = self.last_tab_area
+                    && in_rect(mouse.column, mouse.row, area)
+                {
+                    let display: Vec<String> = self
+                        .tab_names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tab)| {
+                            if i == self.active_tab {
+                                format!("▸ {}", tab.label())
+                            } else {
+                                tab.label().to_string()
+                            }
+                        })
+                        .collect();
+                    let labels: Vec<&str> = display.iter().map(String::as_str).collect();
+                    return crate::mouse::tab_click_index(
+                        mouse.column,
+                        mouse.row,
+                        area,
+                        &labels,
+                        3,
+                    )
+                    .is_some_and(|idx| idx != self.active_tab);
+                }
+                false
+            }
+            MouseEventKind::ScrollUp => {
+                self.section_cursor > 0
+                    && in_rect(mouse.column, mouse.row, self.last_section_pane_area)
+            }
+            MouseEventKind::ScrollDown => {
+                self.section_cursor + 1 < self.sections.len()
+                    && in_rect(mouse.column, mouse.row, self.last_section_pane_area)
+            }
+            _ => false,
+        }
     }
 
     /// Number of visible items for the current screen (respecting filters).
@@ -2097,9 +2438,11 @@ impl App {
         self.personality_files = result.files;
         self.personality_max_chars = result.max_chars;
         self.personality_cursor = 0;
-        self.personality_active_file = None;
-        self.personality_content.clear();
-        self.personality_loaded.clear();
+        // Refreshing list metadata must not reset an open editor or its baseline.
+        if self.personality_active_file.is_none() {
+            self.personality_content.clear();
+            self.personality_loaded.clear();
+        }
         Ok(())
     }
 
@@ -2119,11 +2462,12 @@ impl App {
         let result = self.rpc.skills_list(Some(&self.skills_bundle)).await?;
         self.skills_list = result.skills;
         self.skills_cursor = 0;
-        self.skills_active = None;
-        self.skills_body.clear();
-        self.skills_body_loaded.clear();
-        self.skills_frontmatter = Default::default();
-        self.skills_frontmatter_loaded = Default::default();
+        if self.skills_active.is_none() {
+            self.skills_body.clear();
+            self.skills_body_loaded.clear();
+            self.skills_frontmatter = Default::default();
+            self.skills_frontmatter_loaded = Default::default();
+        }
         Ok(())
     }
 
@@ -3354,6 +3698,52 @@ impl App {
 
     // ── Personality tab handler ──────────────────────────────────
 
+    fn offer_external_editor(&mut self, pending: PendingConfirmation) {
+        self.status_msg = None;
+        if crate::editor::editor_from_env_or_path().is_some() {
+            self.pending_confirmation = Some(pending);
+        }
+    }
+
+    async fn launch_personality_editor(&mut self, term: &mut Term) -> Result<()> {
+        let Some(filename) = self.personality_active_file.clone() else {
+            return Ok(());
+        };
+        if let Ok(edited) = edit_in_external_editor(term, &self.personality_content, &filename) {
+            self.import_personality_edit(edited, term).await?;
+        }
+        Ok(())
+    }
+
+    async fn import_personality_edit(&mut self, edited: String, term: &mut Term) -> Result<()> {
+        self.personality_content = edited;
+        if self.personality_content != self.personality_loaded {
+            self.save_personality(term).await?;
+        }
+        if self.personality_content == self.personality_loaded {
+            self.personality_active_file = None;
+        }
+        Ok(())
+    }
+
+    async fn launch_skill_editor(&mut self, term: &mut Term) -> Result<()> {
+        let Some(name) = self.skills_active.clone() else {
+            return Ok(());
+        };
+        if let Ok(edited) =
+            edit_in_external_editor(term, &self.skills_body, &format!("{name}.SKILL.md"))
+        {
+            self.skills_body = edited;
+            if self.skills_body != self.skills_body_loaded {
+                self.save_skill(term).await?;
+            }
+            if self.skills_body == self.skills_body_loaded {
+                self.skills_active = None;
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_personality_tab(&mut self, key: KeyEvent, term: &mut Term) -> Result<()> {
         // Two modes: file picker (no active file) or editor (active file).
         if self.personality_active_file.is_some() {
@@ -3422,48 +3812,7 @@ impl App {
                     let _ = self.draw(term);
                     match self.load_personality_file(&filename).await {
                         Ok(()) => {
-                            // Try $EDITOR first; fall back to inline editor.
-                            match edit_in_external_editor(
-                                term,
-                                &self.personality_content,
-                                &filename,
-                            ) {
-                                Ok(edited) => {
-                                    self.personality_content = edited;
-                                    if self.personality_content != self.personality_loaded {
-                                        // Auto-save after $EDITOR.
-                                        let agent = self.personality_agent.clone();
-                                        let content = self.personality_content.clone();
-                                        match self
-                                            .rpc
-                                            .personality_put(&agent, &filename, &content)
-                                            .await
-                                        {
-                                            Ok(_) => {
-                                                self.personality_loaded =
-                                                    self.personality_content.clone();
-                                                self.status_msg = Some(crate::i18n::t_args(
-                                                    "zc-config-status-personality-saved-file",
-                                                    &[("filename", &filename)],
-                                                ));
-                                                let _ = self.load_personality_files().await;
-                                            }
-                                            Err(e) => {
-                                                self.status_msg = Some(crate::i18n::t_args(
-                                                    "zc-config-status-save-failed",
-                                                    &[("err", &e.to_string())],
-                                                ));
-                                            }
-                                        }
-                                    } else {
-                                        self.status_msg = None;
-                                    }
-                                    self.personality_active_file = None;
-                                }
-                                Err(_) => {
-                                    self.status_msg = None;
-                                }
-                            }
+                            self.offer_external_editor(PendingConfirmation::ExternalPersonality);
                         }
                         Err(e) => {
                             self.status_msg = Some(crate::i18n::t_args(
@@ -3485,49 +3834,18 @@ impl App {
                         Ok(result) => {
                             if let Some(tmpl) = result.files.iter().find(|f| f.filename == filename)
                             {
-                                self.personality_content = tmpl.content.clone();
-                                self.personality_loaded.clear();
-                                self.personality_active_file = Some(filename.clone());
-
-                                // Try $EDITOR, fall back to inline.
-                                match edit_in_external_editor(
-                                    term,
-                                    &self.personality_content,
-                                    &filename,
-                                ) {
-                                    Ok(edited) => {
-                                        self.personality_content = edited;
-                                        if !self.personality_content.is_empty() {
-                                            let content = self.personality_content.clone();
-                                            match self
-                                                .rpc
-                                                .personality_put(&agent, &filename, &content)
-                                                .await
-                                            {
-                                                Ok(_) => {
-                                                    self.personality_loaded =
-                                                        self.personality_content.clone();
-                                                    self.status_msg =
-                                                        Some(format!("Saved {filename}"));
-                                                    let _ = self.load_personality_files().await;
-                                                }
-                                                Err(e) => {
-                                                    self.status_msg =
-                                                        Some(format!("Save failed: {e}"));
-                                                }
-                                            }
-                                        } else {
-                                            self.status_msg = None;
-                                        }
-                                        self.personality_active_file = None;
-                                    }
-                                    Err(_) => {
-                                        self.status_msg = Some(crate::i18n::t_args(
-                                            "zc-config-status-template-loaded",
-                                            &[("filename", &filename)],
-                                        ));
-                                    }
+                                // Load the real baseline before replacing the draft with a template.
+                                if let Err(e) = self.load_personality_file(&filename).await {
+                                    self.status_msg = Some(crate::i18n::t_args(
+                                        "zc-config-status-load-failed",
+                                        &[("err", &e.to_string())],
+                                    ));
+                                    return Ok(());
                                 }
+                                self.personality_content = tmpl.content.clone();
+                                self.offer_external_editor(
+                                    PendingConfirmation::ExternalPersonality,
+                                );
                             } else {
                                 self.status_msg = Some(crate::i18n::t_args(
                                     "zc-config-status-template-missing",
@@ -3561,40 +3879,7 @@ impl App {
                 self.personality_active_file = None;
             }
             Some(ConfigEditorAction::Save) => {
-                if let Some(filename) = &self.personality_active_file {
-                    let filename = filename.clone();
-                    let agent = self.personality_agent.clone();
-                    let content = self.personality_content.clone();
-                    if content.chars().count() > self.personality_max_chars {
-                        self.status_msg = Some(crate::i18n::t_args(
-                            "zc-config-personality-over-limit",
-                            &[("limit", &self.personality_max_chars.to_string())],
-                        ));
-                        return Ok(());
-                    }
-                    self.status_msg = Some(crate::i18n::t_args(
-                        "zc-config-status-personality-saving-file",
-                        &[("filename", &filename)],
-                    ));
-                    let _ = self.draw(term);
-                    match self.rpc.personality_put(&agent, &filename, &content).await {
-                        Ok(_) => {
-                            self.personality_loaded = self.personality_content.clone();
-                            self.status_msg = Some(crate::i18n::t_args(
-                                "zc-config-status-personality-saved-file",
-                                &[("filename", &filename)],
-                            ));
-                            let _ = self.load_personality_files().await;
-                            self.personality_active_file = Some(filename);
-                        }
-                        Err(e) => {
-                            self.status_msg = Some(crate::i18n::t_args(
-                                "zc-config-status-save-failed",
-                                &[("err", &e.to_string())],
-                            ));
-                        }
-                    }
-                }
+                self.save_personality(term).await?;
             }
             Some(ConfigEditorAction::Confirm) => {
                 self.personality_content.push('\n');
@@ -3610,6 +3895,46 @@ impl App {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    async fn save_personality(&mut self, term: &mut Term) -> Result<()> {
+        let Some(filename) = self.personality_active_file.clone() else {
+            return Ok(());
+        };
+        let content = self.personality_content.clone();
+        if content.chars().count() > self.personality_max_chars {
+            self.status_msg = Some(crate::i18n::t_args(
+                "zc-config-personality-over-limit",
+                &[("limit", &self.personality_max_chars.to_string())],
+            ));
+            return Ok(());
+        }
+        self.status_msg = Some(crate::i18n::t_args(
+            "zc-config-status-personality-saving-file",
+            &[("filename", &filename)],
+        ));
+        let _ = self.draw(term);
+        match self
+            .rpc
+            .personality_put(&self.personality_agent, &filename, &content)
+            .await
+        {
+            Ok(_) => {
+                self.personality_loaded = content;
+                self.status_msg = Some(crate::i18n::t_args(
+                    "zc-config-status-personality-saved-file",
+                    &[("filename", &filename)],
+                ));
+                let _ = self.load_personality_files().await;
+            }
+            Err(e) => {
+                self.status_msg = Some(crate::i18n::t_args(
+                    "zc-config-status-save-failed",
+                    &[("err", &e.to_string())],
+                ));
+            }
         }
         Ok(())
     }
@@ -3682,43 +4007,7 @@ impl App {
                     let _ = self.draw(term);
                     match self.load_skill(&name).await {
                         Ok(()) => {
-                            let hint = format!("{name}.SKILL.md");
-                            match edit_in_external_editor(term, &self.skills_body, &hint) {
-                                Ok(edited) => {
-                                    self.skills_body = edited;
-                                    if self.skills_body != self.skills_body_loaded {
-                                        let bundle = self.skills_bundle.clone();
-                                        let fm = self.skills_frontmatter.clone();
-                                        let body = self.skills_body.clone();
-                                        match self
-                                            .rpc
-                                            .skills_write(&bundle, &name, &fm, &body)
-                                            .await
-                                        {
-                                            Ok(_) => {
-                                                self.skills_body_loaded = self.skills_body.clone();
-                                                self.status_msg = Some(crate::i18n::t_args(
-                                                    "zc-config-status-skill-saved",
-                                                    &[("name", &name)],
-                                                ));
-                                            }
-                                            Err(e) => {
-                                                self.status_msg = Some(crate::i18n::t_args(
-                                                    "zc-config-status-save-failed",
-                                                    &[("err", &e.to_string())],
-                                                ));
-                                            }
-                                        }
-                                    } else {
-                                        self.status_msg = None;
-                                    }
-                                    self.skills_active = None;
-                                }
-                                Err(_) => {
-                                    self.status_msg = None;
-                                    // $EDITOR unavailable — falls into inline editor.
-                                }
-                            }
+                            self.offer_external_editor(PendingConfirmation::ExternalSkill);
                         }
                         Err(e) => {
                             self.status_msg = Some(crate::i18n::t_args(
@@ -3771,37 +4060,7 @@ impl App {
                 self.skills_active = None;
             }
             Some(ConfigEditorAction::Save) => {
-                if let Some(name) = &self.skills_active {
-                    let name = name.clone();
-                    let bundle = self.skills_bundle.clone();
-                    let frontmatter = self.skills_frontmatter.clone();
-                    let body = self.skills_body.clone();
-                    self.status_msg = Some(crate::i18n::t_args(
-                        "zc-config-status-skill-saving",
-                        &[("name", &name)],
-                    ));
-                    let _ = self.draw(term);
-                    match self
-                        .rpc
-                        .skills_write(&bundle, &name, &frontmatter, &body)
-                        .await
-                    {
-                        Ok(_) => {
-                            self.skills_body_loaded = self.skills_body.clone();
-                            self.skills_frontmatter_loaded = self.skills_frontmatter.clone();
-                            self.status_msg = Some(crate::i18n::t_args(
-                                "zc-config-status-skill-saved",
-                                &[("name", &name)],
-                            ));
-                        }
-                        Err(e) => {
-                            self.status_msg = Some(crate::i18n::t_args(
-                                "zc-config-status-save-failed",
-                                &[("err", &e.to_string())],
-                            ));
-                        }
-                    }
-                }
+                self.save_skill(term).await?;
             }
             Some(ConfigEditorAction::Confirm) => {
                 self.skills_body.push('\n');
@@ -3817,6 +4076,43 @@ impl App {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    async fn save_skill(&mut self, term: &mut Term) -> Result<()> {
+        let Some(name) = self.skills_active.clone() else {
+            return Ok(());
+        };
+        self.status_msg = Some(crate::i18n::t_args(
+            "zc-config-status-skill-saving",
+            &[("name", &name)],
+        ));
+        let _ = self.draw(term);
+        match self
+            .rpc
+            .skills_write(
+                &self.skills_bundle,
+                &name,
+                &self.skills_frontmatter,
+                &self.skills_body,
+            )
+            .await
+        {
+            Ok(_) => {
+                self.skills_body_loaded = self.skills_body.clone();
+                self.skills_frontmatter_loaded = self.skills_frontmatter.clone();
+                self.status_msg = Some(crate::i18n::t_args(
+                    "zc-config-status-skill-saved",
+                    &[("name", &name)],
+                ));
+            }
+            Err(e) => {
+                self.status_msg = Some(crate::i18n::t_args(
+                    "zc-config-status-save-failed",
+                    &[("err", &e.to_string())],
+                ));
+            }
         }
         Ok(())
     }
@@ -3899,6 +4195,7 @@ impl App {
                 field_idx: idx,
             };
         }
+        self.field_draft_loaded = self.field_draft().to_string();
     }
 
     fn prepare_edit_at(&mut self, idx: usize) {
@@ -3947,6 +4244,7 @@ impl App {
             }
         }
         self.edit_cursor = self.edit_buf.len();
+        self.field_draft_loaded = self.field_draft().to_string();
     }
 
     fn is_select_edit(&self) -> bool {
@@ -4314,7 +4612,7 @@ impl App {
             Some(ConfigEditorAction::Cancel) => {
                 self.pop_to_field_list().await?;
             }
-            Some(ConfigEditorAction::Confirm) => {
+            Some(ConfigEditorAction::Confirm | ConfigEditorAction::Save) => {
                 if let Screen::FieldEdit { field_idx, .. } = &self.screen
                     && self.fields[*field_idx].kind == PropKind::SecretMap
                 {
@@ -4377,6 +4675,30 @@ impl App {
     async fn handle_select_edit(&mut self, key: KeyEvent) -> Result<()> {
         let visible = self.filtered_indices(&self.select_items);
 
+        use crate::keymap::ConfigEditorAction as E;
+        match E::from_chord(&key) {
+            Some(E::Cancel) => {
+                if self.filter.is_some() {
+                    self.cancel_filter().await?;
+                } else {
+                    self.pop_to_field_list().await?;
+                }
+                return Ok(());
+            }
+            Some(E::Save | E::Confirm) => {
+                let cursor = if self.filter.is_some() {
+                    self.filter_cursor
+                } else {
+                    self.select_cursor
+                };
+                if let Some(&orig) = visible.get(cursor) {
+                    return self.commit_select(orig).await;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
         match self.handle_filter_key(key, visible.len()) {
             FilterAction::Consumed => return Ok(()),
             FilterAction::Cancel => return self.cancel_filter().await,
@@ -4394,6 +4716,12 @@ impl App {
         let action = ConfigTabAction::from_chord(&key);
         match action {
             Some(ConfigTabAction::Back | ConfigTabAction::TabLeft) => {
+                // Navigation, unlike the resolved Cancel action, must not
+                // silently drop a changed selection.
+                if self.has_pending_edits() {
+                    self.pending_confirmation = Some(PendingConfirmation::DiscardKey(key));
+                    return Ok(());
+                }
                 self.deactivate_filter();
                 self.pop_to_field_list().await?;
             }
@@ -4425,6 +4753,7 @@ impl App {
                         .record_saved(prop.clone(), revision);
                     // The application summary below names the saved field.
                     self.status_msg = None;
+                    self.deactivate_filter();
                     self.pop_to_field_list_keep_cursor().await?;
                 }
                 Err(e) => {
@@ -4523,6 +4852,16 @@ impl App {
             );
         }
         let list_area = rows[1];
+
+        if let Some(reason) = &self.refused {
+            let notice = crate::i18n::t_args("zc-config-refused", &[("reason", reason)]);
+            frame.render_widget(
+                Paragraph::new(Span::styled(notice, theme::warn_style()))
+                    .wrap(ratatui::widgets::Wrap { trim: true }),
+                list_area,
+            );
+            return;
+        }
 
         let labels: Vec<String> = self.sections.iter().map(|s| s.label.clone()).collect();
         let visible = self.filtered_section_indices(&labels);
@@ -5460,7 +5799,16 @@ impl App {
             } else if field.kind == PropKind::StringArray {
                 let suffix = crate::i18n::t_args(
                     "zc-config-field-type-string-array-suffix",
-                    &[("newline_chord", "Enter"), ("save_chord", "Ctrl+S")],
+                    &[
+                        (
+                            "newline_chord",
+                            &editor_key(crate::keymap::ConfigEditorAction::Confirm),
+                        ),
+                        (
+                            "save_chord",
+                            &editor_key(crate::keymap::ConfigEditorAction::Save),
+                        ),
+                    ],
                 );
                 format!("{type_prefix} {} {suffix}", field.kind.wire_name())
             } else {
@@ -5555,9 +5903,16 @@ impl App {
         if self.application_feedback.details_open() {
             return;
         }
+        if self.pending_confirmation.is_some() {
+            return;
+        }
         // Normalise line endings — bracketed paste can deliver \r, \r\n,
         // or \n depending on terminal.
         let cleaned: String = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.section == ConfigSection::Zerocode {
+            self.zerocode.handle_paste(&cleaned);
+            return;
+        }
 
         // Filter active: paste goes into the filter buffer.
         if let Some(buf) = self.filter.as_mut() {
@@ -5627,6 +5982,9 @@ impl App {
 
     /// Whether the pane owns text-input keys (filter, edit buf, alias create/rename, editors).
     pub(crate) fn wants_text_input(&self) -> bool {
+        if self.pending_confirmation.is_some() {
+            return true;
+        }
         if self.section == ConfigSection::Zerocode {
             return self.zerocode.wants_text_input();
         }
@@ -5941,19 +6299,37 @@ impl App {
                     .map(|f| f.kind == PropKind::StringArray)
                     .unwrap_or(false);
                 if self.is_select_edit() {
+                    let save_selection = || {
+                        E::new(
+                            vec![
+                                editor_key(crate::keymap::ConfigEditorAction::Save),
+                                editor_key(crate::keymap::ConfigEditorAction::Confirm),
+                            ],
+                            crate::i18n::t("zc-config-help-save-selection"),
+                        )
+                    };
+                    let cancel = || {
+                        E::new(
+                            vec![editor_key(crate::keymap::ConfigEditorAction::Cancel)],
+                            crate::i18n::t("zc-config-help-cancel"),
+                        )
+                    };
                     if self.detail_filter().is_some() {
                         HelpNode::entries(vec![
                             nav(),
-                            k(A::Enter, "zc-config-help-save-selection"),
-                            clear_filter(),
+                            save_selection(),
+                            E::new(
+                                vec![editor_key(crate::keymap::ConfigEditorAction::Cancel)],
+                                crate::i18n::t("zc-config-help-clear-filter"),
+                            ),
                             help(),
                         ])
                     } else {
                         HelpNode::entries(vec![
                             nav(),
-                            k(A::Enter, "zc-config-help-save-selection"),
+                            save_selection(),
                             filter(),
-                            k(A::Back, "zc-config-help-cancel"),
+                            cancel(),
                             help(),
                             E::spacer(),
                             E::key("Mouse", crate::i18n::t("zc-config-help-mouse-save")),
@@ -5978,7 +6354,10 @@ impl App {
                 } else {
                     HelpNode::entries(vec![
                         E::new(
-                            vec![editor_key(crate::keymap::ConfigEditorAction::Confirm)],
+                            vec![
+                                editor_key(crate::keymap::ConfigEditorAction::Save),
+                                editor_key(crate::keymap::ConfigEditorAction::Confirm),
+                            ],
                             crate::i18n::t("zc-config-help-save-value"),
                         ),
                         E::new(
@@ -6147,6 +6526,76 @@ fn render_breadcrumb(frame: &mut Frame, area: Rect, segments: &[String]) -> Vec<
 
 // ── $EDITOR helper ───────────────────────────────────────────────
 
+/// Sanitize a daemon-supplied filename hint down to a safe ASCII suffix (e.g. `.md`, `.toml`)
+/// so a `NamedTempFile` gets syntax highlighting without allowing path traversal or shell injection.
+fn safe_editor_suffix(filename_hint: &str) -> String {
+    let ext = std::path::Path::new(filename_hint)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!(".{ext}"),
+        None => ".txt".to_string(),
+    }
+}
+
+/// Split an `$EDITOR` / `$VISUAL` string into program + arguments without invoking a shell.
+/// Preserves Windows path backslashes (e.g. `"C:\Program Files\Code\code.exe" --wait`)
+/// by treating `\` as an escape only before `"` or `\` inside double quotes, or before
+/// whitespace/quotes outside quotes when not looking like a Windows drive path.
+fn parse_editor_command(editor: &str) -> Result<(String, Vec<String>), String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = editor.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() && !in_single && !in_double {
+            if token_started {
+                parts.push(std::mem::take(&mut current));
+                token_started = false;
+            }
+            continue;
+        }
+        token_started = true;
+        match ch {
+            '\\' if in_double => {
+                // Inside double quotes, only escape `"` or `\\` before `"`, so Windows
+                // paths like `"C:\Program Files\Code\code.exe"` retain their separators.
+                if matches!(chars.peek(), Some('"')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\\' if !in_single && !in_double => {
+                if matches!(chars.peek(), Some(' ' | '\t' | '"' | '\'')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c => current.push(c),
+        }
+    }
+    if in_single || in_double {
+        return Err("unterminated quote in EDITOR/VISUAL".to_string());
+    }
+    if token_started {
+        parts.push(current);
+    }
+    let mut iter = parts.into_iter();
+    let program = iter
+        .next()
+        .filter(|program| !program.is_empty())
+        .ok_or_else(|| "empty EDITOR/VISUAL command".to_string())?;
+    Ok((program, iter.collect()))
+}
+
 /// Open `content` in `$EDITOR` (or `$VISUAL`). Returns `Ok(edited)` on
 /// success, or `Err(reason)` if the editor could not be launched / exited
 /// non-zero. The caller falls back to the inline TUI editor on `Err`.
@@ -6158,11 +6607,18 @@ fn edit_in_external_editor(
     let Some(editor) = crate::editor::editor_from_env_or_path() else {
         return Err("no external editor found; set VISUAL or EDITOR".to_string());
     };
+    let (program, editor_args) = parse_editor_command(&editor)?;
 
-    // Write content to a temp file with the right extension.
-    let dir = std::env::temp_dir();
-    let tmp_path = dir.join(filename_hint);
-    std::fs::write(&tmp_path, content).map_err(|e| format!("tmp write: {e}"))?;
+    // Write content to a private, unique temp file (0600 on Unix) with a safe suffix.
+    let suffix = safe_editor_suffix(filename_hint);
+    let mut tmp = tempfile::Builder::new()
+        .prefix("zerocode-edit-")
+        .suffix(&suffix)
+        .tempfile()
+        .map_err(|e| format!("tmp create: {e}"))?;
+    std::io::Write::write_all(tmp.as_file_mut(), content.as_bytes())
+        .map_err(|e| format!("tmp write: {e}"))?;
+    let tmp_path = tmp.path().to_path_buf();
 
     // Suspend TUI: leave alternate screen + disable raw mode so the
     // child process gets a normal terminal.
@@ -6174,11 +6630,11 @@ fn edit_in_external_editor(
     );
     let _ = disable_raw_mode();
 
-    // Launch via `sh -c` so $EDITOR values with flags (e.g. "vim -u NONE",
-    // "code --wait") work correctly.
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{} \"{}\"", editor, tmp_path.display()))
+    // Launch directly via argv without `sh -c` so neither $EDITOR nor the temp
+    // file path is interpreted by a shell.
+    let status = std::process::Command::new(&program)
+        .args(&editor_args)
+        .arg(&tmp_path)
         .status();
 
     // Restore TUI.
@@ -6199,19 +6655,10 @@ fn edit_in_external_editor(
 
     match status {
         Ok(s) if s.success() => {
-            let edited =
-                std::fs::read_to_string(&tmp_path).map_err(|e| format!("tmp read: {e}"))?;
-            let _ = std::fs::remove_file(&tmp_path);
-            Ok(edited)
+            std::fs::read_to_string(&tmp_path).map_err(|e| format!("tmp read: {e}"))
         }
-        Ok(s) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("{editor} exited with {s}"))
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("failed to launch {editor}: {e}"))
-        }
+        Ok(s) => Err(format!("{editor} exited with {s}")),
+        Err(e) => Err(format!("failed to launch {editor}: {e}")),
     }
 }
 
@@ -6223,6 +6670,52 @@ mod tests {
     fn mouse_shift_capture_uses_xtshiftescape_sequences() {
         assert_eq!(mouse_shift_capture_sequence(true), "\x1b[>1s");
         assert_eq!(mouse_shift_capture_sequence(false), "\x1b[>0s");
+    }
+
+    #[test]
+    fn safe_editor_suffix_strips_traversal_and_shell_metachars() {
+        assert_eq!(safe_editor_suffix("SOUL.md"), ".md");
+        assert_eq!(safe_editor_suffix("config.toml"), ".toml");
+        assert_eq!(safe_editor_suffix("../../foo.md"), ".md");
+        assert_eq!(safe_editor_suffix("../../.bashrc"), ".txt");
+        assert_eq!(safe_editor_suffix("$(touch /tmp/pwn).md"), ".md");
+        assert_eq!(safe_editor_suffix("evil.\"$(id)\""), ".txt");
+        assert_eq!(safe_editor_suffix("noext"), ".txt");
+    }
+
+    #[test]
+    fn parse_editor_command_splits_flags_without_shell() {
+        assert_eq!(
+            parse_editor_command(r#"editor --label '' --title """#)
+                .unwrap()
+                .1,
+            ["--label", "", "--title", ""]
+        );
+        assert!(parse_editor_command("'' --wait").is_err());
+        assert_eq!(
+            parse_editor_command("vim -u NONE").unwrap(),
+            (
+                "vim".to_string(),
+                vec!["-u".to_string(), "NONE".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"/Applications/Visual Studio Code.app/code\" --wait").unwrap(),
+            (
+                "/Applications/Visual Studio Code.app/code".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" --wait")
+                .unwrap(),
+            (
+                "C:\\Program Files\\Microsoft VS Code\\Code.exe".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert!(parse_editor_command("vim \"unterminated").is_err());
+        assert!(parse_editor_command("   ").is_err());
     }
 
     #[test]
@@ -6257,6 +6750,29 @@ mod tests {
             Some("zc-config-status-invalid-float")
         );
         assert_eq!(scalar_validation_status_key(PropKind::Float, "0.7"), None);
+    }
+
+    /// The daemon refuses text that `str::parse` reads as infinity or NaN for
+    /// a float field, so the edit is refused here before it is sent. Finite
+    /// edge values still pass.
+    #[test]
+    fn config_scalar_validation_refuses_non_finite_float() {
+        for text in [
+            "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
+        ] {
+            assert_eq!(
+                scalar_validation_status_key(PropKind::Float, text),
+                Some("zc-config-status-invalid-float"),
+                "{text}"
+            );
+        }
+        for text in ["-0.0", "5e-324", "1.7976931348623157e308", "5"] {
+            assert_eq!(
+                scalar_validation_status_key(PropKind::Float, text),
+                None,
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -6439,6 +6955,67 @@ mod tests {
             entry_with_cost("gamma", ""),
         ];
         (mgr, mode, seen)
+    }
+
+    /// A config manager, as built at startup, on a fake daemon that answers
+    /// every request with `answer` and records the method of each.
+    fn manager_answered_with(
+        answer: crate::jsonrpc::JsonRpcError,
+    ) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::jsonrpc::RpcOutbound;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (daemon, daemon_seen) = (outbound.clone(), seen.clone());
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let request: serde_json::Value = serde_json::from_str(&frame).expect("a request");
+                daemon_seen
+                    .lock()
+                    .unwrap()
+                    .push(request["method"].as_str().unwrap_or_default().to_string());
+                let id = request["id"].as_str().unwrap_or_default().to_string();
+                daemon.dispatch_response(&id, None, Some(answer.clone()));
+            }
+        });
+        let mgr = App::new(
+            Arc::new(RpcClient::with_rpc(outbound)),
+            std::path::Path::new("/tmp"),
+        );
+        (mgr, seen)
+    }
+
+    /// An account without `config:read` still opens the TUI: the pane keeps
+    /// the daemon's reason, and nothing more is asked of the daemon.
+    #[tokio::test]
+    async fn refused_config_sections_leave_the_pane_open_with_the_reason() {
+        let reason = "Principal is not granted config:read (required by config/sections)";
+        let (mut mgr, seen) = manager_answered_with(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::FORBIDDEN,
+            message: reason.to_string(),
+            data: None,
+        });
+
+        mgr.init()
+            .await
+            .expect("refused config sections are not a startup failure");
+
+        assert_eq!(mgr.refused.as_deref(), Some(reason));
+        assert!(mgr.sections.is_empty());
+        assert_eq!(*seen.lock().unwrap(), ["config/sections"]);
+    }
+
+    /// Any other failure still fails startup, as before.
+    #[tokio::test]
+    async fn failed_config_sections_still_fail_startup() {
+        let (mut mgr, _) = manager_answered_with(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::INTERNAL_ERROR,
+            message: "boom".to_string(),
+            data: None,
+        });
+
+        assert!(mgr.init().await.is_err());
+        assert!(mgr.refused.is_none());
     }
 
     /// The real handlers take the app's `Term`. A fixed viewport never
@@ -7510,6 +8087,504 @@ mod tests {
         }
     }
 
+    fn field_draft_manager(
+        kind: PropKind,
+    ) -> (
+        App,
+        Arc<crate::jsonrpc::RpcOutbound>,
+        tokio::sync::mpsc::Receiver<String>,
+        Term,
+    ) {
+        let (mut manager, outbound, rx, term) = alias_rename_manager("example", "unused");
+        manager.sections[0].shape = Some(SectionShape::DirectForm);
+        let mut entry = field("example.value");
+        entry.kind = kind;
+        entry.value = Some(serde_json::json!(match kind {
+            PropKind::Bool => "true",
+            PropKind::StringArray => "[\"original\"]",
+            _ => "original",
+        }));
+        entry.populated = true;
+        manager.fields = vec![entry];
+        manager.screen = Screen::FieldEdit {
+            section_idx: 0,
+            prefix: "example".into(),
+            breadcrumb: vec!["example".into()],
+            field_idx: 0,
+        };
+        manager.prepare_edit_at(0);
+        (manager, outbound, rx, term)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_save_dispatches_scalar_choice_and_array_values_with_resolved_shortcut() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        crate::keymap::overrides::set_row(
+            "config_editor",
+            "save",
+            vec![crate::keymap::Chord::key(KeyCode::F(6))],
+        );
+        for (kind, value) in [
+            (PropKind::String, serde_json::json!("literal hjkl/ text")),
+            (PropKind::Bool, serde_json::json!("false")),
+            (PropKind::StringArray, serde_json::json!(["alpha", "beta"])),
+        ] {
+            let (mut manager, outbound, mut rx, mut term) = field_draft_manager(kind);
+            if kind == PropKind::Bool {
+                manager.select_cursor = 1;
+            } else {
+                manager.edit_buf = if kind == PropKind::StringArray {
+                    "alpha\nbeta".into()
+                } else {
+                    "literal hjkl/ text".into()
+                };
+            }
+            assert!(manager.has_pending_edits());
+            assert!(
+                manager
+                    .bottom_hint()
+                    .contains(&editor_key(crate::keymap::ConfigEditorAction::Save))
+            );
+            let answers = async {
+                answer_config_request(
+                    &outbound,
+                    &mut rx,
+                    "config/set",
+                    serde_json::json!({"prop":"example.value", "value":value}),
+                    Ok(serde_json::json!({})),
+                )
+                .await;
+                answer_config_request(
+                    &outbound,
+                    &mut rx,
+                    "config/list",
+                    serde_json::json!({"prefix":"example"}),
+                    Ok(serde_json::json!({"entries":[]})),
+                )
+                .await;
+            };
+            let ((), ()) =
+                tokio::join!(config_key(&mut manager, &mut term, KeyCode::F(6)), answers);
+            assert!(matches!(manager.screen, Screen::FieldList { .. }));
+            assert!(!manager.has_pending_edits());
+            assert!(rx.try_recv().is_err());
+        }
+        crate::keymap::overrides::reset();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_cancel_and_mouse_discard_never_write_the_field_draft() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, outbound, mut rx, mut term) = field_draft_manager(PropKind::String);
+        manager.handle_paste(" pending").await;
+        manager.last_breadcrumb_areas = vec![Rect::new(0, 0, 7, 1), Rect::new(12, 0, 5, 1)];
+        let click = |column| MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        // Clicking the current crumb is inert, including for a dirty draft.
+        manager
+            .handle_mouse(click(12), Rect::default(), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.pending_confirmation.is_none());
+        manager
+            .handle_mouse(click(0), Rect::default(), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.pending_confirmation.is_some());
+        assert!(rx.try_recv().is_err());
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert_eq!(manager.edit_buf, "original pending");
+        assert!(matches!(manager.screen, Screen::FieldEdit { .. }));
+        manager
+            .handle_mouse(click(0), Rect::default(), &mut term)
+            .await
+            .unwrap();
+        let answers = answer_config_request(
+            &outbound,
+            &mut rx,
+            "config/list",
+            serde_json::json!({"prefix":"example"}),
+            Ok(serde_json::json!({"entries":[]})),
+        );
+        let ((), ()) = tokio::join!(config_key(&mut manager, &mut term, KeyCode::Enter), answers);
+        assert!(matches!(manager.screen, Screen::FieldList { .. }));
+        assert!(rx.try_recv().is_err());
+
+        let (mut manager, outbound, mut rx, mut term) = field_draft_manager(PropKind::String);
+        manager.handle_paste(" canceled").await;
+        let answers = answer_config_request(
+            &outbound,
+            &mut rx,
+            "config/list",
+            serde_json::json!({"prefix":"example"}),
+            Ok(serde_json::json!({"entries":[]})),
+        );
+        let ((), ()) = tokio::join!(config_key(&mut manager, &mut term, KeyCode::Esc), answers);
+        assert!(matches!(manager.screen, Screen::FieldList { .. }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_left_out_of_changed_choice_asks_before_discarding() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, outbound, mut rx, mut term) = field_draft_manager(PropKind::Bool);
+        config_key(&mut manager, &mut term, KeyCode::Down).await;
+        assert!(manager.has_pending_edits(), "Down changes the choice");
+        config_key(&mut manager, &mut term, KeyCode::Left).await;
+        assert!(manager.pending_confirmation.is_some());
+        assert!(matches!(manager.screen, Screen::FieldEdit { .. }));
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.pending_confirmation.is_none());
+        assert!(manager.has_pending_edits(), "Stay keeps the changed choice");
+        config_key(&mut manager, &mut term, KeyCode::Left).await;
+        let answers = answer_config_request(
+            &outbound,
+            &mut rx,
+            "config/list",
+            serde_json::json!({"prefix":"example"}),
+            Ok(serde_json::json!({"entries":[]})),
+        );
+        let ((), ()) = tokio::join!(config_key(&mut manager, &mut term, KeyCode::Enter), answers);
+        assert!(manager.pending_confirmation.is_none());
+        assert!(matches!(manager.screen, Screen::FieldList { .. }));
+        assert!(rx.try_recv().is_err(), "discard never writes");
+        crate::keymap::overrides::reset();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_staged_secret_map_key_counts_as_pending() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, _outbound, mut rx, mut term) = field_draft_manager(PropKind::SecretMap);
+        manager.edit_buf.clear();
+        manager.edit_cursor = 0;
+        manager.field_draft_loaded.clear();
+        for c in "API_TOKEN".chars() {
+            config_key(&mut manager, &mut term, KeyCode::Char(c)).await;
+        }
+        config_key(&mut manager, &mut term, KeyCode::Enter).await;
+        assert_eq!(manager.secret_map_entry_key.as_deref(), Some("API_TOKEN"));
+        assert!(manager.edit_buf.is_empty());
+        assert!(manager.has_pending_edits(), "the staged key is a draft");
+        manager.discard_drafts();
+        assert!(manager.secret_map_entry_key.is_none());
+        assert!(!manager.has_pending_edits());
+        assert!(rx.try_recv().is_err());
+        crate::keymap::overrides::reset();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_filtered_choice_cancel_clears_filter_before_canceling() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, outbound, mut rx, mut term) = field_draft_manager(PropKind::Bool);
+        config_key(&mut manager, &mut term, KeyCode::Char('/')).await;
+        for c in "false".chars() {
+            config_key(&mut manager, &mut term, KeyCode::Char(c)).await;
+        }
+        assert_eq!(manager.field_draft(), "false");
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.filter.is_none());
+        assert!(matches!(manager.screen, Screen::FieldEdit { .. }));
+        assert!(rx.try_recv().is_err());
+        config_key(&mut manager, &mut term, KeyCode::Char('/')).await;
+        manager.handle_paste("false").await;
+        let answers = async {
+            answer_config_request(
+                &outbound,
+                &mut rx,
+                "config/set",
+                serde_json::json!({"prop":"example.value", "value":"false"}),
+                Ok(serde_json::json!({})),
+            )
+            .await;
+            answer_config_request(
+                &outbound,
+                &mut rx,
+                "config/list",
+                serde_json::json!({"prefix":"example"}),
+                Ok(serde_json::json!({"entries":[]})),
+            )
+            .await;
+        };
+        let save = async {
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+        };
+        let ((), ()) = tokio::join!(save, answers);
+        assert!(matches!(manager.screen, Screen::FieldList { .. }));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_connection_paste_and_resolved_actions_leave_parked_draft_untouched() {
+        let _env = crate::test_support::env_test_lock();
+        let _keys = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut manager, _outbound, mut rx, mut term) = field_draft_manager(PropKind::String);
+            manager.handle_paste(" parked").await;
+            manager.zerocode = crate::zerocode_pane::ZerocodePane::new(dir.path());
+            for _ in 0..5 {
+                manager
+                    .zerocode
+                    .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            for _ in 0..2 {
+                manager
+                    .zerocode
+                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            manager.section = ConfigSection::Zerocode;
+            assert!(manager.wants_text_input());
+            let before = std::fs::read(crate::config::config_path(dir.path())).unwrap();
+            manager.handle_paste("ws://127.0.0.1:\r\n42617").await;
+            assert_eq!(manager.edit_buf, "original parked");
+            assert!(rx.try_recv().is_err());
+            let action = if cancel { "cancel" } else { "save" };
+            crate::keymap::overrides::set_row(
+                "config_editor",
+                action,
+                vec![crate::keymap::Chord::key(KeyCode::Tab)],
+            );
+            config_key(&mut manager, &mut term, KeyCode::Tab).await;
+            assert!(manager.section == ConfigSection::Zerocode);
+            assert!(!manager.wants_text_input());
+            assert_eq!(manager.edit_buf, "original parked");
+            if cancel {
+                assert_eq!(
+                    std::fs::read(crate::config::config_path(dir.path())).unwrap(),
+                    before
+                );
+            } else {
+                assert_eq!(
+                    crate::config::ensure_and_load(dir.path())
+                        .unwrap()
+                        .connection
+                        .wss
+                        .uri
+                        .as_deref(),
+                    Some("ws://127.0.0.1:42617")
+                );
+            }
+            assert!(rx.try_recv().is_err());
+            crate::keymap::overrides::reset();
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_alt_section_binding_parks_scalar_draft_without_inserting_text() {
+        let _keys = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        crate::keymap::overrides::set_row(
+            "config_tab",
+            "section_next",
+            vec![crate::keymap::Chord::with(
+                KeyCode::Char('n'),
+                KeyModifiers::ALT,
+            )],
+        );
+        let (mut manager, _outbound, mut rx, mut term) = field_draft_manager(PropKind::String);
+        manager.handle_paste(" pending").await;
+        manager
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        assert!(manager.section == ConfigSection::Zerocode);
+        assert_eq!(manager.edit_buf, "original pending");
+        assert!(matches!(manager.screen, Screen::FieldEdit { .. }));
+        assert!(rx.try_recv().is_err());
+        crate::keymap::overrides::reset();
+    }
+
+    fn personality_draft_manager() -> (
+        App,
+        Arc<crate::jsonrpc::RpcOutbound>,
+        tokio::sync::mpsc::Receiver<String>,
+        Term,
+    ) {
+        let (mut manager, outbound, rx, term) = alias_rename_manager("agents", "demo");
+        manager.screen = Screen::FieldList {
+            section_idx: 0,
+            prefix: "agents.demo".into(),
+            breadcrumb: vec!["agents".into(), "demo".into()],
+        };
+        manager.tab_names = vec![ConfigTab::Settings, ConfigTab::Personality];
+        manager.active_tab = 1;
+        manager.personality_agent = "demo".into();
+        manager.personality_active_file = Some("SOUL.md".into());
+        manager.personality_loaded = "original".into();
+        manager.personality_content = "draft".into();
+        (manager, outbound, rx, term)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_personality_save_preserves_content_baseline_and_second_save() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, outbound, mut rx, mut term) = personality_draft_manager();
+        for _ in 0..2 {
+            let answers = async {
+                answer_config_request(
+                    &outbound,
+                    &mut rx,
+                    "personality/put",
+                    serde_json::json!({"agent":"demo", "filename":"SOUL.md", "content":"draft"}),
+                    Ok(serde_json::json!({})),
+                )
+                .await;
+                answer_config_request(
+                    &outbound,
+                    &mut rx,
+                    "personality/list",
+                    serde_json::json!({"agent":"demo"}),
+                    Ok(serde_json::json!({"files":[], "max_chars":20000})),
+                )
+                .await;
+            };
+            let save = async {
+                manager
+                    .handle_key(
+                        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                        &mut term,
+                    )
+                    .await
+                    .unwrap();
+            };
+            let ((), ()) = tokio::join!(save, answers);
+            assert_eq!(manager.personality_content, "draft");
+            assert_eq!(manager.personality_loaded, "draft");
+            assert_eq!(manager.personality_active_file.as_deref(), Some("SOUL.md"));
+            assert!(!manager.has_pending_edits());
+        }
+        manager.handle_paste("hjkl/").await;
+        config_key(&mut manager, &mut term, KeyCode::Enter).await;
+        assert_eq!(manager.personality_content, "drafthjkl/\n");
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.personality_active_file.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_personality_failed_external_import_keeps_draft_for_inline_retry() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, outbound, mut rx, mut term) = personality_draft_manager();
+        manager.pending_confirmation = Some(PendingConfirmation::ExternalPersonality);
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(rx.try_recv().is_err());
+        let answers = answer_config_request(
+            &outbound,
+            &mut rx,
+            "personality/put",
+            serde_json::json!({"agent":"demo", "filename":"SOUL.md", "content":"external draft"}),
+            Err("write unavailable"),
+        );
+        let (result, ()) = tokio::join!(
+            manager.import_personality_edit("external draft".into(), &mut term),
+            answers
+        );
+        result.unwrap();
+        assert_eq!(manager.personality_content, "external draft");
+        assert_eq!(manager.personality_loaded, "original");
+        assert!(manager.has_pending_edits());
+        assert_eq!(manager.personality_active_file.as_deref(), Some("SOUL.md"));
+        let answers = async {
+            answer_config_request(&outbound, &mut rx, "personality/put", serde_json::json!({"agent":"demo", "filename":"SOUL.md", "content":"external draft"}), Ok(serde_json::json!({}))).await;
+            answer_config_request(
+                &outbound,
+                &mut rx,
+                "personality/list",
+                serde_json::json!({"agent":"demo"}),
+                Ok(serde_json::json!({"files":[], "max_chars":20000})),
+            )
+            .await;
+        };
+        let save = async {
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+        };
+        let ((), ()) = tokio::join!(save, answers);
+        assert!(!manager.has_pending_edits());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn config_personality_keyboard_departure_stays_or_discards_without_writes() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, outbound, mut rx, mut term) = personality_draft_manager();
+        config_key(&mut manager, &mut term, KeyCode::Char('h')).await;
+        assert_eq!(manager.personality_content, "drafth");
+        config_key(&mut manager, &mut term, KeyCode::Left).await;
+        assert!(manager.pending_confirmation.is_some());
+        assert!(rx.try_recv().is_err());
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert_eq!(manager.active_tab, 1);
+        assert_eq!(manager.personality_content, "drafth");
+        config_key(&mut manager, &mut term, KeyCode::Left).await;
+        let answers = answer_config_request(
+            &outbound,
+            &mut rx,
+            "config/list",
+            serde_json::json!({"prefix":"agents.demo"}),
+            Ok(serde_json::json!({"entries":[]})),
+        );
+        let ((), ()) = tokio::join!(config_key(&mut manager, &mut term, KeyCode::Enter), answers);
+        assert_eq!(manager.active_tab, 0);
+        assert!(manager.personality_active_file.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn provider_alias_rename_requires_confirmation_and_refreshes_each_family() {
@@ -8388,7 +9463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_alias_rename_breadcrumbs_navigate_without_saving() {
+    async fn field_breadcrumbs_discard_confirmed_drafts_without_saving() {
         for target in 0..3 {
             let (mut manager, outbound, mut rx, mut term) =
                 alias_rename_manager("providers.models", "openai");
@@ -8445,10 +9520,16 @@ mod tests {
                 }
             };
             let (result, ()) = tokio::join!(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    manager.handle_mouse(click(areas[target].x), Rect::default(), &mut term),
-                ),
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    manager
+                        .handle_mouse(click(areas[target].x), Rect::default(), &mut term)
+                        .await?;
+                    assert!(manager.pending_confirmation.is_some());
+                    manager
+                        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                        .await?;
+                    Ok::<(), anyhow::Error>(())
+                },),
                 replies
             );
             result.unwrap().unwrap();
@@ -9085,7 +10166,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn multiline_save_refreshes_once_and_keeps_tab_and_cursor() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
         let (mut manager, calls) = responding_manager();
         let mut first = field("a.first");
         first.tab = ConfigTab::Connection;
