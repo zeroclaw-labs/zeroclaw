@@ -42,9 +42,13 @@ impl Fixture {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "active":true,"token_type":"Bearer", "iss":idp.uri(), "aud":"zeroclaw", "client_id":"desktop", "sub":"new-user", "groups":["users"], "exp":chrono::Utc::now().timestamp()+600
             }))).mount(&idp).await;
+        // Keep the installation root distinct from the data dir: secrets are
+        // sealed under the install root while TLS and the ledger live in data_dir.
+        let install = dir.path().join("install");
+        std::fs::create_dir_all(&install).unwrap();
         let mut config = Config {
             data_dir: dir.path().to_path_buf(),
-            config_path: dir.path().join("config.toml"),
+            config_path: install.join("config.toml"),
             ..Default::default()
         };
         config.wss.enabled = true;
@@ -289,11 +293,27 @@ async fn a_signed_in_refresh_grant_is_claimed_sealed_and_never_returned() {
         .expect("the claimed grant is stored with the certificate");
     assert_eq!(stored.binding().principal, principal);
     assert_eq!(stored.binding().issuer, issuer);
-    // The stored value is sealed, and unseals through the daemon's store.
-    let store = SecretStore::new(&f.state.config.read().install_root_dir(), true);
+    // The stored value is sealed, and unseals through the daemon's store,
+    // which is rooted at the installation directory rather than the data dir.
+    let install_root = f.state.config.read().install_root_dir();
+    let data_dir = f.state.config.read().data_dir.clone();
+    assert_ne!(
+        install_root, data_dir,
+        "fixture must keep the install root separate from the data dir"
+    );
+    let store = SecretStore::new(&install_root, true);
     assert_eq!(
         stored.unseal(&store).unwrap().as_str(),
         "synthetic-refresh-token"
+    );
+    // The sealing key lives beside the config, never in the data dir.
+    assert!(
+        install_root.join(".secret_key").is_file(),
+        "sealing key is created under the installation root"
+    );
+    assert!(
+        !data_dir.join(".secret_key").exists(),
+        "the data dir must not hold the sealing key"
     );
     assert!(pending.is_empty(), "the claim spends the pending grant");
 
