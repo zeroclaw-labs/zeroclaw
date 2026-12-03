@@ -600,7 +600,8 @@ pub fn strip_think_tags(text: &str) -> String {
 }
 
 /// Requested tool-call cadence for one provider response.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolRoundPolicy {
     #[default]
     Batch,
