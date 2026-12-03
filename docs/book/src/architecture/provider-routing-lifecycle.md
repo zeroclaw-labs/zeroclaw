@@ -19,6 +19,15 @@ physical leaves rather than record each wrapper as another model invocation.
 `Arc<dyn ModelProvider>` forwards both properties. Existing dynamic accounting
 settlement, retry behavior, grants, and route selection remain in their owners.
 
+Structured `ChatMessage.timestamp` remains part of the canonical history. At
+physical dispatch, `message_time` renders user timestamps on a temporary request
+copy using the existing current-date text format. Composite adapters pass the
+structured value to their leaf; the temporary copy consumes it so nested dispatch
+cannot render it twice. Owned and borrowed dispatch apply this projection to chat,
+tools, history, and streaming calls. Untimestamped text is unchanged, and existing
+body text is never parsed or stripped. Channel-side timestamp producers remain on
+their existing path until the dependent entrance cutover.
+
 | Concern | Current owner | Contract |
 | --- | --- | --- |
 | Provider profiles and fallback graph | `zeroclaw-config` provider schema and validation | A dotted `<family>.<alias>` identifies the endpoint, credentials, optional primary model, capabilities, and ordered fallback declarations for one profile. |

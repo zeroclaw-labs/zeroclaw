@@ -18,6 +18,8 @@ pub mod embedding;
 pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
+mod message_time;
+// glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
 pub mod integrations;
 pub mod kilocli;
