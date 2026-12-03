@@ -3954,7 +3954,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         use zeroclaw_config::multi_agent::MemoryBackendKind;
 
         run_ws_regression("ws-typed-memory", || async {
-            let mut fixture = ParkedTurnFixture::spawn_with(None, None, |config| {
+            let mut fixture = ParkedTurnFixture::spawn_with(None, None, None, |config| {
                 config.memory.backend = "sqlite.default".into();
                 config.memory.auto_save = true;
                 config.memory.types.enabled = true;
@@ -4913,13 +4913,16 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .expect("native history")
                 .expect("persistence enabled");
             port.replace_context(
-                zeroclaw_kernel::session::engine::ContextSnapshot {
+                zeroclaw_api::session_events::capture::ContextSnapshot {
                     messages: vec![
-                        zeroclaw_providers::ChatMessage::user("old request ".repeat(2_000)),
-                        zeroclaw_providers::ChatMessage::assistant("old reply ".repeat(2_000)),
+                        zeroclaw_api::model_provider::ConversationMessage::Chat(
+                            zeroclaw_providers::ChatMessage::user("old request ".repeat(2_000)),
+                        ),
+                        zeroclaw_api::model_provider::ConversationMessage::Chat(
+                            zeroclaw_providers::ChatMessage::assistant("old reply ".repeat(2_000)),
+                        ),
                     ]
                     .into_iter()
-                    .map(Into::into)
                     .collect(),
                     history_has_trim_breadcrumb: Some(false),
                 },

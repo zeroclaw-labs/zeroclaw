@@ -4472,6 +4472,17 @@ async fn send_sse_frame(
     }
 }
 
+async fn send_sse_frame_or_cancel(
+    frame_tx: &tokio::sync::mpsc::Sender<SseFrame>,
+    frame: SseFrame,
+    cancel_token: &tokio_util::sync::CancellationToken,
+) -> bool {
+    matches!(
+        send_sse_frame(frame_tx, frame, cancel_token).await,
+        SseSend::Sent
+    )
+}
+
 /// Register the current turn for a gateway session and cancel any replaced
 /// turn before returning. Both HTTP/SSE and WebSocket transports share this
 /// registry, so replacement ownership must be identical at both edges.
@@ -12584,7 +12595,7 @@ data: [DONE]\n\n";
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock poisoned")
-            .get("sse-drop")
+            .get("gw_sse-drop")
             .cloned()
             .expect("streamed turn must register its cancellation token");
 
@@ -12601,10 +12612,8 @@ data: [DONE]\n\n";
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock poisoned")
-                let _ = event_tx
-                    .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: response.clone() })
-                    .await;
-                Ok(GatewayChatOutcome {response,delivery:None})
+                .contains_key("gw_sse-drop"),
+            "the detached turn stays abortable while it runs"
         );
         assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 0);
 

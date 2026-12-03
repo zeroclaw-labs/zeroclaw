@@ -15918,44 +15918,6 @@ mod tests {
         dispatcher
     }
 
-    async fn response_and_notifications(
-        rx: &mut tokio::sync::mpsc::Receiver<String>,
-        id: u64,
-    ) -> (Value, Vec<Value>) {
-        let mut notifications = Vec::new();
-        loop {
-            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
-                .await
-                .expect("a response within 10s")
-                .expect("writer channel open");
-            let value: Value = serde_json::from_str(&frame).expect("valid JSON-RPC frame");
-            if value.get("id") == Some(&json!(id)) {
-                return (value, notifications);
-            }
-            notifications.push(value);
-        }
-    }
-
-    async fn send_prompt(
-        dispatcher: &mut RpcDispatcher,
-        id: u64,
-        session_id: &str,
-        client_turn_generation: u64,
-    ) {
-        let line = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/prompt",
-            "params": {
-                "session_id": session_id,
-                "prompt": "hello",
-                "client_turn_generation": client_turn_generation,
-            },
-        })
-        .to_string();
-        dispatcher.process_line(&line).await;
-    }
-
     struct SessionFactoryStubChannel;
 
     impl zeroclaw_api::attribution::Attributable for SessionFactoryStubChannel {
@@ -26258,20 +26220,6 @@ mod tests {
         };
         use std::sync::{Arc, Mutex};
         use zeroclaw_config::schema::{ApprovalMode, Config, SopConfig};
-        use zeroclaw_infra::session_queue::SessionActorQueue;
-        fn dispatcher_with_sop_engine(
-            config: Config,
-            engine: Arc<Mutex<crate::sop::SopEngine>>,
-        ) -> RpcDispatcher {
-            let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
-            let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
-            let ctx = RpcContext::minimal_with_sop_engine(config, sessions, engine);
-            let (tx, _rx) = tokio::sync::mpsc::channel(64);
-            let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-rpc:pid=1".to_string());
-            dispatcher.set_tui_id_for_test(Some("alice".to_string()));
-            dispatcher
-        }
-
         let tmp = tempfile::TempDir::new().unwrap();
         let sops_dir = tmp.path().join("sops");
         let sop_config = SopConfig {

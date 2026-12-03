@@ -5755,7 +5755,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let marker = format!("[{}:{}]", "IMAGE", "/tmp/shot.png");
         let thinking_text = format!("look at {marker} first");
         let reasoning = format!(r#"{{"thinking":"{thinking_text}","signature":"sig_abc"}}"#);
-        let messages = vec![
+        let messages = [
             ChatMessage::user("describe the screenshot"),
             ChatMessage::assistant_tool_calls(
                 format!("saved {marker}"),
