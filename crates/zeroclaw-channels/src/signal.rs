@@ -82,8 +82,8 @@ pub struct SignalChannel {
     /// LRU; once a message ages out, reactions against it fail cleanly.
     recent_targets: Arc<SyncMutex<LruCache<String, ReactionTarget>>>,
     /// Workspace that inbound attachments are saved into and that outbound
-    /// media markers must resolve inside. `None` disables both: inbound
-    /// attachments arrive as bytes only and outbound markers are refused.
+    /// attachment references must resolve inside. `None` disables both: inbound
+    /// attachments arrive as bytes only and outbound file references are refused.
     workspace_dir: Option<PathBuf>,
     /// Per-message attachment budget in file bytes. Always
     /// [`SIGNAL_MESSAGE_ATTACHMENT_BUDGET`] outside tests.
@@ -230,7 +230,7 @@ impl SignalChannel {
     }
 
     /// Set the workspace used for inbound attachment storage and as the
-    /// boundary for outbound media markers.
+    /// boundary for outbound attachment references.
     pub fn with_workspace_dir(mut self, dir: PathBuf) -> Self {
         self.workspace_dir = Some(dir);
         self
@@ -877,7 +877,7 @@ impl SignalChannel {
         (text, attachments)
     }
 
-    /// Resolve an outbound marker target into a signal-cli attachment. Only
+    /// Resolve an outbound attachment reference into a signal-cli attachment. Only
     /// regular files inside the workspace are accepted, and they are sent as
     /// RFC 2397 data URIs so delivery works even when signal-cli does not
     /// share ZeroClaw's filesystem. A file larger than `budget` (what remains
@@ -988,7 +988,7 @@ impl SignalChannel {
     }
 }
 
-/// Why an outbound media marker was not attached. Neither variant carries the
+/// Why an outbound attachment was not sent. Neither variant carries the
 /// target, so logging one cannot leak a local path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignalAttachmentError {
@@ -1006,10 +1006,10 @@ impl SignalAttachmentError {
     }
 }
 
-/// Pick the marker disposition for an inbound attachment. An `image/*`
+/// Pick the structured kind for an inbound attachment. An `image/*`
 /// payload is only an image when the provider loader accepts it; otherwise it
 /// renders as a document so the shared pipeline never re-inlines bytes the
-/// provider rejects (the same rule as Discord's `marker_kind_for`).
+/// provider rejects.
 fn inbound_attachment_kind(content_type: &str, file_name: &str, data: &[u8]) -> AttachmentKind {
     if content_type.starts_with("image/") {
         if zeroclaw_api::media::provider_loadable_image_mime_for(file_name, data).is_some() {
@@ -1146,7 +1146,7 @@ fn redact_data_uris(text: &str) -> String {
     out
 }
 
-/// Count-only notice appended when outbound media markers could not be
+/// Count-only notice appended when outbound attachments could not be
 /// delivered. Targets and reasons stay in the log.
 fn signal_delivery_failure_note(failure_count: usize) -> Option<String> {
     if failure_count == 0 {

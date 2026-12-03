@@ -2120,10 +2120,10 @@ fn channel_delivery_instructions(channel_name: &str) -> Option<&'static str> {
         ),
         "signal" => Some(
             "When responding on Signal:\n\
-             - For media attachments use markers: [IMAGE:<path>], [DOCUMENT:<path>], [VIDEO:<path>], [AUDIO:<path>], or [VOICE:<path>]\n\
-             - Marker paths must refer to local files inside the configured workspace directory. Absolute paths and workspace-relative paths are accepted when they stay inside that workspace.\n\
-             - Do not use http://, https://, data:, file:, or any other URL scheme in Signal media markers.\n\
-             - Keep normal text outside markers and never wrap markers in code fences.\n",
+             - For media attachments, use the structured attachment fields provided by the delivery tool; keep paths and URLs out of message text.\n\
+             - Attachment paths must refer to local files inside the configured workspace directory. Absolute paths and workspace-relative paths are accepted when they stay inside that workspace.\n\
+             - Do not use http://, https://, data:, file:, or any other URL scheme in attachments.\n\
+             - Keep ordinary text in body and attachments in their own fields.\n",
         ),
         "lark" | "feishu" => Some(
             "When responding on Lark/Feishu:\n\
@@ -9647,10 +9647,8 @@ async fn process_channel_message_body_inner(
         }
     };
     let history_user_content = msg.content.clone();
-    // Autosave must not persist heavy/private inline `data:` image bytes into
-    // durable memory. Strip them here (path/markers are preserved) before the
-    // store; the channel-history cache still keeps the re-loadable markers via
-    // collapse_inline_image_payloads downstream.
+    // Autosave stores the message body. Media travels separately in the typed
+    // attachments and is retained by session history rather than memory text.
     let autosave_content = history_user_content.clone();
     if ctx.auto_save_memory
         && autosave_content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
@@ -48581,7 +48579,7 @@ api_key = "other-key"
     }
 
     #[test]
-    fn channel_delivery_instructions_for_signal_match_local_marker_contract() {
+    fn channel_delivery_instructions_for_signal_match_structured_attachment_contract() {
         let block = channel_delivery_instructions("signal")
             .expect("signal channel must have a delivery-instructions block");
         assert!(
@@ -48589,9 +48587,11 @@ api_key = "other-key"
             "signal block must identify itself"
         );
         assert!(
-            block.contains("[IMAGE:<path>]") && block.contains("[DOCUMENT:<path>]"),
-            "signal block must describe marker syntax"
+            block.contains("structured attachment fields")
+                && block.contains("attachments in their own fields"),
+            "signal block must describe structured attachment delivery"
         );
+        assert!(!block.contains("[IMAGE:") && !block.contains("[DOCUMENT:"));
         assert!(
             block.contains("Absolute paths and workspace-relative paths are accepted"),
             "signal block must match the outbound resolver's local path contract"
