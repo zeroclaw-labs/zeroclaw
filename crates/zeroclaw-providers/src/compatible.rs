@@ -14790,6 +14790,7 @@ mod tests {
         assert_eq!(
             stream_tool_call_delta_slot(
                 &StreamToolCallDelta {
+                    extensions: Default::default(),
                     index: Some(1),
                     id: None,
                     function: None,
