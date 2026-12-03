@@ -12,6 +12,7 @@ use wiremock::{
 };
 use zeroclaw_config::pairing::{PairingCodePolicy, PairingGuard};
 use zeroclaw_config::schema::{Config, OidcConfig, OidcValidation, PermissionProfileConfig};
+use zeroclaw_runtime::security::auth_provider::enrollment::ClientAuthentication;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -239,6 +240,164 @@ async fn previously_unknown_human_bootstraps_without_pairing_or_enroll_listener(
         )
         .unwrap()
             >= 2
+    );
+}
+
+#[tokio::test]
+async fn a_signed_in_refresh_grant_is_claimed_sealed_and_never_returned() {
+    let f = Fixture::new(true, false).await;
+    let pending = Arc::new(PendingGrants::default());
+    let issuer = f._idp.uri();
+    let principal = zeroclaw_api::principal::PrincipalId::for_oidc(&issuer, "new-user");
+    assert!(pending.hold(
+        "synthetic-access-token",
+        PendingGrant::new(
+            GrantBinding {
+                alias: "corp".into(),
+                issuer: issuer.clone(),
+                client_id: "gateway".into(),
+                principal: principal.clone(),
+            },
+            ClientAuthentication::ClientSecretPost,
+            "synthetic-refresh-token".into(),
+        ),
+        std::time::Duration::from_secs(300),
+    ));
+    let router = routes_with_grants(
+        f.inbound.clone(),
+        Some(f.audit.clone()),
+        Some(pending.clone()),
+    )
+    .with_state(f.state.clone());
+    let response = router
+        .clone()
+        .oneshot(f.request(Some("synthetic-access-token")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    // The client never receives a refresh token; only the daemon holds it.
+    assert!(body.get("refresh_token").is_none());
+    assert!(!String::from_utf8_lossy(&text).contains("synthetic-refresh-token"));
+    // The grant was stored for the issued device in the issuance transaction.
+    let device_id = body["device_id"].as_str().unwrap();
+    let stored = f
+        .ledger()
+        .refresh_grant("corp", device_id)
+        .unwrap()
+        .expect("the claimed grant is stored with the certificate");
+    assert_eq!(stored.binding().principal, principal);
+    assert_eq!(stored.binding().issuer, issuer);
+    // The stored value is sealed, and unseals through the daemon's store.
+    let store = SecretStore::new(&f.state.config.read().install_root_dir(), true);
+    assert_eq!(
+        stored.unseal(&store).unwrap().as_str(),
+        "synthetic-refresh-token"
+    );
+    assert!(pending.is_empty(), "the claim spends the pending grant");
+
+    // Claimed once: the same bearer cannot attach a grant to a second device.
+    let second = router
+        .oneshot(f.request(Some("synthetic-access-token")))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body: serde_json::Value =
+        serde_json::from_slice(&second.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let second_device = second_body["device_id"].as_str().unwrap();
+    assert_ne!(second_device, device_id);
+    assert!(
+        f.ledger()
+            .refresh_grant("corp", second_device)
+            .unwrap()
+            .is_none(),
+        "a spent grant must not be reissued to another device"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_grant_for_another_principal_is_dropped_certificate_only() {
+    let f = Fixture::new(true, false).await;
+    let pending = Arc::new(PendingGrants::default());
+    let issuer = f._idp.uri();
+    assert!(pending.hold(
+        "synthetic-access-token",
+        PendingGrant::new(
+            GrantBinding {
+                alias: "corp".into(),
+                issuer: issuer.clone(),
+                client_id: "gateway".into(),
+                // Same provider and client, different subject: not this bearer.
+                principal: zeroclaw_api::principal::PrincipalId::for_oidc(&issuer, "someone-else"),
+            },
+            ClientAuthentication::ClientSecretPost,
+            "synthetic-refresh-token".into(),
+        ),
+        std::time::Duration::from_secs(300),
+    ));
+    let router = routes_with_grants(
+        f.inbound.clone(),
+        Some(f.audit.clone()),
+        Some(pending.clone()),
+    )
+    .with_state(f.state.clone());
+    let response = router
+        .oneshot(f.request(Some("synthetic-access-token")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let device_id = body["device_id"].as_str().unwrap();
+    assert!(
+        f.ledger()
+            .refresh_grant("corp", device_id)
+            .unwrap()
+            .is_none()
+    );
+    // The mismatch fails closed by dropping the grant rather than keeping it.
+    assert!(pending.is_empty());
+}
+
+#[tokio::test]
+async fn refusing_to_store_plaintext_leaves_a_certificate_without_a_grant() {
+    let f = Fixture::new(true, false).await;
+    let pending = Arc::new(PendingGrants::default());
+    let issuer = f._idp.uri();
+    assert!(pending.hold(
+        "synthetic-access-token",
+        PendingGrant::new(
+            GrantBinding {
+                alias: "corp".into(),
+                issuer: issuer.clone(),
+                client_id: "gateway".into(),
+                principal: zeroclaw_api::principal::PrincipalId::for_oidc(&issuer, "new-user"),
+            },
+            ClientAuthentication::ClientSecretPost,
+            "synthetic-refresh-token".into(),
+        ),
+        std::time::Duration::from_secs(300),
+    ));
+    let mut cfg = f.state.config.read().clone();
+    cfg.secrets.encrypt = false;
+    let mut state = crate::api::tests::test_state(cfg.clone());
+    state.pairing = f.state.pairing.clone();
+    let router = routes_with_grants(f.inbound.clone(), Some(f.audit.clone()), Some(pending))
+        .with_state(state);
+    let response = router
+        .oneshot(f.request(Some("synthetic-access-token")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        f.ledger()
+            .refresh_grant("corp", body["device_id"].as_str().unwrap())
+            .unwrap()
+            .is_none(),
+        "a refresh token must never be stored unencrypted"
     );
 }
 
