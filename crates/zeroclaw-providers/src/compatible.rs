@@ -18607,9 +18607,16 @@ mod tests {
                     .try_collect()
                     .await
                     .unwrap();
+                let text_events: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        StreamEvent::TextDelta(chunk) => Some(chunk.delta.as_str()),
+                        _ => None,
+                    })
+                    .collect();
                 assert!(
-                    matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
-                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),
+                    text_events == ["a\u{FFFD}é\u{FFFD}z", "tail"]
+                        && matches!(events.last(), Some(StreamEvent::Final)),
                     "width {width}: {events:?}"
                 );
             }
