@@ -10936,18 +10936,20 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(
-                ordered,
-                [
-                    "text:before-first",
-                    "call:call-one",
-                    "result:call-one",
-                    "text:after-first",
-                    "call:call-two",
-                    "result:call-two",
-                    "text:done"
-                ]
-            );
+            let mut expected = vec![
+                "text:before-first",
+                "call:call-one",
+                "result:call-one",
+                "text:after-first",
+                "call:call-two",
+                "result:call-two",
+                "text:done",
+            ];
+            // The runtime closes each visible tool-call round with one separator,
+            // whether the narration streamed or arrived post-hoc.
+            expected.insert(1, "text:\n");
+            expected.insert(5, "text:\n");
+            assert_eq!(ordered, expected);
             let usage = *usage.lock();
             assert_eq!((usage.input_tokens, usage.output_tokens), (60, 15));
             assert!((usage.cost_usd - 0.00009).abs() < 1e-10);
@@ -10962,6 +10964,58 @@ mod tests {
             assert_eq!(calls.len(), 2);
             assert!(calls.iter().all(|batch| batch.len() == 1));
         }
+    }
+
+    #[tokio::test]
+    async fn post_hoc_tool_round_trims_trailing_narration_newlines() {
+        // Non-streaming provider: display_text arrives post-hoc. Its newline
+        // pair must be trimmed before the separator, or the pair becomes an
+        // internal blank line when the next segment arrives.
+        let (mut agent, _, _) = round_agent(
+            vec![
+                round_response("before-first\n\n", &["call-one"], 10),
+                round_response("done", &[], 10),
+            ],
+            false,
+            true,
+            Some(true),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        agent.turn_streamed("one step", tx, None).await.unwrap();
+
+        let mut chunks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::Chunk { delta } = event {
+                chunks.push(delta);
+            }
+        }
+        assert_eq!(chunks, vec!["before-first", "\n", "done"]);
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_response_is_not_relayed_post_hoc() {
+        // The normalizer forwards nothing for whitespace-only content. The
+        // turn loop must not mistake that for withheld text and re-send it.
+        let (mut agent, _, _) = round_agent(
+            vec![round_response("\n\n", &[], 10)],
+            false,
+            true,
+            Some(true),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        // Empty output may be rejected by the turn; the guard is what matters.
+        let _ = agent.turn_streamed("say nothing", tx, None).await;
+
+        let mut chunks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::Chunk { delta } = event {
+                chunks.push(delta);
+            }
+        }
+        assert!(
+            chunks.is_empty(),
+            "whitespace-only output must not be re-sent"
+        );
     }
 
     #[tokio::test]

@@ -3371,7 +3371,8 @@ async fn run_tool_call_loop_impl<'a>(
 
             // If text wasn't streamed live, send it now post-hoc. Gated on
             // event_tx independently of on_delta (never nested — §8.4).
-            if !response_streamed_live && !protocol_suppressed {
+            let display_has_visible_text = !display_text.trim().is_empty();
+            if !response_streamed_live && !protocol_suppressed && display_has_visible_text {
                 events::emit_posthoc_turn_chunk(event_tx.as_ref(), &display_text).await;
             }
 
@@ -3380,6 +3381,7 @@ async fn run_tool_call_loop_impl<'a>(
             if let Some(ref tx) = on_delta
                 && !response_streamed_live
                 && !protocol_suppressed
+                && display_has_visible_text
             {
                 events::stream_text_posthoc_chunks(tx, &display_text, cancellation_token.as_ref())
                     .await?;
@@ -3422,8 +3424,9 @@ async fn run_tool_call_loop_impl<'a>(
 
         // Relay only the portion of narration the live stream did not already
         // deliver: re-sending the whole thing duplicates it.
+        let mut narration_newline_sent = false;
         if !display_text.is_empty() {
-            let remainder = unforwarded_narration(&display_text, &streamed_visible_text);
+            let remainder = unforwarded_narration(&display_text, &streamed_visible_text).trim_end();
             // Send any unforwarded remainder as a post-hoc Chunk, even when an
             // earlier prefix streamed live. Gated on event_tx independently of
             // on_delta (never nested — §8.4). The native-tool-calls condition
@@ -3449,11 +3452,37 @@ async fn run_tool_call_loop_impl<'a>(
                 if !narration.ends_with('\n') {
                     narration.push('\n');
                 }
+                narration_newline_sent = true;
                 let _ = tx.send(StreamDelta::Text(narration)).await;
             }
             if !silent {
                 eprint!("{display_text}");
                 let _ = std::io::stderr().flush();
+            }
+        }
+
+        // Close the visible narration before the tool events. This sits
+        // after the relay so it also covers post-hoc text, and after
+        // `interpret_chat_response` so it covers native and text-parsed calls.
+        // This newline is framing, not model output: it is deliberately kept
+        // out of `forwarded_visible_text`, whose raw prefix feeds
+        // `unforwarded_narration` and must stay exactly what the model sent.
+        // Only narration that was actually shown is closed: text-protocol
+        // markup residue is withheld, so it has no line to terminate.
+        let narration_was_shown = !streamed_visible_text.trim().is_empty()
+            || (!native_tool_calls.is_empty() && !display_text.trim().is_empty());
+        if !tool_calls.is_empty() && narration_was_shown {
+            if let Some(ref tx) = event_tx {
+                let _ = tx
+                    .send(TurnEvent::Chunk {
+                        delta: "\n".to_string(),
+                    })
+                    .await;
+            }
+            if let Some(ref tx) = on_delta
+                && !narration_newline_sent
+            {
+                let _ = tx.send(StreamDelta::Text("\n".to_string())).await;
             }
         }
 

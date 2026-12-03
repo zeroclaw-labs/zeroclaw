@@ -17,6 +17,57 @@ use zeroclaw_config::schema::StreamReasoningMode;
 use zeroclaw_providers::ChatMessage;
 use zeroclaw_providers::{ChatRequest, ModelProvider, ProviderDispatch, ToolCall};
 
+/// Normalizes the visible text of one assistant round before it reaches a
+/// client. Leading whitespace is dropped and trailing whitespace is held until
+/// the round ends, where newline edges are discarded. The turn loop owns the
+/// one separator that closes a visible tool-call round.
+#[derive(Debug, Default)]
+struct RoundVisibleText {
+    visible_sent: bool,
+    trailing: String,
+}
+
+impl RoundVisibleText {
+    /// Fold one visible delta and return the text to forward. An empty result
+    /// means the delta held only edge whitespace so far.
+    fn push(&mut self, delta: &str) -> String {
+        let mut text = delta;
+        if !self.visible_sent {
+            text = text.trim_start();
+        }
+        if text.is_empty() {
+            return String::new();
+        }
+        let end = text.trim_end().len();
+        if end == 0 {
+            self.trailing.push_str(text);
+            return String::new();
+        }
+        let (head, tail) = text.split_at(end);
+        let mut out = std::mem::take(&mut self.trailing);
+        out.push_str(head);
+        self.visible_sent = true;
+        self.trailing.push_str(tail);
+        out
+    }
+
+    /// Text still held when the round ends. Newline edges are dropped; a
+    /// trailing space is word separation that a retried attempt still needs,
+    /// so it is forwarded. The turn loop owns the segment separator.
+    ///
+    /// This runs only when the stream completes. An error either held nothing
+    /// (no visible word) or ends the turn after visible output, so a retry
+    /// cannot consume a partially held separator.
+    fn finish(&mut self) -> String {
+        let trailing = std::mem::take(&mut self.trailing);
+        if trailing.contains('\n') || trailing.contains('\r') {
+            String::new()
+        } else {
+            trailing
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("model_provider stream error: {source}")]
 pub(crate) struct StreamProviderFailure {
@@ -48,6 +99,9 @@ pub(crate) struct StreamedChatOutcome {
     pub(crate) response_text: String,
     pub(crate) reasoning_content: String,
     pub(crate) tool_calls: Vec<ToolCall>,
+    /// True when normalized visible text was forwarded live. Whitespace-only
+    /// streaming is not visible output, so the turn loop must not relay it
+    /// post-hoc as if it had been withheld.
     pub(crate) forwarded_live_deltas: bool,
     /// Visible text already delivered live on the draft/event sinks. The loop
     /// re-sends only `display_text` beyond this prefix, so narration is neither
@@ -91,7 +145,7 @@ pub(crate) async fn consume_provider_streaming_response(
     draft_reasoning: StreamReasoningMode,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
 ) -> Result<StreamedChatOutcome> {
-    consume_provider_streaming_response_with_policy(
+    consume_provider_streaming_response_inner(
         model_provider,
         ChatRequest {
             messages,
@@ -110,10 +164,14 @@ pub(crate) async fn consume_provider_streaming_response(
         draft_reasoning,
         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
         guard_tools,
+        false,
     )
     .await
 }
 
+/// Consume one provider round and forward only visible text, normalized for a
+/// tool-call boundary. A round that produced visible text and a tool call ends
+/// with one newline; the next round starts without a prefix.
 #[allow(
     clippy::too_many_arguments,
     reason = "Request exposure and protocol recognition need distinct tool projections"
@@ -131,7 +189,43 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
 ) -> Result<StreamedChatOutcome> {
+    consume_provider_streaming_response_inner(
+        model_provider,
+        request,
+        model,
+        temperature,
+        cancellation_token,
+        on_delta,
+        event_tx,
+        strict_tool_parsing,
+        draft_reasoning,
+        policy,
+        guard_tools,
+        true,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Request exposure and protocol recognition need distinct tool projections"
+)]
+async fn consume_provider_streaming_response_inner(
+    model_provider: &dyn ModelProvider,
+    request: ChatRequest<'_>,
+    model: &str,
+    temperature: Option<f64>,
+    cancellation_token: Option<&CancellationToken>,
+    on_delta: Option<&tokio::sync::mpsc::Sender<DraftEvent>>,
+    event_tx: Option<&tokio::sync::mpsc::Sender<TurnEvent>>,
+    strict_tool_parsing: bool,
+    draft_reasoning: StreamReasoningMode,
+    policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    guard_tools: Option<&[crate::tools::ToolSpec]>,
+    normalize: bool,
+) -> Result<StreamedChatOutcome> {
     let request_tools = request.tools;
+    let mut whitespace = normalize.then(RoundVisibleText::default);
     let mut provider_stream = ProviderDispatch::from_ref(model_provider)
         .stream_chat_with_tool_round_policy(
             request,
@@ -170,22 +264,31 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
             // fallback even though the user saw no text. Guard so empty text is
             // never counted as visible output.
             if !visible.is_empty() {
+                // The raw prefix is recorded for the loop's "already shown"
+                // comparison even when normalization withholds every byte of
+                // it: only the display is normalized, not the replay bookkeeping.
                 if event_tx.is_some() || delta_sender.is_some() {
                     outcome.forwarded_visible_text.push_str(&visible);
                 }
-                if let Some(tx) = event_tx {
-                    outcome.forwarded_live_deltas = true;
-                    forward_visible!(@count $count_visible, visible);
-                    let _ = tx
-                        .send(TurnEvent::Chunk {
-                            delta: visible.clone(),
-                        })
-                        .await;
-                }
-                if let Some(tx) = delta_sender {
-                    outcome.forwarded_live_deltas = true;
-                    if tx.send(StreamDelta::Text(visible)).await.is_err() {
-                        delta_sender = None;
+                let forwarded = match whitespace.as_mut() {
+                    Some(normalizer) => normalizer.push(&visible),
+                    None => visible.clone(),
+                };
+                if !forwarded.is_empty() {
+                    if let Some(tx) = event_tx {
+                        outcome.forwarded_live_deltas = true;
+                        forward_visible!(@count $count_visible, forwarded);
+                        let _ = tx
+                            .send(TurnEvent::Chunk {
+                                delta: forwarded.clone(),
+                            })
+                            .await;
+                    }
+                    if let Some(tx) = delta_sender {
+                        outcome.forwarded_live_deltas = true;
+                        if tx.send(StreamDelta::Text(forwarded)).await.is_err() {
+                            delta_sender = None;
+                        }
                     }
                 }
             }
@@ -443,6 +546,29 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     if let Some(forward_text) = text_guard.finish() {
         forward_visible!(forward_text, false);
     }
+    if let Some(normalizer) = whitespace.as_mut() {
+        let tail = normalizer.finish();
+        if !tail.is_empty() {
+            // The raw delta that held this whitespace was already recorded in
+            // `forwarded_visible_text`; forward only the display copy so the
+            // replay prefix is not double-counted.
+            if let Some(tx) = event_tx {
+                outcome.forwarded_live_deltas = true;
+                forwarded_text.push_str(&tail);
+                let _ = tx
+                    .send(TurnEvent::Chunk {
+                        delta: tail.clone(),
+                    })
+                    .await;
+            }
+            if let Some(tx) = delta_sender {
+                outcome.forwarded_live_deltas = true;
+                if tx.send(StreamDelta::Text(tail)).await.is_err() {
+                    delta_sender = None;
+                }
+            }
+        }
+    }
     // Final forward may null delta_sender on send failure; mark it read.
     let _ = delta_sender;
     outcome.suppressed_protocol = text_guard.suppressed_protocol();
@@ -503,6 +629,7 @@ mod tests {
     };
 
     struct ToolThenTextProvider;
+    struct WhitespaceThenToolProvider;
 
     struct EmptyStreamProvider;
     struct ReasoningProvider;
@@ -622,6 +749,78 @@ mod tests {
                 Ok(StreamEvent::TextDelta(StreamChunk::delta(
                     "check the count.",
                 ))),
+                Ok(StreamEvent::Final),
+            ]))
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for WhitespaceThenToolProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "WhitespaceThenToolProvider"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for WhitespaceThenToolProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                native_tool_calling: true,
+                vision: false,
+                prompt_caching: false,
+                extended_thinking: false,
+            }
+        }
+
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<ChatResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn supports_streaming_tool_events(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+            let tool_call = ToolCall {
+                id: "call_1".to_string(),
+                name: "noop".to_string(),
+                arguments: "{}".to_string(),
+                extra_content: None,
+            };
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(StreamEvent::TextDelta(StreamChunk::delta("\n\n  "))),
+                Ok(StreamEvent::ToolCall(tool_call)),
                 Ok(StreamEvent::Final),
             ]))
         }
@@ -1855,5 +2054,155 @@ mod tests {
             }
         }
         assert_eq!(chunks, vec!["Visible partial text before refusal"]);
+    }
+
+    #[test]
+    fn round_visible_text_drops_leading_and_trailing_whitespace() {
+        let mut text = RoundVisibleText::default();
+        assert_eq!(text.push("\n\n"), "");
+        assert_eq!(
+            text.push("  Checking the registry.  "),
+            "Checking the registry."
+        );
+        // The held trailing whitespace is internal once the next word arrives.
+        assert_eq!(text.push("Next"), "  Next");
+    }
+
+    #[test]
+    fn round_visible_text_drops_newline_edges() {
+        let mut text = RoundVisibleText::default();
+        assert_eq!(
+            text.push("Checking the registry.\n\n"),
+            "Checking the registry."
+        );
+        assert_eq!(text.finish(), "");
+    }
+
+    #[test]
+    fn round_visible_text_flushes_a_trailing_space() {
+        let mut text = RoundVisibleText::default();
+        assert_eq!(text.push("Sure! "), "Sure!");
+        assert_eq!(text.finish(), " ");
+    }
+
+    #[test]
+    fn round_visible_text_emits_nothing_for_a_whitespace_only_round() {
+        let mut text = RoundVisibleText::default();
+        assert_eq!(text.push("\n\n"), "");
+        assert_eq!(text.push("   \n"), "");
+        assert_eq!(text.finish(), "");
+    }
+
+    #[test]
+    fn round_visible_text_preserves_internal_blank_lines() {
+        let mut text = RoundVisibleText::default();
+        assert_eq!(text.push("Title\n\nBody"), "Title\n\nBody");
+    }
+
+    #[test]
+    fn round_visible_text_keeps_split_word_spacing() {
+        let mut text = RoundVisibleText::default();
+        assert_eq!(text.push("Hel"), "Hel");
+        // The trailing space is held until the next word proves it is internal.
+        assert_eq!(text.push("lo "), "lo");
+        assert_eq!(text.push("world"), " world");
+    }
+
+    #[tokio::test]
+    async fn normalized_tool_round_leaves_the_separator_to_the_turn() {
+        let provider = ToolThenTextProvider;
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
+        let outcome = consume_provider_streaming_response_with_policy(
+            &provider,
+            ChatRequest {
+                messages: &[ChatMessage::user("go")],
+                tools: None,
+                thinking: None,
+            },
+            "mock-model",
+            Some(0.0),
+            None,
+            None,
+            Some(&event_tx),
+            false,
+            StreamReasoningMode::Status,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+            None,
+        )
+        .await
+        .expect("stream must complete");
+
+        let mut chunks = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let TurnEvent::Chunk { delta } = event {
+                chunks.push(delta);
+            }
+        }
+        assert_eq!(chunks, vec!["Let me", " check the count."]);
+        assert_eq!(outcome.tool_calls.len(), 1);
+        assert_eq!(outcome.forwarded_visible_text, "Let me check the count.");
+    }
+
+    #[tokio::test]
+    async fn normalized_whitespace_only_tool_round_forwards_nothing() {
+        let provider = WhitespaceThenToolProvider;
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
+        let outcome = consume_provider_streaming_response_with_policy(
+            &provider,
+            ChatRequest {
+                messages: &[ChatMessage::user("go")],
+                tools: None,
+                thinking: None,
+            },
+            "mock-model",
+            Some(0.0),
+            None,
+            None,
+            Some(&event_tx),
+            false,
+            StreamReasoningMode::Status,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+            None,
+        )
+        .await
+        .expect("stream must complete");
+
+        assert!(event_rx.try_recv().is_err(), "no chunk may be forwarded");
+        assert_eq!(outcome.tool_calls.len(), 1);
+        assert_eq!(outcome.forwarded_visible_text, "\n\n  ");
+    }
+
+    #[tokio::test]
+    async fn normalized_final_round_drops_edge_whitespace() {
+        let provider = MarkerTestProvider::with_text_sequence(vec!["\n\nHello\n\n"]);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
+        let outcome = consume_provider_streaming_response_with_policy(
+            &provider,
+            ChatRequest {
+                messages: &[ChatMessage::user("go")],
+                tools: None,
+                thinking: None,
+            },
+            "mock-model",
+            Some(0.0),
+            None,
+            None,
+            Some(&event_tx),
+            false,
+            StreamReasoningMode::Status,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+            None,
+        )
+        .await
+        .expect("stream must complete");
+
+        let mut chunks = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let TurnEvent::Chunk { delta } = event {
+                chunks.push(delta);
+            }
+        }
+        assert_eq!(chunks, vec!["Hello"]);
+        assert!(outcome.tool_calls.is_empty());
     }
 }
