@@ -37,11 +37,12 @@ pub(crate) fn read_records(
         "sqlite" => {
             let store = SqliteEventStore::open(data_dir)
                 .map_err(|error| ReadError::StorageUnavailable(error.to_string()))?;
-            store.with_connection(|connection| {
-                load_sqlite_records(connection, owner)
-                    .map_err(|error| AppendError::StorageUnavailable(error.to_string()))
-            })
-            .map_err(|error| ReadError::StorageUnavailable(error.to_string()))?
+            store
+                .with_connection(|connection| {
+                    load_sqlite_records(connection, owner)
+                        .map_err(|error| AppendError::StorageUnavailable(error.to_string()))
+                })
+                .map_err(|error| ReadError::StorageUnavailable(error.to_string()))?
         }
         "jsonl" => load_jsonl_records(
             &data_dir
@@ -51,7 +52,7 @@ pub(crate) fn read_records(
         other => {
             return Err(ReadError::StorageUnavailable(format!(
                 "unsupported event backend `{other}`"
-            )))
+            )));
         }
     };
     let mut records: Vec<_> = records
