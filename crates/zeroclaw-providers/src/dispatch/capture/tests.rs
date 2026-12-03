@@ -9,6 +9,226 @@ use zeroclaw_kernel::session::{
 
 struct Allow;
 
+#[tokio::test]
+async fn gemini_media_thinking_and_wrapped_errors_keep_their_semantics() {
+    let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+    let app = axum::Router::new().route("/{mode}", axum::routing::get(
+        |axum::extract::Path(mode): axum::extract::Path<String>| async move {
+            axum::Json(match mode.as_str() {
+                "media" => serde_json::json!({"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"AAEC"}}]}}]}),
+                "thinking" => serde_json::json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"consider"}]}}]}),
+                "error" => serde_json::json!({"error":{"message":"fixture refusal","code":"invalid_api_key","future":7}}),
+                "wrapped_error" => serde_json::json!({"response":{"error":{"message":"fixture refusal","code":"invalid_api_key","future":7}}}),
+                _ => unreachable!("fixed fixture paths"),
+            })
+        }
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = ::zeroclaw_spawn::spawn!(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    for backend in ["sqlite", "jsonl"] {
+        for mode in ["media", "thinking", "error", "wrapped_error"] {
+            let h = Harness::new(backend);
+            let provider = Leaf {
+                store: h.store.clone(),
+                stream: h.stream,
+                error: false,
+            };
+            let mut recorder = scope_provider_capture(
+                h.admission.clone(),
+                Recorder::begin(
+                    &provider,
+                    intent(&provider, "fixture", &[], None, None, None),
+                ),
+            )
+            .await
+            .expect("admission");
+            let wire = reqwest::Client::new()
+                .get(format!("http://{address}/{mode}"))
+                .send()
+                .await
+                .expect("HTTP response");
+            let result = scope_adapter_capture(
+                &mut recorder,
+                crate::gemini::decode_generate_content_response(wire),
+            )
+            .await;
+            let recorder = recorder.as_mut().expect("recorder");
+            if mode.ends_with("error") {
+                let error = result.expect_err("typed service failure");
+                let failure = error
+                    .downcast_ref::<ProviderProtocolFailure>()
+                    .expect("protocol error");
+                assert_eq!(failure.body["error"]["future"], 7);
+                assert!(recorder.error(&error).await.expect("failure committed"));
+                assert!(matches!(
+                    h.events().last().expect("terminal").body.data,
+                    EventData::ProviderAttemptFailed { .. }
+                ));
+            } else {
+                let response = result.expect("valid semantic output");
+                assert_eq!(
+                    response.text.as_deref(),
+                    (mode == "thinking").then_some("consider")
+                );
+                recorder.response(&response).await.expect("complete");
+                let events = h.events();
+                let EventData::ProviderAttemptCompleted { response_ref, .. } =
+                    &events.last().expect("terminal").body.data
+                else {
+                    panic!("complete")
+                };
+                let stored: ProviderResponsePayload = h.payload(response_ref);
+                assert_eq!(stored.blocks.len(), 1);
+                if mode == "media" {
+                    assert!(matches!(stored.blocks[0], ResponseBlock::Media { .. }));
+                } else {
+                    assert!(matches!(stored.blocks[0], ResponseBlock::Reasoning { .. }));
+                }
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn gemini_wire_decoder_captures_full_content_before_text_projection() {
+    let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+    let parts = serde_json::json!([
+        {"thought":true,"text":"consider","thoughtSignature":"fixture-signature","future":7},
+        {"text":"answer"},
+        {"inlineData":{"mimeType":"image/png","data":"AAEC"}},
+        {"future_part":{"unchanged":true}}
+    ]);
+    let wire = serde_json::json!({
+        "modelVersion":"gemini-fixture-served",
+        "usageMetadata":{"promptTokenCount":120,"toolUsePromptTokenCount":3,"candidatesTokenCount":40,"thoughtsTokenCount":9,"cachedContentTokenCount":50},
+        "response":{"candidates":[{"finishReason":"STOP","content":{"parts":parts}}]}
+    });
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(move || {
+            let wire = wire.clone();
+            async move { axum::Json(wire) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = ::zeroclaw_spawn::spawn!(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    for backend in ["sqlite", "jsonl"] {
+        for text_projection in [false, true] {
+            let h = Harness::new(backend);
+            let provider = Leaf {
+                store: h.store.clone(),
+                stream: h.stream,
+                error: false,
+            };
+            let mut recorder = scope_provider_capture(
+                h.admission.clone(),
+                Recorder::begin(
+                    &provider,
+                    intent(&provider, "fixture", &[], None, None, None),
+                ),
+            )
+            .await
+            .expect("admission");
+            let wire_response = reqwest::Client::new()
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .expect("HTTP response");
+            let mut response = scope_adapter_capture(
+                &mut recorder,
+                crate::gemini::decode_generate_content_response(wire_response),
+            )
+            .await
+            .expect("decoded response");
+            assert_eq!(response.text.as_deref(), Some("answer"));
+            assert_eq!(response.reasoning_content.as_deref(), Some("consider"));
+            if text_projection {
+                // Match a public text-only return after the adapter observed
+                // the complete response. Completion must not lose or duplicate it.
+                response.output_blocks.clear();
+                response.reasoning_content = None;
+                response.usage = None;
+                response.tool_calls.clear();
+            }
+            recorder
+                .as_mut()
+                .expect("recorder")
+                .response(&response)
+                .await
+                .expect("complete");
+            let events = h.events();
+            let EventData::ProviderAttemptCompleted {
+                response_ref,
+                served_attribution_ref,
+                ..
+            } = &events.last().expect("terminal").body.data
+            else {
+                panic!("completed")
+            };
+            let stored: ProviderResponsePayload = h.payload(response_ref);
+            assert_eq!(stored.completion, ContentCompletion::Complete);
+            assert_eq!(
+                stored.blocks.len(),
+                4,
+                "metadata must not duplicate content"
+            );
+            let ResponseBlock::Reasoning { payload_ref, .. } = &stored.blocks[0] else {
+                panic!("reasoning")
+            };
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&h.bytes(payload_ref)).expect("part"),
+                parts[0]
+            );
+            let ResponseBlock::Text { text_ref } = &stored.blocks[1] else {
+                panic!("text")
+            };
+            assert_eq!(h.bytes(text_ref), b"answer");
+            let ResponseBlock::Media {
+                received: MediaReceived::Captured { representation_ref },
+                ..
+            } = &stored.blocks[2]
+            else {
+                panic!("media")
+            };
+            assert_eq!(h.bytes(representation_ref), [0, 1, 2]);
+            let ResponseBlock::Other {
+                classified_body_ref,
+                ..
+            } = &stored.blocks[3]
+            else {
+                panic!("future part")
+            };
+            assert_eq!(
+                h.payload::<serde_json::Value>(classified_body_ref),
+                parts[3]
+            );
+            let usage: serde_json::Value = h.payload(stored.usage_ref.as_ref().expect("usage"));
+            assert_eq!(usage["input_tokens"], 123);
+            assert_eq!(usage["output_tokens"], 49);
+            assert_eq!(usage["cached_input_tokens"], 50);
+            assert!(usage["cache_creation_input_tokens"].is_null());
+            let finish: serde_json::Value =
+                h.payload(stored.finish_evidence_ref.as_ref().expect("finish"));
+            assert_eq!(finish["finish_reason"], "STOP");
+            let served: serde_json::Value =
+                h.payload(served_attribution_ref.as_ref().expect("served model"));
+            assert_eq!(served["model"], "gemini-fixture-served");
+        }
+    }
+    server.abort();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn cli_deadline_cannot_cancel_an_inflight_durable_checkpoint() {

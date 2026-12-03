@@ -304,3 +304,165 @@ pub(crate) fn content_parts(parts: &[Value]) -> Vec<ProviderOutputBlock> {
         })
         .collect()
 }
+
+pub(crate) fn gemini_block(value: &Value) -> ProviderOutputBlock {
+    if value.get("thought").and_then(Value::as_bool) == Some(true) {
+        let content = value.clone();
+        return ProviderOutputBlock::Reasoning {
+            representation: "gemini.part/v1".into(),
+            bytes: content.to_string().into_bytes(),
+            replay_requirement: "provider_defined".into(),
+        };
+    }
+    if let Some(call) = value
+        .get("functionCall")
+        .or_else(|| value.get("function_call"))
+        && let Some(name) = call.get("name").and_then(Value::as_str)
+    {
+        return ProviderOutputBlock::ToolCall {
+            call: ToolCall {
+                id: call.get("id").and_then(Value::as_str).unwrap_or("").into(),
+                name: name.into(),
+                arguments: call
+                    .get("args")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "{}".into()),
+                extra_content: value
+                    .get("thoughtSignature")
+                    .filter(|signature| signature.is_string())
+                    .map(|signature| serde_json::json!({"thoughtSignature":signature})),
+            },
+        };
+    }
+    if let Some(text) = value.get("text").and_then(Value::as_str) {
+        return ProviderOutputBlock::Text { text: text.into() };
+    }
+    if let Some(inline) = value.get("inlineData").or_else(|| value.get("inline_data")) {
+        let mime = inline
+            .get("mimeType")
+            .or_else(|| inline.get("mime_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        if let Some(data) = inline.get("data").and_then(Value::as_str)
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+        {
+            return ProviderOutputBlock::Media {
+                media_type: mime.split('/').next().unwrap_or("unknown").into(),
+                format: Some(mime.into()),
+                source: ProviderMediaSource::Bytes { bytes },
+            };
+        }
+    }
+    if let Some(file) = value.get("fileData")
+        && let Some(locator) = file.get("fileUri").and_then(Value::as_str)
+    {
+        let mime = file
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        return ProviderOutputBlock::Media {
+            media_type: mime.split('/').next().unwrap_or("unknown").into(),
+            format: Some(mime.into()),
+            source: ProviderMediaSource::Reference {
+                locator: locator.into(),
+                expires_at: None,
+            },
+        };
+    }
+    ProviderOutputBlock::Other {
+        type_name: "gemini.part".into(),
+        content: value.clone(),
+    }
+}
+
+/// A signature can accompany ordinary text, a function call or media. It
+/// must not change that part's semantic type. Preserve replay metadata as a
+/// separate content block before projecting legacy display text.
+pub(crate) fn gemini_blocks(value: &Value) -> Vec<ProviderOutputBlock> {
+    let block = gemini_block(value);
+    if matches!(&block, ProviderOutputBlock::Reasoning { .. }) {
+        return vec![block];
+    }
+    let tool_call = matches!(&block, ProviderOutputBlock::ToolCall { .. });
+    let media = matches!(&block, ProviderOutputBlock::Media { .. });
+    let unknown = matches!(&block, ProviderOutputBlock::Other { .. });
+    let signature = value
+        .get("thoughtSignature")
+        .filter(|value| value.is_string());
+    if unknown && signature.is_none() {
+        return vec![block];
+    }
+    let mut blocks = if unknown { Vec::new() } else { vec![block] };
+    if !tool_call && let Some(signature) = signature {
+        blocks.push(ProviderOutputBlock::Reasoning {
+            representation: "gemini.part_replay/v1".into(),
+            bytes: serde_json::json!({"thoughtSignature":signature})
+                .to_string()
+                .into_bytes(),
+            replay_requirement: "provider_defined".into(),
+        });
+    }
+    let mut metadata: serde_json::Map<String, Value> = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| {
+            if key.as_str() == "thoughtSignature" {
+                return signature.is_none();
+            }
+            if unknown {
+                return true;
+            }
+            !matches!(
+                key.as_str(),
+                "text"
+                    | "thought"
+                    | "functionCall"
+                    | "function_call"
+                    | "inlineData"
+                    | "inline_data"
+                    | "fileData"
+                    | "file_data"
+            )
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let nested_fields: &[(&str, &[&str])] = if tool_call {
+        &[
+            ("functionCall", &["id", "name", "args"]),
+            ("function_call", &["id", "name", "args"]),
+        ]
+    } else if media {
+        &[
+            ("inlineData", &["mimeType", "mime_type", "data"]),
+            ("inline_data", &["mimeType", "mime_type", "data"]),
+            ("fileData", &["mimeType", "fileUri"]),
+        ]
+    } else {
+        &[]
+    };
+    for (key, excluded) in nested_fields {
+        if let Some(fields) = value.get(*key).and_then(Value::as_object) {
+            let fields: serde_json::Map<String, Value> = fields
+                .iter()
+                .filter(|(key, _)| !excluded.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            if !fields.is_empty() {
+                metadata.insert((*key).into(), Value::Object(fields));
+            }
+        }
+    }
+    if !metadata.is_empty() {
+        blocks.push(ProviderOutputBlock::Other {
+            type_name: if unknown {
+                "gemini.part"
+            } else {
+                "gemini.part_metadata"
+            }
+            .into(),
+            content: Value::Object(metadata),
+        });
+    }
+    blocks
+}
