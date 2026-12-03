@@ -3172,6 +3172,7 @@ credential_process=some-command
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             cred_cache: Mutex::new(None),
+            test_endpoint: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3184,6 +3185,7 @@ credential_process=some-command
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             cred_cache: Mutex::new(Some(make_creds(Some(future)))),
+            test_endpoint: None,
         };
         let cached = model_provider.cached_credentials();
         assert!(cached.is_some());
@@ -3198,6 +3200,7 @@ credential_process=some-command
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             cred_cache: Mutex::new(Some(make_creds(Some(past)))),
+            test_endpoint: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3210,6 +3213,7 @@ credential_process=some-command
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             cred_cache: Mutex::new(None),
+            test_endpoint: None,
         };
         assert!(model_provider.cached_credentials().is_none());
         model_provider.cache_credentials(&make_creds(Some(future)));
