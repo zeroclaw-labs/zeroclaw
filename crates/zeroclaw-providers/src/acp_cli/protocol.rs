@@ -120,13 +120,14 @@ pub(crate) enum AcpError {
     AssistantLimit { limit: usize },
     #[error("ACP returned invalid JSON during {phase}")]
     InvalidJson { phase: &'static str },
-    /// Remote JSON-RPC error. Public text stays phase-stable; only a sanitized
-    /// integer JSON-RPC code is retained when present (never child free-text).
-    #[error("ACP returned an error during {phase}{code}")]
+    /// Classified child details remain available for capture, while public
+    /// text and the source chain keep their existing phase-only contract.
+    #[error("ACP returned an error during {phase}{code}", code = public_remote_error_code(.failure))]
     Remote {
         phase: &'static str,
-        /// Empty, or `" (code N)"` for an integer JSON-RPC error code only.
-        code: &'static str,
+        // Deliberately not an Error source: child-controlled details do not
+        // belong in public error chains.
+        failure: Box<crate::dispatch::ProviderProtocolFailure>,
     },
     #[error("ACP {phase} response was incomplete")]
     Incomplete { phase: &'static str },
@@ -275,9 +276,10 @@ impl AssistantOutput {
 /// Map a small set of well-known integer JSON-RPC codes to fixed public
 /// suffixes. Unknown or non-integer codes stay empty so hostile strings never
 /// escape into provider errors.
-fn remote_error(phase: &'static str, message: &Value) -> AcpError {
-    let code = message
-        .pointer("/error/code")
+fn public_remote_error_code(failure: &crate::dispatch::ProviderProtocolFailure) -> &'static str {
+    failure
+        .error()
+        .get("code")
         .and_then(Value::as_i64)
         .and_then(|code| match code {
             -32700 => Some(" (code -32700)"),
@@ -287,8 +289,16 @@ fn remote_error(phase: &'static str, message: &Value) -> AcpError {
             -32603 => Some(" (code -32603)"),
             _ => None,
         })
-        .unwrap_or("");
-    AcpError::Remote { phase, code }
+        .unwrap_or("")
+}
+
+fn remote_error(phase: &'static str, message: &Value) -> AcpError {
+    AcpError::Remote {
+        phase,
+        failure: Box::new(crate::dispatch::ProviderProtocolFailure::new(json!({
+            "error": message.get("error"),
+        }))),
+    }
 }
 
 /// Exact request/response ID equality for this client.
@@ -1108,6 +1118,41 @@ mod tests {
             "ACP session/prompt ended with a non-success stopReason"
         );
         assert!(!stop_err.to_string().contains("hostile"));
+    }
+
+    #[test]
+    fn remote_error_retains_original_details_while_public_chain_stays_opaque() {
+        for (code, suffix) in [
+            (json!(-32602), " (code -32602)"),
+            (json!("vendor.future_code"), ""),
+        ] {
+            let packet = json!({
+                "error": {"code": code, "message": "opaque child detail", "data": {"retry": false}},
+                "unrelated": "not classified error content",
+            });
+            let error = remote_error("session/prompt", &packet);
+            let AcpError::Remote { failure, .. } = &error else {
+                panic!("remote error was not classified");
+            };
+            assert_eq!(failure.body, json!({"error": packet["error"]}));
+            assert_eq!(
+                error.to_string(),
+                format!("ACP returned an error during session/prompt{suffix}")
+            );
+            let labeled = LabeledAcpError {
+                flavor: AcpCliFlavor {
+                    label: "Fixture",
+                    key_prefix: "fixture",
+                },
+                error,
+            };
+            let mut source: Option<&dyn std::error::Error> = Some(&labeled);
+            while let Some(error) = source {
+                assert!(!error.to_string().contains("opaque child detail"));
+                assert!(!error.to_string().contains("vendor.future_code"));
+                source = error.source();
+            }
+        }
     }
 
     #[test]
