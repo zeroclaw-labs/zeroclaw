@@ -878,7 +878,7 @@ impl GeminiModelProvider {
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                     &format!(
                         "Gemini OAuth: rotated credential to {}",
-                        self.oauth_cred_paths[next].display().to_string()
+                        self.oauth_cred_paths[next].display()
                     )
                 );
                 return true;

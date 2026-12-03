@@ -317,7 +317,7 @@ export function AgentChatInner({
   // The decision is based on the pane's current distance from the bottom, not
   // on the input gesture that produced it, so wheel, touch, keyboard, and
   // native scrollbar drags all behave the same — and the component's own
-  // scroll-to-bottom cannot be mistaken for a manual scroll-up (#9562).
+  // scroll-to-bottom cannot be mistaken for a manual scroll-up.
   const followTailRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
@@ -400,7 +400,7 @@ export function AgentChatInner({
 
   // Scroll to the tail on new messages / streaming, but only while the reader
   // is following. Reading the position instead of tracking gestures is what
-  // lets a manual scroll-up survive the stream (#9562).
+  // lets a manual scroll-up survive the stream.
   // Note: WebSocket lifecycle, hydration, and tool_call/tool_result handling
   // moved to AgentContext. Tool activity is filtered at render
   // time below using `showToolActivity`, not at the message-handler layer.
