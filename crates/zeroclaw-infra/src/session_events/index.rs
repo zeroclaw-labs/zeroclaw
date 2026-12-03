@@ -14,7 +14,8 @@ use zeroclaw_api::session_events::catalog::SessionIndexRecord;
 
 const JSONL_INDEX_FILE: &str = "session-index.jsonl";
 
-pub(crate) fn replace(
+/// Replace the rebuildable index with records projected from committed events.
+pub fn replace(
     data_dir: &Path,
     backend: &str,
     records: &[SessionIndexRecord],
@@ -28,7 +29,8 @@ pub(crate) fn replace(
     }
 }
 
-pub(crate) fn read_records(
+/// Read discovery metadata, filtering logical deletions, temporary sessions and owners.
+pub fn read_records(
     data_dir: &Path,
     backend: &str,
     owner: Option<&zeroclaw_api::principal::PrincipalId>,
