@@ -662,9 +662,6 @@ pub trait SessionControlPort: Send + Sync {
 /// Turn admission and observations. Native execution also exposes context and control capabilities.
 #[async_trait::async_trait]
 pub trait SessionExecutionPort: SessionContextPort + SessionControlPort {
-    fn history_reader(&self) -> Option<Arc<dyn super::views::SessionHistoryReadPort>> {
-        None
-    }
     /// Inputs requeued after verified owner loss, ordered by their original
     /// acceptance. The host supplies the currently resolved provider route and
     /// rebuilds the engine from each returned input before admitting new work.

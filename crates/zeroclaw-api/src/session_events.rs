@@ -8,8 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub mod catalog;
 pub mod capture;
+pub mod catalog;
 pub mod codec;
 mod index;
 pub mod lineage;
