@@ -1836,7 +1836,6 @@ impl zeroclaw_kernel::session::engine::EngineSessionAuthority for RpcHistoryAuth
 
 struct RpcHistoryDiscovery {
     dispatcher: RpcDispatcher,
-    method: Method,
 }
 impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryDiscovery {
     fn authorize(
@@ -9564,7 +9563,6 @@ impl RpcDispatcher {
         };
         let policy = Arc::new(RpcHistoryDiscovery {
             dispatcher: self.spawn_handle(),
-            method,
         });
         let summaries = source
             .list(actor.clone(), policy.clone(), usize::MAX)
@@ -9600,16 +9598,8 @@ impl RpcDispatcher {
                     .title()
                     .is_some_and(|title| title.to_lowercase().contains(&needle));
                 if !title_match {
-                    let record = crate::rpc::session::SessionRecord {
-                        live_generation: None,
-                        durable: None,
-                        owner: summary
-                            .owner_principal_id
-                            .as_ref()
-                            .map(|owner| owner.0.clone()),
-                    };
                     let native = self
-                        .native_history_query(&session_id, Some(&record), method)
+                        .native_history_query(&session_id)
                         .await?
                         .ok_or_else(|| rpc_err(INTERNAL_ERROR, "Native history missing"))?;
                     if native
@@ -9679,8 +9669,6 @@ impl RpcDispatcher {
     async fn native_history_query(
         &self,
         family: &str,
-        record: Option<&crate::rpc::session::SessionRecord>,
-        method: Method,
     ) -> Result<Option<zeroclaw_kernel::session::engine::SessionReadHandle>, JsonRpcError> {
         let Some(source) = &self.ctx.native_sessions else {
             return Ok(None);
@@ -9794,14 +9782,14 @@ impl RpcDispatcher {
         sid: &str,
         method: Method,
     ) -> Result<zeroclaw_kernel::session::engine::SessionReadHandle, JsonRpcError> {
-        let record = self.authorize_session_owner(sid, method).await?;
+        self.authorize_session_owner(sid, method).await?;
         if self.ctx.native_sessions.is_none() {
             return Err(rpc_err(
                 INTERNAL_ERROR,
                 "Native session storage is unavailable",
             ));
         }
-        self.native_history_query(sid, record.as_ref(), method)
+        self.native_history_query(sid)
             .await?
             .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Native history not found"))
     }
@@ -10122,9 +10110,7 @@ impl RpcDispatcher {
             None => None,
         };
         if let Some(key) = native_key
-            && let Some(native) = self
-                .native_history_query(key, authorized.as_ref(), Method::SessionMessages)
-                .await?
+            && let Some(native) = self.native_history_query(key).await?
         {
             if cursor_mode {
                 let cursor = req
@@ -10252,9 +10238,7 @@ impl RpcDispatcher {
                 None => None,
             });
         if let Some(key) = native_key
-            && let Some(native) = self
-                .native_history_query(&key, record.as_ref(), Method::SessionState)
-                .await?
+            && let Some(native) = self.native_history_query(&key).await?
         {
             let history = native
                 .query
@@ -10436,7 +10420,7 @@ impl RpcDispatcher {
                     .is_some()
                 {
                     let native = self
-                        .native_history_query(key, record.as_ref(), Method::SessionDelete)
+                        .native_history_query(key)
                         .await?
                         .ok_or_else(|| rpc_err(INTERNAL_ERROR, "Native family missing"))?;
                     let summary = native
