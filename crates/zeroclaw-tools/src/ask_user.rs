@@ -871,7 +871,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_choice_none_on_structured_only_channel_returns_dismissed_at_once() {
+    async fn unavailable_choice_on_structured_only_channel_returns_at_once() {
         // Regression: Ok(None) from request_choice used to fall through to
         // send+listen. On ACP/RPC channels listen never delivers a reply, so
         // the tool hung until timeout (default 300s) and the session had to
@@ -895,16 +895,9 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "must return at once, not wait on listen; elapsed={elapsed:?}"
         );
-        assert!(
-            result.success,
-            "a dismissal is not a tool failure: {:?}",
-            result.error
-        );
-        assert!(result.error.is_none());
-        assert_eq!(
-            result.output,
-            "DISMISSED: the question was closed without a choice."
-        );
+        assert!(!result.success);
+        assert!(result.error.as_deref().unwrap().contains("unavailable"));
+        assert!(result.output.is_empty());
         assert!(
             !*ch.listen_called.lock(),
             "must not fall through to listen on a structured-only channel"

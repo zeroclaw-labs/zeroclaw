@@ -8616,7 +8616,9 @@ mod tests {
                 Some("owner"),
             )
             .unwrap();
-        let (writer_tx, _rx) = mpsc::channel(1);
+        let (writer_tx, mut writer_rx) = mpsc::channel(1);
+        let writer =
+            zeroclaw_spawn::spawn!(async move { while writer_rx.recv().await.is_some() {} });
         let server = AcpServer::new_with_writer_and_store(
             make_test_config(dir.path()),
             AcpServerConfig::default(),
@@ -8635,6 +8637,7 @@ mod tests {
 
         assert_eq!(error.code, INVALID_PARAMS);
         assert_eq!(error.message, "Requested WebChat session ID is unavailable");
+        writer.abort();
         assert!(server.loading_sessions.lock().await.is_empty());
         assert_eq!(
             store

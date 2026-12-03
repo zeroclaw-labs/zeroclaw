@@ -10688,10 +10688,8 @@ async fn process_channel_message_body_inner(
                     .config
                     .model_routes
                     .iter()
-                    .find(|r| {
-                        r.model_provider.eq_ignore_ascii_case(&new_model_provider)
-                            && (r.model.eq_ignore_ascii_case(&new_model)
-                                || r.hint.eq_ignore_ascii_case(&new_model))
+                    .find(|route| {
+                        route.model_provider == new_model_provider && route.model == new_model
                     })
                     .and_then(|r| r.api_key.clone());
 
@@ -31593,8 +31591,8 @@ api_key = "other-key"
         }
     }
 
-    // `custom.other` pins `other-model`, so every request to it asks for that
-    // model whatever was selected; these tests are about the credential.
+    // Assert the selected model and the credential together: the profile's
+    // default model must not replace an explicit session model selection.
 
     #[tokio::test]
     async fn channel_keyed_route_selected_by_hint_carries_route_credential() {
@@ -31605,7 +31603,7 @@ api_key = "other-key"
 
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "route-key", 2)
+            wire_calls("other", "fast-model", "route-key", 2)
         );
     }
 
@@ -31621,8 +31619,8 @@ api_key = "other-key"
         assert_eq!(
             fixture.calls().await,
             [
-                wire_calls("other", "other-model", "route-key", 2),
-                wire_calls("other", "other-model", "other-key", 2),
+                wire_calls("other", "fast-model", "route-key", 2),
+                wire_calls("other", "literal-model", "other-key", 2),
             ]
             .concat()
         );
@@ -31668,7 +31666,7 @@ api_key = "other-key"
         // The retry of the switched turn, then both requests of the next one.
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "other-key", 3)
+            wire_calls("other", "fast", "other-key", 3)
         );
     }
 
@@ -31683,7 +31681,7 @@ api_key = "other-key"
 
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "route-key", 3)
+            wire_calls("other", "fast-model", "route-key", 3)
         );
     }
 
@@ -31713,7 +31711,7 @@ api_key = "other-key"
 
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "other-key", 3)
+            wire_calls("other", "fast-model", "other-key", 3)
         );
     }
 

@@ -141,11 +141,7 @@ pub fn build_switched_model_provider(
     let route_api_key = config
         .model_routes
         .iter()
-        .find(|r| {
-            r.model_provider.eq_ignore_ascii_case(new_model_provider)
-                && (r.model.eq_ignore_ascii_case(new_model)
-                    || r.hint.eq_ignore_ascii_case(new_model))
-        })
+        .find(|route| route.model_provider == new_model_provider && route.model == new_model)
         .and_then(|r| r.api_key.as_deref());
     let api_key = route_api_key.or(default_api_key);
 

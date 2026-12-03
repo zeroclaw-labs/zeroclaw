@@ -883,6 +883,16 @@ async fn handle_socket(
     {
         Ok(port) => port,
         Err(error) => {
+            if !live_agent_takes_turns(&state, &agent_alias) {
+                let _ = sender
+                    .send(Message::Text(
+                        agent_not_dispatchable_frame(&agent_alias)
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                return;
+            }
             refuse_history_restore(
                 &state,
                 &mut session_watch,
@@ -3327,6 +3337,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             }
             adjust(&mut config);
             let mut state = crate::api::tests::test_state(config.clone());
+            state.auto_save = config.memory.auto_save;
             if let Some((backend, session_id)) = native {
                 state.native_sessions = Some(crate::session_history::tests::Source::new(
                     &workspace, backend, session_id,

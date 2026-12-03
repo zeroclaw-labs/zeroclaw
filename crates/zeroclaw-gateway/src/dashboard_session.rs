@@ -3838,7 +3838,16 @@ mod tests {
             let mut config = sign_in_config(&server.uri());
             config.data_dir = directory.path().to_owned();
             config.channels.session_backend = backend.into();
-            config.agents.insert("web".into(), Default::default());
+            config
+                .risk_profiles
+                .insert("fixture".into(), Default::default());
+            config.agents.insert(
+                "web".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    risk_profile: "fixture".into(),
+                    ..Default::default()
+                },
+            );
             let pairing = Arc::new(PairingGuard::new(
                 true,
                 &config.gateway.paired_tokens,

@@ -3625,6 +3625,16 @@ static SSE_TEST_EVENTS_DELIVERED: std::sync::Mutex<Vec<(String, usize)>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+fn sse_test_record_event_delivered(session_id: &str) {
+    let mut delivered = SSE_TEST_EVENTS_DELIVERED
+        .lock()
+        .expect("sse delivery counter mutex poisoned");
+    match delivered.iter_mut().find(|(key, _)| key == session_id) {
+        Some((_, count)) => *count += 1,
+        None => delivered.push((session_id.to_owned(), 1)),
+    }
+}
+
 #[cfg(test)]
 fn sse_test_events_delivered(session_id: &str) -> usize {
     SSE_TEST_EVENTS_DELIVERED
@@ -4964,9 +4974,17 @@ async fn dispatch_gateway_turn_streaming(
         tokio::select! {
             result = call => {
                 let response = result?;
-                let _ = event_tx
-                    .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: response.clone() })
-                    .await;
+                // Keep the mock's per-line delivery so tests exceed the relay
+                // queue and distinguish draining from closing its receiver.
+                for delta in response.split_inclusive('\n') {
+                    if event_tx
+                        .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: delta.to_owned() })
+                        .await
+                        .is_ok()
+                    {
+                        sse_test_record_event_delivered(session_id.unwrap_or("anonymous"));
+                    }
+                }
                 Ok(GatewayChatOutcome {response,delivery:None})
             }
             _ = cancel_token.cancelled() => Err(anyhow::Error::msg(
