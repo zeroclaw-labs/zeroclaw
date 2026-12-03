@@ -124,6 +124,7 @@ pub(crate) fn content_block(value: &Value) -> ProviderOutputBlock {
                 .get("media_type")
                 .or_else(|| source.get("mimeType"))
                 .or_else(|| source.get("format"))
+                .or_else(|| value.get("format"))
                 .and_then(Value::as_str)
                 .or_else(|| {
                     locator?

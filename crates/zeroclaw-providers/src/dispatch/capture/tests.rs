@@ -10,6 +10,223 @@ use zeroclaw_kernel::session::{
 struct Allow;
 
 #[tokio::test]
+async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
+    let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+    let app = axum::Router::new().route("/{mode}", axum::routing::post(
+        |axum::extract::Path(mode): axum::extract::Path<String>| async move {
+            if mode == "error" {
+                return axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(serde_json::json!({"message":"fixture limit"})),
+                ));
+            }
+            let content = serde_json::json!([
+                {"reasoningContent":{"reasoningText":{"text":"think\n", "signature":"opaque\n signature", "future_reasoning":7}}},
+                {"reasoningContent":{"redactedContent":"AAEC", "future_redacted":7}},
+                {"text":"  answer\n", "future_text":7},
+                {"toolUse":{"toolUseId":"call-fixture", "name":"fixture_tool", "input":{"value":7}, "future_tool":7}},
+                {"image":{"format":"png", "source":{"bytes":"AAEC"}, "future_image":7}},
+                {"video":{"format":"mp4", "source":{"s3Location":{"uri":"s3://fixture/video", "bucketOwner":"fixture-owner"}}}},
+                {"future_block":{"value":"retain"}}
+            ]);
+            axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({
+                "output":{"message":{"role":"assistant", "content":content, "future_message":7}, "future_output":7},
+                "stopReason":"tool_use", "metrics":{"latencyMs":7}, "future_response":7,
+                "usage":{"inputTokens":120, "outputTokens":40, "cacheReadInputTokens":50,
+                    "cacheWriteInputTokens":20, "totalTokens":160, "cacheDetails":[{"inputTokens":20, "ttl":"5m"}]}
+            })))
+        }
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = ::zeroclaw_spawn::spawn!(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    for backend in ["sqlite", "jsonl"] {
+        for mode in ["structured", "system", "history", "tools", "error"] {
+            let h = Harness::new(backend);
+            let provider = crate::bedrock::BedrockModelProvider::builder("fixture")
+                .bearer_token("fixture-credential")
+                .build()
+                .with_test_endpoint(&format!("http://{address}/{mode}"));
+            let messages = [ChatMessage::user("fixture")];
+            scope_provider_capture(h.admission.clone(), async {
+                let dispatch = ProviderDispatch::from_ref(&provider);
+                match mode {
+                    "error" => {
+                        let error = dispatch
+                            .chat(
+                                ChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking: None,
+                                },
+                                "fixture",
+                                None,
+                            )
+                            .await
+                            .expect_err("HTTP failure");
+                        assert!(
+                            error
+                                .chain()
+                                .any(|cause| cause.is::<crate::dispatch::ProviderHttpFailure>())
+                        );
+                    }
+                    "system" => assert_eq!(
+                        dispatch
+                            .chat_with_system(None, "fixture", "fixture", None)
+                            .await
+                            .expect("text"),
+                        "answer"
+                    ),
+                    "history" => assert_eq!(
+                        dispatch
+                            .chat_with_history(&messages, "fixture", None)
+                            .await
+                            .expect("text"),
+                        "answer"
+                    ),
+                    _ => {
+                        let response = if mode == "tools" {
+                            dispatch
+                                .chat_with_tools(&messages, &[], "fixture", None)
+                                .await
+                        } else {
+                            dispatch
+                                .chat(
+                                    ChatRequest {
+                                        messages: &messages,
+                                        tools: None,
+                                        thinking: None,
+                                    },
+                                    "fixture",
+                                    None,
+                                )
+                                .await
+                        }
+                        .expect("response");
+                        assert_eq!(response.text.as_deref(), Some("answer"));
+                        if mode != "tools" {
+                            assert_eq!(response.tool_calls.len(), 1);
+                            assert_eq!(response.tool_calls[0].id, "call-fixture");
+                        }
+                    }
+                }
+            })
+            .await;
+            let events = h.events();
+            if mode == "error" {
+                assert!(matches!(
+                    events.last().expect("terminal").body.data,
+                    EventData::ProviderAttemptFailed { .. }
+                ));
+                continue;
+            }
+            let EventData::ProviderAttemptCompleted {
+                response_ref,
+                served_attribution_ref,
+                ..
+            } = &events.last().expect("terminal").body.data
+            else {
+                panic!("complete response");
+            };
+            assert!(
+                served_attribution_ref.is_none(),
+                "Converse does not report a served model"
+            );
+            let stored: ProviderResponsePayload = h.payload(response_ref);
+            let usage: serde_json::Value = h.payload(stored.usage_ref.as_ref().expect("usage"));
+            assert_eq!(usage["input_tokens"], 120);
+            assert_eq!(usage["output_tokens"], 40);
+            assert_eq!(usage["cached_input_tokens"], 50);
+            assert_eq!(usage["cache_creation_input_tokens"], 20);
+            let finish: serde_json::Value =
+                h.payload(stored.finish_evidence_ref.as_ref().expect("finish"));
+            assert_eq!(finish["stop_reason"], "tool_use");
+            let mut texts = Vec::new();
+            let mut reasoning = Vec::new();
+            let mut metadata = String::new();
+            let mut tools = 0;
+            let mut media = 0;
+            for block in &stored.blocks {
+                match block {
+                    ResponseBlock::Text { text_ref } => texts.push(h.bytes(text_ref)),
+                    ResponseBlock::Reasoning { payload_ref, .. } => {
+                        reasoning.push(h.payload::<serde_json::Value>(payload_ref))
+                    }
+                    ResponseBlock::Other {
+                        classified_body_ref,
+                        ..
+                    } => metadata.push_str(
+                        &h.payload::<serde_json::Value>(classified_body_ref)
+                            .to_string(),
+                    ),
+                    ResponseBlock::ToolCall { tool_call_ref } => {
+                        tools += 1;
+                        let call: serde_json::Value = h.payload(tool_call_ref);
+                        assert_eq!(call["provider_call_id"], "call-fixture");
+                    }
+                    ResponseBlock::Media {
+                        media_descriptor_ref,
+                        received,
+                    } => {
+                        media += 1;
+                        let descriptor: serde_json::Value = h.payload(media_descriptor_ref);
+                        if descriptor["media_type"] == "image" {
+                            assert_eq!(descriptor["format"], "png");
+                            let MediaReceived::Captured { representation_ref } = received else {
+                                panic!("captured image");
+                            };
+                            assert_eq!(h.bytes(representation_ref), [0, 1, 2]);
+                        } else {
+                            assert_eq!(descriptor["format"], "mp4");
+                            let MediaReceived::ReferenceOnly { locator_ref, .. } = received else {
+                                panic!("video reference");
+                            };
+                            assert_eq!(h.bytes(locator_ref), b"s3://fixture/video");
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                texts,
+                [b"  answer\n".to_vec()],
+                "display trimming must not change history"
+            );
+            assert_eq!(tools, 1, "one recorder, no duplicate tool observation");
+            assert_eq!(media, 2);
+            assert_eq!(reasoning.len(), 2);
+            assert_eq!(
+                reasoning[0]["reasoningContent"]["reasoningText"]["signature"],
+                "opaque\n signature"
+            );
+            assert_eq!(
+                reasoning[0]["reasoningContent"]["reasoningText"]["future_reasoning"],
+                7
+            );
+            assert_eq!(reasoning[1]["reasoningContent"]["redactedContent"], "AAEC");
+            for field in [
+                "future_response",
+                "future_output",
+                "future_message",
+                "future_text",
+                "future_tool",
+                "future_image",
+                "future_block",
+                "cacheDetails",
+                "totalTokens",
+                "bucketOwner",
+            ] {
+                assert!(metadata.contains(field), "missing {field}");
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
     let app = axum::Router::new().route("/{mode}/api/chat", axum::routing::post(
