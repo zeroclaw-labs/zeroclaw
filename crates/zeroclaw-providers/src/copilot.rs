@@ -1,8 +1,11 @@
 //! GitHub Copilot model_provider with OAuth device-flow authentication.
 
+use crate::output::chat_completions::{
+    FunctionCall as NativeFunctionCall, Response as ApiChatResponse, ToolCall as NativeToolCall,
+};
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, TokenUsage, ToolCall as ProviderToolCall,
+    ModelProvider, ToolCall as ProviderToolCall,
 };
 use async_trait::async_trait;
 #[cfg(unix)]
@@ -185,21 +188,6 @@ struct NativeToolFunctionSpec<'a> {
     parameters: &'a serde_json::Value,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct NativeToolCall {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
-    function: NativeFunctionCall,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct NativeFunctionCall {
-    name: String,
-    arguments: String,
-}
-
 /// Multi-part content for vision messages (OpenAI format).
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
@@ -220,34 +208,6 @@ enum ContentPart {
 #[derive(Debug, Clone, Serialize)]
 struct ImageUrlDetail {
     url: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ApiChatResponse {
-    choices: Vec<Choice>,
-    #[serde(default)]
-    usage: Option<UsageInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UsageInfo {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Choice {
-    message: ResponseMessage,
-}
-
-#[derive(Debug, Deserialize)]
-struct ResponseMessage {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<NativeToolCall>>,
 }
 
 // ── ModelProvider ─────────────────────────────────────────────────────
@@ -384,9 +344,12 @@ impl CopilotModelProvider {
                         .map(|tool_call| {
                             let name = tool_call.name;
                             NativeToolCall {
+                                extensions: Default::default(),
+                                extra_content: tool_call.extra_content,
                                 id: Some(tool_call.id),
                                 kind: Some("function".to_string()),
                                 function: NativeFunctionCall {
+                                    extensions: Default::default(),
                                     arguments: crate::compatible::sanitize_tool_arguments(
                                         &name,
                                         &tool_call.arguments,
@@ -478,45 +441,31 @@ impl CopilotModelProvider {
             return Err(super::api_error("GitHub Copilot", response).await);
         }
 
-        let api_response: ApiChatResponse = response.json().await?;
-        let usage = api_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-        });
-        let choice = api_response.choices.into_iter().next().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                "copilot: empty choices in response"
-            );
-            anyhow::Error::msg("No response from GitHub Copilot")
-        })?;
+        let value: serde_json::Value = response.json().await?;
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(crate::dispatch::ProviderProtocolFailure::new(value).into());
+        }
+        let response: ApiChatResponse = serde_json::from_value(value)?;
+        let response = response.into_response("GitHub Copilot")?;
+        // The legacy default chat_with_tools entrypoint projects through a
+        // String method. Retain its complete wire response before projection,
+        // using the dispatch's existing recorder rather than a second owner.
+        crate::dispatch::capture::observe_adapter_response(&response, false).await?;
+        Ok(response)
+    }
 
-        let tool_calls = choice
-            .message
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tool_call| ProviderToolCall {
-                id: tool_call
-                    .id
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: tool_call.function.name,
-                arguments: tool_call.function.arguments,
-                extra_content: None,
-            })
-            .collect();
-
-        Ok(ProviderChatResponse {
-            text: choice.message.content,
-            tool_calls,
-            usage,
-            reasoning_content: None,
-            output_blocks: Vec::new(),
-        })
+    #[cfg(test)]
+    pub(crate) fn for_test_endpoint(endpoint: &str) -> Self {
+        Self {
+            alias: "fixture".into(),
+            github_token: None,
+            refresh_lock: Arc::new(Mutex::new(Some(CachedApiKey {
+                token: "fixture-credential".into(),
+                api_endpoint: endpoint.into(),
+                expires_at: i64::MAX,
+            }))),
+            token_dir: None,
+        }
     }
 
     /// Get a valid Copilot API key, refreshing or re-authenticating as needed.

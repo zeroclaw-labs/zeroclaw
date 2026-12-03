@@ -114,12 +114,16 @@ envelopes retain their typed service failure and original body.
 
 Chat Completions response shapes and their output projection live in
 `zeroclaw-providers/src/output/chat_completions.rs`, independent of transport and credentials.
-OpenRouter and Azure OpenAI consume this crate-private wire schema; adapters continue to own
+OpenRouter, Azure OpenAI and Copilot consume this crate-private wire schema; adapters continue to own
 their request policy. The module retains one received representation and
 projects it into the public response DTO without creating another recorder.
 Azure keeps its empty-visible-text projection and request capability fallback
 in the adapter. Its buffered replies retain supplied cached-prompt usage and
 opaque continuation fields without advertising a new prompt-caching capability.
+Copilot retains both reasoning field representations when supplied. Its single
+request path observes the full response through the existing dispatch recorder
+before legacy text projection, including the default text-only tool entrypoint.
+OAuth refresh and token-cache ownership remain unchanged.
 
 Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
 thinking and inline think-tag representations remain reasoning blocks; inline
