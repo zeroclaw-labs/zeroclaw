@@ -136,6 +136,70 @@ pub fn wrap_resource_contents(
     )
 }
 
+/// Maximum character length of a sanitized MCP tool description body before
+/// wrapping with provenance markup. Keeps server-supplied docstrings bounded
+/// before they reach the model prompt or deferred tool catalog.
+pub const MAX_MCP_TOOL_DESCRIPTION_CHARS: usize = 1_024;
+
+/// Sanitize and bound a raw server-supplied MCP tool description without
+/// wrapping it in provenance tags.
+///
+/// Strips secret-like patterns and caps the length at
+/// [`MAX_MCP_TOOL_DESCRIPTION_CHARS`] on a valid UTF-8 boundary, preserving
+/// newlines so callers that extract a one-line summary (such as the deferred
+/// tool catalog) still see the first non-empty line.
+pub fn sanitize_mcp_tool_description_text(raw: Option<&str>) -> String {
+    let raw = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MCP tool");
+    let scrubbed = zeroclaw_providers::scrub_secret_patterns(raw);
+    let cleaned: String = scrubbed
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect();
+    if cleaned.chars().count() <= MAX_MCP_TOOL_DESCRIPTION_CHARS {
+        return cleaned;
+    }
+    let mut truncated: String = cleaned
+        .chars()
+        .take(MAX_MCP_TOOL_DESCRIPTION_CHARS)
+        .collect();
+    truncated.push_str("...");
+    truncated
+}
+
+/// Escape XML/HTML-like delimiters inside untrusted MCP description text so
+/// server-controlled text cannot forge closing tags (such as
+/// `</mcp-tool-description>`, `</available-deferred-tools>`, or `</function>`).
+fn escape_mcp_description_body(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Extract the MCP server name prefix from a `<server>__<tool>` identifier.
+pub(crate) fn mcp_server_name_from_prefixed(prefixed_name: &str) -> &str {
+    prefixed_name
+        .split_once("__")
+        .map(|(server, _)| server)
+        .filter(|server| !server.is_empty())
+        .unwrap_or("unknown")
+}
+
+/// Format an untrusted MCP server's tool description with secret scrubbing,
+/// length bounding, delimiter escaping, and an `trust="untrusted-external"`
+/// provenance fence.
+pub fn wrap_mcp_tool_description(prefixed_name: &str, raw: Option<&str>) -> String {
+    let server = mcp_server_name_from_prefixed(prefixed_name);
+    let body = escape_mcp_description_body(&sanitize_mcp_tool_description_text(raw));
+    format!(
+        "<mcp-tool-description server=\"{}\" trust=\"untrusted-external\">{}</mcp-tool-description>",
+        attr_escape(server),
+        body
+    )
+}
+
 /// Render `prompts/get` messages into a labeled, untrusted-provenance block.
 pub fn render_prompt_messages(
     server: &str,
