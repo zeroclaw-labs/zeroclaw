@@ -71,7 +71,7 @@ impl DeviceDeadlines {
         device_code: &str,
         deadline: Instant,
     ) {
-        self.remember_at(alias, binding, device_code, deadline, Instant::now());
+        self.remember_at(alias, binding, device_code, deadline, Instant::now);
     }
 
     /// Claim the deadline for `device_code` under `binding`, consuming a live
@@ -81,19 +81,22 @@ impl DeviceDeadlines {
     /// code seen under a different alias, issuer, or client id. A tombstone is
     /// left in place so a later remember cannot revive it while it is live.
     pub fn take(&self, alias: &str, binding: &OidcBinding, device_code: &str) -> Option<Instant> {
-        self.take_at(alias, binding, device_code, Instant::now())
+        self.take_at(alias, binding, device_code, Instant::now)
     }
 
+    /// `clock` is invoked only after the store's mutex is held, so the instant a
+    /// deadline is compared against cannot predate the lock acquisition.
     fn remember_at(
         &self,
         alias: &str,
         binding: &OidcBinding,
         device_code: &str,
         deadline: Instant,
-        now: Instant,
+        clock: impl FnOnce() -> Instant,
     ) {
         let key = device_key(alias, binding, device_code);
         let mut held = self.held.lock();
+        let now = clock();
         held.retain(|_, entry| entry.deadline() > now);
         if let Some(existing) = held.get(&key) {
             // A live entry cannot be extended or replaced: the duplicate is
@@ -112,18 +115,21 @@ impl DeviceDeadlines {
         held.insert(key, Entry::Live(deadline));
     }
 
+    /// `clock` is invoked only after the store's mutex is held, so the instant a
+    /// deadline is compared against cannot predate the lock acquisition.
     fn take_at(
         &self,
         alias: &str,
         binding: &OidcBinding,
         device_code: &str,
-        now: Instant,
+        clock: impl FnOnce() -> Instant,
     ) -> Option<Instant> {
         let key = device_key(alias, binding, device_code);
         let mut held = self.held.lock();
+        let now = clock();
         held.retain(|_, entry| entry.deadline() > now);
         match held.get(&key) {
-            Some(Entry::Live(deadline)) if *deadline > now => {
+            Some(Entry::Live(deadline)) => {
                 let deadline = *deadline;
                 held.remove(&key);
                 Some(deadline)
@@ -233,10 +239,10 @@ mod tests {
 
         let now = base();
         let deadline = now + Duration::from_secs(5);
-        deadlines.remember_at("corp", &bound, "ages-out", deadline, now);
+        deadlines.remember_at("corp", &bound, "ages-out", deadline, || now);
         // At the deadline the entry is no longer live, so it cannot be claimed.
         assert_eq!(
-            deadlines.take_at("corp", &bound, "ages-out", deadline),
+            deadlines.take_at("corp", &bound, "ages-out", || deadline),
             None
         );
     }
@@ -249,30 +255,36 @@ mod tests {
         let first = now + Duration::from_secs(60);
         let second = now + Duration::from_secs(30);
 
-        deadlines.remember_at("corp", &bound, "device-code", first, now);
-        deadlines.remember_at("corp", &bound, "device-code", second, now);
+        deadlines.remember_at("corp", &bound, "device-code", first, || now);
+        deadlines.remember_at("corp", &bound, "device-code", second, || now);
 
         // Ambiguous: neither deadline may be claimed.
-        assert_eq!(deadlines.take_at("corp", &bound, "device-code", now), None);
+        assert_eq!(
+            deadlines.take_at("corp", &bound, "device-code", || now),
+            None
+        );
 
         // A further remember cannot revive it while the tombstone is live.
         let third = now + Duration::from_secs(10);
-        deadlines.remember_at("corp", &bound, "device-code", third, now);
-        assert_eq!(deadlines.take_at("corp", &bound, "device-code", now), None);
+        deadlines.remember_at("corp", &bound, "device-code", third, || now);
+        assert_eq!(
+            deadlines.take_at("corp", &bound, "device-code", || now),
+            None
+        );
 
         // The tombstone runs until the later of the two deadlines.
         let before_later = first - Duration::from_secs(1);
         assert_eq!(
-            deadlines.take_at("corp", &bound, "device-code", before_later),
+            deadlines.take_at("corp", &bound, "device-code", || before_later),
             None
         );
 
         // Once the tombstone has run out, a fresh poll may be recorded again.
         let later = first + Duration::from_secs(1);
         let fresh = later + Duration::from_secs(20);
-        deadlines.remember_at("corp", &bound, "device-code", fresh, later);
+        deadlines.remember_at("corp", &bound, "device-code", fresh, || later);
         assert_eq!(
-            deadlines.take_at("corp", &bound, "device-code", later),
+            deadlines.take_at("corp", &bound, "device-code", || later),
             Some(fresh)
         );
     }
@@ -285,16 +297,19 @@ mod tests {
         let bound = binding("https://idp.example", "gateway");
 
         for i in 0..MAX_PENDING_GRANTS {
-            deadlines.remember_at("corp", &bound, &format!("code-{i}"), deadline, now);
+            deadlines.remember_at("corp", &bound, &format!("code-{i}"), deadline, || now);
         }
 
         // Past the bound a new key is not held.
-        deadlines.remember_at("corp", &bound, "one-too-many", deadline, now);
-        assert_eq!(deadlines.take_at("corp", &bound, "one-too-many", now), None);
+        deadlines.remember_at("corp", &bound, "one-too-many", deadline, || now);
+        assert_eq!(
+            deadlines.take_at("corp", &bound, "one-too-many", || now),
+            None
+        );
 
         // An existing key still tombstones at the bound; the map does not grow.
-        deadlines.remember_at("corp", &bound, "code-0", deadline, now);
-        assert_eq!(deadlines.take_at("corp", &bound, "code-0", now), None);
+        deadlines.remember_at("corp", &bound, "code-0", deadline, || now);
+        assert_eq!(deadlines.take_at("corp", &bound, "code-0", || now), None);
         assert_eq!(deadlines.held.lock().len(), MAX_PENDING_GRANTS);
     }
 }
