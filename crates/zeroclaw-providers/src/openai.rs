@@ -4235,7 +4235,12 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let user_msg = ChatMessage::user("describe [IMAGE:data:image/png;base64,QUJD]");
+        let user_msg = ChatMessage::user("describe").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "data:image/png;base64,QUJD".into(),
+            },
+        ]);
 
         // 1. Legacy Chat Completions provider: does NOT advertise vision and serializes content as string.
         let chat_provider = OpenAiModelProvider::builder("openai.chat")
