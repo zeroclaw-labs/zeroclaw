@@ -1,4 +1,5 @@
 mod parallel;
+mod perplexity;
 
 use super::web_search_provider_routing::{
     SearchStatus, WebSearchProviderRoute, resolve_web_search_provider,
@@ -197,20 +198,21 @@ impl SerplyConfigParseFailure {
 /// Jina AI (requires API key), Bocha AI (requires API key, Chinese-friendly),
 /// AnySearch (optional API key; anonymous access has a lower quota),
 /// Serply (Google web results, requires API key), Parallel (keyless), Keenable
-/// (keyless public endpoint; an optional API key lifts rate limits), and
-/// Firecrawl (requires API key).
+/// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
+/// (requires API key), and Perplexity (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable and Firecrawl keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl and Perplexity keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
 /// override (`ZEROCLAW_web_search__anysearch_api_key`,
 /// `ZEROCLAW_web_search__serply_api_key`, `ZEROCLAW_web_search__keenable_api_key`,
-/// `ZEROCLAW_web_search__firecrawl_api_key`):
+/// `ZEROCLAW_web_search__firecrawl_api_key`,
+/// `ZEROCLAW_web_search__perplexity_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the runtime hands the effective value to the
 /// tool and the resolver uses it instead of the on-disk field for the lifetime
@@ -254,6 +256,10 @@ pub struct WebSearchTool {
     /// `Some(None)` for a blank override, `None` when no override is active
     /// and the key is resolved from `config.toml` at use time.
     firecrawl_api_key_override: Option<Option<String>>,
+    /// Effective Perplexity credential when
+    /// `ZEROCLAW_web_search__perplexity_api_key` is applied by the config
+    /// loader, with the same states as `firecrawl_api_key_override`.
+    perplexity_api_key_override: Option<Option<String>>,
 }
 
 impl WebSearchTool {
@@ -278,6 +284,7 @@ impl WebSearchTool {
             secrets_encrypt: false,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            perplexity_api_key_override: None,
         }
     }
 
@@ -315,6 +322,17 @@ impl WebSearchTool {
             .then(|| config.web_search.firecrawl_api_key.clone())
     }
 
+    /// Read the Perplexity credential override state out of a loaded `Config`,
+    /// with the same contract as [`Self::firecrawl_api_key_override`] for
+    /// `ZEROCLAW_web_search__perplexity_api_key`.
+    pub fn perplexity_api_key_override(
+        config: &zeroclaw_config::schema::Config,
+    ) -> Option<Option<String>> {
+        config
+            .prop_is_env_overridden(perplexity::API_KEY_PROP_PATH)
+            .then(|| config.web_search.perplexity_api_key.clone())
+    }
+
     /// Carry the Keenable env override into the tool. The runtime factory
     /// passes `Self::keenable_api_key_override(config)`; without this call
     /// the tool resolves the key from `config.toml` on every request.
@@ -349,6 +367,7 @@ impl WebSearchTool {
             secrets_encrypt,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            perplexity_api_key_override: None,
         }
     }
 
@@ -403,6 +422,18 @@ impl WebSearchTool {
     /// at use time.
     pub fn with_firecrawl_api_key_override(mut self, override_key: Option<Option<String>>) -> Self {
         self.firecrawl_api_key_override =
+            override_key.map(|key| key.filter(|value| !value.is_empty()));
+        self
+    }
+
+    /// Carry the Perplexity env override into the tool, with the same
+    /// contract as [`Self::with_firecrawl_api_key_override`]. A blank value
+    /// stays an active override that means "not configured".
+    pub fn with_perplexity_api_key_override(
+        mut self,
+        override_key: Option<Option<String>>,
+    ) -> Self {
+        self.perplexity_api_key_override =
             override_key.map(|key| key.filter(|value| !value.is_empty()));
         self
     }
@@ -2314,7 +2345,7 @@ fn cap_provider_error(message: &str) -> String {
 }
 
 /// Header line for a rendered result list. Shared so the echoed query is
-/// bounded — and the wording stays identical — across all ten providers.
+/// bounded — and the wording stays identical — across providers.
 fn results_header(query: &str, provider: &str) -> String {
     format!(
         "Search results for: {} (via {provider})",
@@ -2324,7 +2355,7 @@ fn results_header(query: &str, provider: &str) -> String {
 
 /// The reply every provider returns when a search matched nothing.
 ///
-/// One shared function rather than ten copies: this path returns before
+/// One shared function: this path returns before
 /// [`render_results`], so it is the only place the echoed query is bounded at
 /// all, and a per-provider copy would be a per-provider chance to forget.
 fn no_results_message(query: &str) -> String {
@@ -2335,7 +2366,7 @@ fn no_results_message(query: &str) -> String {
 /// [`MAX_TOTAL_OUTPUT_CHARS`].
 ///
 /// Trimming happens at whole-result granularity so the model never receives a
-/// result cut off mid-field. Shared by all ten provider parsers — the cap must
+/// result cut off mid-field. Shared by the provider parsers — the cap must
 /// not depend on which provider answered.
 fn render_results(header: String, blocks: Vec<Vec<String>>) -> String {
     let mut out = header;
@@ -2765,6 +2796,9 @@ impl Tool for WebSearchTool {
             WebSearchProviderRoute::Parallel => self.search_parallel(parallel::URL, query).await?,
             WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
+            WebSearchProviderRoute::Perplexity => {
+                self.search_perplexity(perplexity::URL, query).await?
+            }
         };
 
         Ok(ToolResult {
@@ -3564,6 +3598,7 @@ mod tests {
             secrets_encrypt: false,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            perplexity_api_key_override: None,
         };
         let url = tool.resolve_searxng_instance_url().unwrap();
         assert_eq!(url, "https://searx.example.com");
