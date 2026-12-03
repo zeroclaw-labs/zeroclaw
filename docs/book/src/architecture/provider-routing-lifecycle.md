@@ -55,6 +55,20 @@ The operator-facing schema and examples live in [Provider configuration](../prov
 
 ## Non-streaming attempt order
 
+The shared failed-HTTP-response boundary returns a typed `ProviderHttpFailure`.
+Its canonical status remains the original HTTP status, preserving the existing
+status reason in displayed errors. Existing error sanitization and log content
+are unchanged. The value also retains only a selected request ID (`x-request-id`,
+`request-id`, or `x-goog-request-id`, in that order) and `Retry-After`; it does not
+retain arbitrary response headers or request authentication headers. These are
+observed diagnostics, not a new retry policy. The dependent capture layer can
+read them without extracting structured facts from a formatted error string.
+`reliable::ProviderHttpError` re-exports that same type for existing runtime
+status consumers. Anthropic and compatible adapters propagate it directly rather
+than converting it to a display string and allocating a second error wrapper.
+Shared HTTP failures now expose their real status to existing status-aware
+consumers; no new retry or model-selection policy is introduced here.
+
 For a production alias, the factory flattens the configured graph depth-first. The effective order is:
 
 1. The profile's effective primary model, or one unpinned entry when no effective primary model exists.

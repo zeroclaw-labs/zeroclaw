@@ -1045,28 +1045,9 @@ fn compact_error_detail(err: &anyhow::Error) -> String {
         .join(" ")
 }
 
-/// Sanitized HTTP failure retained across provider wrappers so runtime policy
-/// can act on the status code without parsing provider prose.
-#[derive(Debug, thiserror::Error)]
-#[error("{message}")]
-pub struct ProviderHttpError {
-    status: u16,
-    message: String,
-}
-
-impl ProviderHttpError {
-    pub(crate) fn new(status: reqwest::StatusCode, message: impl Into<String>) -> Self {
-        Self {
-            status: status.as_u16(),
-            message: message.into(),
-        }
-    }
-
-    #[must_use]
-    pub fn status(&self) -> u16 {
-        self.status
-    }
-}
+/// Existing public path for the common classified HTTP failure. Runtime policy
+/// and dispatch capture downcast the same value, without another message wrapper.
+pub use crate::dispatch::ProviderHttpFailure as ProviderHttpError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderErrorDiagnostic {
