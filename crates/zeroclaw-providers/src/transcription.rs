@@ -1472,7 +1472,7 @@ mod tests {
     }
 
     // Tests for the deleted `transcribe_audio` free function were removed
-    // alongside the function in Equivalent coverage lives on
+    // alongside the function. Equivalent coverage lives on
     // `TranscriptionManager` (`manager_creation_with_default_config`,
     // `manager_registers_groq_with_key`, `manager_rejects_unconfigured_provider`).
 
