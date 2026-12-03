@@ -185,7 +185,10 @@ issue #12712. This contract alone does not establish crash recovery or enable re
 serialization, effect handles, and recovery decisions. It depends on the API
 event port; physical SQLite/JSONL implementations remain in infra. Provider,
 channel, and tool implementations are supplied through API capabilities rather
-than linked into the coordinator. Existing runtime entrances are switched by
+than linked into the coordinator. Its additional support dependencies provide
+canonical logging, blocking-task scheduling, and tool-call parsing; the consumer
+dependency contract continues to reject concrete implementation crates.
+Existing runtime entrances are switched by
 the dependent host/wiring layer, so these capabilities alone do not enable
 native capture in every entrance.
 
