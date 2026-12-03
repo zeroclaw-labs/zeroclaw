@@ -46,7 +46,7 @@ pub trait SessionHistoryReadPort: Send + Sync {
     async fn list(&self, limit: usize) -> anyhow::Result<Vec<SessionSummary>>;
     async fn history(
         &self,
-        family: &str,
+        session_id: &str,
         limit: usize,
     ) -> anyhow::Result<Option<HistoricalMessagePage>>;
 }

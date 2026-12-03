@@ -686,10 +686,25 @@ async fn existing_fork_resumes_after_host_restart_without_copying_history() {
             })
             .collect::<Vec<_>>();
         assert_eq!(text, ["shared input", "fork output"]);
+        let reader = fork.history_reader().expect("fork reader");
+        let history = reader
+            .history("branch-session", 20)
+            .await
+            .expect("fork history")
+            .expect("visible fork");
+        assert_eq!(
+            history
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["shared input", "fork output"]
+        );
         assert!(port.resume_branch(BranchId::new()).await.is_err());
         authority.0.store(false, Ordering::SeqCst);
         assert!(port.branches().await.is_err());
         assert!(fork.restore_context().await.is_err());
+        assert!(reader.history("branch-session", 20).await.is_err());
     }
 }
 

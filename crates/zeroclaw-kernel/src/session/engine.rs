@@ -138,18 +138,17 @@ impl views::SessionHistoryReadPort for EngineSession {
 
     async fn history(
         &self,
-        stream_id: &str,
+        session_id: &str,
         limit: usize,
     ) -> anyhow::Result<Option<views::HistoricalMessagePage>> {
-        if stream_id == self.stream.to_string() {
+        let stream = SessionStreamId::from_key(session_id.to_owned())?;
+        if stream == self.stream {
             return Ok(Some(
                 self.query().message_page(self.stream, None, limit).await?,
             ));
         }
         if let (Some(source), EventActor::Principal { principal_id }) = (&self.source, &self.actor)
         {
-            let stream =
-                zeroclaw_api::session_events::SessionStreamId::from_key(stream_id.to_owned())?;
             match SessionAccessPolicy::authorize_actor(
                 self.authority.as_ref(),
                 &self.actor,
@@ -162,7 +161,7 @@ impl views::SessionHistoryReadPort for EngineSession {
             }
             if let Some(native) = source
                 .query(
-                    stream_id.into(),
+                    session_id.into(),
                     PrincipalId(principal_id.clone()),
                     self.authority.clone(),
                 )
