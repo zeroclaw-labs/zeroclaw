@@ -1478,12 +1478,20 @@ data: [DONE]
             tools: None,
             thinking: None,
         };
-        let mut stream = provider.stream_chat(
+        let stream = provider.stream_chat(
             request,
             "anthropic/claude-haiku-4-5",
             Some(0.0),
             crate::traits::StreamOptions::new(true),
         );
+        let mut stream = stream
+            .filter_map(|event| async move {
+                match event {
+                    Ok(StreamEvent::ContentPosition(_) | StreamEvent::ProtocolMetadata(_)) => None,
+                    other => Some(other),
+                }
+            })
+            .boxed();
 
         let first = tokio::time::timeout(Duration::from_secs(1), stream.next())
             .await
