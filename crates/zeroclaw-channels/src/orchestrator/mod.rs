@@ -18187,7 +18187,7 @@ pub async fn deliver_announcement(
                 TelegramChannel::new(tg.bot_token.clone(), alias, peer_resolver, tg.mention_only)
                     .with_api_base(tg.api_base_url.clone())
                     .with_rich_messages(tg.rich_messages)
-                    .with_workspace_dir(config.channel_workspace_dir(channel));
+                    .with_workspace_dir(config.channel_workspace_dir(channel))
                     .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(
                         config.clone(),
                     ));
@@ -59266,6 +59266,7 @@ Done."#;
         config.channels.telegram.insert(
             "ann".to_string(),
             zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
                 bot_token: "fake-token".into(),
                 api_base_url: mock_server.uri(),
                 ..Default::default()
