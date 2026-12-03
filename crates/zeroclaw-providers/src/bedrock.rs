@@ -2,7 +2,8 @@
 
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, ProviderCapabilities, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
+    ModelProvider, ProviderCapabilities, ProviderOutputBlock, TokenUsage,
+    ToolCall as ProviderToolCall, ToolsPayload,
 };
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
@@ -666,6 +667,10 @@ struct ConverseResponse {
     output: Option<ConverseOutput>,
     #[serde(default)]
     usage: Option<BedrockUsage>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -675,55 +680,29 @@ struct BedrockUsage {
     input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_input_tokens: Option<u64>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ConverseOutput {
     #[serde(default)]
     message: Option<ConverseOutputMessage>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ConverseOutputMessage {
-    content: Vec<ResponseContentBlock>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum ResponseContentBlock {
-    ToolUse(ResponseToolUseWrapper),
-    ReasoningContent(ReasoningContentWrapper),
-    Text(TextBlock),
-    Other(serde_json::Value),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReasoningContentWrapper {
-    reasoning_content: ReasoningContentBlock,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReasoningContentBlock {
-    #[serde(default)]
-    reasoning_text: Option<ReasoningTextField>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReasoningTextField {
-    #[serde(default)]
-    text: Option<String>,
-    /// Signature for integrity verification — must be round-tripped
-    /// when sending thinking blocks back in conversation history.
-    #[serde(default)]
-    signature: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResponseToolUseWrapper {
-    tool_use: ToolUseBlock,
+    // Converse content is a protocol union. Keep the received block intact,
+    // including future variants and signed/redacted reasoning fields.
+    content: Vec<serde_json::Value>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 // ── BedrockModelProvider ─────────────────────────────────────────────
@@ -735,6 +714,8 @@ pub struct BedrockModelProvider {
     max_tokens: u32,
     /// Cached SigV4 credentials from `credential_process` (with expiry).
     cred_cache: Mutex<Option<AwsCredentials>>,
+    #[cfg(test)]
+    test_endpoint: Option<String>,
 }
 
 /// Typed builder for [`BedrockModelProvider`].
@@ -792,6 +773,8 @@ impl BedrockBuilder {
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
             cred_cache: Mutex::new(None),
+            #[cfg(test)]
+            test_endpoint: None,
         }
     }
 
@@ -811,6 +794,8 @@ impl BedrockBuilder {
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
             cred_cache: Mutex::new(None),
+            #[cfg(test)]
+            test_endpoint: None,
         }
     }
 }
@@ -839,6 +824,12 @@ async fn resolve_ambient_auth_async() -> Option<BedrockAuth> {
 }
 
 impl BedrockModelProvider {
+    #[cfg(test)]
+    pub(crate) fn with_test_endpoint(mut self, endpoint: &str) -> Self {
+        self.test_endpoint = Some(endpoint.to_owned());
+        self
+    }
+
     /// Entry point. Only `alias` is required; use
     /// [`BedrockBuilder::bearer_token`] to pin an explicit token
     /// (skipping every ambient probe) or call [`BedrockBuilder::build`]
@@ -1458,50 +1449,129 @@ impl BedrockModelProvider {
 
     // ── Response parsing ────────────────────────────────────────
 
+    fn output_content_block(block: serde_json::Value) -> Vec<ProviderOutputBlock> {
+        if block.get("reasoningContent").is_some() {
+            return vec![ProviderOutputBlock::Reasoning {
+                representation: "bedrock.reasoning_content".into(),
+                bytes: block.to_string().into_bytes(),
+                replay_requirement: "provider_defined".into(),
+            }];
+        }
+        let mut normalized = block.clone();
+        if let Some(fields) = normalized.as_object_mut() {
+            if let Some(tool) = fields.get("toolUse")
+                && let Ok(tool) = serde_json::from_value::<ToolUseBlock>(tool.clone())
+                && !tool.name.is_empty()
+            {
+                let mut content = fields
+                    .remove("toolUse")
+                    .and_then(|tool| tool.as_object().cloned())
+                    .unwrap_or_default();
+                content.remove("toolUseId");
+                content.insert("type".into(), "tool_use".into());
+                content.insert("id".into(), tool.tool_use_id.into());
+                if !fields.is_empty() {
+                    content.insert("bedrock_block_fields".into(), fields.clone().into());
+                }
+                return crate::output::content_blocks(&content.into());
+            }
+            if fields.get("text").is_some_and(serde_json::Value::is_string) {
+                fields.insert("type".into(), "text".into());
+                return crate::output::content_blocks(&normalized);
+            }
+            for kind in ["image", "audio", "video"] {
+                if let Some(mut media) = fields.remove(kind)
+                    && let Some(content) = media.as_object_mut()
+                {
+                    content.insert("type".into(), kind.into());
+                    if let Some(source) = content
+                        .get_mut("source")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        if let Some(bytes) = source.remove("bytes") {
+                            source.insert("data".into(), bytes);
+                        }
+                        if let Some(uri) = source
+                            .get("s3Location")
+                            .and_then(|location| location.get("uri"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            source.insert("url".into(), uri.into());
+                        }
+                    }
+                    if !fields.is_empty() {
+                        content.insert("bedrock_block_fields".into(), fields.clone().into());
+                    }
+                    return crate::output::content_blocks(&media);
+                }
+            }
+        }
+        vec![ProviderOutputBlock::Other {
+            type_name: "bedrock.content".into(),
+            content: block,
+        }]
+    }
+
     fn parse_converse_response(response: ConverseResponse) -> ProviderChatResponse {
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut output_blocks = Vec::new();
 
-        let usage = response.usage.map(|u| TokenUsage {
-            input_tokens: u.input_tokens,
-            output_tokens: u.output_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
+        let metadata = |type_name: &str, fields: serde_json::Map<String, serde_json::Value>| {
+            (!fields.is_empty()).then(|| ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({
+                    "kind":"content_metadata", "protocol":"bedrock_converse",
+                    "type_name":type_name, "fields":fields,
+                }),
+            })
+        };
+        output_blocks.extend(metadata("response_metadata", response.extensions));
+        if let Some(reason) = response.stop_reason {
+            output_blocks.push(ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({
+                    "kind":"finish", "protocol":"bedrock_converse", "stop_reason":reason,
+                }),
+            });
+        }
+        let usage = response.usage.map(|u| {
+            output_blocks.extend(metadata("usage_details", u.extensions));
+            TokenUsage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                cached_input_tokens: u.cache_read_input_tokens,
+                cache_creation_input_tokens: u.cache_write_input_tokens,
+            }
         });
 
-        if let Some(output) = response.output
-            && let Some(message) = output.message
-        {
-            for block in message.content {
-                match block {
-                    ResponseContentBlock::Text(tb) => {
-                        let trimmed = tb.text.trim().to_string();
-                        if !trimmed.is_empty() {
-                            text_parts.push(trimmed);
-                        }
+        if let Some(output) = response.output {
+            output_blocks.extend(metadata("output_metadata", output.extensions));
+            if let Some(message) = output.message {
+                output_blocks.extend(metadata("message_metadata", message.extensions));
+                for block in message.content {
+                    if let Some(reasoning_text) = block
+                        .get("reasoningContent")
+                        .and_then(|content| content.get("reasoningText"))
+                    {
+                        // Preserve the existing display/input compatibility view;
+                        // durable output below retains the complete wire block.
+                        thinking_parts.push(serde_json::json!({
+                            "text":reasoning_text.get("text").and_then(serde_json::Value::as_str).unwrap_or(""),
+                            "signature":reasoning_text.get("signature").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        }).to_string());
                     }
-                    ResponseContentBlock::ReasoningContent(wrapper) => {
-                        if let Some(reasoning_text) = wrapper.reasoning_content.reasoning_text {
-                            // Store as JSON with signature for round-tripping.
-                            let block = serde_json::json!({
-                                "text": reasoning_text.text.as_deref().unwrap_or(""),
-                                "signature": reasoning_text.signature.as_deref().unwrap_or(""),
-                            });
-                            thinking_parts.push(block.to_string());
+                    for observed in Self::output_content_block(block) {
+                        match &observed {
+                            ProviderOutputBlock::Text { text } if !text.trim().is_empty() => {
+                                text_parts.push(text.trim().to_owned());
+                            }
+                            ProviderOutputBlock::ToolCall { call } => {
+                                tool_calls.push(call.clone());
+                            }
+                            _ => {}
                         }
+                        output_blocks.push(observed);
                     }
-                    ResponseContentBlock::ToolUse(wrapper) => {
-                        if !wrapper.tool_use.name.is_empty() {
-                            tool_calls.push(ProviderToolCall {
-                                id: wrapper.tool_use.tool_use_id,
-                                name: wrapper.tool_use.name,
-                                arguments: wrapper.tool_use.input.to_string(),
-                                extra_content: None,
-                            });
-                        }
-                    }
-                    ResponseContentBlock::Other(value) => drop(value),
                 }
             }
         }
@@ -1521,7 +1591,7 @@ impl BedrockModelProvider {
             tool_calls,
             usage,
             reasoning_content,
-            output_blocks: Vec::new(),
+            output_blocks,
         }
     }
 
@@ -1532,7 +1602,7 @@ impl BedrockModelProvider {
         auth: &BedrockAuth,
         model: &str,
         request_body: &ConverseRequest,
-    ) -> anyhow::Result<ConverseResponse> {
+    ) -> anyhow::Result<ProviderChatResponse> {
         let payload = serde_json::to_vec(request_body)?;
 
         // Debug: log image blocks in payload (truncated)
@@ -1572,9 +1642,11 @@ impl BedrockModelProvider {
             BedrockAuth::BearerToken(token) => {
                 let region = Self::resolve_region();
                 let url = Self::endpoint_url(&region, model);
+                #[cfg(test)]
+                let url = self.test_endpoint.as_deref().unwrap_or(&url);
 
                 self.http_client()
-                    .post(&url)
+                    .post(url)
                     .header("content-type", "application/json")
                     .header("Authorization", format!("Bearer {token}"))
                     .body(payload)
@@ -1629,7 +1701,11 @@ impl BedrockModelProvider {
         }
 
         let converse_response: ConverseResponse = response.json().await?;
-        Ok(converse_response)
+        let response = Self::parse_converse_response(converse_response);
+        // Text entrypoints must not discard signed/opaque output before the
+        // admitted dispatch recorder sees it. This uses the existing owner.
+        crate::dispatch::capture::observe_adapter_response(&response, false).await?;
+        Ok(response)
     }
 }
 
@@ -1707,7 +1783,7 @@ impl ModelProvider for BedrockModelProvider {
 
         let response = self.send_converse_request(&auth, model, &request).await?;
 
-        Self::parse_converse_response(response).text.ok_or_else(|| {
+        response.text.ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -1819,7 +1895,7 @@ impl ModelProvider for BedrockModelProvider {
             .send_converse_request(&auth, model, &converse_request)
             .await?;
 
-        Ok(Self::parse_converse_response(response))
+        Ok(response)
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
@@ -2027,6 +2103,7 @@ mod tests {
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             cred_cache: Mutex::new(None),
+            test_endpoint: None,
         };
         let result = model_provider
             .chat_with_system(None, "hello", "anthropic.claude-sonnet-4-6", Some(0.7))
@@ -2669,6 +2746,7 @@ mod tests {
         let parsed = BedrockModelProvider::parse_converse_response(resp);
         assert!(parsed.text.is_none());
         assert!(parsed.tool_calls.is_empty());
+        assert!(parsed.output_blocks.is_empty(), "no invented stop reason");
     }
 
     #[test]
@@ -2728,6 +2806,7 @@ mod tests {
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             cred_cache: Mutex::new(None),
+            test_endpoint: None,
         };
         let result = model_provider.warmup().await;
         assert!(result.is_ok());
@@ -2740,6 +2819,7 @@ mod tests {
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             cred_cache: Mutex::new(None),
+            test_endpoint: None,
         };
         let caps = model_provider.capabilities();
         assert!(caps.native_tool_calling);

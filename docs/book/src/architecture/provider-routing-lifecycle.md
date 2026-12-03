@@ -128,6 +128,17 @@ The shared schema also recognizes separate generated-image arrays and opaque
 `reasoning_details`. Inline image data retains its declared data-URI media type;
 opaque reasoning details retain their data and signatures as reasoning content.
 
+Bedrock's Converse adapter retains signed and redacted reasoning as complete
+wire blocks, alongside typed text, tool calls, received media and unknown union
+variants. Visible text keeps its existing trimming; stored text retains the
+original whitespace. Cache reads and cache writes are separate usage counters;
+additional usage, response, output and message fields remain protocol evidence.
+The actual stop reason is recorded when supplied. Converse does not supply a
+served model, so the adapter does not invent one from the requested model.
+The single request path observes the response before text projection using the
+existing dispatch recorder. AWS credential resolution and SigV4 signing remain
+adapter-owned.
+
 Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
 thinking and inline think-tag representations remain reasoning blocks; inline
 bytes include their delimiters, so an unclosed tag remains distinguishable.
