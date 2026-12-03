@@ -93,17 +93,17 @@ impl ProviderProtocolFailure {
 
 impl std::fmt::Display for ProviderProtocolFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(code) = self.code() {
-            write!(formatter, "{code}: ")?;
-        }
-        match self
+        let message = self
             .error()
             .get("message")
             .and_then(serde_json::Value::as_str)
-        {
-            Some(message) => formatter.write_str(message),
-            None => write!(formatter, "{}", self.error()),
-        }
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.error().to_string());
+        let display = match self.code() {
+            Some(code) => format!("{code}: {message}"),
+            None => message,
+        };
+        formatter.write_str(&crate::sanitize_api_error(&display))
     }
 }
 
@@ -1881,6 +1881,22 @@ impl<'a> ProviderDispatchRef<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protocol_failure_display_uses_existing_error_sanitizer_without_changing_content() {
+        let body = serde_json::json!({"error":{
+            "code":"invalid_api_key", "message":"rejected sk-fixture-secret-1234567890",
+            "future":{"original":true}
+        }});
+        let failure = super::ProviderProtocolFailure::new(body.clone());
+        let display = failure.to_string();
+        assert_eq!(
+            display,
+            crate::sanitize_api_error("invalid_api_key: rejected sk-fixture-secret-1234567890")
+        );
+        assert!(!display.contains("sk-fixture-secret-1234567890"));
+        assert_eq!(failure.body, body);
+    }
+
     #[test]
     fn protocol_failure_codes_come_from_the_error_not_the_envelope_type() {
         let failure = super::ProviderProtocolFailure::new(serde_json::json!({
