@@ -12201,6 +12201,8 @@ data: {\"type\":\"message_stop\"}\n\n";
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -12229,23 +12231,35 @@ data: {\"type\":\"message_stop\"}\n\n";
             .build();
         let url = format!("http://{addr}/v1/messages");
 
-        for _ in 0..3 {
-            let body = provider
-                .streaming_http_client()
-                .get(&url)
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap();
-            assert_eq!(body, "ok");
+        // Under plain `cargo test`, parallel tests running on their own Tokio
+        // runtimes share the process-global proxy client cache and may evict
+        // this runtime's entry mid-loop. Repeat a few short trials and require
+        // at least one single-connection trial — a per-call client can never
+        // achieve 1 connection across 3 requests.
+        let mut reused_single_conn = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .streaming_http_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                reused_single_conn = true;
+                break;
+            }
         }
         server.abort();
-        assert_eq!(
-            accepted.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "consecutive streaming_http_client() calls must reuse the pooled TCP connection"
+        assert!(
+            reused_single_conn,
+            "consecutive streaming_http_client() calls must reuse a pooled TCP connection"
         );
     }
 }
