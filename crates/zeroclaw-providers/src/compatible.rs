@@ -43,7 +43,6 @@ fn exact_request_replay_active() -> bool {
 /// A model_provider that speaks the OpenAI-compatible chat completions API.
 /// Used by: Venice, Vercel AI Gateway, Cloudflare AI Gateway, Moonshot,
 /// Synthetic, `OpenCode` Zen, `OpenCode` Go, `Z.AI`, `GLM`, `MiniMax`, Bedrock, Qianfan, Groq, Mistral, `xAI`, etc.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 pub struct OpenAiCompatibleModelProvider {
     /// `[providers.models.<alias>]` key this provider was constructed
@@ -63,6 +62,7 @@ pub struct OpenAiCompatibleModelProvider {
     /// Operator `[multimodal]` policy for this provider's image-marker
     /// expansion pass. Resolved once at build time.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// When true, collect all `system` messages and prepend their content
     /// to the first `user` message, then drop the system messages.
@@ -220,7 +220,7 @@ fn zhipu_jwt_bearer(credential: &str) -> Result<String, String> {
         return Err("Zhipu API key must contain non-empty id and secret components".to_string());
     }
 
-    #[allow(clippy::cast_possible_truncation)] // millis won't exceed u64 until year 584 million
+    // millis won't exceed u64 until year 584 million
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -524,6 +524,7 @@ pub struct OpenAiCompatibleBuilder {
     supports_vision: bool,
     tool_result_image_policy: ToolResultImagePolicy,
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// Set via [`OpenAiCompatibleBuilder::merge_system_into_user`] — the
     /// combined "merge + drop native tool calling" preset. Distinct from
@@ -579,6 +580,10 @@ impl OpenAiCompatibleBuilder {
     /// runtime already applied.
     pub fn multimodal(mut self, config: zeroclaw_config::schema::MultimodalConfig) -> Self {
         self.multimodal = config;
+        self
+    }
+    pub(crate) fn nat64_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.nat64_prefixes = prefixes;
         self
     }
 
@@ -876,6 +881,7 @@ impl OpenAiCompatibleBuilder {
             supports_vision: self.supports_vision,
             tool_result_image_policy: self.tool_result_image_policy,
             multimodal: self.multimodal,
+            nat64_prefixes: self.nat64_prefixes,
             user_agent: self.user_agent,
             native_tool_calling,
             merge_system_into_user,
@@ -919,6 +925,7 @@ impl OpenAiCompatibleModelProvider {
             supports_vision: false,
             tool_result_image_policy: ToolResultImagePolicy::default(),
             multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            nat64_prefixes: Vec::new(),
             user_agent: None,
             merge_system_into_user: false,
             merge_system_into_user_preserve_native: false,
@@ -3378,8 +3385,11 @@ impl OpenAiCompatibleModelProvider {
         } else {
             messages
         };
-        let prepared =
-            multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
+        let prepared = multimodal::prepare_messages_for_provider(
+            messages,
+            multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
         Ok(prepared.messages)
     }
 
@@ -3719,6 +3729,16 @@ impl OpenAiCompatibleModelProvider {
                 // request when `role=tool` arrives without `tool_call_id`. Read
                 // the id out of the leading JSON envelope, ignoring trailing
                 // bytes, and fall back to the most recent assistant tool call.
+                // Groq native tool calling also requires the tool `name` on
+                // every role-tool message. Resolve it with the same
+                // `tool_name_map` lookup the whole-envelope branch uses, keyed
+                // by the raw id recovered from the leading envelope.
+                let recovered_tool_name = if message.role == "tool" {
+                    recover_leading_tool_call_id(&message.content)
+                        .and_then(|raw_id| tool_name_map.get(raw_id.as_str()).cloned())
+                } else {
+                    None
+                };
                 let recovered_tool_call_id = (message.role == "tool").then(|| {
                     let recovered = recover_leading_tool_call_id(&message.content)
                         .map(|raw_id| {
@@ -3763,7 +3783,7 @@ impl OpenAiCompatibleModelProvider {
                     reasoning_content: None,
                     reasoning: None,
                     thinking_blocks: None,
-                    name: None,
+                    name: recovered_tool_name,
                 }
             })
             .collect();
@@ -11737,6 +11757,43 @@ mod tests {
             converted[2].tool_call_id.as_deref(),
             Some(call_id.as_str()),
             "a recovered result id must be resolved through the same map as the call"
+        );
+    }
+
+    /// A recovered tool result must also carry the paired assistant
+    /// tool-call's `name`: Groq requires it on every role-tool message, so
+    /// leaving it unset would keep replaying damaged envelopes failing there
+    /// even after the id is restored.
+    #[test]
+    fn convert_messages_for_native_recovers_tool_result_name_from_tool_name_map() {
+        let input = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                "{\"tool_call_id\":\"call_1\",\"content\":\"out\",\"attachments\":[]}\n\ngo again",
+            ),
+        ];
+        let provider = make_model_provider("test", "https://example.com", None);
+        let converted = provider.convert_messages_for_native(&input, true);
+
+        let carrier_call_id = converted[1]
+            .tool_calls
+            .as_ref()
+            .expect("the assistant turn keeps its tool call")[0]
+            .id
+            .clone()
+            .expect("the assistant call carries an id");
+        assert_eq!(
+            converted[2].tool_call_id.as_deref(),
+            Some(carrier_call_id.as_str()),
+            "a recovered result id must be resolved through the same map as the call"
+        );
+        assert_eq!(
+            converted[2].name.as_deref(),
+            Some("shell"),
+            "a recovered result must carry the paired assistant tool-call's name"
         );
     }
 
