@@ -32,6 +32,7 @@ fn committed_event_bytes(used: usize, event_len: usize) -> Result<usize, AppendE
 
 mod filesystem;
 mod index;
+pub use index::{read_records as read_session_index, replace as replace_session_index};
 mod jsonl;
 mod sqlite_history;
 
