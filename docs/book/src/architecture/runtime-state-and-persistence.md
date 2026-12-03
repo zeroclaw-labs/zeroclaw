@@ -92,9 +92,10 @@ whenever it exists, whichever backend is configured.
 ## Native event contract and storage foundations
 
 `zeroclaw-api::session_events` defines the additive contract for the replacement
-history store. Existing JSONL, SQLite, ACP, and runtime entry points still use
-the message backend described above. Declaring these types does not enable
-native capture, select a backend, or run a migration.
+history store. Native storage, catalog, lifecycle, and migration implementations
+now use this contract. Existing runtime entry points still use the message
+backend described above until the coordinator and host wiring switch them
+together. These foundations do not activate full-trace capture on their own.
 
 The proposed canonical record is an immutable `SessionEvent` envelope with an
 event ID, stream-scoped sequence, branch/turn/invocation references, observed and
@@ -203,11 +204,50 @@ or modified by this implementation. Process-exit tests cover the boundaries
 immediately before and after transaction commit; they do not simulate machine
 power loss.
 
-## Session backend migration
+## Native installation, catalog, and migration
+
+`SessionCatalog` resolves metadata and lifecycle from committed events. The
+SQLite `session_index` table and JSONL index file are disposable discovery
+projections; metadata changes append events before updating the projection.
+Session IDs are independent of the creation protocol. Shared query and command
+surfaces support renaming, ownership observations, and lifecycle changes.
+`SessionRepository` exposes the same catalog to protocol consumers without
+creating a second protocol database. Callers still authorize operations against
+current policy; stored owner observations are not access grants.
+
+`session-format.json` records the selected backend, installation generation, and
+upgrade/switch/ready phase. An installation lock fences native mutations and
+cutover. Scoped handles resolve the active format on use and reject obsolete
+generations rather than recreate an archived store. Execution and temporary
+session leases are local resources, not another persisted session identity.
+Copies retain a frozen ancestor coordinate; temporary sessions remain hidden
+and are removed after their owner exits. Session history stays canonical.
+
+The native upgrade API imports master SQLite, JSONL, and ACP history into the
+configured backend. It preserves available message times, metadata, tool
+exchanges, retained context, and cost rows. Legacy media markers are interpreted
+only in migration. It does not infer or strip timestamp-like text from legacy
+bodies. Completed imports retain the old files as renamed backups; an
+interrupted import resumes from committed receipts. There is no per-session
+locator and no upgrade path between unpublished intermediate PR schemas.
+Backend transfer preserves committed events, payload availability, receipts,
+and lineage before publishing the new generation.
+
+The raw cost ledger uses a table in native SQLite or a JSONL file in the native
+backend directory. Installation migration owns transfer and backup ordering.
+The existing `CostTracker` is connected in the later consumer-switch layer.
+
+These APIs must be invoked with exclusive ownership of the installation's
+legacy writers. Existing runtime entry points have not yet adopted that
+startup boundary in this layer, so selecting the old factory still follows
+the legacy migration below. End-to-end recovery and native entrance behavior
+are validated after the host/coordinator switch.
+
+## Legacy session backend migration (until entrance switch)
 
 Selecting the SQLite session backend imports legacy `data/sessions/*.jsonl` files when a backend handle is constructed. The importer moves each source to a private `.jsonl.importing` generation while holding the process-local JSONL mutation lock, writes the messages, metadata, and a source-bound import receipt in one SQLite transaction, then retains the source as `.jsonl.migrated` for rollback.
 
-The receipt binds the source filename, canonical source digest, and message-time digest. Before the receipt transaction begins, the importer syncs the staged source file and, on Unix, the live-to-staged directory rename. Migration transactions use full SQLite synchronization for the import commit, then restore the normal runtime setting. Archive handoff likewise syncs directory metadata on Unix before removing the staged source. Backend construction restores the process-local inactive state from durable receipts before scanning source files. As soon as an import receipt is committed, JSONL mutations for that sessions directory remain inactive even if archive handoff or a later file fails. The next construction can verify the staged source against that receipt and finish the handoff without inserting duplicate messages. Empty and whitespace-only JSONL files are retained as zero-message SQLite sessions; a non-empty source with no valid messages still fails closed.
+The receipt binds the source filename, session key, SHA-256 digest, and byte length. Before the receipt transaction begins, the importer syncs the staged source file and, on Unix, the live-to-staged directory rename. Migration transactions use full SQLite synchronization for the import commit, then restore the normal runtime setting. Archive handoff likewise syncs directory metadata on Unix before removing the staged source. Backend construction restores the process-local inactive state from durable receipts before scanning source files. As soon as an import receipt is committed, JSONL mutations for that sessions directory remain inactive even if archive handoff or a later file fails. The next construction can verify the staged source against that receipt and finish the handoff without inserting duplicate messages. Empty and whitespace-only JSONL files are retained as zero-message SQLite sessions; a non-empty source with no valid messages still fails closed.
 
 Constructing the SQLite backend without importing a source does not deactivate JSONL mutations. An in-process reload can therefore switch back to JSONL when no durable import receipt exists.
 
