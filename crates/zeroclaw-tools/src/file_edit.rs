@@ -220,10 +220,7 @@ impl FileEditTool {
                     return Ok(ToolResult {
                         success: false,
                         output: ToolOutput::default(),
-                        error: Some(format!(
-                            "Refusing to edit through symlink: {}",
-                            resolved_target.display()
-                        )),
+                        error: Some(localize_filesystem_boundary(&error)),
                     });
                 }
                 Err(error) => {
@@ -237,33 +234,20 @@ impl FileEditTool {
 
             // Explicit symlink check on the bound handle before readability/target
             // checks so symlink targets get a consistent, actionable refusal and
-            // are never followed to probe out-of-scope targets.
-            match parent_dir.symlink_metadata(&file_name) {
-                Ok(meta) if meta.is_symlink() => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "Refusing to edit through symlink: {}",
-                            resolved_target.display()
-                        )),
-                    });
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!("Failed to read file: {e}")),
-                    });
-                }
-                Err(e) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!("Failed to read file: {e}")),
-                    });
-                }
+            // are never followed to probe out-of-scope targets. Missing/non-symlink
+            // leaves fall through to the policy checks first so a denied root does
+            // not act as an existence oracle before policy refusal.
+            if let Ok(meta) = parent_dir.symlink_metadata(&file_name)
+                && meta.is_symlink()
+            {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "Refusing to edit through symlink: {}",
+                        resolved_target.display()
+                    )),
+                });
             }
 
             if !security.is_resolved_path_allowed(&resolved_target) {
@@ -1219,5 +1203,68 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert_eq!(tokio::fs::read_to_string(&outside).await.unwrap(), "secret");
+    }
+
+    #[tokio::test]
+    async fn file_edit_write_only_missing_file_returns_policy_violation_not_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let write_only = root.path().join("write_only");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::create_dir_all(&write_only).await.unwrap();
+        let workspace = tokio::fs::canonicalize(&workspace).await.unwrap();
+        let write_only = tokio::fs::canonicalize(&write_only).await.unwrap();
+
+        let existing = write_only.join("existing.txt");
+        tokio::fs::write(&existing, "hello").await.unwrap();
+        let missing = write_only.join("missing.txt");
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace,
+            allowed_roots_write_only: vec![write_only],
+            ..SecurityPolicy::default()
+        });
+        let tool = FileEditTool::new(security);
+
+        let existing_res = tool
+            .execute(json!({
+                "path": existing.to_string_lossy(),
+                "old_string": "hello",
+                "new_string": "world"
+            }))
+            .await
+            .unwrap();
+        let missing_res = tool
+            .execute(json!({
+                "path": missing.to_string_lossy(),
+                "old_string": "hello",
+                "new_string": "world"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!existing_res.success);
+        assert!(!missing_res.success);
+        let existing_err = existing_res.error.unwrap_or_default();
+        let missing_err = missing_res.error.unwrap_or_default();
+        assert!(
+            !missing_err.contains("Failed to read file"),
+            "missing file in write-only root must fail with policy violation, got: {missing_err}"
+        );
+        assert!(
+            existing_err.contains("escapes")
+                || existing_err.contains("blocked")
+                || existing_err.contains("not allowed")
+                || existing_err.contains("read"),
+            "unexpected write-only existing error: {existing_err}"
+        );
+        assert!(
+            missing_err.contains("escapes")
+                || missing_err.contains("blocked")
+                || missing_err.contains("not allowed")
+                || missing_err.contains("read"),
+            "unexpected write-only missing error: {missing_err}"
+        );
     }
 }
