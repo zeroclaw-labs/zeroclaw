@@ -194,6 +194,29 @@ before it becomes the continuation context. The caller supplies model-request
 execution through an API callback; retention and context policy stay in the
 coordinator.
 
+## Native application composition (entrance switch pending)
+
+`zeroclaw-session-host::NativeSessionHub` combines the API execution source,
+kernel coordinator, and infra installation/catalog/store implementations.
+Application entrances supply live authority; the host neither imports a concrete
+protocol/provider implementation nor caches a permission decision. Its shared
+owner slots and store pool retain execution resources, not another transcript
+or writable session list. Backend selection resolves from the current config
+and canonical installation manifest.
+
+The host prepares the configured native installation before discovery or
+execution, binds scoped ownership leases, and settles only executions whose
+physical owner has disappeared. A live or escaped writer keeps its lease and
+is not recovered by another reader. Backend changes require drained owners.
+Common discovery and history use the catalog; creation source remains metadata,
+independent of the logical session ID and stream-scoped cursor.
+
+This package is not selected by existing runtime entrances yet. Direct host
+consumers must stop the installation's legacy writers before native upgrade;
+they must not run the old and new writers concurrently against one data root.
+The dependent entrance switch establishes that startup ownership boundary and
+then removes the old normal-operation writers.
+
 ## Structured message contract (consumer transition pending)
 
 `ChatMessage` keeps its literal text in `content`. Explicit fields hold the

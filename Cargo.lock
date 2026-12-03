@@ -14632,6 +14632,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-session-host"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-kernel",
+]
+
+
+[[package]]
 name = "zeroclaw-sop-graph"
 version = "0.9.0"
 dependencies = [
