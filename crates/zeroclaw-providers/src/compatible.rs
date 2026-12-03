@@ -2245,21 +2245,7 @@ impl From<RawResponseMessage> for ResponseMessage {
                 ));
             }
         }
-        for (name, content) in raw.extensions {
-            if name == "role" {
-                continue;
-            }
-            if name == "audio" {
-                output_blocks.extend(crate::output::content_blocks(
-                    &serde_json::json!({"type":"audio","source":content}),
-                ));
-            } else {
-                output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::Other {
-                    type_name: format!("assistant.{name}"),
-                    content,
-                });
-            }
-        }
+        output_blocks.extend(crate::output::chat_assistant_extensions(raw.extensions));
         ResponseMessage {
             output_blocks,
             content: openai_assistant_content_plaintext(raw.content),

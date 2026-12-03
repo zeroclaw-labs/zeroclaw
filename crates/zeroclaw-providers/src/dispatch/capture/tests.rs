@@ -211,6 +211,8 @@ async fn chat_completions_wire_output_retains_content_usage_and_service_failures
                 "id":"fixture-response","model":"fixture-served","future_root":7,
                 "choices":[{"index":0,"finish_reason":"tool_calls","message":{
                     "role":"assistant","content":content,"reasoning_content":if mode == "reasoning_alias" { None } else { Some("consider") },"reasoning":"alternate consideration",
+                    "reasoning_details":[{"type":"reasoning.encrypted","data":"fixture-opaque\nkeep","signature":"fixture-signature"}],
+                    "images":[{"image_url":{"url":"data:image/png;base64,AAEC","future":7},"future_image":7}],
                     "tool_calls":[{"id":"call_fixture","type":"function","extra_content":{"signature":"fixture-signature"},"function":{"name":"fixture","arguments":"null","future":7}}]
                 }}],"usage":usage
             })))
@@ -415,7 +417,40 @@ async fn chat_completions_wire_output_retains_content_usage_and_service_failures
                     );
                     assert_eq!(
                         thoughts.len(),
-                        if mode == "reasoning_alias" { 1 } else { 2 }
+                        if mode == "reasoning_alias" { 2 } else { 3 }
+                    );
+                    let signed = stored
+                        .blocks
+                        .iter()
+                        .find_map(|block| match block {
+                            ResponseBlock::Reasoning {
+                                representation_kind,
+                                payload_ref,
+                                ..
+                            } if representation_kind == "reasoning_details" => {
+                                Some(h.payload::<serde_json::Value>(payload_ref))
+                            }
+                            _ => None,
+                        })
+                        .expect("opaque reasoning details");
+                    assert_eq!(signed[0]["data"], "fixture-opaque\nkeep");
+                    assert_eq!(signed[0]["signature"], "fixture-signature");
+                    let mut saw_inline_image = false;
+                    for block in &stored.blocks {
+                        if let ResponseBlock::Media {
+                            media_descriptor_ref,
+                            received: MediaReceived::Captured { representation_ref },
+                        } = block
+                        {
+                            assert_eq!(h.bytes(representation_ref), [0, 1, 2]);
+                            let descriptor: serde_json::Value = h.payload(media_descriptor_ref);
+                            assert_eq!(descriptor["format"], "image/png");
+                            saw_inline_image = true;
+                        }
+                    }
+                    assert!(
+                        saw_inline_image,
+                        "separate images arrays are structured media"
                     );
                     let metadata = stored
                         .blocks

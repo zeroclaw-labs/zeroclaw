@@ -124,6 +124,9 @@ Copilot retains both reasoning field representations when supplied. Its single
 request path observes the full response through the existing dispatch recorder
 before legacy text projection, including the default text-only tool entrypoint.
 OAuth refresh and token-cache ownership remain unchanged.
+The shared schema also recognizes separate generated-image arrays and opaque
+`reasoning_details`. Inline image data retains its declared data-URI media type;
+opaque reasoning details retain their data and signatures as reasoning content.
 
 Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
 thinking and inline think-tag representations remain reasoning blocks; inline
