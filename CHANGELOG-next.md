@@ -122,6 +122,7 @@ Plus the dashboard through ZeroRelay, a CLI-only server build, and tighter isola
 
 ### Plugins
 
+- **Tool plugins can wake agents asynchronously (`dispatch.wake`).** Tool manifests may declare `agent_dispatch` and bind `wit/v0/dispatch.wit` under `plugins-wit-v0-dispatch`; operators grant reachable agent aliases via `plugins.entries[].dispatch_agents` (default empty) and `dispatch_rate_per_min` (default `30`), with host-side per-target coalescing and a `MAX_PLUGIN_WAKE_DEPTH` (`2`) recursion ceiling. Dispatch-capable tool instances are withheld from restricted (non-admin) principals, matching `send_message_to_peer` (#12416).
 - **An interrupted `plugin install`'s stage** is cleared by the next install (#11855, closes #11792).
 - **Discovery admits a component only beside the manifest that described it,** so a discovery during `plugin update` can't pair one version's manifest with another's component (#12040, closes #11562).
 
@@ -148,6 +149,7 @@ Plus the dashboard through ZeroRelay, a CLI-only server build, and tighter isola
 | Install | Install and uninstall messages show the package version, not the build id (#12159, closes #12154) |
 | CLI | Leaving quickstart says nothing was configured, instead of claiming no config was written (#12162, closes #12155) |
 | Config | Lifecycle remedy commands work when the config directory starts with a dash (#12172, closes #11952) |
+| Config | A decimal setting refuses `inf`, `NaN`, and text too large for the field such as `1e999`, instead of storing a value that is not a number or that compares above every limit. This applies to `zeroclaw config set`, `zeroclaw config patch`, the gateway's config `PATCH` API, ZeroCode and RPC `config/set`; a `ZEROCLAW_…` environment override with such a value now stops the config from loading, as a non-number already did |
 | Channels | Allowlisted Discord bots can't answer tool approvals (#12065, closes #12064) |
 | Channels | Telegram withdraws its acknowledgement reaction when a reply finishes (#11739) |
 | Channels | "Reply delivered" is logged only after the platform accepts the reply (#11979, closes #12093) |
