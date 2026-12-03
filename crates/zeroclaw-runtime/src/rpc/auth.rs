@@ -644,6 +644,21 @@ impl AuthorityLease<'_> {
     /// the policy that stays in force until the lease is dropped.
     pub fn current_grants(&self, auth: &ConnectionAuth) -> Result<ResolvedGrants, AuthDenied> {
         credential_unexpired(auth)?;
+        self.resolve_live_grants(auth)
+    }
+
+    /// An admitted turn may finish across the connection's next-handshake
+    /// deadline. This does not admit a new operation: expiry, pairing
+    /// revocation and current policy still constrain every recorded effect.
+    pub(crate) fn running_turn_grants(
+        &self,
+        auth: &ConnectionAuth,
+    ) -> Result<ResolvedGrants, AuthDenied> {
+        credential_before_expiry(auth)?;
+        self.resolve_live_grants(auth)
+    }
+
+    fn resolve_live_grants(&self, auth: &ConnectionAuth) -> Result<ResolvedGrants, AuthDenied> {
         let is_paired = |hash: &str| self.pairings.contains_hash(hash);
         if let Some(hash) = auth.native_token_hash.as_deref()
             && !is_paired(hash)
@@ -672,22 +687,33 @@ impl AuthorityLease<'_> {
 /// Whether `auth`'s credential is inside its lifetime: not expired and not
 /// past its revalidation deadline.
 fn credential_unexpired(auth: &ConnectionAuth) -> Result<(), AuthDenied> {
+    credential_before_expiry(auth)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    if let Some(expires_at) = auth.principal.expires_at
-        && expires_at <= now
-    {
-        return Err(AuthDenied::auth_required(
-            crate::i18n::get_required_cli_string("rpc-auth-credential-expired"),
-        ));
-    }
     if let Some(revalidate_by) = auth.principal.revalidate_by
         && revalidate_by <= now
     {
         return Err(AuthDenied::auth_required(
             crate::i18n::get_required_cli_string("rpc-auth-revalidation-due"),
+        ));
+    }
+    Ok(())
+}
+
+fn credential_before_expiry(auth: &ConnectionAuth) -> Result<(), AuthDenied> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if auth
+        .principal
+        .expires_at
+        .is_some_and(|expiry| expiry <= now)
+    {
+        return Err(AuthDenied::auth_required(
+            crate::i18n::get_required_cli_string("rpc-auth-credential-expired"),
         ));
     }
     Ok(())
@@ -1472,6 +1498,36 @@ mod tests {
             native_token_hash: None,
             local_evidence: LocalCredentialEvidence::Oidc,
         }
+    }
+
+    #[test]
+    fn running_turns_may_finish_past_revalidation_but_not_expiry_or_policy_changes() {
+        let config = oidc_config();
+        let auth = auth_for(&config, &[]);
+        let mut binding = oidc_binding(&auth);
+        binding.principal.revalidate_by = Some(0);
+        {
+            let lease = auth.hold_authority();
+            assert!(
+                lease.current_grants(&binding).is_err(),
+                "new operations must reauthenticate"
+            );
+            assert!(
+                lease.running_turn_grants(&binding).is_ok(),
+                "the admitted turn may finish"
+            );
+            binding.principal.expires_at = Some(0);
+            assert!(
+                lease.running_turn_grants(&binding).is_err(),
+                "expiry still ends authority"
+            );
+            binding.principal.expires_at = None;
+        }
+        auth.refresh_from_config(&config).expect("publish policy");
+        assert!(
+            auth.hold_authority().running_turn_grants(&binding).is_err(),
+            "OIDC evidence must be reverified after a policy generation changes"
+        );
     }
 
     #[test]

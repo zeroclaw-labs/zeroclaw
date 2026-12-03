@@ -1353,20 +1353,28 @@ impl PromptAdmission {
         method: Method,
     ) -> Result<Option<zeroclaw_api::grants::ResolvedGrants>, JsonRpcError> {
         let lease = self.dispatcher.ctx.auth.hold_authority();
-        self.check_for_under(&lease, method)
+        self.check_for_under(&lease, method, false)
     }
 
     fn check_for_under(
         &self,
         lease: &crate::rpc::auth::AuthorityLease<'_>,
         method: Method,
+        running_turn: bool,
     ) -> Result<Option<zeroclaw_api::grants::ResolvedGrants>, JsonRpcError> {
         let grants = self
             .dispatcher
             .auth
             .as_ref()
             .map(|auth| {
-                current_authority_under(lease, auth, method).map_err(|denied| {
+                let current = if running_turn {
+                    lease
+                        .running_turn_grants(auth)
+                        .and_then(|grants| require_method_grant(grants, method))
+                } else {
+                    current_authority_under(lease, auth, method)
+                };
+                current.map_err(|denied| {
                     self.dispatcher.audit_auth_denial(method, &denied);
                     rpc_err(denied.code, denied.message)
                 })
@@ -1575,13 +1583,13 @@ impl RpcHistoryAuthority {
     {
         let grants = self
             .admission
-            .check_for_under(lease, self.method)
+            .check_for_under(lease, self.method, self.method == Method::SessionPrompt)
             .map_err(|error| {
                 zeroclaw_kernel::session::SessionError::PermissionDenied(error.message)
             })?;
         if self.method == Method::SessionCompact {
             self.admission
-                .check_for_under(lease, Method::SessionAppend)
+                .check_for_under(lease, Method::SessionAppend, false)
                 .map_err(|error| {
                     zeroclaw_kernel::session::SessionError::PermissionDenied(error.message)
                 })?;
@@ -2042,17 +2050,7 @@ fn current_authority(
     auth: &crate::rpc::auth::ConnectionAuth,
     method: Method,
 ) -> Result<zeroclaw_api::grants::ResolvedGrants, crate::rpc::auth::AuthDenied> {
-    use crate::rpc::auth::AuthDenied;
-    let grants = inbound.current_grants(auth)?;
-    if let MethodAuthz::Requires(resource, verb) = method.authz()
-        && !grants.permits(resource, verb)
-    {
-        return Err(AuthDenied::forbidden(format!(
-            "Principal is not granted {resource}:{verb} (required by {})",
-            method.wire_name()
-        )));
-    }
-    Ok(grants)
+    require_method_grant(inbound.current_grants(auth)?, method)
 }
 
 /// [`current_authority`] answered from a held [`AuthorityLease`], so the
@@ -2064,7 +2062,13 @@ fn current_authority_under(
     auth: &crate::rpc::auth::ConnectionAuth,
     method: Method,
 ) -> Result<zeroclaw_api::grants::ResolvedGrants, crate::rpc::auth::AuthDenied> {
-    let grants = lease.current_grants(auth)?;
+    require_method_grant(lease.current_grants(auth)?, method)
+}
+
+fn require_method_grant(
+    grants: zeroclaw_api::grants::ResolvedGrants,
+    method: Method,
+) -> Result<zeroclaw_api::grants::ResolvedGrants, crate::rpc::auth::AuthDenied> {
     if let MethodAuthz::Requires(resource, verb) = method.authz()
         && !grants.permits(resource, verb)
     {

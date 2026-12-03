@@ -5026,11 +5026,24 @@ async fn handle_runtime_command_for_delivery(
         ChannelRuntimeCommand::SetProvider(raw_model_provider) => {
             match resolve_models_command(defaults_snapshot.config.as_ref(), &raw_model_provider) {
                 ModelsCommandResolution::Resolved(provider_ref) => {
+                    let selected_model = provider_ref
+                        .split_once('.')
+                        .and_then(|(family, alias)| {
+                            defaults_snapshot
+                                .config
+                                .providers
+                                .models
+                                .find(family, alias)
+                        })
+                        .and_then(|profile| profile.model.as_deref())
+                        .filter(|model| !model.trim().is_empty())
+                        .unwrap_or(&current.model)
+                        .to_owned();
                     match get_or_create_provider(
                         ctx,
                         &provider_ref,
                         None,
-                        Some(&current.model),
+                        Some(&selected_model),
                         &defaults_snapshot,
                     )
                     .await
@@ -5038,6 +5051,7 @@ async fn handle_runtime_command_for_delivery(
                         Ok(_) => {
                             applied_selection = true;
                             current.model_provider = provider_ref.clone();
+                            current.model = selected_model;
                             current.automatic = false;
                             // A plain profile selection carries no route
                             // credential; the profile's own one applies.
@@ -17960,8 +17974,22 @@ pub async fn deliver_announcement(
     thread_id: Option<String>,
     output: &str,
 ) -> anyhow::Result<()> {
-    use zeroclaw_api::channel::SendMessage;
+    deliver_announcement_message(
+        config,
+        channel,
+        &SendMessage::new(output, target).in_thread(thread_id),
+    )
+    .await
+}
 
+/// Deliver structured content without interpreting marker syntax in its text.
+pub async fn deliver_announcement_message(
+    config: &zeroclaw_config::schema::Config,
+    channel: &str,
+    message: &zeroclaw_api::channel::SendMessage,
+) -> anyhow::Result<()> {
+    let output = message.content.as_str();
+    let target = message.recipient.as_str();
     let safe_output = redact_channel_outbound_leaks(
         output,
         &config.security.leak_detection,
@@ -17969,7 +17997,11 @@ pub async fn deliver_announcement(
     );
     let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
 
-    let make_msg = |s: &str| SendMessage::new(s, target).in_thread(thread_id.clone());
+    let make_msg = |s: &str| {
+        let mut message = message.clone();
+        message.content = s.to_owned();
+        message
+    };
 
     // Snapshot out of the sync RwLock before awaiting. Use the live
     // channel instance when available — critical for Matrix E2EE which
@@ -57973,7 +58005,7 @@ Done."#;
     fn compiled_channel_keys_have_intentional_announcement_delivery_registration() {
         let source = include_str!("mod.rs");
         let dispatch = source
-            .split_once("pub async fn deliver_announcement(")
+            .split_once("pub async fn deliver_announcement_message(")
             .expect("deliver_announcement must exist")
             .1
             .split_once("match channel_type.as_str() {")
@@ -58180,12 +58212,20 @@ Done."#;
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("note.txt"), b"report-body").unwrap();
 
-        deliver_announcement(
+        deliver_announcement_message(
             &config,
             "telegram.default",
-            "42",
-            None,
-            "[DOCUMENT:note.txt]",
+            &SendMessage::new("", "42").with_attachments(vec![
+                zeroclaw_api::media::MediaAttachment {
+                    file_name: "note.txt".into(),
+                    mime_type: Some("text/plain".into()),
+                    reference: Some(zeroclaw_api::media::AttachmentReference {
+                        target: "note.txt".into(),
+                        kind: zeroclaw_api::media::AttachmentKind::Document,
+                    }),
+                    ..Default::default()
+                },
+            ]),
         )
         .await
         .expect("deliver_announcement must wire workspace_dir for Telegram attachments");
