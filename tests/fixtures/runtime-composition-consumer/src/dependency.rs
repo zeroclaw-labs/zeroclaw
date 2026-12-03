@@ -128,8 +128,9 @@ fn dependency_boundary() {
             "retained {kind} policy drift"
         );
     }
-    // The extracted policy owner must not close a cycle through runtime or
-    // gain access to concrete storage, provider, channel, or tool factories.
+    // The coordinator may use canonical logging, blocking-task scheduling,
+    // and tool-call parsing, but must not close a runtime cycle or import
+    // concrete storage, provider, channel, or tool factories.
     for dependency in package("zeroclaw-kernel")["dependencies"]
         .as_array()
         .unwrap()
@@ -137,7 +138,14 @@ fn dependency_boundary() {
         let name = dependency["name"].as_str().unwrap();
         if name.starts_with("zeroclaw-") && dependency["kind"] != "dev" {
             assert!(
-                matches!(name, "zeroclaw-api" | "zeroclaw-config"),
+                matches!(
+                    name,
+                    "zeroclaw-api"
+                        | "zeroclaw-config"
+                        | "zeroclaw-log"
+                        | "zeroclaw-spawn"
+                        | "zeroclaw-tool-call-parser"
+                ),
                 "kernel imported implementation crate {name}"
             );
         }
