@@ -946,7 +946,7 @@ impl SessionBackend for SqliteSessionBackend {
         let rows = match stmt.query_map(params![session_key], |row| {
             Ok(ChatMessage {
                 role: row.get(0)?,
-                ..ChatMessage::user(row.get(1)?)
+                ..ChatMessage::user(row.get::<_, String>(1)?)
             })
         }) {
             Ok(r) => r,
@@ -967,7 +967,7 @@ impl SessionBackend for SqliteSessionBackend {
             .query_map(params![session_key], |row| {
                 Ok(ChatMessage {
                     role: row.get(0)?,
-                    ..ChatMessage::user(row.get(1)?)
+                    ..ChatMessage::user(row.get::<_, String>(1)?)
                 })
             })
             .map_err(std::io::Error::other)?;
