@@ -536,6 +536,7 @@ mod tests {
             };
             let mut history = vec![
                 ChatMessage::system("private system"),
+                ChatMessage::system("committed context summary"),
                 ChatMessage::user("old ".repeat(4000)),
                 ChatMessage::assistant("old reply"),
                 ChatMessage::user(format!("{preamble}current request")),
@@ -554,12 +555,12 @@ mod tests {
             ];
             let floor = matches!(case, "floor" | "failure");
             if floor {
-                history.drain(1..3);
+                history.drain(2..4);
             }
             let before = serde_json::to_value(&history).unwrap();
             let mut injected = Some(super::super::MemoryPreamble {
                 preamble: preamble.into(),
-                index: if floor { 1 } else { 3 },
+                index: if floor { 2 } else { 4 },
             });
             let capture = std::sync::Arc::new(RecoveryCapture {
                 observations: std::sync::Mutex::new(Vec::new()),
@@ -631,6 +632,7 @@ mod tests {
                     let json = serde_json::to_string(&snapshot.messages).unwrap();
                     assert!(!json.contains("private injected memory"));
                     assert!(!json.contains("private system"));
+                    assert!(json.contains("committed context summary"));
                     assert!(snapshot.messages.iter().any(|message| matches!(message,
                         ConversationMessage::AssistantToolCalls { reasoning_content: Some(reasoning), tool_calls, .. }
                             if reasoning == "provider replay reasoning" && tool_calls[0].extra_content.as_ref().unwrap()["signature"] == "opaque-replay")));
