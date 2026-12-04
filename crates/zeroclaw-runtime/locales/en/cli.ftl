@@ -1411,6 +1411,7 @@ history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor}
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
 turn-tool-capture-missing-call = Tool execution cannot continue without its admitted call identity.
+turn-tool-capture-duplicate-call = Tool execution cannot continue because the provider repeated a call identity in the same batch.
 turn-tool-capture-missing-preparation = Tool execution cannot continue without its prepared action.
 turn-tool-capture-panicked = Tool execution panicked before reporting a verified outcome.
 # Safe reply delivered when the model repeatedly emits malformed internal
