@@ -84,7 +84,8 @@ async fn abandoned_execution_worker() {
             .unwrap()
             .prepare(ToolPreparationIntent {
                 proposed_name: "shell".into(),
-                provider_call_id: Some("call-1".into()),
+                tool_call_id: "call-1".into(),
+                proposal_index: 0,
                 name: "shell".into(),
                 arguments: serde_json::json!({"command":"fixture"}),
                 approval_requirement: "not_required".into(),
