@@ -401,6 +401,7 @@ tools-coding-cli = [
     "tool-claude-code",
     "tool-claude-code-runner",
     "tool-codex-cli",
+    "tool-agy-cli",
     "tool-opencode-cli",
 ]
 
@@ -420,6 +421,7 @@ tool-codex-cli = ["zeroclaw-runtime/tool-codex-cli"]
 # commands still work; build.rs warns when it is enabled. Remove it after one
 # release.
 tool-gemini-cli = []
+tool-agy-cli = ["zeroclaw-runtime/tool-agy-cli"]
 tool-opencode-cli = ["zeroclaw-runtime/tool-opencode-cli"]
 
 # Major subsystems — each forwards to exactly ONE crate
