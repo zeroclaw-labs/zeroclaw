@@ -166,21 +166,14 @@ struct RawMessage {
 }
 impl From<RawMessage> for Message {
     fn from(raw: RawMessage) -> Self {
-        use zeroclaw_api::model_provider::ProviderOutputBlock;
         let (content, mut output_blocks) = crate::output::assistant_content(raw.content.as_ref());
-        let reasoning_blocks = [
-            ("reasoning_content", raw.reasoning_content.as_ref()),
-            ("reasoning", raw.reasoning.as_ref()),
-        ]
-        .into_iter()
-        .filter_map(|(representation, text)| {
-            text.map(|text| ProviderOutputBlock::Reasoning {
-                representation: representation.into(),
-                bytes: text.as_bytes().to_vec(),
-                replay_requirement: "provider_defined".into(),
-            })
-        });
-        drop(output_blocks.splice(0..0, reasoning_blocks));
+        drop(output_blocks.splice(
+            0..0,
+            crate::output::chat_reasoning_fields(
+                raw.reasoning_content.as_deref(),
+                raw.reasoning.as_deref(),
+            ),
+        ));
         if let Some(calls) = &raw.tool_calls {
             for call in calls {
                 output_blocks.extend(crate::output::chat_tool_metadata(
