@@ -13,9 +13,9 @@ use super::types::{
     SopExecutionWitness, SopRun, SopRunAction, SopStep, SopStepResult, StepToolCall,
 };
 
-use crate::agent::history::truncate_tool_result;
-use crate::agent::turn::redact::{scrub_credentials, scrub_credentials_value};
 use crate::live_config_authority::AgentExecutionCapability;
+use zeroclaw_infra::redact::{scrub_credentials, scrub_credentials_value};
+use zeroclaw_infra::truncate::truncate_tool_result;
 
 const MAX_STEP_TOOL_CALLS: usize = 256;
 const MAX_STEP_TOOL_OUTPUT_CHARS: usize = 4096;

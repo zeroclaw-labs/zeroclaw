@@ -14298,6 +14298,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "portable-atomic",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
