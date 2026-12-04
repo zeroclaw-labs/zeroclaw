@@ -10,6 +10,7 @@ pub mod session_queue;
 pub mod session_sqlite;
 pub mod session_store;
 pub mod stall_watchdog;
+pub mod util;
 
 use std::net::SocketAddr;
 use std::path::Path;
