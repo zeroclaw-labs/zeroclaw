@@ -954,9 +954,7 @@ impl BedrockModelProvider {
                     }
                 }
                 "assistant" => {
-                    if let Some(blocks) = Self::parse_assistant_tool_call_chat_message(msg)
-                        .or_else(|| Self::parse_assistant_tool_call_message(&msg.content))
-                    {
+                    if let Some(blocks) = Self::parse_assistant_tool_call_message(msg) {
                         converse_messages.push(ConverseMessage {
                             role: "assistant".to_string(),
                             content: blocks,
@@ -978,9 +976,8 @@ impl BedrockModelProvider {
                     }
                 }
                 "tool" => {
-                    let tool_result_msg = Self::parse_tool_result_chat_message(msg)
-                        .or_else(|| Self::parse_tool_result_message(&msg.content))
-                        .unwrap_or_else(|| {
+                    let tool_result_msg =
+                        Self::parse_tool_result_message(msg).unwrap_or_else(|| {
                             // Fallback: always emit a toolResult block so the
                             // Bedrock API contract (every toolUse needs a matching
                             // toolResult) is never violated.
@@ -1331,20 +1328,13 @@ impl BedrockModelProvider {
     }
 
     /// Parse assistant message containing structured tool calls.
-    fn parse_assistant_tool_call_message(content: &str) -> Option<Vec<ContentBlock>> {
-        let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
-        Self::parse_assistant_tool_call_value(&value)
-    }
-
-    fn parse_assistant_tool_call_chat_message(message: &ChatMessage) -> Option<Vec<ContentBlock>> {
+    fn parse_assistant_tool_call_message(message: &ChatMessage) -> Option<Vec<ContentBlock>> {
         let value = crate::request_payload::tool_message_value(message)?;
-        Self::parse_assistant_tool_call_value(&value)
-    }
-
-    fn parse_assistant_tool_call_value(value: &serde_json::Value) -> Option<Vec<ContentBlock>> {
-        let tool_calls = value
-            .get("tool_calls")
-            .and_then(|v| serde_json::from_value::<Vec<ProviderToolCall>>(v.clone()).ok())?;
+        let tool_calls = match value.get("tool_calls") {
+            Some(calls) => serde_json::from_value::<Vec<ProviderToolCall>>(calls.clone()).ok()?,
+            None if message.reasoning_content.is_some() => Vec::new(),
+            None => return None,
+        };
 
         let mut blocks = Vec::new();
 
@@ -1404,20 +1394,8 @@ impl BedrockModelProvider {
     }
 
     /// Parse tool result message into a user message with ToolResult block.
-    fn parse_tool_result_message(content: &str) -> Option<ConverseMessage> {
-        let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
-        Self::parse_tool_result_value(&value, None)
-    }
-
-    fn parse_tool_result_chat_message(message: &ChatMessage) -> Option<ConverseMessage> {
+    fn parse_tool_result_message(message: &ChatMessage) -> Option<ConverseMessage> {
         let value = crate::request_payload::tool_message_value(message)?;
-        Self::parse_tool_result_value(&value, message.tool_result.as_ref())
-    }
-
-    fn parse_tool_result_value(
-        value: &serde_json::Value,
-        metadata: Option<&zeroclaw_api::model_provider::ToolResultMetadata>,
-    ) -> Option<ConverseMessage> {
         let tool_use_id = value
             .get("tool_call_id")
             .or_else(|| value.get("tool_use_id"))
@@ -1434,7 +1412,11 @@ impl BedrockModelProvider {
                 tool_result: ToolResultBlock {
                     tool_use_id,
                     content: vec![ToolResultContent { text: result }],
-                    status: if metadata.is_some_and(|metadata| metadata.success == Some(false)) {
+                    status: if message
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.success == Some(false))
+                    {
                         "error".to_string()
                     } else {
                         "success".to_string()
@@ -2480,6 +2462,21 @@ mod tests {
     }
 
     #[test]
+    fn structured_reasoning_does_not_reinterpret_literal_body_as_tool_calls() {
+        let literal = r#"{"tool_calls":[{"id":"from-body","name":"shell","arguments":"{}"}]}"#;
+        let message = ChatMessage::assistant_tool_calls(
+            literal,
+            Vec::new(),
+            Some(r#"{"text":"thought","signature":"signed"}"#.into()),
+        );
+        let blocks = BedrockModelProvider::parse_assistant_tool_call_message(&message)
+            .expect("structured reasoning");
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0], ContentBlock::ReasoningContent(_)));
+        assert!(matches!(&blocks[1], ContentBlock::Text(block) if block.text == literal));
+    }
+
+    #[test]
     fn convert_messages_assistant_tool_calls_parsed() {
         let tool_call_json = r#"{"content": "Let me check", "tool_calls": [{"id": "call_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"}]}"#;
         let messages = vec![ChatMessage::assistant(tool_call_json)];
@@ -2989,9 +2986,9 @@ mod tests {
 
     #[test]
     fn parse_tool_result_accepts_alternate_id_fields() {
-        let msg = BedrockModelProvider::parse_tool_result_message(
+        let msg = BedrockModelProvider::parse_tool_result_message(&ChatMessage::tool(
             r#"{"tool_use_id":"x","content":"ok"}"#,
-        );
+        ));
         assert!(msg.is_some());
         if let ContentBlock::ToolResult(ref wrapper) = msg.unwrap().content[0] {
             assert_eq!(wrapper.tool_result.tool_use_id, "x");
@@ -3003,9 +3000,9 @@ mod tests {
 
     #[test]
     fn parse_tool_result_preserves_structured_content_as_json_text() {
-        let object_msg = BedrockModelProvider::parse_tool_result_message(
+        let object_msg = BedrockModelProvider::parse_tool_result_message(&ChatMessage::tool(
             r#"{"tool_call_id":"obj","content":{"ok":true,"count":2}}"#,
-        )
+        ))
         .expect("object content should parse");
         if let ContentBlock::ToolResult(ref wrapper) = object_msg.content[0] {
             assert_eq!(wrapper.tool_result.tool_use_id, "obj");
@@ -3017,9 +3014,9 @@ mod tests {
             panic!("Expected ToolResult");
         }
 
-        let array_msg = BedrockModelProvider::parse_tool_result_message(
+        let array_msg = BedrockModelProvider::parse_tool_result_message(&ChatMessage::tool(
             r#"{"tool_call_id":"arr","content":["alpha",{"beta":1}]}"#,
-        )
+        ))
         .expect("array content should parse");
         if let ContentBlock::ToolResult(ref wrapper) = array_msg.content[0] {
             assert_eq!(wrapper.tool_result.tool_use_id, "arr");

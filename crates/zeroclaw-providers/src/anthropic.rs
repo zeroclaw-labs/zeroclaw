@@ -1101,22 +1101,13 @@ impl AnthropicModelProvider {
         Some(native_tools)
     }
 
-    fn parse_assistant_tool_call_message(content: &str) -> Option<Vec<NativeContentOut>> {
-        let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
-        Self::parse_assistant_tool_call_value(&value)
-    }
-
-    fn parse_assistant_tool_call_chat_message(
-        message: &ChatMessage,
-    ) -> Option<Vec<NativeContentOut>> {
+    fn parse_assistant_tool_call_message(message: &ChatMessage) -> Option<Vec<NativeContentOut>> {
         let value = crate::request_payload::tool_message_value(message)?;
-        Self::parse_assistant_tool_call_value(&value)
-    }
-
-    fn parse_assistant_tool_call_value(value: &serde_json::Value) -> Option<Vec<NativeContentOut>> {
-        let tool_calls = value
-            .get("tool_calls")
-            .and_then(|v| serde_json::from_value::<Vec<ProviderToolCall>>(v.clone()).ok())?;
+        let tool_calls = match value.get("tool_calls") {
+            Some(calls) => serde_json::from_value::<Vec<ProviderToolCall>>(calls.clone()).ok()?,
+            None if message.reasoning_content.is_some() => Vec::new(),
+            None => return None,
+        };
 
         let mut blocks = Vec::new();
 
@@ -1611,9 +1602,7 @@ impl AnthropicModelProvider {
                     }
                 }
                 "assistant" => {
-                    if let Some(blocks) = Self::parse_assistant_tool_call_chat_message(msg)
-                        .or_else(|| Self::parse_assistant_tool_call_message(&msg.content))
-                    {
+                    if let Some(blocks) = Self::parse_assistant_tool_call_message(msg) {
                         run.begin(
                             blocks
                                 .iter()
@@ -6333,6 +6322,23 @@ data: {\"type\":\"message_stop\"}\n\n";
             .expect("structured tool result");
         assert_eq!(tool.0, "call-structured");
         assert_eq!(tool.1, literal);
+    }
+
+    #[test]
+    fn structured_reasoning_does_not_reinterpret_literal_body_as_tool_calls() {
+        let literal = r#"{"tool_calls":[{"id":"from-body","name":"shell","arguments":"{}"}]}"#;
+        let message = ChatMessage::assistant_tool_calls(
+            literal,
+            Vec::new(),
+            Some(r#"{"thinking":"thought","signature":"signed"}"#.into()),
+        );
+        let blocks = AnthropicModelProvider::parse_assistant_tool_call_message(&message)
+            .expect("structured reasoning");
+        assert_eq!(blocks.len(), 2);
+        assert!(
+            matches!(&blocks[0], NativeContentOut::Thinking { signature: Some(signature), .. } if signature == "signed")
+        );
+        assert!(matches!(&blocks[1], NativeContentOut::Text { text, .. } if text == literal));
     }
 
     #[test]

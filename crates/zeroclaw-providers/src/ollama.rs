@@ -410,7 +410,7 @@ impl OllamaModelProvider {
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ToolCall>>(tool_calls_value.clone())
@@ -442,10 +442,11 @@ impl OllamaModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                 {
                     let tool_name = value
-                        .get("tool_name")
+                        .get("name")
+                        .or_else(|| value.get("tool_name"))
                         .and_then(serde_json::Value::as_str)
                         .map(ToString::to_string)
                         .or_else(|| {
@@ -1705,8 +1706,15 @@ mod tests {
     #[test]
     fn convert_messages_parses_native_assistant_tool_calls() {
         let model_provider = OllamaModelProvider::builder("test").build();
-        let messages = vec![ChatMessage::assistant(
-            r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"}]}"#,
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "shell".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+                extra_content: None,
+            }],
+            None,
         )];
 
         let converted = model_provider.convert_messages(&messages);
@@ -1725,22 +1733,26 @@ mod tests {
     }
 
     #[test]
-    fn convert_messages_maps_tool_result_call_id_to_tool_name() {
+    fn convert_messages_preserves_structured_tool_name_and_literal_body() {
         let model_provider = OllamaModelProvider::builder("test").build();
-        let messages = vec![
-            ChatMessage::assistant(
-                r#"{"content":null,"tool_calls":[{"id":"call_7","name":"file_read","arguments":"{\"path\":\"README.md\"}"}]}"#,
-            ),
-            ChatMessage::tool(r#"{"tool_call_id":"call_7","content":"ok"}"#),
-        ];
+        let literal = r#"{"tool_call_id":"from-body","content":"literal"}"#;
+        let messages = vec![ChatMessage::tool_result(
+            zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call_7".into(),
+                tool_name: "file_read".into(),
+                content: literal.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            },
+        )];
 
         let converted = model_provider.convert_messages(&messages);
 
-        assert_eq!(converted.len(), 2);
-        assert_eq!(converted[1].role, "tool");
-        assert_eq!(converted[1].tool_name.as_deref(), Some("file_read"));
-        assert_eq!(converted[1].content.as_deref(), Some("ok"));
-        assert!(converted[1].tool_calls.is_none());
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].role, "tool");
+        assert_eq!(converted[0].tool_name.as_deref(), Some("file_read"));
+        assert_eq!(converted[0].content.as_deref(), Some(literal));
+        assert!(converted[0].tool_calls.is_none());
     }
 
     #[test]

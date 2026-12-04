@@ -537,7 +537,7 @@ impl HailoOllamaModelProvider {
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ToolCall>>(tool_calls_value.clone())
@@ -569,10 +569,11 @@ impl HailoOllamaModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                 {
                     let tool_name = value
-                        .get("tool_name")
+                        .get("name")
+                        .or_else(|| value.get("tool_name"))
                         .and_then(serde_json::Value::as_str)
                         .map(ToString::to_string)
                         .or_else(|| {
@@ -1364,6 +1365,44 @@ impl Attributable for HailoOllamaModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_messages_preserves_structured_tools_and_literal_body() {
+        let provider = HailoOllamaModelProvider::new(
+            "fixture",
+            Some("http://localhost:8000"),
+            5,
+            5,
+            OllamaTuning::default(),
+        )
+        .expect("provider");
+        let literal = r#"{"tool_call_id":"from-body","content":"literal"}"#;
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "working",
+                vec![ToolCall {
+                    id: "call-structured".into(),
+                    name: "file_read".into(),
+                    arguments: r#"{"path":"README.md"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-structured".into(),
+                tool_name: "file_read".into(),
+                content: literal.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+        ];
+        let converted = provider.convert_messages(&messages);
+        let calls = converted[0].tool_calls.as_ref().expect("tool calls");
+        assert_eq!(calls[0].function.name, "file_read");
+        assert_eq!(calls[0].function.arguments["path"], "README.md");
+        assert_eq!(converted[1].tool_name.as_deref(), Some("file_read"));
+        assert_eq!(converted[1].content.as_deref(), Some(literal));
+    }
 
     #[test]
     fn constructor_normalizes_request_and_gate_url_identity() {
