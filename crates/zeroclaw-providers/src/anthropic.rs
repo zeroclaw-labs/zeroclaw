@@ -1113,9 +1113,7 @@ impl AnthropicModelProvider {
         Self::parse_assistant_tool_call_value(&value)
     }
 
-    fn parse_assistant_tool_call_value(
-        value: &serde_json::Value,
-    ) -> Option<Vec<NativeContentOut>> {
+    fn parse_assistant_tool_call_value(value: &serde_json::Value) -> Option<Vec<NativeContentOut>> {
         let tool_calls = value
             .get("tool_calls")
             .and_then(|v| serde_json::from_value::<Vec<ProviderToolCall>>(v.clone()).ok())?;
