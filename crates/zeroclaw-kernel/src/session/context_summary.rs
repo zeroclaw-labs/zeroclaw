@@ -8,7 +8,9 @@ pub(super) fn prepare(mut source: ContextSnapshot) -> (ContextSnapshot, Vec<Conv
         messages: source.messages.iter().filter(|message| {
             matches!(message, ConversationMessage::Chat(chat) if chat.role == "system")
         }).cloned().collect(),
-        history_has_trim_breadcrumb: Some(true),
+        // The retained system rows contain no synthetic user breadcrumb.
+        // Compaction and breadcrumb ownership are independent facts.
+        history_has_trim_breadcrumb: Some(false),
     };
     source.messages.push(ConversationMessage::Chat(ChatMessage::user(
         "Summarize the conversation for continuation. Preserve unresolved requests, decisions, tool outcomes and relevant file references. Return only the summary.",

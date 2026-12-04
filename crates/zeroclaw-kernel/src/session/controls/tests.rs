@@ -1944,6 +1944,89 @@ async fn summary_uses_the_projection_committed_by_the_previous_lane_owner() {
 }
 
 #[tokio::test]
+async fn successive_summaries_preserve_context_without_claiming_a_trim_breadcrumb() {
+    for backend in ["sqlite", "jsonl"] {
+        let directory = tempfile::TempDir::new().expect("directory");
+        let (port, _) = session(directory.path(), backend);
+        port.replace_context(
+            ContextSnapshot {
+                messages: vec![
+                    ConversationMessage::Chat(ChatMessage::user("owned trim breadcrumb")),
+                    ConversationMessage::Chat(ChatMessage::user("original request")),
+                ],
+                history_has_trim_breadcrumb: Some(true),
+            },
+            "fixture_seed",
+        )
+        .await
+        .expect("seed context");
+        for round in 0..2 {
+            let restored = port.summarize_context(ProviderPurpose::Summary, Box::new(move |source| {
+                Box::pin(async move {
+                    if round == 1 {
+                        assert!(source.iter().any(|message| matches!(message,
+                            ConversationMessage::Chat(chat) if chat.content == "[Context summary]\nsummary 0")));
+                        assert!(source.iter().any(|message| matches!(message,
+                            ConversationMessage::Chat(chat) if chat.content == "next request")));
+                    }
+                    let summary = format!("summary {round}");
+                    let observer = current_provider_admission().expect("summary capture")
+                        .admit(ProviderDispatchIntent {
+                            requested_route: None,
+                            previous_attempt_event_id: None,
+                            tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                            thinking: None,
+                            provider_ref: "fixture".into(),
+                            model: "fixture".into(),
+                            messages: source.iter().flat_map(ConversationMessage::chat_messages).collect(),
+                            tools: None,
+                            temperature: None,
+                        }).await?;
+                    let text = PayloadRecord::new(PayloadId::new(), "session.text/v1".into(), summary.as_bytes().to_vec())?;
+                    let response = PayloadRecord::json("session.response/v1", &ProviderResponsePayload {
+                        blocks: vec![ResponseBlock::Text {text_ref: StoredPayloadRef::from(&text)}],
+                        completion: ContentCompletion::Complete,
+                        finish_evidence_ref: None,
+                        usage_ref: None,
+                        reasoning_absence: Some("not_returned".into()),
+                    })?;
+                    observer.observe(EventData::ProviderAttemptCompleted {
+                        response_ref: StoredPayloadRef::from(&response),
+                        served_attribution_ref: None,
+                        last_progress_event_id: None,
+                    }, vec![text, response]).await?;
+                    Ok(summary)
+                })
+            })).await.expect("commit summary");
+            assert_eq!(restored.history_has_trim_breadcrumb, Some(false));
+            assert_eq!(restored.messages.len(), 1);
+            assert!(
+                matches!(&restored.messages[0], ConversationMessage::Chat(chat)
+                if chat.role == "system" && chat.content == format!("[Context summary]\nsummary {round}"))
+            );
+            let mut reopened = port
+                .restore_context()
+                .await
+                .expect("read")
+                .expect("context");
+            assert_eq!(reopened.history_has_trim_breadcrumb, Some(false));
+            assert_eq!(
+                serde_json::to_value(&reopened).unwrap(),
+                serde_json::to_value(&restored).unwrap()
+            );
+            if round == 0 {
+                reopened
+                    .messages
+                    .push(ConversationMessage::Chat(ChatMessage::user("next request")));
+                port.replace_context(reopened, "fixture_next_input")
+                    .await
+                    .expect("continue context");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn empty_summary_settles_without_replacing_context() {
     for backend in ["sqlite", "jsonl"] {
         for text in [
