@@ -218,6 +218,12 @@ impl PreparedTool {
                 let lock = scope.owner.lock_for(&scope.stream);
                 let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                 if matches!(event.body.data, EventData::ApprovalInvalidated { .. }) {
+                    if let Some(receipt) = scope.owner.store.lookup_receipt(&scope.stream, &key)? {
+                        // The first observation owns the invalidation reason.
+                        // A later batch cleanup must not rewrite it or fail a
+                        // retry merely because it supplies a broader reason.
+                        return Ok(receipt);
+                    }
                     let policy = key.strip_prefix("tool-invalidate:").ok_or_else(|| {
                         SessionError::InvalidAdmission("approval invalidation key mismatch".into())
                     })?;

@@ -3532,30 +3532,18 @@ async fn run_tool_call_loop_impl<'a>(
             let mut retained_indices = Vec::new();
             let mut retained_calls = Vec::new();
             let mut retained_stream_calls = Vec::new();
-            let mut retained_prepared_tools = Vec::new();
+            let mut invalidation_error = None;
             for ((call_idx, call), stream_call) in executable_indices
                 .drain(..)
                 .zip(executable_calls.drain(..))
                 .zip(stream_calls.drain(..))
             {
-                let prepared = call.tool_call_id.as_deref().and_then(|id| {
-                    prepared_tools
-                        .iter()
-                        .position(|(prepared_id, _)| prepared_id == id)
-                        .map(|position| prepared_tools.remove(position).1)
-                });
                 let recovery =
                     crate::agent::tool_execution::dispatch_tool_name(&call.name, dispatch)
                         .is_some_and(|name| {
                             repetition::call_signature(&name, &call.arguments) == warned_call
                         });
                 if recovery && recovery_admitted {
-                    if let Some(prepared) = prepared
-                        && let Err(error) =
-                            prepared.invalidate("repeated_failure_retry_skipped").await
-                    {
-                        return Err(error);
-                    }
                     call_prep::abandon_unexecuted_prepared_contexts(
                         &ctx,
                         iteration,
@@ -3564,6 +3552,15 @@ async fn run_tool_call_loop_impl<'a>(
                         &[],
                     )
                     .await;
+                    if let Some((_, prepared)) = prepared_tools
+                        .iter()
+                        .find(|(id, _)| call.tool_call_id.as_ref() == Some(id))
+                        && let Err(error) =
+                            prepared.invalidate("repeated_failure_retry_skipped").await
+                        && invalidation_error.is_none()
+                    {
+                        invalidation_error = Some(error);
+                    }
                     let outcome = crate::agent::tool_execution::ToolExecutionOutcome {
                         output: crate::i18n::get_required_cli_string(
                             "turn-repeated-failure-retry-skipped",
@@ -3596,23 +3593,31 @@ async fn run_tool_call_loop_impl<'a>(
                     retained_indices.push(call_idx);
                     retained_calls.push(call);
                     retained_stream_calls.push(stream_call);
-                    if let Some(prepared) = prepared {
-                        let Some(id) = retained_calls
-                            .last()
-                            .and_then(|call| call.tool_call_id.clone())
-                        else {
-                            return Err(anyhow::Error::msg(
-                                "prepared_tool_call_missing_resolved_id",
-                            ));
-                        };
-                        retained_prepared_tools.push((id, prepared));
-                    }
                 }
             }
             executable_indices = retained_indices;
             executable_calls = retained_calls;
             stream_calls = retained_stream_calls;
-            prepared_tools = retained_prepared_tools;
+            if let Some(error) = invalidation_error {
+                call_prep::abandon_unexecuted_prepared_contexts(
+                    &ctx,
+                    iteration,
+                    &executable_indices,
+                    &executable_calls,
+                    &[],
+                )
+                .await;
+                call_prep::invalidate_prepared_tools(prepared_tools, "recovery_filter_aborted")
+                    .await?;
+                return Err(zeroclaw_api::session_events::capture::capture_stopped(
+                    error,
+                ));
+            }
+            prepared_tools.retain(|(id, _)| {
+                executable_calls
+                    .iter()
+                    .any(|call| call.tool_call_id.as_ref() == Some(id))
+            });
         }
 
         // Hooks and preparation may rewrite tool names or arguments. Decide
@@ -3703,13 +3708,6 @@ async fn run_tool_call_loop_impl<'a>(
 
         let cancelled_mid_batch =
             cancelled_in_preparation || executed_slots.iter().any(Option::is_none);
-        if cancelled_mid_batch {
-            call_prep::invalidate_prepared_tools(
-                std::mem::take(&mut prepared_tools),
-                "execution_cancelled",
-            )
-            .await?;
-        }
 
         let mut executed_completed_indices: Vec<usize> = Vec::new();
         let mut executed_completed_calls = Vec::new();
@@ -3792,6 +3790,7 @@ async fn run_tool_call_loop_impl<'a>(
                 &executed_completed_indices,
             )
             .await;
+            call_prep::invalidate_prepared_tools(prepared_tools, "execution_cancelled").await?;
             for (idx, call) in tool_calls.iter().enumerate() {
                 if ordered_results[idx].is_none() {
                     ordered_results[idx] = Some((

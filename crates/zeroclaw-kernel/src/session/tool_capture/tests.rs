@@ -1536,6 +1536,29 @@ async fn recovery_invalidates_pending_and_unconsumed_approvals() {
 }
 
 #[tokio::test]
+async fn batch_cleanup_preserves_the_first_invalidation_observation() {
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let port = h.prepare(false).await;
+        port.request_approval(Default::default()).await.unwrap();
+        port.invalidate("approval_wait_cancelled").await.unwrap();
+        let head = h.store.head(&h.stream).unwrap();
+        port.invalidate("tool_preparation_aborted").await.unwrap();
+        assert_eq!(h.store.head(&h.stream).unwrap(), head);
+        assert!(port.start().await.is_err());
+        let events = h.events();
+        let reasons: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.body.data {
+                EventData::ApprovalInvalidated { reason_key, .. } => Some(reason_key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, ["approval_wait_cancelled"]);
+    }
+}
+
+#[tokio::test]
 async fn verified_process_cancellation_is_durable_idempotent_and_not_failed() {
     for backend in ["sqlite", "jsonl"] {
         let h = Harness::new(backend);
