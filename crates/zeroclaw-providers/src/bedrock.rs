@@ -503,7 +503,7 @@ enum ContentBlock {
 }
 
 /// Outgoing reasoning content block for request messages.
-/// Serializes as `{"reasoningContent": {"reasoningText": {"text": "..."}}}`.
+/// The native union carries signed text or provider-owned redacted bytes.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReasoningContentOutWrapper {
@@ -511,9 +511,11 @@ struct ReasoningContentOutWrapper {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReasoningContentOutBlock {
-    reasoning_text: ReasoningTextOutField,
+enum ReasoningContentOutBlock {
+    #[serde(rename = "reasoningText")]
+    Text(ReasoningTextOutField),
+    #[serde(rename = "redactedContent")]
+    Redacted(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1349,21 +1351,33 @@ impl BedrockModelProvider {
         {
             // reasoning_content may contain multiple JSON blocks joined by \n
             for part in reasoning.split('\n') {
-                if let Ok(block) = serde_json::from_str::<serde_json::Value>(part) {
-                    let text = block
-                        .get("text")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let signature = block
-                        .get("signature")
-                        .and_then(|s| s.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
+                let Ok(block) = serde_json::from_str::<serde_json::Value>(part) else {
+                    continue;
+                };
+                let content = if let Some(native) = block.get("reasoningContent") {
+                    // Ignore unknown wire extensions while respecting the
+                    // native union: a block cannot contain both variants.
+                    match (native.get("reasoningText"), native.get("redactedContent")) {
+                        (Some(text), None) => serde_json::from_value(text.clone())
+                            .ok()
+                            .map(ReasoningContentOutBlock::Text),
+                        (None, Some(serde_json::Value::String(data))) => {
+                            Some(ReasoningContentOutBlock::Redacted(data.clone()))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    // Master's replay projection used flat text/signature JSON.
+                    serde_json::from_value::<ReasoningTextOutField>(block)
+                        .ok()
+                        .map(|mut text| {
+                            text.signature = text.signature.filter(|value| !value.is_empty());
+                            ReasoningContentOutBlock::Text(text)
+                        })
+                };
+                if let Some(reasoning_content) = content {
                     blocks.push(ContentBlock::ReasoningContent(ReasoningContentOutWrapper {
-                        reasoning_content: ReasoningContentOutBlock {
-                            reasoning_text: ReasoningTextOutField { text, signature },
-                        },
+                        reasoning_content,
                     }));
                 }
             }
@@ -1390,7 +1404,7 @@ impl BedrockModelProvider {
                 },
             }));
         }
-        Some(blocks)
+        (!blocks.is_empty()).then_some(blocks)
     }
 
     /// Parse tool result message into a user message with ToolResult block.
@@ -1559,16 +1573,11 @@ impl BedrockModelProvider {
             if let Some(message) = output.message {
                 output_blocks.extend(metadata("message_metadata", message.extensions));
                 for block in message.content {
-                    if let Some(reasoning_text) = block
-                        .get("reasoningContent")
-                        .and_then(|content| content.get("reasoningText"))
-                    {
-                        // Preserve the existing display/input compatibility view;
-                        // durable output below retains the complete wire block.
-                        thinking_parts.push(serde_json::json!({
-                            "text":reasoning_text.get("text").and_then(serde_json::Value::as_str).unwrap_or(""),
-                            "signature":reasoning_text.get("signature").and_then(serde_json::Value::as_str).unwrap_or(""),
-                        }).to_string());
+                    if block.get("reasoningContent").is_some() {
+                        // Replay-only continuation includes both union variants.
+                        // Human-readable display and durable raw observations
+                        // retain their separate owners.
+                        thinking_parts.push(block.to_string());
                     }
                     for observed in Self::output_content_block(block) {
                         match &observed {

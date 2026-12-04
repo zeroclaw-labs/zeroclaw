@@ -513,6 +513,8 @@ enum NativeContentOut {
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking { data: String },
 }
 
 /// `tool_result.content` accepts either a plain string or a list of nested
@@ -1066,7 +1068,8 @@ impl AnthropicModelProvider {
                 }
                 NativeContentOut::ToolUse { .. }
                 | NativeContentOut::Image { .. }
-                | NativeContentOut::Thinking { .. } => {}
+                | NativeContentOut::Thinking { .. }
+                | NativeContentOut::RedactedThinking { .. } => {}
             }
         }
         false
@@ -1122,6 +1125,14 @@ impl AnthropicModelProvider {
         {
             for part in reasoning.split('\n') {
                 if let Ok(block) = serde_json::from_str::<serde_json::Value>(part) {
+                    if block.get("type").and_then(serde_json::Value::as_str)
+                        == Some("redacted_thinking")
+                    {
+                        if let Some(data) = block.get("data").and_then(serde_json::Value::as_str) {
+                            blocks.push(NativeContentOut::RedactedThinking { data: data.into() });
+                        }
+                        continue;
+                    }
                     let thinking = block
                         .get("thinking")
                         .and_then(|t| t.as_str())
@@ -1169,7 +1180,7 @@ impl AnthropicModelProvider {
                 cache_control: None,
             });
         }
-        Some(blocks)
+        (!blocks.is_empty()).then_some(blocks)
     }
 
     /// Note appended to text when an image reference could not be sent.
@@ -5893,6 +5904,9 @@ data: {\"type\":\"message_stop\"}\n\n";
                     input: serde_json::json!({}),
                     cache_control: None,
                 },
+                NativeContentOut::RedactedThinking {
+                    data: "opaque-continuation".into(),
+                },
             ],
         }];
 
@@ -5907,7 +5921,8 @@ data: {\"type\":\"message_stop\"}\n\n";
         let wire = serde_json::to_value(&messages).expect("serialize native messages");
         assert!(
             wire[0]["content"][0].get("cache_control").is_none()
-                && wire[0]["content"][2].get("cache_control").is_none(),
+                && wire[0]["content"][2].get("cache_control").is_none()
+                && wire[0]["content"][3].get("cache_control").is_none(),
             "thinking and tool_use blocks must stay unmarked: {wire}"
         );
 
@@ -5988,7 +6003,9 @@ data: {\"type\":\"message_stop\"}\n\n";
                 NativeContentOut::Text { cache_control, .. }
                 | NativeContentOut::ToolResult { cache_control, .. }
                 | NativeContentOut::ToolUse { cache_control, .. } => cache_control.is_some(),
-                NativeContentOut::Image { .. } | NativeContentOut::Thinking { .. } => false,
+                NativeContentOut::Image { .. }
+                | NativeContentOut::Thinking { .. }
+                | NativeContentOut::RedactedThinking { .. } => false,
             })
             .count();
         assert_eq!(

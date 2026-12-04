@@ -77,7 +77,10 @@ signed continuation, item identity, served model and finish evidence. Buffered
 responses synthesized into streams keep content order. Signed blocks remain
 separate from readable thinking; the existing `ReasoningFinalized` projection
 continues to serve current input consumers without creating a second canonical
-copy in capture. The typed input/replay cutover remains dependent work.
+copy in capture. Request conversion replays signed thinking and opaque redacted
+blocks from explicit reasoning metadata, preserving their string contents and
+placing them before tool-use blocks. The remaining typed media and runtime
+producer cutover remains dependent work.
 
 Gemini decodes a single complete response for structured and text-returning
 entrypoints. Capture observes its ordered parts before text projection, including
@@ -159,6 +162,13 @@ served model, so the adapter does not invent one from the requested model.
 The single request path observes the response before text projection using the
 existing dispatch recorder. AWS credential resolution and SigV4 signing remain
 adapter-owned.
+
+Bedrock request conversion accepts both native reasoning union variants: signed
+`reasoningText` and opaque `redactedContent`. Replay continuations retain the
+whole received wire blocks, including extension fields; outgoing requests select
+the supported union variant without changing its text, signature or data.
+The existing flat text/signature history projection is also accepted. These
+continuations are replay metadata, separate from readable thinking updates.
 
 ACP CLI adapters capture matching-session updates before their visible-reply
 projection: text, thought chunks, media, provider-native tools, usage updates

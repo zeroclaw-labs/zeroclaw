@@ -295,7 +295,16 @@ async fn acp_exchange_captures_native_activity_and_settles_writes_before_deadlin
 async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
     let app = axum::Router::new().route("/{mode}", axum::routing::post(
-        |axum::extract::Path(mode): axum::extract::Path<String>| async move {
+        |axum::extract::Path(mode): axum::extract::Path<String>, axum::Json(body): axum::Json<serde_json::Value>| async move {
+            if mode == "structured" {
+                assert_eq!(body["messages"][1]["content"], serde_json::json!([
+                    {"reasoningContent":{"reasoningText":{"text":"master text\n", "signature":"master signature\n"}}},
+                    {"reasoningContent":{"reasoningText":{"text":"think\n", "signature":"opaque\n signature"}}},
+                    {"reasoningContent":{"redactedContent":"AAEC"}},
+                    {"text":"working"},
+                    {"toolUse":{"toolUseId":"incoming-call", "name":"fixture", "input":{}}}
+                ]));
+            }
             if mode == "error" {
                 return axum::response::IntoResponse::into_response((
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -333,7 +342,39 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                 .bearer_token("fixture-credential")
                 .build()
                 .with_test_endpoint(&format!("http://{address}/{mode}"));
-            let messages = [ChatMessage::user("fixture")];
+            let mut messages = vec![ChatMessage::user("fixture")];
+            if mode == "structured" {
+                let reasoning = [
+                    serde_json::json!({"text":"master text\n", "signature":"master signature\n"}),
+                    serde_json::json!({"reasoningContent":{"reasoningText":{"text":"think\n", "signature":"opaque\n signature", "future_reasoning":7}}}),
+                    serde_json::json!({"reasoningContent":{"redactedContent":"AAEC", "future_redacted":7}}),
+                ];
+                messages.push(ChatMessage::assistant_tool_calls(
+                    "working",
+                    vec![zeroclaw_api::model_provider::ToolCall {
+                        id: "incoming-call".into(),
+                        name: "fixture".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }],
+                    Some(
+                        reasoning
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                ));
+                messages.push(ChatMessage::tool_result(
+                    zeroclaw_api::model_provider::ToolResultMessage {
+                        tool_call_id: "incoming-call".into(),
+                        tool_name: "fixture".into(),
+                        content: "done".into(),
+                        success: Some(true),
+                        attachments: Vec::new(),
+                    },
+                ));
+            }
             scope_provider_capture(h.admission.clone(), async {
                 let dispatch = ProviderDispatch::from_ref(&provider);
                 match mode {
@@ -390,6 +431,14 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                         }
                         .expect("response");
                         assert_eq!(response.text.as_deref(), Some("answer"));
+                        if mode == "structured" {
+                            let reasoning = response.reasoning_content.expect("native replay blocks");
+                            let blocks = reasoning.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).expect("reasoning JSON")).collect::<Vec<_>>();
+                            assert_eq!(blocks, vec![
+                                serde_json::json!({"reasoningContent":{"reasoningText":{"text":"think\n", "signature":"opaque\n signature", "future_reasoning":7}}}),
+                                serde_json::json!({"reasoningContent":{"redactedContent":"AAEC", "future_redacted":7}}),
+                            ]);
+                        }
                         if mode != "tools" {
                             assert_eq!(response.tool_calls.len(), 1);
                             assert_eq!(response.tool_calls[0].id, "call-fixture");
@@ -3718,8 +3767,8 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
             let h = Harness::new(backend);
             let requests = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
             let recorded = requests.clone();
-            let signature = "sk-fixture-signature";
-            let thinking = "weigh the options token=fixture-secret";
+            let signature = "sk-fixture-signature\n with whitespace ";
+            let thinking = "weigh the options\n token=fixture-secret ";
             let signed = serde_json::json!({"thinking":thinking,"signature":signature}).to_string();
             let opaque =
                 serde_json::json!({"type":"redacted_thinking","data":"sk-opaque-continuation"});
@@ -3788,7 +3837,26 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
                 .credential(Some("fixture-key"))
                 .base_url(&format!("http://{address}"))
                 .build();
-            let messages = [ChatMessage::user("fixture")];
+            let messages = [
+                ChatMessage::user("fixture"),
+                ChatMessage::assistant_tool_calls(
+                    "working",
+                    vec![zeroclaw_api::model_provider::ToolCall {
+                        id: "incoming-call".into(),
+                        name: "fixture".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }],
+                    Some(format!("{signed}\n{opaque}")),
+                ),
+                ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: "incoming-call".into(),
+                    tool_name: "fixture".into(),
+                    content: "done".into(),
+                    success: Some(true),
+                    attachments: Vec::new(),
+                }),
+            ];
             let events = scope_provider_capture(h.admission.clone(), async {
                 ProviderDispatch::from_ref(&provider)
                     .stream_chat(
@@ -3999,8 +4067,18 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
                     })
                     .collect::<String>();
                 assert_eq!(continuation, format!("{signed}\n{opaque}"));
-                assert_eq!(requests.lock().await.len(), 1);
             }
+            let requests = requests.lock().await;
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0]["messages"][1]["content"],
+                serde_json::json!([
+                    {"type":"thinking", "thinking":thinking, "signature":signature},
+                    {"type":"redacted_thinking", "data":"sk-opaque-continuation"},
+                    {"type":"text", "text":"working"},
+                    {"type":"tool_use", "id":"incoming-call", "name":"fixture", "input":{}}
+                ])
+            );
             server.abort();
         }
     }
