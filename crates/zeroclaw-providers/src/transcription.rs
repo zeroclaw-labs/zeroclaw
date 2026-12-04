@@ -1994,18 +1994,6 @@ mod tests {
         assert!(manager.available_providers().contains(&"groq.default"));
     }
 
-    #[cfg(any(
-        feature = "channel-telegram",
-        feature = "channel-discord",
-        feature = "channel-slack",
-        feature = "channel-mattermost",
-        feature = "whatsapp-web",
-        feature = "channel-lark",
-        feature = "channel-line",
-        feature = "channel-qq",
-        feature = "channel-matrix",
-        feature = "voice-wake"
-    ))]
     #[test]
     fn bind_binds_lone_provider_only_when_no_default_is_configured() {
         let (manager, _calls) = manager_with_static_provider(None);
@@ -2013,18 +2001,6 @@ mod tests {
         assert_eq!(bound.agent_transcription_provider, "static");
     }
 
-    #[cfg(any(
-        feature = "channel-telegram",
-        feature = "channel-discord",
-        feature = "channel-slack",
-        feature = "channel-mattermost",
-        feature = "whatsapp-web",
-        feature = "channel-lark",
-        feature = "channel-line",
-        feature = "channel-qq",
-        feature = "channel-matrix",
-        feature = "voice-wake"
-    ))]
     #[test]
     fn bind_preserves_unavailable_default_over_lone_provider() {
         let (mut manager, _calls) = manager_with_static_provider(None);
@@ -2038,18 +2014,6 @@ mod tests {
         assert_eq!(bound.resolved_agent_alias(), "groq.missing");
     }
 
-    #[cfg(any(
-        feature = "channel-telegram",
-        feature = "channel-discord",
-        feature = "channel-slack",
-        feature = "channel-mattermost",
-        feature = "whatsapp-web",
-        feature = "channel-lark",
-        feature = "channel-line",
-        feature = "channel-qq",
-        feature = "channel-matrix",
-        feature = "voice-wake"
-    ))]
     #[tokio::test]
     async fn transcribe_with_unavailable_default_fails_loud_not_the_other_vendor() {
         let (mut manager, calls) = manager_with_static_provider(None);
