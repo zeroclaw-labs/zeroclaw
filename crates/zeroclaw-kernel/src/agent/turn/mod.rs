@@ -8,7 +8,6 @@ pub(crate) mod delivery_defaults;
 pub(crate) mod elicitation;
 pub(crate) mod events;
 pub(crate) mod execution;
-pub(crate) mod history_append;
 pub(crate) mod history_window;
 pub(crate) mod knobs;
 pub(crate) mod max_iter;
@@ -1654,29 +1653,17 @@ impl<'a> TurnState<'a> {
         }
     }
 
-    /// Append assistant + tool-result messages to both buffers and advance
-    /// the cursor.  Wraps `append_tool_round_to_history` + canonical sync.
+    /// Append one canonical tool round to both buffers, independent of the
+    /// provider's eventual wire protocol.
     fn append_tool_round(
         &mut self,
-        assistant_history_content: String,
-        native_tool_calls: &[zeroclaw_providers::ToolCall],
-        individual_results: &[results_collect::ToolRoundResult],
-        tool_results: &str,
-        use_native_tools: bool,
+        assistant: ChatMessage,
+        results: Vec<zeroclaw_providers::ToolResultMessage>,
     ) {
-        let from = self.history.len();
-        crate::agent::turn::history_append::append_tool_round_to_history(
-            self.history,
-            assistant_history_content,
-            native_tool_calls,
-            individual_results,
-            tool_results,
-            use_native_tools,
-        );
-        if let Some(ref mut canonical) = self.canonical {
-            canonical.extend_from_slice(&self.history[from..]);
+        self.push_dual(assistant);
+        for result in results {
+            self.push_dual(ChatMessage::tool_result(result));
         }
-        self.synced = self.canonical.as_ref().map_or(0, |c| c.len());
     }
 }
 
@@ -3089,7 +3076,7 @@ async fn run_tool_call_loop_impl<'a>(
             response_text,
             parsed_text,
             tool_calls,
-            assistant_history_content,
+            assistant_history,
             native_tool_calls,
             parse_issue_detected,
             protocol_suppressed,
@@ -3114,7 +3101,7 @@ async fn run_tool_call_loop_impl<'a>(
                     interpreted.response_text,
                     interpreted.parsed_text,
                     interpreted.tool_calls,
-                    interpreted.assistant_history_content,
+                    interpreted.assistant_history,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
                     streamed_protocol_suppressed,
@@ -3424,8 +3411,7 @@ async fn run_tool_call_loop_impl<'a>(
                     .await?;
             }
 
-            let msg = ChatMessage::assistant(response_text.clone());
-            turn_state.push_dual(msg);
+            turn_state.push_dual(assistant_history);
             if let Some(reported) = reported_input_tokens {
                 // Terminal response: no next request will be dispatched, so no
                 // hook reserve is carried — enforcement never executes a
@@ -3873,8 +3859,7 @@ async fn run_tool_call_loop_impl<'a>(
         }
 
         let CollectedResults {
-            individual_results,
-            tool_results,
+            results,
             detection_relevant_output,
         } = collect_tool_results(
             ordered_results,
@@ -3902,13 +3887,7 @@ async fn run_tool_call_loop_impl<'a>(
             )?;
         }
 
-        turn_state.append_tool_round(
-            assistant_history_content,
-            &native_tool_calls,
-            &individual_results,
-            &tool_results,
-            use_native_tools,
-        );
+        turn_state.append_tool_round(assistant_history, results);
 
         if cancelled_mid_batch {
             return Err(ToolLoopCancelled.into());
