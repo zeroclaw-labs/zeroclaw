@@ -3490,6 +3490,7 @@ async fn run_tool_call_loop_impl<'a>(
             mut executable_indices,
             mut executable_calls,
             mut stream_calls,
+            mut prepared_tools,
         } = match prepare_tool_calls(
             &ctx,
             tools_registry,
@@ -3511,6 +3512,7 @@ async fn run_tool_call_loop_impl<'a>(
                     executable_indices: Vec::new(),
                     executable_calls: Vec::new(),
                     stream_calls: Vec::new(),
+                    prepared_tools: Vec::new(),
                 }
             }
             Err(aborted) => return Err(aborted.error),
@@ -3530,17 +3532,30 @@ async fn run_tool_call_loop_impl<'a>(
             let mut retained_indices = Vec::new();
             let mut retained_calls = Vec::new();
             let mut retained_stream_calls = Vec::new();
+            let mut retained_prepared_tools = Vec::new();
             for ((call_idx, call), stream_call) in executable_indices
                 .drain(..)
                 .zip(executable_calls.drain(..))
                 .zip(stream_calls.drain(..))
             {
+                let prepared = call.tool_call_id.as_deref().and_then(|id| {
+                    prepared_tools
+                        .iter()
+                        .position(|(prepared_id, _)| prepared_id == id)
+                        .map(|position| prepared_tools.remove(position).1)
+                });
                 let recovery =
                     crate::agent::tool_execution::dispatch_tool_name(&call.name, dispatch)
                         .is_some_and(|name| {
                             repetition::call_signature(&name, &call.arguments) == warned_call
                         });
                 if recovery && recovery_admitted {
+                    if let Some(prepared) = prepared
+                        && let Err(error) =
+                            prepared.invalidate("repeated_failure_retry_skipped").await
+                    {
+                        return Err(error);
+                    }
                     call_prep::abandon_unexecuted_prepared_contexts(
                         &ctx,
                         iteration,
@@ -3581,11 +3596,23 @@ async fn run_tool_call_loop_impl<'a>(
                     retained_indices.push(call_idx);
                     retained_calls.push(call);
                     retained_stream_calls.push(stream_call);
+                    if let Some(prepared) = prepared {
+                        let Some(id) = retained_calls
+                            .last()
+                            .and_then(|call| call.tool_call_id.clone())
+                        else {
+                            return Err(anyhow::Error::msg(
+                                "prepared_tool_call_missing_resolved_id",
+                            ));
+                        };
+                        retained_prepared_tools.push((id, prepared));
+                    }
                 }
             }
             executable_indices = retained_indices;
             executable_calls = retained_calls;
             stream_calls = retained_stream_calls;
+            prepared_tools = retained_prepared_tools;
         }
 
         // Hooks and preparation may rewrite tool names or arguments. Decide
@@ -3595,7 +3622,11 @@ async fn run_tool_call_loop_impl<'a>(
             parallel_tools && should_execute_tools_in_parallel(&executable_calls, approval);
 
         let live_sop_queue = crate::sop::executor::new_live_action_queue();
-        let execution =
+        let execution = zeroclaw_api::session_events::capture::scope_tool_batch(
+            prepared_tools
+                .iter()
+                .map(|(id, prepared)| (id.clone(), Arc::clone(prepared)))
+                .collect(),
             crate::sop::executor::scope_live_action_queue(live_sop_queue.clone(), async {
                 if allow_parallel_execution && executable_calls.len() > 1 {
                     let meta = ctx.meta();
@@ -3634,7 +3665,8 @@ async fn run_tool_call_loop_impl<'a>(
                     )
                     .await
                 }
-            });
+            }),
+        );
         let execution = scope_model_switch_provider_allowlist(
             knobs.provider_attempt_allowlist.clone(),
             execution,
@@ -3664,12 +3696,20 @@ async fn run_tool_call_loop_impl<'a>(
                     &[],
                 )
                 .await;
+                call_prep::invalidate_prepared_tools(prepared_tools, "execution_aborted").await?;
                 return Err(e);
             }
         };
 
         let cancelled_mid_batch =
             cancelled_in_preparation || executed_slots.iter().any(Option::is_none);
+        if cancelled_mid_batch {
+            call_prep::invalidate_prepared_tools(
+                std::mem::take(&mut prepared_tools),
+                "execution_cancelled",
+            )
+            .await?;
+        }
 
         let mut executed_completed_indices: Vec<usize> = Vec::new();
         let mut executed_completed_calls = Vec::new();
