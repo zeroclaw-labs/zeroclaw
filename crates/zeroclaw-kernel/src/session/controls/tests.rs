@@ -4200,26 +4200,36 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
             );
             assert_eq!(port.owner.store.head(&stream).expect("head"), head);
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let first_calls = calls.clone();
-            let duplicate_calls = calls.clone();
+            let engine = || {
+                let calls = calls.clone();
+                let running_owner = port.owner.clone();
+                let running_branch = port.branch.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let restored = current_engine_input().expect("bound recovered input");
+                    assert_eq!(restored.turn_id, "recovery-z-first");
+                    assert_eq!(restored.parts.len(), 4);
+                    // This engine is already running while the second
+                    // recovered input remains queued. Check the duplicate
+                    // admission at that exact state rather than relying
+                    // on which join branch wins the scheduler race.
+                    assert!(
+                        running_owner
+                            .requeue_for_dispatch(
+                                stream,
+                                running_branch,
+                                restored.turn_id.clone().into()
+                            )
+                            .await
+                            .expect("running duplicate may await its outcome")
+                            .is_none()
+                    );
+                    Ok::<_, anyhow::Error>("first result".to_string())
+                })
+            };
             let (first_result, duplicate_result) = tokio::join!(
-                port.execute(
-                    pending[0].clone(),
-                    Box::pin(async move {
-                        first_calls.fetch_add(1, Ordering::SeqCst);
-                        let restored = current_engine_input().expect("bound recovered input");
-                        assert_eq!(restored.turn_id, "recovery-z-first");
-                        assert_eq!(restored.parts.len(), 4);
-                        Ok("first result".into())
-                    })
-                ),
-                port.execute(
-                    pending[0].clone(),
-                    Box::pin(async move {
-                        duplicate_calls.fetch_add(1, Ordering::SeqCst);
-                        Ok("first result".into())
-                    })
-                ),
+                port.execute(pending[0].clone(), engine()),
+                port.execute(pending[0].clone(), engine()),
             );
             assert_eq!(first_result.expect("first"), "first result");
             assert_eq!(duplicate_result.expect("same outcome"), "first result");
