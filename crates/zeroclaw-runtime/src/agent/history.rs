@@ -182,7 +182,8 @@ pub fn truncate_tool_message(msg_content: &str, max_chars: usize) -> String {
 pub const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
 
 /// Estimate the token cost of a single message: the ~4 chars/token heuristic
-/// plus ~4 framing tokens (role, delimiters). Images follow preparation
+/// includes explicit call/result metadata and reasoning, plus ~4 framing tokens
+/// (role, delimiters). Images follow preparation
 /// ([`message_image_summary`]): a tool-result carrier is charged for the
 /// attachments it declared, with marker syntax in its body counted as text,
 /// and a user message is charged for the loadable `[IMAGE:...]` markers
@@ -194,7 +195,24 @@ pub const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
 /// placeholders keeps the plain-text formula. Single-sourced so the history
 /// and system-floor estimates stay in lock-step.
 fn estimate_message_tokens(message: &ChatMessage, disposition: ImageMarkerDisposition) -> usize {
-    let text_estimate = message.content.len().div_ceil(4) + 4;
+    let metadata_bytes = message
+        .tool_calls
+        .iter()
+        .map(|call| {
+            call.id.len()
+                + call.name.len()
+                + call.arguments.len()
+                + call
+                    .extra_content
+                    .as_ref()
+                    .map_or(0, |extra| extra.to_string().len())
+        })
+        .sum::<usize>()
+        + message.tool_result.as_ref().map_or(0, |result| {
+            result.tool_call_id.len() + result.tool_name.len()
+        })
+        + message.reasoning_content.as_ref().map_or(0, String::len);
+    let text_estimate = (message.content.len() + metadata_bytes).div_ceil(4) + 4;
     if disposition == ImageMarkerDisposition::Literal {
         return text_estimate;
     }
@@ -204,7 +222,9 @@ fn estimate_message_tokens(message: &ChatMessage, disposition: ImageMarkerDispos
     let summary = message_image_summary(message);
     match disposition {
         ImageMarkerDisposition::Normalized => {
-            summary.text_bytes.div_ceil(4) + summary.image_refs * IMAGE_TOKEN_ESTIMATE + 4
+            (summary.text_bytes + metadata_bytes).div_ceil(4)
+                + summary.image_refs * IMAGE_TOKEN_ESTIMATE
+                + 4
         }
         // A stale carrier is priced as its bytes: the replay delivers a
         // legacy carrier verbatim and re-declares a declared one without
@@ -483,6 +503,38 @@ pub fn save_interactive_session_history_with_crumb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_tool_arguments_and_reasoning_count_towards_history_trimming() {
+        let history = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("old turn"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "recorded-call".into(),
+                    name: "search".into(),
+                    arguments: serde_json::json!({"query": "x".repeat(8_000)}).to_string(),
+                    extra_content: None,
+                }],
+                Some("r".repeat(8_000)),
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "recorded-call".into(),
+                tool_name: "search".into(),
+                content: "done".into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+            ChatMessage::assistant("complete"),
+            ChatMessage::user("new turn"),
+        ];
+        let trimmed = crate::agent::history_trim::trim_to_recent_turns(history, 500);
+        assert!(trimmed.trimmed);
+        assert_eq!(trimmed.dropped_turns, 1);
+        assert_eq!(trimmed.history.len(), 2);
+        assert_eq!(trimmed.history[1].content, "new turn");
+    }
 
     /// Verifies the exported compatibility wrapper retains the legacy UTF-8 boundary contract.
     #[allow(deprecated)]

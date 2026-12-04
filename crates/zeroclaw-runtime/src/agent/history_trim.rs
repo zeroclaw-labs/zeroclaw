@@ -436,17 +436,18 @@ impl CollapsedToolContext {
     }
 }
 
-/// Whether an assistant row is a tool-call carrier the runtime issued, as
-/// opposed to an ordinary reply whose JSON merely contains a `tool_calls`
-/// array. Flat provider JSON cannot tell the two apart by shape, so the rule
-/// is what the loop itself applies when it parses a response: a call is
-/// executed only when it names a tool the loop can execute. A row naming one
-/// is a carrier, answered or not (an unanswered one is an interrupted
-/// exchange); a row naming none executed nothing and is the turn's reply.
+/// Explicit tool calls identify an exchange independently of the current tool
+/// registry. The still-active flat producer requires the existing registered-
+/// name heuristic to distinguish a carrier from JSON-looking answer text.
 /// `known_tools` holds the lower-cased names of the loop's registered tools.
 fn is_tool_call_carrier(message: &ChatMessage, known_tools: &HashSet<String>) -> bool {
+    if message.role == "assistant" && !message.tool_calls.is_empty() {
+        // Explicit calls remain exchanges even if a tool was removed from the
+        // registry after the history was recorded.
+        return true;
+    }
     message.role == "assistant"
-        && crate::agent::history_pruner::extract_assistant_tool_call_ids(&message.content).is_some()
+        && crate::agent::history_pruner::extract_assistant_tool_call_ids(message).is_some()
         && assistant_tool_call_names(&message.content)
             .iter()
             .any(|name| known_tools.contains(&name.to_ascii_lowercase()))
@@ -485,7 +486,7 @@ fn count_tool_calls(rows: &[ChatMessage], known_tools: &HashSet<String>) -> usiz
     let from_carriers: usize = rows
         .iter()
         .filter(|m| is_tool_call_carrier(m, known_tools))
-        .filter_map(|m| crate::agent::history_pruner::extract_assistant_tool_call_ids(&m.content))
+        .filter_map(crate::agent::history_pruner::extract_assistant_tool_call_ids)
         .map(|ids| ids.len())
         .sum();
     if from_carriers > 0 {
@@ -638,6 +639,24 @@ pub(crate) fn insert_conversation_breadcrumb(history: &mut Vec<ConversationMessa
 mod tests {
     use super::*;
     use zeroclaw_providers::{ToolCall, ToolResultMessage};
+
+    #[test]
+    fn structured_calls_are_exchanges_after_the_tool_registry_changes() {
+        let message = ChatMessage::assistant_tool_calls(
+            r#"{"tool_calls":[],"content":"literal"}"#,
+            vec![ToolCall {
+                id: "recorded-call".into(),
+                name: "removed_tool".into(),
+                arguments: "{}".into(),
+                extra_content: None,
+            }],
+            None,
+        );
+        let known_tools = HashSet::new();
+        assert!(is_tool_call_carrier(&message, &known_tools));
+        assert!(!is_closing_reply(&message, &known_tools));
+        assert_eq!(count_tool_calls(&[message], &known_tools), 1);
+    }
 
     fn sys(c: &str) -> ChatMessage {
         ChatMessage::system(c)
