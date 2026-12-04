@@ -5,6 +5,8 @@ Build the infra test executable first, then pass it with --binary. Requires
 QEMU, cpio, mkfs.ext4, a matching Linux kernel with built-in virtio-blk/ext4,
 and busybox. No root access, guest networking, host mounts or KVM is needed.
 Use --work-dir on the filesystem whose durability boundary is being tested.
+The default --busybox path is Arch-specific; pass --busybox with your
+distribution's BusyBox executable when it is installed elsewhere.
 """
 
 import argparse
@@ -113,38 +115,40 @@ def boot(kernel, archive, image, stage, backend, point, visible, logfile, timeou
               else f"ZEROCLAW_POWER_LOSS_STAGE_OK={stage}").encode()
     output = bytearray()
     killed_at_boundary = False
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    try:
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            deadline = time.monotonic() + timeout_secs
-            while process.poll() is None:
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"guest deadline: {backend}/{point}/{stage}")
-                if not selector.select(timeout=1):
-                    continue
-                chunk = os.read(process.stdout.fileno(), 65536)
-                output.extend(chunk)
-                logfile.write_bytes(output)
-                if stage == "append" and marker in output:
-                    # No guest sync/unmount/shutdown: discard kernel dirty pages.
-                    process.kill()
-                    killed_at_boundary = True
-                    break
-        tail, _ = process.communicate(timeout=10)
-        output.extend(tail)
-        if marker not in output or b"ZEROCLAW_POWER_LOSS_GUEST_FAILED=" in output:
-            raise RuntimeError(f"guest proof failed: {backend}/{point}/{stage}; see {logfile}")
-        if stage == "append":
-            assert killed_at_boundary and process.returncode == -9
-        elif process.returncode != 0:
-            raise RuntimeError(f"unexpected QEMU exit {process.returncode}; see {logfile}")
-    finally:
-        if process.poll() is None:
-            process.kill()
-            tail, _ = process.communicate()
+    with logfile.open("wb", buffering=0) as log:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                deadline = time.monotonic() + timeout_secs
+                while process.poll() is None:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"guest deadline: {backend}/{point}/{stage}")
+                    if not selector.select(timeout=1):
+                        continue
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    output.extend(chunk)
+                    log.write(chunk)
+                    if stage == "append" and marker in output:
+                        # No guest sync/unmount/shutdown: discard kernel dirty pages.
+                        process.kill()
+                        killed_at_boundary = True
+                        break
+            tail, _ = process.communicate(timeout=10)
             output.extend(tail)
-        logfile.write_bytes(output)
+            log.write(tail)
+            if marker not in output or b"ZEROCLAW_POWER_LOSS_GUEST_FAILED=" in output:
+                raise RuntimeError(f"guest proof failed: {backend}/{point}/{stage}; see {logfile}")
+            if stage == "append":
+                if not killed_at_boundary or process.returncode != -9:
+                    raise RuntimeError(f"QEMU was not killed at the commit boundary; see {logfile}")
+            elif process.returncode != 0:
+                raise RuntimeError(f"unexpected QEMU exit {process.returncode}; see {logfile}")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                tail, _ = process.communicate()
+                log.write(tail)
 
 
 def main():
