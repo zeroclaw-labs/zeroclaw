@@ -1418,6 +1418,8 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                         }
                     }
                 }
+                // Object-field arrival order does not determine content order.
+                coordinates.sort_unstable();
                 assert_eq!(
                     coordinates,
                     [(Some(2), "reasoning".into()), (Some(3), "media".into())]
