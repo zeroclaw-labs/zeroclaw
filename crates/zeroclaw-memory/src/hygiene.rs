@@ -526,7 +526,6 @@ mod tests {
     use super::*;
     use crate::sqlite::SqliteMemory;
     use crate::traits::{Memory, MemoryCategory, StoreOptions};
-    use filetime::{FileTime, set_file_mtime};
     use tempfile::TempDir;
 
     fn default_cfg() -> MemoryConfig {
@@ -534,11 +533,14 @@ mod tests {
     }
 
     fn set_old_mtime(path: &Path, days_old: i64) {
-        let old = FileTime::from_system_time(
-            (SystemTime::now() - StdDuration::from_secs(days_old as u64 * 24 * 60 * 60))
-                .max(SystemTime::UNIX_EPOCH),
-        );
-        set_file_mtime(path, old).unwrap();
+        let old = (SystemTime::now() - StdDuration::from_secs(days_old as u64 * 24 * 60 * 60))
+            .max(SystemTime::UNIX_EPOCH);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
     }
 
     #[test]
