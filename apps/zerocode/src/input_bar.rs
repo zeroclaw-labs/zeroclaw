@@ -181,8 +181,7 @@ impl SlashCommandRegistry {
             (SlashCommandId::Attach, argument) => {
                 SlashCommand::Attach(argument.unwrap_or_default())
             }
-            (SlashCommandId::Detach, None) => SlashCommand::Detach(None),
-            (SlashCommandId::Detach, Some(argument)) => SlashCommand::Detach(argument.parse().ok()),
+            (SlashCommandId::Detach, argument) => SlashCommand::Detach(argument),
             (SlashCommandId::ListAttachments, None) => SlashCommand::ListAttachments,
             (SlashCommandId::ClearQueue, None) => SlashCommand::ClearQueue(None),
             (SlashCommandId::ClearQueue, Some(argument)) => {
@@ -288,7 +287,7 @@ pub(crate) enum InputBarAction {
 
 enum SlashCommand<'a> {
     Attach(&'a str),
-    Detach(Option<usize>),
+    Detach(Option<&'a str>),
     ListAttachments,
     /// `/clear-queue` (None = clear all) or `/clear-queue N` (Some(N), 1-based).
     /// A malformed index parses to `Some(0)` so the handler can reject it
@@ -1996,26 +1995,34 @@ impl InputBarState {
                         }
                     }
                 }
-                SlashCommand::Detach(idx) => {
+                SlashCommand::Detach(argument) => {
                     let atts = &self.pending_attachments;
                     if atts.is_empty() {
                         InputBarAction::StatusMessage(crate::i18n::t(
                             "zc-input-no-pending-attachments",
                         ))
                     } else {
-                        let i = idx.unwrap_or(atts.len() - 1);
-                        if i < atts.len() {
-                            let name = atts[i].filename.clone();
-                            self.remove_attachment(i);
-                            InputBarAction::StatusMessage(crate::i18n::t_args(
-                                "zc-input-detached",
-                                &[("name", &name)],
-                            ))
-                        } else {
-                            InputBarAction::StatusMessage(crate::i18n::t_args(
+                        let index = match argument {
+                            Some(raw) => raw
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|&i| i < atts.len())
+                                .ok_or(raw),
+                            None => Ok(atts.len() - 1),
+                        };
+                        match index {
+                            Ok(i) => {
+                                let name = atts[i].filename.clone();
+                                self.remove_attachment(i);
+                                InputBarAction::StatusMessage(crate::i18n::t_args(
+                                    "zc-input-detached",
+                                    &[("name", &name)],
+                                ))
+                            }
+                            Err(raw) => InputBarAction::StatusMessage(crate::i18n::t_args(
                                 "zc-input-invalid-index",
-                                &[("index", &i.to_string())],
-                            ))
+                                &[("index", &raw.escape_debug().to_string())],
+                            )),
                         }
                     }
                 }
@@ -3678,6 +3685,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_detach_index_keeps_attachments_and_clipboard_temp() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("clipboard.png");
+        std::fs::write(&path, b"clipboard").expect("write clipboard temp");
+        let mut bar = input_bar_with_shared_commands();
+        bar.add_attachment(test_attachment("file.png"));
+        bar.clipboard_temps.push(path.clone());
+        bar.add_attachment(PendingAttachment {
+            path: path.clone(),
+            source: crate::attachment::AttachmentSource::Clipboard,
+            ..test_attachment("clipboard.png")
+        });
+
+        for index in ["1x", "-1", "18446744073709551616", "2"] {
+            bar.insert_text(&format!("/detach {index}"));
+            assert!(matches!(
+                bar.handle_enter(),
+                InputBarAction::StatusMessage(status)
+                    if status == crate::i18n::t_args("zc-input-invalid-index", &[("index", index)])
+            ));
+            assert_eq!(bar.pending_attachments().len(), 2);
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
     fn slash_attachments_opens_indexed_manager() {
         let mut bar = input_bar_with_shared_commands();
         bar.add_attachment(test_attachment("one.png"));
@@ -3881,7 +3914,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_slash_command("/detach 2"),
-            SlashCommand::Detach(Some(2))
+            SlashCommand::Detach(Some("2"))
         ));
         assert!(matches!(
             parse_slash_command("/attachments"),
