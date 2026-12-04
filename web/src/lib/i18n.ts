@@ -1609,6 +1609,8 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.memory_backend_inherited': 'inherited',
     'agent.memory_backend_title_prefix': 'Memory backend:',
     'agent.memory_backend_default_title': 'No per-agent override. Inherits the install-wide memory backend from [memory]:',
+    'agent.memory_backend_inert_title': 'Selected {selector} does not override [memory].backend. Using {backend}.',
+    'agent.memory_backend_unknown_title': 'No per-agent override. Inherits the install-wide memory backend from [memory].',
     'agent.runtime_profile_title': 'Runtime profile (loop, token limits, retries)',
     'agent.stat.sessions': 'Sessions',
     'agent.stat.memories': 'Memories',
