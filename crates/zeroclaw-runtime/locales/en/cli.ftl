@@ -1410,6 +1410,9 @@ history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor}
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+turn-tool-capture-missing-call = Tool execution cannot continue without its admitted call identity.
+turn-tool-capture-missing-preparation = Tool execution cannot continue without its prepared action.
+turn-tool-capture-panicked = Tool execution panicked before reporting a verified outcome.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.
 channel-runtime-malformed-tool-output = I generated an internal tool-call format error and could not complete this request. Please try again.
