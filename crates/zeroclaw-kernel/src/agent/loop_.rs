@@ -1091,7 +1091,7 @@ pub async fn agent_turn(
     agent_alias: Option<&str>,
     turn_id: Option<&str>,
 ) -> Result<String> {
-    Box::pin(agent_turn_with_sop_reassembly(
+    agent_turn_with_sop_reassembly(
         config,
         model_provider,
         history,
@@ -1127,7 +1127,7 @@ pub async fn agent_turn(
         turn_id,
         None,
         None,
-    ))
+    )
     .await
 }
 
@@ -4365,7 +4365,7 @@ async fn process_message_inner(
         zeroclaw_api::NATIVE_THINKING_OVERRIDE
             .scope(
                 thinking_params.native_thinking,
-                Box::pin(agent_turn_with_sop_reassembly(
+                agent_turn_with_sop_reassembly(
                     Some(&config),
                     model_provider.as_ref(),
                     &mut history,
@@ -4427,7 +4427,7 @@ async fn process_message_inner(
                         memory_owner: mem.principal_scope(),
                     }),
                     Some(&bound_capabilities),
-                )),
+                ),
             )
             .await
     };
