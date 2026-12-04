@@ -35,6 +35,25 @@ pub enum ApprovalGateOutcome {
     Error(anyhow::Error),
 }
 
+fn approval_resolution_reason(
+    unanswerable: bool,
+    source: ApprovalSource,
+    decision: &ApprovalResponse,
+) -> &'static str {
+    if unanswerable {
+        return match source {
+            ApprovalSource::TimedOut => "approval_timed_out",
+            ApprovalSource::Unreachable => "approval_route_unreachable",
+            _ => "approval_route_unavailable",
+        };
+    }
+    match decision {
+        ApprovalResponse::Yes | ApprovalResponse::Always => "operator_approved_call",
+        ApprovalResponse::ReplaceWith(_) => "operator_replaced_call",
+        ApprovalResponse::No => "operator_denied_call",
+    }
+}
+
 /// Run the approval flow for one tool call (upstream loop body, approval
 /// section): resolve the tool's approval requirement, prompt interactively on
 /// CLI or via the channel's inline approval on non-interactive channels
@@ -258,17 +277,7 @@ pub async fn gate_tool_approval(
                     }
                 }
             };
-            let reason = if unanswerable {
-                match source {
-                    ApprovalSource::TimedOut => "approval_timed_out",
-                    ApprovalSource::Unreachable => "approval_route_unreachable",
-                    _ => "approval_route_unavailable",
-                }
-            } else if matches!(decision, ApprovalResponse::ReplaceWith(_)) {
-                "operator_replaced_call"
-            } else {
-                "operator_denied_call"
-            };
+            let reason = approval_resolution_reason(unanswerable, source, &decision);
             if let Err(error) = port.resolve_approval(response, reason, reply_event_id, serde_json::json!({
                 "channel":decision_channel,"operator_reply_available":!unanswerable,
                 "source": match source {
@@ -411,5 +420,52 @@ pub async fn gate_tool_approval(
 
     ApprovalGateOutcome::Proceed {
         approved: approval_requirement == ApprovalRequirement::Approved,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::approval_resolution_reason;
+    use crate::approval::ApprovalResponse;
+    use zeroclaw_api::channel::ApprovalSource;
+
+    #[test]
+    fn classifies_operator_approval_separately_from_denial() {
+        assert_eq!(
+            approval_resolution_reason(false, ApprovalSource::Operator, &ApprovalResponse::Yes),
+            "operator_approved_call"
+        );
+        assert_eq!(
+            approval_resolution_reason(false, ApprovalSource::Operator, &ApprovalResponse::Always),
+            "operator_approved_call"
+        );
+        assert_eq!(
+            approval_resolution_reason(false, ApprovalSource::Operator, &ApprovalResponse::No),
+            "operator_denied_call"
+        );
+        assert_eq!(
+            approval_resolution_reason(
+                false,
+                ApprovalSource::Operator,
+                &ApprovalResponse::ReplaceWith("replacement".into())
+            ),
+            "operator_replaced_call"
+        );
+    }
+
+    #[test]
+    fn fail_closed_sources_keep_their_failure_reason() {
+        assert_eq!(
+            approval_resolution_reason(true, ApprovalSource::TimedOut, &ApprovalResponse::No),
+            "approval_timed_out"
+        );
+        assert_eq!(
+            approval_resolution_reason(true, ApprovalSource::Unreachable, &ApprovalResponse::No),
+            "approval_route_unreachable"
+        );
+        assert_eq!(
+            approval_resolution_reason(true, ApprovalSource::Unavailable, &ApprovalResponse::No),
+            "approval_route_unavailable"
+        );
     }
 }
