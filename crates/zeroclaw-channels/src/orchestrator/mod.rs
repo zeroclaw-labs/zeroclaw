@@ -9569,20 +9569,12 @@ async fn process_channel_message_body(
         // Build from legacy config; if that fails (e.g. no legacy api_key
         // but typed providers are configured), fall back to an empty shell
         // so with_typed_providers() can still populate the registry.
-        let transcription_manager = {
-            let base = zeroclaw_providers::transcription::TranscriptionManager::new(
+        let transcription_manager =
+            zeroclaw_providers::transcription::build_media_pipeline_transcription_manager(
                 &ctx.transcription_config,
-            )
-            .unwrap_or_else(|_| zeroclaw_providers::transcription::TranscriptionManager::empty());
-            let m = base
-                .with_typed_providers(&ctx.prompt_config.providers.transcription)
-                .with_agent_transcription_provider(ctx.agent_transcription_provider.clone());
-            if m.available_providers().is_empty() {
-                None
-            } else {
-                Some(m)
-            }
-        };
+                &ctx.prompt_config.providers.transcription,
+                &ctx.agent_transcription_provider,
+            );
         let pipeline = media_pipeline::MediaPipeline::new(
             &ctx.media_pipeline,
             transcription_manager.as_ref(),
