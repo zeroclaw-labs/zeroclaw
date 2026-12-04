@@ -45,7 +45,7 @@ where
             let detail = PayloadRecord::json(
                 "session.error-detail/v1",
                 &serde_json::json!({"error_key":"tool_execution_error","detail":format!("{error:#}")}),
-            ).map_err(|error| capture::capture_stopped(anyhow::Error::new(error)))?;
+            ).map_err(|error| capture::capture_stopped(anyhow::anyhow!("{error}")))?;
             observe_unknown(
                 port.as_ref(),
                 "tool_external_outcome_unverified",
@@ -55,13 +55,13 @@ where
             Err(capture::capture_stopped(error))
         }
         Ok(Ok(result)) => {
-            if !port.has_outcome().await.map_err(|error| capture::capture_stopped(anyhow::Error::new(error)))? {
+            if !port.has_outcome().await.map_err(capture::capture_stopped)? {
                 // Preserve raw facts before host receipts or display handling.
                 let raw = PayloadRecord::json(
                     "session.tool-result/v1",
                     &serde_json::json!({"output":result.output.as_str(),"data":result.output.data(),
                         "attachments":result.output.attachments(),"success":result.success,"error":result.error}),
-                ).map_err(|error| capture::capture_stopped(anyhow::Error::new(error)))?;
+                ).map_err(|error| capture::capture_stopped(anyhow::anyhow!("{error}")))?;
                 let result_ref = StoredPayloadRef::from(&raw);
                 let (data, payloads) = if result.success {
                     (
@@ -76,7 +76,7 @@ where
                 } else {
                     let error = PayloadRecord::json("session.error-detail/v1",
                         &serde_json::json!({"error_key":"tool_reported_failure","detail":result.error}),
-                    ).map_err(|error| capture::capture_stopped(anyhow::Error::new(error)))?;
+                    ).map_err(|error| capture::capture_stopped(anyhow::anyhow!("{error}")))?;
                     (
                         EventData::ToolEffectFailed {
                             error_ref: StoredPayloadRef::from(&error),
@@ -88,7 +88,7 @@ where
                 };
                 port.observe(data, payloads)
                     .await
-                    .map_err(|error| capture::capture_stopped(anyhow::Error::new(error)))?;
+                    .map_err(capture::capture_stopped)?;
             }
             Ok(Ok(result))
         }
@@ -100,7 +100,7 @@ async fn observe_unknown(
     reason: &str,
     error: Option<PayloadRecord>,
 ) -> Result<()> {
-    if !port.has_outcome().await.map_err(|error| capture::capture_stopped(anyhow::Error::new(error)))? {
+    if !port.has_outcome().await.map_err(capture::capture_stopped)? {
         port.observe(
             EventData::InvocationOutcomeUnknown {
                 last_observed_event_id: port.started_event_id(),
@@ -111,7 +111,7 @@ async fn observe_unknown(
             error.into_iter().collect(),
         )
         .await
-        .map_err(|error| capture::capture_stopped(anyhow::Error::new(error)))?;
+        .map_err(capture::capture_stopped)?;
     }
     Ok(())
 }
