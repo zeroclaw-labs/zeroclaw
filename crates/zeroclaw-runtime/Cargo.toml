@@ -111,6 +111,7 @@ sandbox-landlock = ["dep:landlock"]
 schema-export = [
     "dep:schemars",
     "zeroclaw-config/schema-export",
+    "zeroclaw-infra/schema-export",
     "zeroclaw-rpc-proto/schema-export",
     "zeroclaw-sop-graph/schema-export",
 ]
