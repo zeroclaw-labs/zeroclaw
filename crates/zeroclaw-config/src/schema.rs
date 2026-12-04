@@ -14363,9 +14363,11 @@ pub struct ObservabilityConfig {
     )]
     pub log_tool_io: LogToolIo,
 
-    /// Truncate the captured tool input and output at this many bytes when
-    /// `log_tool_io = "redacted"`. Truncated events carry an explicit
-    /// `tool_output_truncated: true` flag plus `tool_output_original_bytes`.
+    /// Cap each scrubbed `input`, `output`, or `error` field in shared executor
+    /// events when `log_tool_io = "redacted"`. An oversized field becomes a
+    /// UTF-8 string excerpt, with `<field>_truncated: true` and
+    /// `<field>_original_bytes` (byte length before truncation; objects use
+    /// compact JSON). Fields within the cap keep their type and have no flags.
     #[serde(default = "default_log_tool_io_truncate_bytes")]
     pub log_tool_io_truncate_bytes: usize,
 
