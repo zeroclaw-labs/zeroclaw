@@ -1025,19 +1025,15 @@ async fn select_section(
             // and write IDENTITY.md / SOUL.md / USER.md / etc.
             if created && matches!(section_enum, Section::Agents) {
                 apply_first_run_agent_defaults(&mut working, &key);
-                let workspace_dir = working.agent_workspace_dir(&key);
-                if let Err(err) = tokio::fs::create_dir_all(&workspace_dir).await {
-                    return error_response(
-                        ConfigApiError::new(
-                            ConfigApiCode::ValidationFailed,
-                            format!(
-                                "created agent `{key}` but failed to scaffold workspace at {}: {err}",
-                                workspace_dir.display()
-                            ),
-                        )
-                        .with_path(section_key),
-                    );
-                }
+                let workspace_dir = match working.ensure_agent_workspace_dir(&key) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return error_response(
+                            ConfigApiError::new(ConfigApiCode::ValidationFailed, err.to_string())
+                                .with_path(format!("{section_key}.{key}")),
+                        );
+                    }
+                };
                 if let Err(err) = zeroclaw_runtime::agent::personality::seed_default_personality(
                     &working,
                     &key,
@@ -1523,7 +1519,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_section_creation_reserves_url_key_through_cleanup() {
+    async fn native_agent_section_creation_reserves_url_key_through_cleanup() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = zeroclaw_config::schema::Config {
             data_dir: tmp.path().join("data"),
@@ -1533,14 +1529,14 @@ mod tests {
         std::fs::create_dir_all(&config.data_dir).unwrap();
         config.save().await.unwrap();
         let disk_before = std::fs::read(&config.config_path).unwrap();
-        let workspace = config.agent_workspace_dir("recreated");
+        let workspace = config.agent_workspace_dir("审核助手");
         let state = section_test_state(config);
-        let mut cleanup = state.agent_lifecycle.begin_delete("recreated").unwrap();
+        let mut cleanup = state.agent_lifecycle.begin_delete("审核助手").unwrap();
         cleanup.commit_destructive_mutation();
         let path = || {
             axum::extract::Path(SectionItemPath {
                 section: "agents".into(),
-                key: "recreated".into(),
+                key: "审核助手".into(),
             })
         };
         let body = || {
@@ -1550,7 +1546,7 @@ mod tests {
         };
         let response = handle_section_select(State(state.clone()), None, path(), body()).await;
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
-        assert!(!state.config.read().agents.contains_key("recreated"));
+        assert!(!state.config.read().agents.contains_key("审核助手"));
         assert_eq!(
             std::fs::read(&state.config.read().config_path).unwrap(),
             disk_before
@@ -1559,7 +1555,7 @@ mod tests {
         drop(cleanup);
         let response = handle_section_select(State(state.clone()), None, path(), body()).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert!(state.config.read().agents.contains_key("recreated"));
+        assert!(state.config.read().agents.contains_key("审核助手"));
         assert!(!state.config.read().agents.contains_key("other"));
         assert!(workspace.exists());
     }

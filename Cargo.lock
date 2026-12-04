@@ -1491,6 +1491,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "caseless"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
+dependencies = [
+ "unicode-normalization",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.62"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14112,6 +14121,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "caseless",
  "chacha20poly1305 0.11.0",
  "chrono",
  "clap",
@@ -14129,6 +14139,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-pki-types",
+ "same-file",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -14143,6 +14154,7 @@ dependencies = [
  "tokio-tungstenite 0.29.0",
  "toml 1.1.2+spec-1.1.0",
  "toml_edit 0.25.12+spec-1.1.0",
+ "unicode-normalization",
  "url",
  "uuid",
  "webpki-roots 1.0.10",

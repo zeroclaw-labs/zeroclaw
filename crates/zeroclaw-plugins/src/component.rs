@@ -647,18 +647,10 @@ impl PluginState {
 
     /// Whether `target` is a well-formed agent alias for one wake turn.
     ///
-    /// The grammar is the one `[plugins.entries].dispatch_agents` validates
-    /// against, minus the `*` wildcard: an exact alias, 1 to 64 bytes of ASCII
-    /// alphanumerics, `_`, and `-`. Padding is rejected rather than trimmed, so
-    /// `" alpha"` and `"alpha "` are refused instead of silently collapsing to a
-    /// different agent than the guest wrote.
+    /// The config wake allowlist uses the same token grammar and also
+    /// accepts the wildcard. Target selection always requires a concrete alias.
     pub(crate) fn valid_wake_target(target: &str) -> bool {
-        !target.is_empty()
-            && target.trim() == target
-            && target.len() <= 64
-            && target
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        zeroclaw_infra::agent_alias::is_agent_reference_token(target)
     }
 
     /// Whether `prompt` is a notification the host will deliver.

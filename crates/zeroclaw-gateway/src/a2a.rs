@@ -212,7 +212,7 @@ fn agent_description(config: &Config, alias: &str) -> String {
 /// gateway and the agent system prompt read identity through the same path.
 fn identity_description(config: &Config, alias: &str) -> Option<String> {
     let agent = config.agents.get(alias)?;
-    let workspace_dir = config.agent_workspace_dir(alias);
+    let workspace_dir = config.checked_agent_workspace_dir(alias).ok()?;
     let aieos = zeroclaw_runtime::identity::load_aieos_identity(&agent.identity, &workspace_dir)
         .ok()
         .flatten()?;

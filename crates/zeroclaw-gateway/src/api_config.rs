@@ -2221,10 +2221,15 @@ async fn move_renamed_workspace(
     if old_ws == new_ws || !old_ws.exists() {
         return None;
     }
-    if let Some(parent) = new_ws.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    match tokio::fs::rename(old_ws, new_ws).await {
+    let moved = match new_ws.try_exists() {
+        Ok(false) => tokio::fs::rename(old_ws, new_ws).await,
+        Ok(true) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            new_ws.display().to_string(),
+        )),
+        Err(error) => Err(error),
+    };
+    match moved {
         Ok(()) => None,
         Err(err) => {
             ::zeroclaw_log::record!(
@@ -2249,12 +2254,10 @@ async fn move_renamed_workspace(
 
 async fn rename_residue_exists(
     state: &AppState,
-    working: &zeroclaw_config::schema::Config,
     from: &str,
+    old_workspace: Option<&std::path::Path>,
 ) -> bool {
-    // Workspace: the default per-alias dir for `from`. A custom/alias-independent
-    // path is not moved by the cascade, so it is not residue.
-    if working.agent_workspace_dir(from).exists() {
+    if old_workspace.is_some_and(std::path::Path::exists) {
         return true;
     }
 
@@ -2323,10 +2326,19 @@ async fn rename_agent_cascade(
 
     // Capture the OLD workspace path while the entry still lives under `from`
     // (custom paths are read off the entry, which is about to move).
-    let old_ws = working.agent_workspace_dir(from);
+    let invalid_workspace = |error: anyhow::Error| {
+        error_response(
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, error.to_string())
+                .with_path("agents"),
+        )
+    };
+    let old_ws = match working.check_agent_rename_source(from, to) {
+        Ok(path) => path,
+        Err(error) => return invalid_workspace(error),
+    };
 
     let committed_to = working.agent(from).is_none() && working.agent(to).is_some();
-    let skip_persist = committed_to && rename_residue_exists(state, &working, from).await;
+    let skip_persist = committed_to && rename_residue_exists(state, from, old_ws.as_deref()).await;
     let (dirty_count, authorization) = if skip_persist {
         (0, None)
     } else {
@@ -2351,7 +2363,10 @@ async fn rename_agent_cascade(
     };
     // The NEW workspace path off the prepared config (the rewritten `to`);
     // identical to the post-swap live config once persistence lands.
-    let new_ws = working.agent_workspace_dir(to);
+    let new_ws = match working.prepare_agent_rename_workspace(to, old_ws.as_deref(), skip_persist) {
+        Ok(path) => path,
+        Err(error) => return invalid_workspace(error),
+    };
 
     // Config is about to become externally visible: spawn the retained
     // transaction BEFORE the first persistence await. The config write guard,
@@ -2362,7 +2377,9 @@ async fn rename_agent_cascade(
     // Move the workspace dir. For the default per-alias location this is
     // `<install>/agents/<from>/workspace` → `…/<to>/workspace`. A custom
     // workspace path is alias-independent, so `old_ws == new_ws` and we skip.
-    let ws_existed = old_ws != new_ws && old_ws.exists();
+    let ws_existed = old_ws
+        .as_ref()
+        .is_some_and(|old| old != &new_ws && old.exists());
     let memory = Arc::clone(&state.mem);
     let session_backend = state.session_backend.clone();
     let pending_reload = Arc::clone(&state.pending_reload);
@@ -2397,7 +2414,11 @@ async fn rename_agent_cascade(
         finish_prepared_channel_generation(prepared, pending_reload).await;
         // Release the gateway-wide config write lock before slow cleanup.
         drop(guard);
-        let move_warning = move_renamed_workspace(&old_ws, &new_ws).await;
+        let move_warning = if let Some(old_ws) = old_ws {
+            move_renamed_workspace(&old_ws, &new_ws).await
+        } else {
+            None
+        };
         let workspace_moved = ws_existed && move_warning.is_none();
         let mut warnings: Vec<String> = move_warning.into_iter().collect();
         let owned = crate::agent_owned_state::cascade_rename_agent(

@@ -239,11 +239,11 @@ test("creating a channel alias still sends its write, and the refusal is shown",
   assert.ok(textOf(renderer!.root).includes(REFUSAL), "the gateway's refusal is shown");
 });
 
-test("creating an agent still sends its write, and the refusal is shown", async () => {
+test("creating a native-language agent alias still sends its write, and the refusal is shown", async () => {
   const root = await mountAt("/config/agents");
-  await addAlias(root, "helper");
+  await addAlias(root, "审核助手");
   assert.deepEqual(writes().map(({ method, path }) => ({ method, path })), [
-    { method: "POST", path: "/api/config/sections/agents/items/helper" },
+    { method: "POST", path: "/api/config/sections/agents/items/%E5%AE%A1%E6%A0%B8%E5%8A%A9%E6%89%8B" },
   ]);
   assert.equal(here, "/config/agents");
   assert.ok(textOf(renderer!.root).includes(REFUSAL), "the gateway's refusal is shown");

@@ -724,6 +724,23 @@ pub async fn run_with_authority(
     Option<crate::live_config_authority::ConfigOwnershipGuard>,
 )> {
     let config = live_config_authority.snapshot_config();
+    for check in config.inspect_agent_aliases() {
+        if let Some(problem) = check.problem {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "alias": format!("{:?}", check.alias),
+                        "config": config.config_path,
+                        "workspace": check.workspace,
+                        "error": problem,
+                        "error_key": "agent.workspace_ambiguous",
+                    })),
+                "Agent workspace refused. Run zeroclaw config check-agent-aliases for recovery details."
+            );
+        }
+    }
     let initial_backoff = config.reliability.channel_initial_backoff_secs.max(1);
     let max_backoff = config
         .reliability
@@ -1976,7 +1993,7 @@ fn resolve_heartbeat_workspace_dir(config: &Config) -> Result<(String, PathBuf)>
             "[heartbeat] agent = {agent_alias:?} is not configured ([agents.{agent_alias}] missing)"
         );
     }
-    let workspace_dir = config.agent_workspace_dir(&agent_alias);
+    let workspace_dir = config.checked_agent_workspace_dir(&agent_alias)?;
     Ok((agent_alias, workspace_dir))
 }
 

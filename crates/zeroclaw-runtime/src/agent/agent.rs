@@ -3368,13 +3368,7 @@ impl Agent {
         // (file_read/write/edit + shell tool jail to the agent's own
         // dir). The session-cwd override still wins so ACP sessions
         // can pin tool path resolution to an IDE-provided cwd.
-        let agent_workspace = config.agent_workspace_dir(agent_alias);
-        // Create the per-agent workspace dir on demand so bootstrap
-        // file writes (and downstream markdown-memory backends) don't
-        // hit ENOENT on a fresh install.
-        if let Err(e) = tokio::fs::create_dir_all(&agent_workspace).await {
-            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"agent": agent_alias, "workspace": agent_workspace.display().to_string(), "e": e.to_string()})), "Failed to create per-agent workspace dir (continuing): ");
-        }
+        let agent_workspace = config.ensure_agent_workspace_dir(agent_alias)?;
         if let Err(e) = crate::agent::personality::seed_default_personality(
             config,
             agent_alias,

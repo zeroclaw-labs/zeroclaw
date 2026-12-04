@@ -41,6 +41,8 @@ pub enum BrowseError {
     Escape(#[from] RootEscapeError),
     #[error("path '{0}' does not exist")]
     NotFound(String),
+    #[error("{0}")]
+    AgentWorkspace(String),
     #[error("path '{0}' is not a directory")]
     NotADirectory(String),
     #[error("'{0}' is a system directory and cannot be removed via the dashboard")]
@@ -270,7 +272,9 @@ fn agent_root(config: &Config, agent_alias: &str) -> Result<PathBuf, BrowseError
             root: "agents".to_string(),
         }));
     }
-    Ok(config.agent_workspace_dir(agent_alias))
+    config
+        .checked_agent_workspace_dir(agent_alias)
+        .map_err(|error| BrowseError::AgentWorkspace(error.to_string()))
 }
 
 fn protected_file(rel: &str) -> bool {
@@ -321,6 +325,9 @@ pub fn make_agent_workspace_directory(
     if protected_file(&rel_str) {
         return Err(BrowseError::ProtectedFile(rel_str));
     }
+    let root = config
+        .ensure_agent_workspace_dir(agent_alias)
+        .map_err(|error| BrowseError::AgentWorkspace(error.to_string()))?;
     create_dir_under_handle(&root, &rel_path, raw)
 }
 
@@ -646,10 +653,11 @@ mod tests {
         std::fs::write(ws.join("notes/draft.md"), b"draft content").unwrap();
         std::fs::write(ws.join("IDENTITY.md"), b"identity").unwrap();
         std::fs::write(ws.join("SOUL.md"), b"soul").unwrap();
-        let cfg = Config {
+        let mut cfg = Config {
             config_path: dir.path().join("config.toml"),
             ..Config::default()
         };
+        cfg.create_map_key("agents", "alpha").unwrap();
         (dir, cfg)
     }
 
@@ -660,6 +668,22 @@ mod tests {
         let names: Vec<_> = result.entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"notes"));
         assert!(names.contains(&"IDENTITY.md"));
+    }
+
+    #[test]
+    fn native_alias_workspace_requires_the_exact_configured_name() {
+        let (dir, mut config) = workspace_fixture();
+        config.create_map_key("agents", "审核助手").unwrap();
+        let workspace = config.ensure_agent_workspace_dir("审核助手").unwrap();
+        std::fs::write(workspace.join("message.txt"), "review").unwrap();
+        assert_eq!(
+            read_agent_workspace_file(&config, "审核助手", "message.txt")
+                .unwrap()
+                .bytes,
+            b"review"
+        );
+        assert!(list_agent_workspace(&config, "Alpha", "").is_err());
+        assert_eq!(workspace, dir.path().join("agents/审核助手/workspace"));
     }
 
     #[test]

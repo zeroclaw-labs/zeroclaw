@@ -1063,6 +1063,7 @@ pub async fn create_memory_for_agent(
         .agents
         .get(agent_alias)
         .with_context(|| format!("agents.{agent_alias} is not configured"))?;
+    config.check_agent_identity(agent_alias)?;
     let backend_kind = agent_cfg.memory.backend;
 
     // Config::validate rejects duplicate source grants, but boot deliberately
@@ -1123,7 +1124,7 @@ pub async fn create_memory_for_agent(
                 "agents.{agent_alias}.workspace.read_memory_from contains a category-scoped grant, but Markdown memory does not preserve per-row categories; use an unrestricted grant or a backend with category attribution"
             );
         }
-        let own_workspace = config.agent_workspace_dir(agent_alias);
+        let own_workspace = config.checked_agent_workspace_dir(agent_alias)?;
         let own: Arc<dyn Memory> = Arc::new(ScannedMemory::new(
             MarkdownMemory::new("markdown", &own_workspace),
             &config.memory.policy,
@@ -1131,7 +1132,9 @@ pub async fn create_memory_for_agent(
         let mut peers: Vec<agent_scoped_markdown::MarkdownPeer> = Vec::new();
         for grant in &agent_cfg.workspace.read_memory_from {
             let peer_alias = grant.as_str();
-            let peer_workspace = config.agent_workspace_dir(peer_alias);
+            let Ok(Some(peer_workspace)) = config.existing_agent_workspace_dir(peer_alias) else {
+                continue;
+            };
             peers.push(agent_scoped_markdown::MarkdownPeer {
                 alias: peer_alias.to_string(),
                 memory: Arc::new(ScannedMemory::new(
@@ -1178,6 +1181,9 @@ pub async fn create_memory_for_agent(
     let bound_id = inner_arc.ensure_agent_uuid(agent_alias).await?;
     let mut grants = Vec::with_capacity(agent_cfg.workspace.read_memory_from.len());
     for grant in &agent_cfg.workspace.read_memory_from {
+        if config.check_agent_identity(grant.as_str()).is_err() {
+            continue;
+        }
         let uuid = inner_arc.ensure_agent_uuid(grant.as_str()).await?;
         grants.push(AgentMemoryGrant {
             agent_id: uuid,

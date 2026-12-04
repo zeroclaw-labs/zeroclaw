@@ -93,6 +93,7 @@ fn personality_path(workspace_dir: &Path, filename: &'static str) -> PathBuf {
 fn resolve_agent_workspace(
     state: &AppState,
     agent: Option<&str>,
+    create: bool,
 ) -> Result<PathBuf, (StatusCode, Json<serde_json::Value>)> {
     let Some(alias) = agent.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err((
@@ -112,7 +113,17 @@ fn resolve_agent_workspace(
             })),
         ));
     }
-    Ok(cfg.agent_workspace_dir(alias))
+    let workspace = if create {
+        cfg.ensure_agent_workspace_dir(alias)
+    } else {
+        cfg.checked_agent_workspace_dir(alias)
+    };
+    workspace.map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error.to_string(), "agent": alias })),
+        )
+    })
 }
 
 fn mtime_ms_of(meta: &std::fs::Metadata) -> Option<i64> {
@@ -147,7 +158,7 @@ pub async fn handle_index(
         return e.into_response();
     }
 
-    let workspace_dir = match resolve_agent_workspace(&state, q.agent.as_deref()) {
+    let workspace_dir = match resolve_agent_workspace(&state, q.agent.as_deref(), false) {
         Ok(p) => p,
         Err(resp) => return resp.into_response(),
     };
@@ -197,7 +208,7 @@ pub async fn handle_get(
         Err(e) => return e.into_response(),
     };
 
-    let workspace_dir = match resolve_agent_workspace(&state, q.agent.as_deref()) {
+    let workspace_dir = match resolve_agent_workspace(&state, q.agent.as_deref(), false) {
         Ok(p) => p,
         Err(resp) => return resp.into_response(),
     };
@@ -264,7 +275,7 @@ pub async fn handle_put(
             .into_response();
     }
 
-    let workspace_dir = match resolve_agent_workspace(&state, q.agent.as_deref()) {
+    let workspace_dir = match resolve_agent_workspace(&state, q.agent.as_deref(), true) {
         Ok(p) => p,
         Err(resp) => return resp.into_response(),
     };
@@ -287,19 +298,6 @@ pub async fn handle_put(
             )
                 .into_response();
         }
-    }
-
-    if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": "failed to create workspace dir",
-                "detail": err.to_string(),
-            })),
-        )
-            .into_response();
     }
 
     if let Err(err) = std::fs::write(&path, body.content.as_bytes()) {

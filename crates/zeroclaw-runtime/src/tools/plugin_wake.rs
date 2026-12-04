@@ -402,11 +402,9 @@ fn wake_target_in(
     // `component.rs` already refuses padded targets, so this trim is a
     // normalization rather than a second grammar.
     let trimmed = target_agent.trim();
-    if !entry
-        .dispatch_agents
-        .iter()
-        .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(trimmed))
-    {
+    if !entry.dispatch_agents.iter().any(|allowed| {
+        allowed == "*" || zeroclaw_infra::agent_alias::matches_agent_reference(allowed, trimmed)
+    }) {
         return Err(AgentWakeError::AccessDenied);
     }
     let rate_limit = entry
@@ -416,9 +414,14 @@ fn wake_target_in(
     let canonical = config
         .agents
         .iter()
-        .find(|(alias, agent)| agent.enabled && alias.eq_ignore_ascii_case(trimmed))
+        .find(|(alias, agent)| {
+            agent.enabled && zeroclaw_infra::agent_alias::matches_agent_reference(alias, trimmed)
+        })
         .map(|(alias, _)| alias.clone())
         .ok_or(AgentWakeError::UnknownAgent)?;
+    config
+        .check_agent_identity(&canonical)
+        .map_err(|_| AgentWakeError::UnknownAgent)?;
     Ok((canonical, rate_limit))
 }
 
@@ -954,7 +957,9 @@ struct WakeTurnPlan {
 fn map_execution_error(error: &AgentExecutionError) -> AgentWakeError {
     match error {
         AgentExecutionError::UnknownAlias { .. } => AgentWakeError::UnknownAgent,
-        AgentExecutionError::Admission(_) => AgentWakeError::Unavailable,
+        AgentExecutionError::Admission(_) | AgentExecutionError::UnsafeAlias(_) => {
+            AgentWakeError::Unavailable
+        }
     }
 }
 

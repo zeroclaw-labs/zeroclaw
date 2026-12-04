@@ -4493,7 +4493,7 @@ fn build_owned_step_system_prompt(
         None
     };
     crate::agent::loop_::build_system_prompt_for_turn(
-        &config.agent_workspace_dir(alias),
+        &config.checked_agent_workspace_dir(alias)?,
         &owned.model,
         &tool_descs,
         &owned.mcp_prompt_section,

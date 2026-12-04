@@ -594,7 +594,7 @@ pub struct RenameReport {
 pub enum RenameError {
     /// The source alias does not exist.
     NotFound(String),
-    /// The new alias is unusable: fails `validate_alias_key`, collides with an
+    /// The new alias is unusable: fails its section's validation, collides with an
     /// existing entry, or equals the current name. Carries the reason.
     InvalidName(String),
     /// The source or target alias is reserved (the `default` agent).
@@ -639,9 +639,8 @@ pub fn rename_with_cascade(
     }
 
     let section = section_path(kind);
-    // `rename_map_key` validates `new_alias` via `validate_alias_key` (whose
-    // leading-underscore rule also blocks the `_deleted` marker) and refuses a
-    // collision, then swaps the entry key. `Ok(false)` = the source key is absent.
+    // The map's own validator checks the target before any references are
+    // rewritten. `Ok(false)` means the source key is absent.
     match cfg.rename_map_key(&section, old_alias, new_alias) {
         Ok(true) => {}
         Ok(false) => return Err(RenameError::NotFound(entry_path(kind, old_alias))),
@@ -1247,11 +1246,12 @@ fn profile_selector_names_agent(selector: &str, alias: &str) -> bool {
 
 /// Whether a `plugins.entries.<key>.dispatch_agents` grant names agent
 /// `alias`, by the rule the plugin wake backend applies when it admits a wake:
-/// the grant is compared ASCII case-insensitively and is not trimmed
+/// the grant uses case-insensitive matching for legacy ASCII names and is not trimmed
 /// (`Config::validate` rejects padding), and the `"*"` wildcard names no
 /// particular agent.
 fn dispatch_grant_names_agent(grant: &str, alias: &str) -> bool {
-    grant != zeroclaw_api::grants::WILDCARD && grant.eq_ignore_ascii_case(alias)
+    grant != zeroclaw_api::grants::WILDCARD
+        && zeroclaw_infra::agent_alias::matches_agent_reference(alias, grant)
 }
 
 fn collect_agent_refs(cfg: &Config, alias: &str, sites: &mut Vec<RefSite>) {

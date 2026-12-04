@@ -90,7 +90,7 @@ function healthFixTarget(
   // not when prose merely contains the word — "failed to load agents.json"
   // must NOT yield a bogus Fix target for entity `agents.json`.
   // agents.<alias>[.<field>] — edit the agent; deep-link the field's tab.
-  const agent = err.match(/^\s*agents\.([a-z0-9_-]+)(?:\.([a-z0-9_.-]+))?/i);
+  const agent = err.match(/^\s*agents\.([\p{L}\p{M}\p{Nd}_-]+)(?:\.([a-z0-9_.-]+))?/iu);
   if (agent?.[1]) {
     const alias = agent[1];
     const field = agent[2] ?? "";

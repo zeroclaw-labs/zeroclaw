@@ -224,7 +224,16 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
         // *why* their alias was rejected (leading underscore, uppercase, …)
         // instead of the generic "Unknown property" that would surface from
         // a downstream `set_prop` against a non-existent map key.
-        config.create_map_key(section.path, alias).map_err(|e| {
+        let creation = if section.path == "agents" {
+            // Environment aliases retain the original token grammar and
+            // may supply settings for a legacy alias.
+            crate::helpers::validate_alias_key(alias).map(|()| {
+                config.agents.entry(alias.to_string()).or_default();
+            })
+        } else {
+            config.create_map_key(section.path, alias).map(|_| ())
+        };
+        creation.map_err(|e| {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)

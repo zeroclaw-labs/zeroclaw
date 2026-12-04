@@ -416,9 +416,7 @@ export default function Quickstart() {
           label={t("common.name")}
           value={form.agentName}
           onChange={(v) => {
-            // Agent aliases must be lowercase — normalize as the user types so
-            // a stray capital (or paste) can't fail validation at apply time.
-            setForm((f) => ({ ...f, agentName: v.toLowerCase() }));
+            setForm((f) => ({ ...f, agentName: v }));
             recordStep("agent");
           }}
           placeholder={t("quickstart.agent_name_placeholder")}

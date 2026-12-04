@@ -11,8 +11,8 @@
 //
 // On success it calls onCreated(url) with the new entity's form URL so the
 // parent can navigate (the existing dispatch then renders the right
-// editor). Alias validation matches the wizard's rules verbatim — kept in
-// sync with `zeroclaw_config::helpers::validate_alias_key`.
+// editor). Agent names use the gateway's validator. Other sections retain
+// the same local validation as the wizard.
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, X } from "lucide-react";
@@ -53,6 +53,7 @@ export default function AddEntityDialog({
   onClose,
   onCreated,
 }: AddEntityDialogProps) {
+  const isAgent = section.key === "agents";
   const isTyped = section.shape === "typed_family_map";
   // For typed sections, step 1 is choosing a type. One-tier sections skip
   // straight to the alias step.
@@ -94,8 +95,8 @@ export default function AddEntityDialog({
   }, [onClose]);
 
   const submit = async () => {
-    const trimmed = alias.trim() || suggestAlias(existing);
-    const validationError = validateAlias(trimmed);
+    const name = (isAgent ? alias : alias.trim()) || suggestAlias(existing);
+    const validationError = isAgent ? null : validateAlias(name);
     if (validationError) {
       setError(validationError);
       return;
@@ -104,14 +105,14 @@ export default function AddEntityDialog({
     setError(null);
     try {
       if (isTyped) {
-        await selectSectionItem(section.key, type as string, trimmed);
+        await selectSectionItem(section.key, type as string, name);
         onCreated(
-          `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(type as string)}/${encodeURIComponent(trimmed)}`,
+          `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(type as string)}/${encodeURIComponent(name)}`,
         );
       } else {
-        await selectSectionItem(section.key, trimmed);
+        await selectSectionItem(section.key, name);
         onCreated(
-          `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(trimmed)}`,
+          `/config/${encodeURIComponent(section.key)}/${encodeURIComponent(name)}`,
         );
       }
     } catch (e) {
@@ -184,7 +185,7 @@ export default function AddEntityDialog({
               </button>
             )}
             <p className="text-xs text-pc-text-secondary leading-relaxed">
-              {t("add_entity.alias_help")}
+              {t(isAgent ? "config.agent_alias_help" : "add_entity.alias_help")}
             </p>
             <div className="flex items-center gap-2">
               <input

@@ -566,6 +566,7 @@ pub struct Config {
     /// subtask to another.
     #[serde(default)]
     #[nested]
+    #[map_key_validator = "validate_agent_alias_candidate"]
     pub agents: HashMap<String, AliasedAgentConfig>,
 
     /// Named risk/autonomy profiles (`[risk_profiles.<alias>]`).
@@ -26806,6 +26807,9 @@ impl Config {
         let mut agent_aliases: Vec<&String> = self.agents.keys().collect();
         agent_aliases.sort();
         for alias in agent_aliases {
+            if let Err(error) = self.check_agent_identity(alias) {
+                validation_bail!(InvalidFormat, "agents", "{error}");
+            }
             let agent = &self.agents[alias];
 
             // model_provider: mandatory, dotted `<type>.<inner>` ref into
@@ -27278,26 +27282,13 @@ impl Config {
             if !entry.dispatch_agents.is_empty() {
                 let dispatch_path = format!("plugins.entries.{}.dispatch_agents", entry.name);
                 for target in &entry.dispatch_agents {
-                    // Padding is rejected rather than trimmed so the alias that
-                    // is stored is exactly the alias that is matched at
-                    // dispatch time, matching `egress_hosts` / `net_guard`
-                    // strictness.
-                    if target.trim().is_empty() {
+                    if target != "*"
+                        && !zeroclaw_infra::agent_alias::is_agent_reference_token(target)
+                    {
                         validation_bail!(
                             InvalidFormat,
                             dispatch_path.clone(),
-                            "{dispatch_path} lists {target:?}, which must be a 1-64 byte agent alias of letters, digits, '-' or '_' without leading or trailing whitespace"
-                        );
-                    }
-                    let canonical = target.len() <= 64
-                        && target
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-                    if target != "*" && !canonical {
-                        validation_bail!(
-                            InvalidFormat,
-                            dispatch_path.clone(),
-                            "{dispatch_path} lists {target:?}, which is neither '*' nor a 1-64 byte agent alias of letters, digits, '-' or '_'"
+                            "{dispatch_path} lists {target:?}; use '*' or a valid agent alias without surrounding whitespace"
                         );
                     }
                 }

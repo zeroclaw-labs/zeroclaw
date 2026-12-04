@@ -1411,26 +1411,11 @@ fn resolve_ws_session_cwd(
     config: &zeroclaw_config::schema::Config,
     agent_alias: &str,
 ) -> anyhow::Result<PathBuf> {
-    let agent_workspace = config.agent_workspace_dir(agent_alias);
-    if requested_cwd.is_none() {
-        std::fs::create_dir_all(&agent_workspace).map_err(|e| {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "agent": agent_alias,
-                        "cwd": agent_workspace.display().to_string(),
-                        "error": format!("{}", e),
-                    })),
-                "ws agent workspace cwd rejected"
-            );
-            anyhow::Error::msg(format!(
-                "cwd is not a usable directory ({}): {e}",
-                agent_workspace.display()
-            ))
-        })?;
-    }
+    let agent_workspace = if requested_cwd.is_none() {
+        config.ensure_agent_workspace_dir(agent_alias)?
+    } else {
+        config.checked_agent_workspace_dir(agent_alias)?
+    };
     resolve_session_cwd(requested_cwd, &agent_workspace)
 }
 

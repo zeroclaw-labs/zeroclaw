@@ -150,6 +150,7 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
         description,
         integration,
         resource_key,
+        map_key_validator,
         credential_class,
         application,
         natural_key,
@@ -1094,7 +1095,20 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                             resource_key: #is_resource_key,
                         });
                     });
-                    let validate_create = if is_resource_key {
+                    let validator = extract_string_attr(&field.attrs, "map_key_validator")
+                        .map(|name| syn::parse_str::<syn::Ident>(&name))
+                        .transpose();
+                    let validator = match validator {
+                        Ok(validator) => validator,
+                        Err(err) => return err.to_compile_error().into(),
+                    };
+                    let validate_create = if let Some(validator) = &validator {
+                        quote! {
+                            if !self.#field_ident.contains_key(map_key) {
+                                self.#validator(map_key)?;
+                            }
+                        }
+                    } else if is_resource_key {
                         quote! {}
                     } else {
                         quote! { crate::config::validate_alias_key(map_key).map_err(|e| e)?; }
@@ -1150,7 +1164,9 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                     });
 
                     // rename_map_key for single-level HashMap.
-                    let validate_rename = if is_resource_key {
+                    let validate_rename = if let Some(validator) = &validator {
+                        quote! { self.#validator(new_key)?; }
+                    } else if is_resource_key {
                         quote! {}
                     } else {
                         quote! { crate::config::validate_alias_key(new_key).map_err(|e| e)?; }

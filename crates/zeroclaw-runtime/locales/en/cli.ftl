@@ -780,6 +780,7 @@ cli-quickstart-peer-groups-prompt = Peer groups (Enter on a row to remove, + Add
 cli-quickstart-channel-to-authorize-prompt = Channel to authorize
 cli-quickstart-external-peers-prompt = External peers (comma- or newline-separated, blank for none)
 cli-quickstart-agent-alias-prompt = Agent alias
+cli-quickstart-agent-alias-invalid = Choose a portable agent alias. {$error}
 cli-quickstart-edit-system-prompt = Edit system prompt in $EDITOR? (blank if you skip)
 cli-quickstart-personality-start-template = Start with template (open in $EDITOR)
 cli-quickstart-personality-start-current = Start from current content (open in $EDITOR)
@@ -1860,3 +1861,16 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+
+# Read-only agent alias preflight
+cli-agent-alias-check-incomplete = Could not check {$path}. {$reason}
+cli-agent-alias-check-config-unreadable = Review the TOML syntax and the config schema version.
+cli-agent-alias-check-environment-unreadable = Review the service’s ZEROCLAW_ config overrides.
+cli-agent-alias-check-repair-required = repair required
+cli-agent-alias-check-unverified = workspace not yet verified
+cli-agent-alias-check-passed = passed
+cli-agent-alias-check-summary = Agent alias check for {$path} ({$status})
+cli-agent-alias-check-env-source = Service environment overrides: {$variables}
+cli-agent-alias-check-workspace-absent = The workspace does not exist yet. ZeroClaw checks it when it opens or creates it.
+cli-agent-alias-check-recovery = See “Repairing legacy agent aliases” in the ZeroClaw guide. Stop the service and back up the install before editing aliases or moving workspaces.

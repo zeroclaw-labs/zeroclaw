@@ -736,6 +736,9 @@ pub fn resolve_field_path(known_paths: &[String], raw: &str) -> String {
             .zip(raw_segs.iter())
             .enumerate()
             .all(|(idx, (k, r))| {
+                if idx == 1 && raw_segs[0] == "agents" {
+                    return k == r;
+                }
                 k == r
                     || (k.contains('-') && k.replace('-', "_") == **r)
                     || (idx == final_index && k.contains('_') && k.replace('_', "-") == **r)

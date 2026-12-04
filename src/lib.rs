@@ -326,7 +326,7 @@ pub enum AgentsCommands {
     List,
     /// Create a new agent alias with default config
     Create {
-        /// New agent alias (lowercase alphanumeric + single underscore)
+        /// New agent alias (letters, digits, hyphens and underscores)
         alias: String,
     },
     /// Export an agent and the config closure it needs to a portable bundle
