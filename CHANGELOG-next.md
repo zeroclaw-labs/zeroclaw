@@ -1,7 +1,3 @@
-## Unreleased: tool trace compatibility
-
-Shared tool-executor log events now respect `[observability].log_tool_io` across JSONL, live logs, the Observer bridge and native OTLP logs. Consumers must accept absent `input`, `output` and `error` fields when capture is off or denied. In the default `redacted` mode, an oversized field becomes a string excerpt, even if the original was an object. Use `<field>_truncated` and `<field>_original_bytes` to recognize it. See [Logs & observability](docs/book/src/ops/observability.md#tool-executor-events).
-
 # ZeroClaw v0.9.0
 
 ZeroClaw v0.9.0 is the first release in which people other than the operator can sign in, spanning **117 commits** from **22 contributors**. The dashboard can sign people in through your own OpenID Connect provider, accounts that aren't administrators get their own scoped chat, and the daemon keeps each account inside what its permission profile allows. The dashboard can also be served through a ZeroRelay, servers can install a build without the dashboard, and the configuration moves to schema version 4: read [Breaking Changes](#breaking-changes) before upgrading.

@@ -1690,6 +1690,56 @@ mod tests {
     }
 
     #[test]
+    fn persisted_executor_fields_report_per_field_truncation() {
+        use tracing_subscriber::prelude::*;
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        let cfg = LogConfig {
+            log_tool_io: "redacted".into(),
+            log_tool_io_truncate_bytes: 8,
+            log_persistence_path: path.display().to_string(),
+            ..Default::default()
+        };
+        init_from_config(&cfg, tmp.path());
+        let subscriber = tracing_subscriber::registry().with(crate::LogCaptureLayer);
+        let input = serde_json::json!({"query": "synthetic"});
+        let output = "1234567é!";
+        tracing::subscriber::with_default(subscriber, || {
+            crate::record!(
+                WARN,
+                crate::Event::new(module_path!(), crate::Action::Fail)
+                    .with_attrs(serde_json::json!({"tool_call_id": "truncate"})),
+                "failed",
+                tool_io = ToolLogPayload::capture("example", "example", || serde_json::json!({
+                    "input": input, "output": output, "error": "at-limit"
+                }))
+            );
+        });
+        flush_for_test().unwrap();
+        let disk = fs::read_to_string(path).unwrap();
+        let mut attrs = disk
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|record| record["attributes"].clone())
+            .filter(|attrs| attrs["tool_call_id"] == "truncate");
+        let attrs_for_call = attrs.next().expect("persisted executor event");
+        assert!(attrs.next().is_none());
+        assert_eq!(attrs_for_call["input"], r#"{"query""#);
+        assert_eq!(attrs_for_call["input_truncated"], true);
+        assert_eq!(
+            attrs_for_call["input_original_bytes"],
+            input.to_string().len()
+        );
+        assert_eq!(attrs_for_call["output"], "1234567");
+        assert_eq!(attrs_for_call["output_truncated"], true);
+        assert_eq!(attrs_for_call["output_original_bytes"], output.len());
+        assert_eq!(attrs_for_call["error"], "at-limit");
+        assert!(attrs_for_call.get("error_truncated").is_none());
+        assert!(attrs_for_call.get("error_original_bytes").is_none());
+    }
+
+    #[test]
     fn tool_io_handoff_never_carries_a_prepared_query_to_the_replacement() {
         use tracing_subscriber::prelude::*;
         let _guard = WRITER_TEST_LOCK.lock();

@@ -26,6 +26,8 @@ Persistence is best-effort rather than a transactional audit guarantee. Ordinary
 
 For every tool, `log_tool_io = "off"` or a match in `log_tool_io_denylist` omits `input`, `output` and `error` from the shared executor's structured events. The tool name and call ID remain. In the default `redacted` mode, each credential-scrubbed field over `log_tool_io_truncate_bytes` (40,960 bytes by default) becomes a string excerpt with `<field>_truncated` and `<field>_original_bytes` attributes. Smaller fields keep their JSON types. `full` still scrubs credentials but does not truncate. A writer replacement between capture and admission drops the prepared fields, even if the new policy is identical. This setting does not filter messages independently emitted by tool implementations or configure the separate `otel_tool_io` span attributes.
 
+The optional Observer bridge projects these log records **after** the capture policy is applied. The executor also calls `Observer::record_event` directly: its `ToolCallStart` and `ToolCall` callbacks can still carry arguments even with `log_tool_io = "off"`. Do not rely on the log setting to suppress arguments at a direct Observer.
+
 ### Archive rotation (`log_persistence = "rotating"`)
 
 `rotating` retains every event by rotating the active file rather than trimming it. The active file is renamed to a timestamped archive on a size, daily-boundary, or entry-count trigger. Old archives are pruned by count and age after each rotation.
