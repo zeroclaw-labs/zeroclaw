@@ -15,12 +15,81 @@ use async_trait::async_trait;
 use chrono::Utc;
 use mysql::prelude::Queryable;
 use mysql::{Opts, OptsBuilder, Params, Pool, SslOpts, TxOpts, Value, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
 /// Maximum allowed connect timeout (seconds) to avoid unreasonable waits.
 const MARIADB_CONNECT_TIMEOUT_CAP_SECS: u64 = 300;
+
+/// Columns a fresh MariaDB memory table must have. An existing table missing
+/// any of them predates the agent/namespace schema and is rejected instead of
+/// altered in place.
+const MEMORY_SCHEMA_COLUMNS: &[&str] = &[
+    "id",
+    "key",
+    "content",
+    "category",
+    "created_at",
+    "updated_at",
+    "session_id",
+    "agent_id",
+    "namespace",
+    "importance",
+    "superseded_by",
+    "pinned",
+    "tenant_id",
+    "kind",
+    "principal_id",
+];
+
+fn check_memory_schema(
+    existing: &HashSet<String>,
+    unique_indexes: &[Vec<String>],
+    qualified_table: &str,
+) -> Result<()> {
+    let missing: Vec<&str> = MEMORY_SCHEMA_COLUMNS
+        .iter()
+        .copied()
+        .filter(|column| !existing.contains(*column))
+        .collect();
+    if !missing.is_empty() {
+        return Err(incompatible_schema_error(
+            qualified_table,
+            &format!("missing columns: {}", missing.join(", ")),
+        ));
+    }
+
+    if unique_indexes
+        .iter()
+        .any(|columns| columns.len() == 1 && columns[0] == "key")
+    {
+        return Err(incompatible_schema_error(
+            qualified_table,
+            "the old unique index on `key` is still present",
+        ));
+    }
+
+    if !unique_indexes
+        .iter()
+        .any(|columns| columns.len() == 2 && columns[0] == "agent_id" && columns[1] == "key")
+    {
+        return Err(incompatible_schema_error(
+            qualified_table,
+            "the unique index on (agent_id, `key`) is missing",
+        ));
+    }
+
+    Ok(())
+}
+
+fn incompatible_schema_error(qualified_table: &str, detail: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "legacy or incompatible MariaDB memory table {qualified_table}: {detail}. \
+         Automatic upgrades are disabled; create a new table or storage alias, \
+         or migrate the existing rows manually"
+    )
+}
 
 /// MariaDB/MySQL-backed persistent memory.
 ///
@@ -64,6 +133,7 @@ impl MariadbMemory {
             connect_timeout_secs,
             tls,
             schema.as_deref(),
+            table,
             &qualified_table,
             &qualified_agents,
         )?;
@@ -81,11 +151,13 @@ impl MariadbMemory {
         connect_timeout_secs: Option<u64>,
         tls: bool,
         schema: Option<&str>,
+        table: &str,
         qualified_table: &str,
         qualified_agents: &str,
     ) -> Result<Pool> {
         let db_url = db_url.to_string();
         let schema = schema.map(str::to_string);
+        let table = table.to_string();
         let qualified_table = qualified_table.to_string();
         let qualified_agents = qualified_agents.to_string();
 
@@ -115,6 +187,7 @@ impl MariadbMemory {
                 Self::init_schema(
                     &mut conn,
                     schema.as_deref(),
+                    &table,
                     &qualified_table,
                     &qualified_agents,
                 )?;
@@ -137,6 +210,7 @@ impl MariadbMemory {
     fn init_schema(
         conn: &mut mysql::PooledConn,
         schema: Option<&str>,
+        table: &str,
         qualified_table: &str,
         qualified_agents: &str,
     ) -> Result<()> {
@@ -146,6 +220,11 @@ impl MariadbMemory {
                 quote_identifier(schema_name)
             );
             conn.query_drop(create_schema)?;
+        }
+
+        let table_existed = Self::table_exists(conn, schema, table)?;
+        if table_existed {
+            Self::validate_existing_memory_schema(conn, schema, table, qualified_table)?;
         }
 
         conn.query_drop(format!(
@@ -159,76 +238,34 @@ impl MariadbMemory {
             "
         ))?;
 
-        conn.query_drop(format!(
-            "
-            CREATE TABLE IF NOT EXISTS {qualified_table} (
-                id VARCHAR(64) NOT NULL PRIMARY KEY,
-                `key` VARCHAR(255) NOT NULL,
-                content LONGTEXT NOT NULL,
-                category VARCHAR(64) NOT NULL,
-                created_at VARCHAR(40) NOT NULL,
-                updated_at VARCHAR(40) NOT NULL,
-                session_id VARCHAR(255) NULL,
-                agent_id VARCHAR(64) NULL,
-                namespace VARCHAR(255) NOT NULL DEFAULT 'default',
-                importance DOUBLE NULL,
-                superseded_by VARCHAR(64) NULL,
-                pinned TINYINT(1) NOT NULL DEFAULT 0,
-                tenant_id VARCHAR(255) NULL,
-                kind VARCHAR(32) NULL,
-                principal_id VARCHAR(255) NULL,
-                UNIQUE KEY uq_memories_agent_key (agent_id, `key`),
-                KEY idx_memories_key (`key`),
-                KEY idx_memories_category (category),
-                KEY idx_memories_session_id (session_id),
-                KEY idx_memories_updated_at (updated_at),
-                KEY idx_memories_namespace (namespace)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-            "
-        ))?;
-
-        // Upgrade the pre-reset `dev`-line schema in place when an operator
-        // already has a MariaDB memory table. Fresh installs already have
-        // every column, so each ALTER is a no-op. The `IF [NOT] EXISTS` DDL
-        // used here is MariaDB syntax; fresh MySQL schemas are complete from
-        // CREATE TABLE above, so MySQL only skips this legacy path.
-        let version: Option<String> = conn.query_first("SELECT VERSION()")?;
-        let is_mariadb = version
-            .as_deref()
-            .is_some_and(|value| value.to_ascii_lowercase().contains("mariadb"));
-        if is_mariadb {
-            for alter in [
-                "ADD COLUMN IF NOT EXISTS agent_id VARCHAR(64) NULL",
-                "ADD COLUMN IF NOT EXISTS namespace VARCHAR(255) NOT NULL DEFAULT 'default'",
-                "ADD COLUMN IF NOT EXISTS importance DOUBLE NULL",
-                "ADD COLUMN IF NOT EXISTS superseded_by VARCHAR(64) NULL",
-                "ADD COLUMN IF NOT EXISTS pinned TINYINT(1) NOT NULL DEFAULT 0",
-                "ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(255) NULL",
-                "ADD COLUMN IF NOT EXISTS kind VARCHAR(32) NULL",
-                "ADD COLUMN IF NOT EXISTS principal_id VARCHAR(255) NULL",
-            ] {
-                conn.query_drop(format!("ALTER TABLE {qualified_table} {alter}"))?;
-            }
-            // The old schema enforced one row per `key` globally. Composite
-            // `(agent_id, key)` uniqueness replaces it so two agents can own
-            // the same key. `IF EXISTS` keeps fresh installs (no old index)
-            // working.
+        if !table_existed {
             conn.query_drop(format!(
-                "ALTER TABLE {qualified_table} DROP INDEX IF EXISTS `key`"
+                "
+                CREATE TABLE IF NOT EXISTS {qualified_table} (
+                    id VARCHAR(64) NOT NULL PRIMARY KEY,
+                    `key` VARCHAR(255) NOT NULL,
+                    content LONGTEXT NOT NULL,
+                    category VARCHAR(64) NOT NULL,
+                    created_at VARCHAR(40) NOT NULL,
+                    updated_at VARCHAR(40) NOT NULL,
+                    session_id VARCHAR(255) NULL,
+                    agent_id VARCHAR(64) NULL,
+                    namespace VARCHAR(255) NOT NULL DEFAULT 'default',
+                    importance DOUBLE NULL,
+                    superseded_by VARCHAR(64) NULL,
+                    pinned TINYINT(1) NOT NULL DEFAULT 0,
+                    tenant_id VARCHAR(255) NULL,
+                    kind VARCHAR(32) NULL,
+                    principal_id VARCHAR(255) NULL,
+                    UNIQUE KEY uq_memories_agent_key (agent_id, `key`),
+                    KEY idx_memories_key (`key`),
+                    KEY idx_memories_category (category),
+                    KEY idx_memories_session_id (session_id),
+                    KEY idx_memories_updated_at (updated_at),
+                    KEY idx_memories_namespace (namespace)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                "
             ))?;
-            for create_index in [
-                format!(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_memories_agent_key \
-                     ON {qualified_table} (agent_id, `key`)"
-                ),
-                format!("CREATE INDEX IF NOT EXISTS idx_memories_key ON {qualified_table} (`key`)"),
-                format!(
-                    "CREATE INDEX IF NOT EXISTS idx_memories_namespace \
-                     ON {qualified_table} (namespace)"
-                ),
-            ] {
-                conn.query_drop(create_index)?;
-            }
         }
 
         let now = Utc::now().to_rfc3339();
@@ -245,6 +282,57 @@ impl MariadbMemory {
         )?;
 
         Ok(())
+    }
+
+    fn table_exists(
+        conn: &mut mysql::PooledConn,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Result<bool> {
+        let rows: Vec<u64> = conn.exec(
+            "SELECT COUNT(*) FROM information_schema.tables \
+             WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
+            (schema, table),
+        )?;
+        Ok(rows.first().copied().unwrap_or(0) > 0)
+    }
+
+    fn validate_existing_memory_schema(
+        conn: &mut mysql::PooledConn,
+        schema: Option<&str>,
+        table: &str,
+        qualified_table: &str,
+    ) -> Result<()> {
+        // Fresh tables still store timestamps as RFC 3339 text, so a column
+        // type check cannot distinguish them from the legacy table yet. The
+        // required columns and unique indexes are sufficient for that schema.
+        let columns: Vec<String> = conn.exec(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
+            (schema, table),
+        )?;
+        let existing: HashSet<String> = columns
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+
+        let unique_rows: Vec<(String, String)> = conn.exec(
+            "SELECT index_name, column_name FROM information_schema.statistics \
+             WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ? \
+               AND non_unique = 0 \
+             ORDER BY index_name, seq_in_index",
+            (schema, table),
+        )?;
+        let mut unique: HashMap<String, Vec<String>> = HashMap::new();
+        for (index, column) in unique_rows {
+            unique
+                .entry(index.to_ascii_lowercase())
+                .or_default()
+                .push(column.to_ascii_lowercase());
+        }
+        let unique: Vec<Vec<String>> = unique.into_values().collect();
+
+        check_memory_schema(&existing, &unique, qualified_table)
     }
 
     fn category_to_str(category: &MemoryCategory) -> String {
@@ -921,6 +1009,61 @@ mod tests {
         assert_eq!(normalize_schema("zeroclaw"), Some("zeroclaw".into()));
     }
 
+    fn fresh_memory_columns() -> HashSet<String> {
+        MEMORY_SCHEMA_COLUMNS
+            .iter()
+            .map(|column| (*column).to_string())
+            .collect()
+    }
+
+    fn fresh_unique_indexes() -> Vec<Vec<String>> {
+        vec![
+            vec!["id".to_string()],
+            vec!["agent_id".to_string(), "key".to_string()],
+        ]
+    }
+
+    #[test]
+    fn fresh_memory_schema_shape_is_accepted() {
+        assert!(
+            check_memory_schema(
+                &fresh_memory_columns(),
+                &fresh_unique_indexes(),
+                "`db`.`memories`"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn legacy_memory_schema_is_rejected() {
+        let mut columns = fresh_memory_columns();
+        columns.remove("agent_id");
+        let error = check_memory_schema(&columns, &fresh_unique_indexes(), "`db`.`memories`")
+            .expect_err("missing agent_id must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("legacy"), "{message}");
+        assert!(message.contains("migrate"), "{message}");
+        assert!(!message.contains("mysql://"), "{message}");
+    }
+
+    #[test]
+    fn old_global_key_index_is_rejected() {
+        let mut indexes = fresh_unique_indexes();
+        indexes.push(vec!["key".to_string()]);
+        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
+            .expect_err("the old unique key index must be rejected");
+        assert!(error.to_string().contains("old unique index"), "{error}");
+    }
+
+    #[test]
+    fn missing_composite_index_is_rejected() {
+        let indexes = vec![vec!["id".to_string()]];
+        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
+            .expect_err("the composite unique index must be required");
+        assert!(error.to_string().contains("(agent_id"), "{error}");
+    }
+
     #[test]
     fn select_columns_keeps_row_to_entry_order() {
         let columns = MariadbMemory::select_columns("CAST(NULL AS DOUBLE)");
@@ -1276,5 +1419,104 @@ mod tests {
                 let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn legacy_memory_table_is_rejected_without_changes() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let password = Opts::from_url(&db_url)
+            .ok()
+            .and_then(|opts| opts.get_pass().map(str::to_owned));
+        let schema = format!("zc_mem_legacy_{}", Uuid::new_v4().simple());
+
+        let opts = Opts::from_url(&db_url).expect("test URL should parse");
+        let pool = Pool::new(OptsBuilder::from_opts(opts)).expect("create pool");
+        let mut conn = pool.get_conn().expect("connect to test MariaDB");
+
+        conn.query_drop(format!("CREATE DATABASE `{schema}`"))
+            .expect("create isolated database");
+        conn.query_drop(format!(
+            "CREATE TABLE `{schema}`.`memories` (
+                id VARCHAR(64) NOT NULL PRIMARY KEY,
+                `key` VARCHAR(255) NOT NULL,
+                content LONGTEXT NOT NULL,
+                category VARCHAR(64) NOT NULL,
+                created_at VARCHAR(40) NOT NULL,
+                updated_at VARCHAR(40) NOT NULL,
+                session_id VARCHAR(255) NULL,
+                UNIQUE KEY `key` (`key`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        ))
+        .expect("create legacy table");
+
+        let columns_before = information_schema_columns(&mut conn, &schema);
+        let indexes_before = information_schema_indexes(&mut conn, &schema);
+
+        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+            .err()
+            .expect("legacy schema must fail");
+        let message = format!("{error:#}");
+        assert!(message.contains("legacy"), "{message}");
+        assert!(message.contains("migrate"), "{message}");
+        assert!(!message.contains(&db_url), "error leaked db_url: {message}");
+        if let Some(password) = password.as_deref().filter(|value| !value.is_empty()) {
+            assert!(
+                !message.contains(password),
+                "error leaked password: {message}"
+            );
+        }
+
+        assert_eq!(
+            information_schema_columns(&mut conn, &schema),
+            columns_before,
+            "legacy columns must not be altered"
+        );
+        assert_eq!(
+            information_schema_indexes(&mut conn, &schema),
+            indexes_before,
+            "legacy indexes must not be altered"
+        );
+        let agents: Vec<u64> = conn
+            .exec(
+                "SELECT COUNT(*) FROM information_schema.tables \
+                 WHERE table_schema = :schema AND table_name = 'agents'",
+                params! { "schema" => schema.as_str() },
+            )
+            .expect("count agents tables");
+        assert_eq!(
+            agents.first().copied().unwrap_or(0),
+            0,
+            "rejecting a legacy table must not create the agents table"
+        );
+
+        let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+    }
+
+    fn information_schema_columns(
+        conn: &mut mysql::PooledConn,
+        schema: &str,
+    ) -> Vec<(String, String)> {
+        conn.exec(
+            "SELECT column_name, column_type FROM information_schema.columns \
+             WHERE table_schema = :schema AND table_name = 'memories' \
+             ORDER BY ordinal_position",
+            params! { "schema" => schema },
+        )
+        .expect("read legacy columns")
+    }
+
+    fn information_schema_indexes(
+        conn: &mut mysql::PooledConn,
+        schema: &str,
+    ) -> Vec<(String, String)> {
+        conn.exec(
+            "SELECT index_name, column_name FROM information_schema.statistics \
+             WHERE table_schema = :schema AND table_name = 'memories' \
+             ORDER BY index_name, seq_in_index",
+            params! { "schema" => schema },
+        )
+        .expect("read legacy indexes")
     }
 }
