@@ -623,6 +623,10 @@ pub struct Agent {
     /// advertises persistent-memory isolation. Set from the same builder value
     /// that installs `NoneMemory` and forces `auto_save` off.
     inject_memory: bool,
+    /// Host-owned execution sink shared by all turns on this agent. The port
+    /// resolves current authority at use time; it is not an authorization
+    /// snapshot stored on the agent.
+    session_execution: Option<Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>>,
     /// The shell this agent's runtime adapter will spawn, so the system
     /// prompt reports the dialect the agent actually executes under.
     /// `None` for a shell-less runtime.
@@ -900,6 +904,7 @@ pub struct AgentBuilder {
     exclude_memory: bool,
     provider_switch_config: Option<ProviderSwitchConfig>,
     supplied_capabilities: Option<crate::composition::BoundCapabilities>,
+    session_execution: Option<Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>>,
     config_generation: Option<ConfigGeneration>,
     #[cfg(any(test, feature = "test-util"))]
     turn_datetime: Option<Arc<dyn Fn() -> chrono::DateTime<chrono::Local> + Send + Sync>>,
@@ -966,6 +971,7 @@ impl AgentBuilder {
             exclude_memory: false,
             provider_switch_config: None,
             supplied_capabilities: None,
+            session_execution: None,
             #[cfg(any(test, feature = "test-util"))]
             turn_datetime: None,
             #[cfg(test)]
@@ -994,6 +1000,17 @@ impl AgentBuilder {
 
     pub fn memory(mut self, memory: Arc<dyn Memory>) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    /// Bind the host-owned execution sink used to persist turn observations.
+    /// The sink remains the canonical source for live authority and metadata;
+    /// this builder only carries the handle into the agent turn scope.
+    pub fn session_execution(
+        mut self,
+        port: Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>,
+    ) -> Self {
+        self.session_execution = Some(port);
         self
     }
 
@@ -1465,6 +1482,7 @@ impl AgentBuilder {
             // memory tools and installs `NoneMemory` also withholds MEMORY.md
             // from the prompt.
             inject_memory: !exclude_memory,
+            session_execution: self.session_execution,
             shell_profile: self.shell_profile,
             activated_tools: self.activated_tools,
             tool_search: None,
@@ -4408,7 +4426,19 @@ impl Agent {
         )
     }
 
+    /// Run one ordinary turn inside the host-provided execution scope.
     pub async fn turn(&mut self, user_message: &str) -> Result<String> {
+        let Some(port) = self.session_execution.clone() else {
+            return self.turn_inner(user_message).await;
+        };
+        zeroclaw_api::session_events::capture::scope_session_execution(
+            port,
+            self.turn_inner(user_message),
+        )
+        .await
+    }
+
+    async fn turn_inner(&mut self, user_message: &str) -> Result<String> {
         if user_message.trim().is_empty() {
             ::zeroclaw_log::record!(
                 WARN,
@@ -4941,13 +4971,19 @@ impl Agent {
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
-        self.turn_streamed_with_steering_body(
+        let port = self.session_execution.clone();
+        let body = self.turn_streamed_with_steering_body(
             user_message,
             event_tx,
             cancel_token,
             steering.0.as_deref_mut(),
-        )
-        .await
+        );
+        match port {
+            Some(port) => {
+                zeroclaw_api::session_events::capture::scope_session_execution(port, body).await
+            }
+            None => body.await,
+        }
     }
 
     /// Body of [`Self::turn_streamed_with_steering_state`]. The successful
