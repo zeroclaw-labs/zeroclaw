@@ -450,7 +450,14 @@ On startup, if `log_persistence` is enabled and the file exists, the
 writer streams any schema-1 rows through an in-place migration to
 schema-2 before the first append. Pure streaming, bounded by a
 single line's allocation regardless of file size. The migrated file is
-atomically renamed into place. Files already at v2 are left untouched.
+atomically renamed into place. Files already at v2 are left untouched. A
+migration (or a `rolling` trim) cut short by a kill can leave its temp file
+in the `.zeroclaw-log-staging` directory inside the log directory; a start (or
+a config reload) removes it once it is at least 30 minutes old and no live
+process holds it, as described in
+[Logging architecture](../architecture/logging.md#orphaned-temp-files-are-swept-when-the-writer-starts).
+Temp files that earlier versions left next to the log are not removed
+automatically; the same page says how to remove them by hand.
 
 If migration fails, the daemon logs a `warn` and continues writing v2
 appends; the old v1 rows remain readable by tools that still
