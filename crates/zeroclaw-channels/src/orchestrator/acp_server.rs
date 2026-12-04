@@ -9971,19 +9971,18 @@ mod tests {
             .await
             .expect_err("the provider rejection must fail the turn");
 
-        // Precondition: the failed turn really produced the carrier shape, and
-        // the durable transcript still carries the attachment for the client.
+        // Precondition: the failed turn really preserved the typed tool result,
+        // and the durable transcript still carries the attachment for the client.
         let stored = live_store
             .load_session(&live_session)
             .unwrap()
             .expect("session record exists");
         assert!(
-            stored
-                .messages
-                .iter()
-                .any(|m| matches!(m, ConversationMessage::Chat(chat)
-                    if chat.role == "user" && chat.content.starts_with("[Tool results]"))),
-            "precondition: the failed turn must contain a prompt-mode tool-result carrier: {:?}",
+            stored.messages.iter().any(|m| matches!(m,
+                ConversationMessage::ToolResults(results)
+                    if results.iter().any(|result| result.content.contains("Binary image file detected"))
+            )),
+            "precondition: the failed turn must contain a typed tool result: {:?}",
             stored.messages
         );
         assert!(

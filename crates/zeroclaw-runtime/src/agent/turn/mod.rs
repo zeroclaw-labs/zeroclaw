@@ -2342,6 +2342,10 @@ async fn run_tool_call_loop_impl<'a>(
             .map(|&row| collapsed.source_rows[row])
             .collect();
         let mut provider_request_messages = prepared_messages.messages;
+        if !use_native_tools {
+            provider_request_messages =
+                crate::agent::dispatcher::render_xml_provider_messages(&provider_request_messages);
+        }
         let newest_user_image_ids = prepared_messages.newest_user_image_ids;
         let pre_hook_messages = provider_request_messages.clone();
         let mut hook_selected_model = None;
