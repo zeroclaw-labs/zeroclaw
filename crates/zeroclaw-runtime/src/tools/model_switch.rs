@@ -26,7 +26,7 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Vec<String>>>,
 {
     match live_result {
-        Err(error) if crate::quickstart::model_listing_is_unsupported(&error) => {
+        Err(error) if zeroclaw_providers::catalog::model_listing_is_unsupported(&error) => {
             family_catalog().await
         }
         result => result,
