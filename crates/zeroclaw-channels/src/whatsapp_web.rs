@@ -5111,6 +5111,8 @@ fn vote_message(
         references: Vec::new(),
         // A vote is not spoken input.
         voice_origin: false,
+        // A poll vote is a fresh synthetic message, not an edit.
+        edited: false,
     }
 }
 
