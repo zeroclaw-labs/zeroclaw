@@ -485,13 +485,13 @@ pub(crate) async fn prepare_tool_calls(
         let approved = match gate_result {
             ApprovalGateOutcome::Proceed { approved } => approved,
             ApprovalGateOutcome::Deny(outcome) | ApprovalGateOutcome::Replace(outcome) => {
-                if let Some(prepared) = native_prepared {
-                    if let Err(error) = prepared.invalidate("approval_denied").await {
-                        return Err(PreparationAborted {
-                            error,
-                            ordered_results,
-                        });
-                    }
+                if let Some(prepared) = native_prepared
+                    && let Err(error) = prepared.invalidate("approval_denied").await
+                {
+                    return Err(PreparationAborted {
+                        error,
+                        ordered_results,
+                    });
                 }
                 // The before phase ran but this call will never execute:
                 // its only terminal lifecycle operation is abandonment.
@@ -564,13 +564,13 @@ pub(crate) async fn prepare_tool_calls(
         let dedup_exempt =
             ctx.dedup_exempt_tools.iter().any(|e| e == &tool_name) || reentrant_agent_tool;
         if dedup_enabled && !dedup_exempt && !seen_tool_signatures.insert(signature) {
-            if let Some(prepared) = native_prepared {
-                if let Err(error) = prepared.invalidate("duplicate_tool_call").await {
-                    return Err(PreparationAborted {
-                        error,
-                        ordered_results,
-                    });
-                }
+            if let Some(prepared) = native_prepared
+                && let Err(error) = prepared.invalidate("duplicate_tool_call").await
+            {
+                return Err(PreparationAborted {
+                    error,
+                    ordered_results,
+                });
             }
             let duplicate =
                 record_duplicate_tool_call(ctx, &tool_name, &tool_args, iteration).await;

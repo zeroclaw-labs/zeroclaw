@@ -3591,8 +3591,8 @@ async fn run_tool_call_loop_impl<'a>(
             for (call_id, prepared) in prepared_tools.drain(..) {
                 if retained_ids.contains(call_id.as_str()) {
                     retained_tools.push((call_id, prepared));
-                } else if let Err(error) = prepared.invalidate("repeated_tool_failure").await {
-                    return Err(error);
+                } else {
+                    prepared.invalidate("repeated_tool_failure").await?;
                 }
             }
             prepared_tools = retained_tools;

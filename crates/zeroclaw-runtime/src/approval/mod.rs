@@ -53,10 +53,6 @@ impl ApprovalManager {
         self.0.propagates_runtime_command_approval()
     }
 
-    pub(crate) fn unsupported_backchannel_may_fall_back(&self, tool_name: &str) -> bool {
-        self.0.unsupported_backchannel_may_fall_back(tool_name)
-    }
-
     /// Prompt the user on the CLI and return their decision.
     /// EOF or a read error means no operator decision was available.
     /// Only called for interactive (CLI) managers. Non-interactive managers
