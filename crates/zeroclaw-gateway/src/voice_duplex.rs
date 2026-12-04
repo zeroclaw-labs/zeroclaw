@@ -66,7 +66,7 @@ pub fn handle_voice_event(event: VoiceEvent) -> Option<serde_json::Value> {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 "voice duplex: barge_in received"
             );
-            // TODO: wire into session abort mechanism (ref upstream
+            // TODO: wire into the session abort mechanism.
             None
         }
         VoiceEvent::TtsCancel | VoiceEvent::TtsChunk { .. } => {
