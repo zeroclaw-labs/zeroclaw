@@ -43,6 +43,50 @@ const MEMORY_SCHEMA_COLUMNS: &[&str] = &[
     "principal_id",
 ];
 
+/// Columns whose equality must be case-sensitive. They are created with
+/// `utf8mb4_bin`, and an existing table that still uses the old collation is
+/// rejected rather than served with case-insensitive comparisons.
+const BINARY_COLLATION_COLUMNS: &[&str] = &[
+    "key",
+    "category",
+    "session_id",
+    "agent_id",
+    "namespace",
+    "tenant_id",
+    "principal_id",
+];
+
+/// Escape LIKE metacharacters so a query is matched literally. The pattern is
+/// bound as a parameter and the SQL supplies `ESCAPE '\\'`.
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn check_binary_column_collations(
+    collations: &HashMap<String, Option<String>>,
+    columns: &[&str],
+    qualified_table: &str,
+) -> Result<()> {
+    for column in columns {
+        let collation = collations.get(*column).and_then(Option::as_deref);
+        if !collation.is_some_and(|value| value.eq_ignore_ascii_case("utf8mb4_bin")) {
+            let found = collation.unwrap_or("none");
+            return Err(incompatible_schema_error(
+                qualified_table,
+                &format!("column `{column}` must use utf8mb4_bin, found {found}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_memory_schema(
     existing: &HashSet<String>,
     unique_indexes: &[Vec<String>],
@@ -226,12 +270,15 @@ impl MariadbMemory {
         if table_existed {
             Self::validate_existing_memory_schema(conn, schema, table, qualified_table)?;
         }
+        if Self::table_exists(conn, schema, "agents")? {
+            Self::validate_existing_agents_schema(conn, schema, qualified_agents)?;
+        }
 
         conn.query_drop(format!(
             "
             CREATE TABLE IF NOT EXISTS {qualified_agents} (
                 id VARCHAR(64) NOT NULL PRIMARY KEY,
-                alias VARCHAR(255) NOT NULL,
+                alias VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
                 created_at VARCHAR(40) NOT NULL,
                 UNIQUE KEY uq_agents_alias (alias)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
@@ -243,20 +290,20 @@ impl MariadbMemory {
                 "
                 CREATE TABLE IF NOT EXISTS {qualified_table} (
                     id VARCHAR(64) NOT NULL PRIMARY KEY,
-                    `key` VARCHAR(255) NOT NULL,
+                    `key` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
                     content LONGTEXT NOT NULL,
-                    category VARCHAR(64) NOT NULL,
+                    category VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
                     created_at VARCHAR(40) NOT NULL,
                     updated_at VARCHAR(40) NOT NULL,
-                    session_id VARCHAR(255) NULL,
-                    agent_id VARCHAR(64) NULL,
-                    namespace VARCHAR(255) NOT NULL DEFAULT 'default',
+                    session_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
+                    agent_id VARCHAR(64) COLLATE utf8mb4_bin NULL,
+                    namespace VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT 'default',
                     importance DOUBLE NULL,
                     superseded_by VARCHAR(64) NULL,
                     pinned TINYINT(1) NOT NULL DEFAULT 0,
-                    tenant_id VARCHAR(255) NULL,
+                    tenant_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
                     kind VARCHAR(32) NULL,
-                    principal_id VARCHAR(255) NULL,
+                    principal_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
                     UNIQUE KEY uq_memories_agent_key (agent_id, `key`),
                     KEY idx_memories_key (`key`),
                     KEY idx_memories_category (category),
@@ -305,15 +352,20 @@ impl MariadbMemory {
     ) -> Result<()> {
         // Fresh tables still store timestamps as RFC 3339 text, so a column
         // type check cannot distinguish them from the legacy table yet. The
-        // required columns and unique indexes are sufficient for that schema.
-        let columns: Vec<String> = conn.exec(
-            "SELECT column_name FROM information_schema.columns \
+        // required columns, unique indexes, and binary collations are
+        // sufficient for that schema.
+        let columns: Vec<(String, Option<String>)> = conn.exec(
+            "SELECT column_name, collation_name FROM information_schema.columns \
              WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
             (schema, table),
         )?;
         let existing: HashSet<String> = columns
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        let collations: HashMap<String, Option<String>> = columns
             .into_iter()
-            .map(|name| name.to_ascii_lowercase())
+            .map(|(name, collation)| (name.to_ascii_lowercase(), collation))
             .collect();
 
         let unique_rows: Vec<(String, String)> = conn.exec(
@@ -332,7 +384,37 @@ impl MariadbMemory {
         }
         let unique: Vec<Vec<String>> = unique.into_values().collect();
 
-        check_memory_schema(&existing, &unique, qualified_table)
+        check_memory_schema(&existing, &unique, qualified_table)?;
+        check_binary_column_collations(&collations, BINARY_COLLATION_COLUMNS, qualified_table)
+    }
+
+    fn validate_existing_agents_schema(
+        conn: &mut mysql::PooledConn,
+        schema: Option<&str>,
+        qualified_agents: &str,
+    ) -> Result<()> {
+        let columns: Vec<(String, Option<String>)> = conn.exec(
+            "SELECT column_name, collation_name FROM information_schema.columns \
+             WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
+            (schema, "agents"),
+        )?;
+        let existing: HashSet<String> = columns
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        for required in ["id", "alias", "created_at"] {
+            if !existing.contains(required) {
+                return Err(incompatible_schema_error(
+                    qualified_agents,
+                    &format!("missing column: {required}"),
+                ));
+            }
+        }
+        let collations: HashMap<String, Option<String>> = columns
+            .into_iter()
+            .map(|(name, collation)| (name.to_ascii_lowercase(), collation))
+            .collect();
+        check_binary_column_collations(&collations, &["alias"], qualified_agents)
     }
 
     fn category_to_str(category: &MemoryCategory) -> String {
@@ -424,6 +506,7 @@ impl MariadbMemory {
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let query = normalize_recent_recall_query(query).trim().to_string();
+        let pattern = format!("%{}%", escape_like(&query.to_lowercase()));
         let session_id = session_id.map(str::to_string);
         let since = since.map(str::to_string);
         let until = until.map(str::to_string);
@@ -433,23 +516,26 @@ impl MariadbMemory {
 
         tokio::task::spawn_blocking(move || -> Result<Vec<MemoryEntry>> {
             let mut conn = pool.get_conn()?;
-            let score_expr = "
-                CAST(
+            let like_escape = r"ESCAPE '\\'";
+            let score_expr = format!(
+                "CAST(
                   CASE WHEN :query = '' THEN 0.0 ELSE
-                    (CASE WHEN LOWER(m.`key`) LIKE CONCAT('%', LOWER(:query), '%') THEN 2.0 ELSE 0.0 END +
-                     CASE WHEN LOWER(m.content) LIKE CONCAT('%', LOWER(:query), '%') THEN 1.0 ELSE 0.0 END)
+                    (CASE WHEN LOWER(m.`key`) LIKE :pattern {like_escape} THEN 2.0 ELSE 0.0 END +
+                     CASE WHEN LOWER(m.content) LIKE :pattern {like_escape} THEN 1.0 ELSE 0.0 END)
                   END
-                AS DOUBLE)";
+                AS DOUBLE)"
+            );
             let mut sql = format!(
                 "SELECT {} FROM {qualified_table} m \
                  LEFT JOIN {qualified_agents} a ON a.id = m.agent_id \
                  WHERE (:query = '' OR \
-                        LOWER(m.`key`) LIKE CONCAT('%', LOWER(:query), '%') OR \
-                        LOWER(m.content) LIKE CONCAT('%', LOWER(:query), '%'))",
-                Self::select_columns(score_expr)
+                        LOWER(m.`key`) LIKE :pattern {like_escape} OR \
+                        LOWER(m.content) LIKE :pattern {like_escape})",
+                Self::select_columns(&score_expr)
             );
             let mut values: HashMap<Vec<u8>, Value> = HashMap::new();
             values.insert(b"query".to_vec(), Value::from(query));
+            values.insert(b"pattern".to_vec(), Value::from(pattern));
 
             if let Some(sid) = session_id {
                 sql.push_str(" AND m.session_id = :session_id");
@@ -1009,6 +1095,41 @@ mod tests {
         assert_eq!(normalize_schema("zeroclaw"), Some("zeroclaw".into()));
     }
 
+    #[test]
+    fn non_binary_collation_is_rejected() {
+        let mut collations = HashMap::new();
+        for column in BINARY_COLLATION_COLUMNS {
+            collations.insert((*column).to_string(), Some("utf8mb4_bin".to_string()));
+        }
+        assert!(
+            check_binary_column_collations(
+                &collations,
+                BINARY_COLLATION_COLUMNS,
+                "`db`.`memories`"
+            )
+            .is_ok()
+        );
+
+        collations.insert("key".to_string(), Some("utf8mb4_unicode_ci".to_string()));
+        let error = check_binary_column_collations(
+            &collations,
+            BINARY_COLLATION_COLUMNS,
+            "`db`.`memories`",
+        )
+        .expect_err("unicode_ci must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("`key`"), "{message}");
+        assert!(message.contains("utf8mb4_bin"), "{message}");
+    }
+
+    #[test]
+    fn escape_like_treats_wildcards_literally() {
+        assert_eq!(escape_like("100%"), "100\\%");
+        assert_eq!(escape_like("a_b"), "a\\_b");
+        assert_eq!(escape_like(r"a\b"), r"a\\b");
+        assert_eq!(escape_like("plain"), "plain");
+    }
+
     fn fresh_memory_columns() -> HashSet<String> {
         MEMORY_SCHEMA_COLUMNS
             .iter()
@@ -1492,6 +1613,135 @@ mod tests {
         );
 
         let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_exact_equality_and_like_escaping() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let schema = format!("zc_mem_exact_{}", Uuid::new_v4().simple());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("should initialize MariaDB memory backend");
+
+            memory
+                .store("Key", "upper", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            memory
+                .store("key", "lower", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            assert_eq!(memory.get("Key").await.unwrap().unwrap().content, "upper");
+            assert_eq!(memory.get("key").await.unwrap().unwrap().content, "lower");
+            assert_eq!(memory.count().await.unwrap(), 2);
+            let recalled = memory.recall("KEY", 10, None, None, None).await.unwrap();
+            assert!(recalled.iter().any(|entry| entry.key == "key"));
+            assert!(memory.forget("Key").await.unwrap());
+            assert!(memory.get("Key").await.unwrap().is_none());
+            assert!(memory.get("key").await.unwrap().is_some());
+
+            memory
+                .store("session_upper", "S", MemoryCategory::Core, Some("S"))
+                .await
+                .unwrap();
+            memory
+                .store("session_lower", "s", MemoryCategory::Core, Some("s"))
+                .await
+                .unwrap();
+            assert_eq!(memory.purge_session("S").await.unwrap(), 1);
+            assert!(memory.get("session_upper").await.unwrap().is_none());
+            assert!(memory.get("session_lower").await.unwrap().is_some());
+
+            memory
+                .store_with_agent(
+                    "namespace_upper",
+                    "Team",
+                    MemoryCategory::Core,
+                    None,
+                    Some("Team"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            memory
+                .store_with_agent(
+                    "namespace_lower",
+                    "team",
+                    MemoryCategory::Core,
+                    None,
+                    Some("team"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(memory.purge_namespace("Team").await.unwrap(), 1);
+            assert!(memory.get("namespace_upper").await.unwrap().is_none());
+            assert!(memory.get("namespace_lower").await.unwrap().is_some());
+
+            let upper = memory.ensure_agent_uuid("Alpha").await.unwrap();
+            let lower = memory.ensure_agent_uuid("alpha").await.unwrap();
+            assert_ne!(upper, lower, "agent aliases are case-sensitive");
+
+            memory
+                .store("percent_key", "100% done", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            memory
+                .store("underscore_key", "a_b token", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            memory
+                .store("plain_key", "plain text", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            memory
+                .store("axb_key", "axb token", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            memory
+                .store("slash_key", r"back\slash", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+
+            let percent = memory.recall("100%", 20, None, None, None).await.unwrap();
+            assert!(percent.iter().any(|entry| entry.key == "percent_key"));
+            assert!(!percent.iter().any(|entry| entry.key == "plain_key"));
+
+            let underscore = memory.recall("a_b", 20, None, None, None).await.unwrap();
+            assert!(underscore.iter().any(|entry| entry.key == "underscore_key"));
+            assert!(!underscore.iter().any(|entry| entry.key == "axb_key"));
+
+            let wildcard = memory.recall("%", 20, None, None, None).await.unwrap();
+            assert!(wildcard.iter().any(|entry| entry.key == "percent_key"));
+            assert!(!wildcard.iter().any(|entry| entry.key == "plain_key"));
+
+            let slash = memory.recall(r"\", 20, None, None, None).await.unwrap();
+            assert!(slash.iter().any(|entry| entry.key == "slash_key"));
+        });
+
+        drop(runtime);
+
+        if let Ok(opts) = Opts::from_url(&db_url) {
+            let builder = OptsBuilder::from_opts(opts);
+            let pool = match Pool::new(builder) {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
+            if let Ok(mut conn) = pool.get_conn() {
+                let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+            }
+        }
     }
 
     fn information_schema_columns(
