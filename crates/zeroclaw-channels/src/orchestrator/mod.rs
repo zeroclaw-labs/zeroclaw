@@ -44441,6 +44441,7 @@ api_key = "other-key"
             ignore: Vec::new(),
             output_modality: OutputModality::default(),
             admin_for_agent_scope,
+            attachments_enabled: false,
         }
     }
 
@@ -45565,6 +45566,7 @@ api_key = "other-key"
             ignore: Vec::new(),
             output_modality: OutputModality::default(),
             admin_for_agent_scope,
+            attachments_enabled: false,
         }
     }
 
