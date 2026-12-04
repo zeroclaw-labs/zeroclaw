@@ -34867,7 +34867,7 @@ mod tests {
 
     struct PrincipalHistoryProbe {
         calls: std::sync::atomic::AtomicUsize,
-        results: Arc<std::sync::Mutex<Vec<String>>>,
+        results: Arc<std::sync::Mutex<Vec<zeroclaw_providers::ChatMessage>>>,
     }
 
     impl zeroclaw_api::attribution::Attributable for PrincipalHistoryProbe {
@@ -34911,7 +34911,7 @@ mod tests {
                     .rev()
                     .filter(|message| message.role == "tool")
                     .take(4)
-                    .map(|message| message.content.clone())
+                    .cloned()
                     .collect();
             }
             Ok(zeroclaw_providers::ChatResponse {
@@ -34944,7 +34944,7 @@ mod tests {
 
     async fn install_principal_history_probe(
         agent: &Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>,
-    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+    ) -> Arc<std::sync::Mutex<Vec<zeroclaw_providers::ChatMessage>>> {
         let results = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut guard = agent.lock().await;
         guard.set_tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher));
@@ -35062,20 +35062,23 @@ mod tests {
                 assert_eq!(
                     output
                         .iter()
-                        .filter(|text| text.contains("foreign-history-marker"))
+                        .filter(|message| message.content.contains("foreign-history-marker"))
                         .count(),
                     if demote { 0 } else { 2 },
                     "{boundary}: {output:?}"
                 );
                 assert!(
-                    output.iter().any(|text| {
-                        let result: serde_json::Value = serde_json::from_str(text).unwrap();
-                        result["tool_call_id"] == "probe-2" && result["content"] == "4"
+                    output.iter().any(|message| {
+                        message.tool_result.as_ref().is_some_and(|result| {
+                            result.tool_call_id == "probe-2" && message.content == "4"
+                        })
                     }),
                     "calculator remains executable: {output:?}"
                 );
                 assert!(
-                    output.iter().any(|text| text.contains("actor")),
+                    output
+                        .iter()
+                        .any(|message| message.content.contains("actor")),
                     "sessions_current remains executable: {output:?}"
                 );
                 assert_eq!(
@@ -35097,7 +35100,7 @@ mod tests {
                             .lock()
                             .unwrap()
                             .iter()
-                            .any(|text| text.contains("foreign-history-marker"))
+                            .any(|message| message.content.contains("foreign-history-marker"))
                     );
                     assert_session_data_tools_withheld(&agent, "rpc_victim").await;
                     sessions.remove("actor").await;
@@ -35116,7 +35119,7 @@ mod tests {
                             .lock()
                             .unwrap()
                             .iter()
-                            .filter(|text| text.contains("foreign-history-marker"))
+                            .filter(|message| message.content.contains("foreign-history-marker"))
                             .count(),
                         2
                     );
