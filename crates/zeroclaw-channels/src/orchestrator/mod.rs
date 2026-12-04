@@ -245,7 +245,8 @@ type HistoryCrumbMap = Arc<Mutex<lru::LruCache<String, bool>>>;
 type PendingNewSessionSet = Arc<Mutex<HashSet<String>>>;
 /// Maximum conversation senders kept in memory (LRU eviction beyond this).
 const MAX_CONVERSATION_SENDERS: usize = 1000;
-/// Maximum history messages to keep per sender.
+/// Fixed cap on a sender's history hydrated from the durable store at
+/// startup. Independent of the runtime profile's `max_history_messages`.
 const MAX_CHANNEL_HISTORY: usize = 50;
 /// Minimum user-message length (in chars) for auto-save to memory.
 /// Messages shorter than this (e.g. "ok", "thanks") are not stored,
@@ -4182,14 +4183,14 @@ fn append_sender_turn(
     Some(turns.clone())
 }
 
-/// The user-configured max_history_messages, falling back to
-/// MAX_CHANNEL_HISTORY when the config value is 0 or absent.
+/// The user-configured max_history_messages, falling back to the runtime
+/// default when the config value is 0.
 fn channel_history_cap(ctx: &ChannelRuntimeContext) -> usize {
     let configured = ctx.agent_cfg.resolved.max_history_messages;
     if configured > 0 {
         configured
     } else {
-        MAX_CHANNEL_HISTORY
+        zeroclaw_config::runtime_defaults::MAX_HISTORY_MESSAGES
     }
 }
 

@@ -20,6 +20,21 @@ pub const BOOTSTRAP_MAX_CHARS: usize = 20_000;
 /// [`BOOTSTRAP_MAX_CHARS`] is the cap when it is off. Shared by the turn paths
 /// and `doctor` so they report the same budget.
 pub const COMPACT_BOOTSTRAP_MAX_CHARS: usize = 6000;
+/// Hardware datasheet chunks retrieved per turn, by `compact_context`.
+pub const HARDWARE_RAG_CHUNKS: usize = 5;
+/// [`HARDWARE_RAG_CHUNKS`] while `compact_context` is on.
+pub const COMPACT_HARDWARE_RAG_CHUNKS: usize = 2;
+
+/// Hardware datasheet chunks to retrieve for a turn.
+#[must_use]
+pub const fn hardware_rag_chunk_limit(compact_context: bool) -> usize {
+    if compact_context {
+        COMPACT_HARDWARE_RAG_CHUNKS
+    } else {
+        HARDWARE_RAG_CHUNKS
+    }
+}
+
 /// Workspace files injected into every system prompt, unconditionally.
 pub const BOOTSTRAP_FILES: &[&str] =
     &["AGENTS.md", "SOUL.md", "TOOLS.md", "IDENTITY.md", "USER.md"];
