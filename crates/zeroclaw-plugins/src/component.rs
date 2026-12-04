@@ -2261,7 +2261,8 @@ mod tests {
             "alpha.beta".to_string(),
             "alpha/beta".to_string(),
             "alpha\nbeta".to_string(),
-            "alphä".to_string(),
+            "alpha\u{200d}beta".to_string(),
+            "审".repeat(22),
         ] {
             let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
             state.start_call(PluginCallPhase::ToolExecute);
@@ -2274,17 +2275,20 @@ mod tests {
             assert!(recorder.recorded().is_empty());
         }
 
-        // The accepted shape, at the length ceiling.
-        let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
-        state.start_call(PluginCallPhase::ToolExecute);
-        let target = "a".repeat(64);
-        assert_eq!(
-            state.wake_agent(target, "go".to_string()).await,
-            Ok(()),
-            "a 64-byte alphanumeric target is the longest accepted alias"
-        );
-        state.finish_call();
-        assert_eq!(recorder.recorded().len(), 1);
+        // The native and legacy ASCII limits use bytes. Forward the exact
+        // spelling so the backend can resolve and authorize the target.
+        for target in ["审核助手".to_string(), "审".repeat(21), "a".repeat(64)] {
+            let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+            state.start_call(PluginCallPhase::ToolExecute);
+            assert_eq!(
+                state.wake_agent(target.clone(), "go".to_string()).await,
+                Ok(())
+            );
+            state.finish_call();
+            let recorded = recorder.recorded();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].target_agent, target);
+        }
     }
 
     #[tokio::test]

@@ -9,9 +9,6 @@ use zeroclaw_config::alias_refs::{
 use zeroclaw_config::schema::Config;
 
 mod export;
-mod preflight;
-
-pub use preflight::check_agent_aliases;
 
 /// Resolve a `cli-*` Fluent key for alias-CRUD CLI output. Under `agent-runtime`
 /// (default + what CI/release build) this routes through Fluent; without it the

@@ -480,10 +480,12 @@ Every call passes five host-owned checks before spawning a turn:
 1. **Frame and budget:** only `ToolExecute` frames with remaining host-call
    budget may call `wake`; static metadata exports and exhausted frames return
    `unavailable`.
-2. **Prompt and target grammar:** `target-agent` must be a non-empty,
-   unpadded 1–64 byte ASCII `[A-Za-z0-9_-]` alias; `prompt` must be non-empty,
-   at most 1024 UTF-8 bytes, and free of ASCII control characters other than
-   `\n` and `\t`. Violations return `invalid-request`.
+2. **Prompt and target grammar:** `target-agent` accepts
+   [portable agent aliases](../agents/operating.md#native-language-aliases)
+   up to 63 UTF-8 bytes and legacy 1–64 byte ASCII `[A-Za-z0-9_-]` tokens.
+   Use the configured spelling for native-language targets. The `prompt` must
+   be non-empty, at most 1024 UTF-8 bytes, and free of ASCII control characters
+   other than `\n` and `\t`. Violations return `invalid-request`.
 3. **Hop-depth ceiling:** woken turns (and detached child tasks they spawn,
    such as peer-agent messages or background delegations) carry a task-local hop
    depth capped at `MAX_PLUGIN_WAKE_DEPTH` (`2`), refusing deeper wake chains

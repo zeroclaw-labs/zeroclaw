@@ -295,9 +295,14 @@ pub fn plan_export(config: &Config, alias: &str) -> Result<ExportPlan, ExportErr
         .agents
         .get(alias)
         .ok_or_else(|| ExportError::UnknownAgent(alias.to_string()))?;
-    config
-        .checked_agent_workspace_dir(alias)
-        .map_err(|error| ExportError::Workspace(error.to_string()))?;
+    // The export writer resolves explicit paths itself, including `..` and
+    // symlinks. Default paths also need to be checked against other aliases.
+    let admission = if agent.workspace.path.is_some() {
+        config.check_agent_identity(alias)
+    } else {
+        config.checked_agent_workspace_dir(alias).map(|_| ())
+    };
+    admission.map_err(|error| ExportError::Workspace(error.to_string()))?;
 
     // Mask before selecting: `mask_secrets` is the schema's own definition of
     // which leaves are credentials (including dynamically-keyed maps like an

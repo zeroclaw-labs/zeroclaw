@@ -41709,18 +41709,22 @@ mod tests {
         let workspace = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let mut config = make_secret_test_config(&tmp);
-        config.config_path = blocked_parent.join("config.toml");
         config
             .create_map_key("agents", "preserve")
             .expect("create disposable agent");
         config.agents.get_mut("preserve").unwrap().workspace.path = Some(workspace.clone());
+        config.config_path = blocked_parent.join("config.toml");
         let dispatcher = make_config_set_test_dispatcher(config);
         let generation = dispatcher.ctx.agent_lifecycle.alias_generation("preserve");
 
-        dispatcher
+        let error = dispatcher
             .handle_agent_delete(&json!({ "alias": "preserve" }))
             .await
             .expect_err("save failure must abort deletion");
+        assert!(
+            error.message.starts_with("Config save failed:"),
+            "expected a persistence failure, got {error:?}"
+        );
 
         assert!(dispatcher.ctx.config.read().agents.contains_key("preserve"));
         assert!(workspace.exists());

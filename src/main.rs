@@ -10135,7 +10135,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         config_command: ConfigCommands::CheckAgentAliases { json },
     } = &cli.command
     {
-        let status = alias_cli::check_agent_aliases(*json).await?;
+        let status = commands::check_agent_aliases::check_agent_aliases(*json).await?;
         if status != 0 {
             std::process::exit(status);
         }

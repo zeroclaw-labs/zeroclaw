@@ -2198,14 +2198,15 @@ mod tests {
             } else {
                 SendMessageToPeerTool::new(Arc::clone(&config), "sender")
             };
-            let error = result
+            let message = result
                 .err()
-                .expect("workspace error must refuse construction");
+                .expect("workspace error must refuse construction")
+                .to_string();
             assert!(
-                error
-                    .to_string()
-                    .contains("failed to create agent workspace dir")
+                message.contains("expected a real agent directory"),
+                "{message}"
             );
+            assert!(message.contains(workspace.to_string_lossy().as_ref()));
             assert_eq!(std::fs::read(&workspace).unwrap(), b"keep this file");
             assert!(
                 !config.data_dir.exists(),

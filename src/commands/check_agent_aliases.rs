@@ -2,7 +2,7 @@ use anyhow::Result;
 use zeroclaw_config::agent_aliases::WorkspaceStatus;
 use zeroclaw_config::{env_overrides, migration, schema};
 
-use super::{mt, mta};
+use crate::{t, ta};
 
 pub async fn check_agent_aliases(json: bool) -> Result<i32> {
     let (config_dir, data_dir) = schema::resolve_runtime_dirs().await?;
@@ -21,10 +21,10 @@ pub async fn check_agent_aliases(json: bool) -> Result<i32> {
         } else {
             println!(
                 "{}",
-                mta(
+                ta(
                     "cli-agent-alias-check-incomplete",
                     &[("path", &display), ("reason", reason)],
-                    &format!("Could not check {display}. {reason}"),
+                    "Could not check {$path}. {$reason}",
                 )
             );
         }
@@ -39,7 +39,7 @@ pub async fn check_agent_aliases(json: bool) -> Result<i32> {
         Ok(config) => config,
         // A TOML parse error can quote complete config values.
         Err(_) => {
-            return incomplete(&mt(
+            return incomplete(&t(
                 "cli-agent-alias-check-config-unreadable",
                 "Review the TOML syntax and the config schema version.",
             ));
@@ -52,7 +52,7 @@ pub async fn check_agent_aliases(json: bool) -> Result<i32> {
         Ok(applied) => applied,
         // Setters can include environment values in parse errors.
         Err(_) => {
-            return incomplete(&mt(
+            return incomplete(&t(
                 "cli-agent-alias-check-environment-unreadable",
                 "Review the service's ZEROCLAW_ config overrides.",
             ));
@@ -108,19 +108,19 @@ pub async fn check_agent_aliases(json: bool) -> Result<i32> {
         );
     } else {
         let status_text = match status {
-            "repair_required" => mt("cli-agent-alias-check-repair-required", "repair required"),
-            "incomplete" => mt(
+            "repair_required" => t("cli-agent-alias-check-repair-required", "repair required"),
+            "incomplete" => t(
                 "cli-agent-alias-check-unverified",
                 "workspace not yet verified",
             ),
-            _ => mt("cli-agent-alias-check-passed", "passed"),
+            _ => t("cli-agent-alias-check-passed", "passed"),
         };
         println!(
             "{}",
-            mta(
+            ta(
                 "cli-agent-alias-check-summary",
                 &[("path", &display), ("status", &status_text)],
-                &format!("Agent alias check for {display} ({status_text})"),
+                "Agent alias check for {$path} ({$status})",
             )
         );
         for entry in aliases {
@@ -136,17 +136,17 @@ pub async fn check_agent_aliases(json: bool) -> Result<i32> {
                 let variables = overrides.join(", ");
                 println!(
                     "    {}",
-                    mta(
+                    ta(
                         "cli-agent-alias-check-env-source",
                         &[("variables", &variables)],
-                        &format!("Service environment overrides: {variables}"),
+                        "Service environment overrides: {$variables}",
                     )
                 );
             }
             if entry.workspace_status == WorkspaceStatus::Unverified {
                 println!(
                     "    {}",
-                    mt(
+                    t(
                         "cli-agent-alias-check-workspace-absent",
                         "The workspace does not exist yet. ZeroClaw checks it when it opens or creates it."
                     )
@@ -159,7 +159,7 @@ pub async fn check_agent_aliases(json: bool) -> Result<i32> {
         if status == "repair_required" {
             println!(
                 "{}",
-                mt(
+                t(
                     "cli-agent-alias-check-recovery",
                     "See “Repairing legacy agent aliases” in the ZeroClaw guide. Stop the service and back up the install before editing aliases or moving workspaces.",
                 )

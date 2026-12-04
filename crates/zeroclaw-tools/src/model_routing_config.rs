@@ -1239,7 +1239,10 @@ impl ModelRoutingConfigTool {
         let mut cfg = self.load_config_without_env()?;
         let existing_agent = cfg.agents.get(&name).cloned();
         if existing_agent.is_none() {
-            zeroclaw_config::alias_refs::create_map_key_checked(&mut cfg, "agents", &name)?;
+            // This tool can initialize the exact `default` agent, unlike
+            // general alias CRUD. The config validator still checks its key.
+            cfg.create_map_key("agents", &name)
+                .map_err(anyhow::Error::msg)?;
         }
 
         // Validate the provider route before mutating any provider, profile, or agent state.

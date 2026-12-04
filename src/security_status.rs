@@ -545,7 +545,9 @@ mod tests {
     fn workspace_access_reports_effective_root_tiers() {
         use zeroclaw_config::multi_agent::{AccessMode, AgentAlias};
 
+        let install = tempfile::tempdir().unwrap();
         let mut config = config_with_agent("ops", "ops-risk", RiskProfileConfig::default());
+        config.config_path = install.path().join("config.toml");
         config.agents.insert(
             "docs".to_string(),
             zeroclaw_config::schema::AliasedAgentConfig {
@@ -568,6 +570,12 @@ mod tests {
             .access
             .insert(AgentAlias::from("writer"), AccessMode::Write);
 
+        let report = build_report(&config, "ops").expect("agent report before workspace setup");
+        assert_eq!(report.workspace.read_only_roots_count, 1);
+        assert_eq!(report.workspace.write_only_roots_count, 0);
+
+        config.ensure_agent_workspace_dir("docs").unwrap();
+        config.ensure_agent_workspace_dir("writer").unwrap();
         let report = build_report(&config, "ops").expect("agent report");
 
         assert_eq!(report.workspace.read_only_roots_count, 2);
