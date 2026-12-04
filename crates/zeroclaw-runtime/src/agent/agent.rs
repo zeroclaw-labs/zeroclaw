@@ -4090,103 +4090,6 @@ impl Agent {
         })
     }
 
-    fn try_apply_model_switch(
-        &mut self,
-        current_effective_model: &str,
-        routed_provider_name: Option<&str>,
-        new_model_provider: String,
-        new_model: String,
-    ) -> Option<String> {
-        // A turn-local provider can serve the same model name as the session
-        // provider. An explicit switch must still install the requested handle.
-        if routed_provider_name.is_none()
-            && new_model_provider == self.model_provider_name
-            && new_model == current_effective_model
-        {
-            return None;
-        }
-
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            &format!(
-                "Model switch detected in turn_streamed: {} {} -> {} {}",
-                routed_provider_name.unwrap_or(&self.model_provider_name),
-                current_effective_model,
-                new_model_provider,
-                new_model
-            )
-        );
-
-        let switch_outcome: anyhow::Result<(
-            Box<dyn ModelProvider>,
-            Arc<zeroclaw_providers::router::ModelRouteResolver>,
-        )> = match (
-            self.provider_switch_config
-                .as_ref()
-                .and_then(|cfg| cfg.config.as_ref()),
-            self.supplied_capabilities.as_ref(),
-        ) {
-            // A capability-built agent asks the source it was built from, so a
-            // switch cannot step outside the embedder's providers.
-            (Some(full_config), Some(supplied)) => supplied
-                .capabilities
-                .providers
-                .switched_model_provider(&crate::composition::ProviderRequest {
-                    config: full_config,
-                    agent_alias: &self.agent_alias,
-                    provider_ref: Some(&new_model_provider),
-                    model: Some(&new_model),
-                    principal: supplied.principal.as_ref(),
-                })
-                .map(|provider| {
-                    (
-                        Box::new(provider) as Box<dyn ModelProvider>,
-                        zeroclaw_providers::model_route_resolver(
-                            &new_model_provider,
-                            &full_config.model_routes,
-                            &new_model,
-                        ),
-                    )
-                }),
-            (Some(full_config), None) => config_switch_provider(
-                full_config.as_ref(),
-                &self.agent_alias,
-                &new_model_provider,
-                &new_model,
-            ),
-            (None, _) => Err(anyhow::Error::msg(
-                "model_switch requested but agent has no provider_switch_config; \
-                 cannot rebuild provider safely",
-            )),
-        };
-
-        match switch_outcome {
-            Ok((new_prov, new_route_resolver)) => {
-                // Commit state only after the provider was built
-                // successfully.
-                self.model_provider = new_prov;
-                self.model_route_resolver = new_route_resolver;
-                self.model_provider_name = new_model_provider;
-                self.model_name = new_model.clone();
-                Some(new_model)
-            }
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"err": e.to_string()})),
-                    &format!(
-                        "Failed to apply model_switch in turn_streamed; staying on {} {}",
-                        self.model_provider_name, current_effective_model
-                    )
-                );
-                None
-            }
-        }
-    }
-
     fn classify_model(&self, user_message: &str) -> Result<TurnModelSelection> {
         let resolved_agent = self
             .full_config()
@@ -5769,17 +5672,35 @@ impl Agent {
                     // loop so the next provider call uses the switched
                     // provider/model. A failed rebuild (no switch config / build
                     // error) falls through to the normal error handling below.
-                    if let Some((new_model_provider, new_model)) =
+                    let switched = if let Some((provider, model)) =
                         crate::agent::loop_::is_model_switch_requested(&error)
-                        && let Some(new_effective_model) = self.try_apply_model_switch(
-                            &effective_model,
-                            routed_provider
-                                .as_ref()
-                                .map(|_| selected_route.provider_name.as_str()),
-                            new_model_provider,
-                            new_model,
-                        )
                     {
+                        match self
+                            .try_apply_model_switch(
+                                &effective_model,
+                                routed_provider
+                                    .as_ref()
+                                    .map(|_| selected_route.provider_name.as_str()),
+                                provider,
+                                model,
+                            )
+                            .await
+                        {
+                            Ok(switched) => switched,
+                            Err(error) => {
+                                let notice = self.trim_history(Some(&turn_id));
+                                forward_history_trim_notice(&event_tx, notice).await;
+                                return Err(StreamedTurnError {
+                                    error,
+                                    committed_response,
+                                    new_messages: new_msgs,
+                                });
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(new_effective_model) = switched {
                         // Rebuild the per-turn protocol prompts too: a capped
                         // native request is built from them, so keeping the
                         // turn-start pair would send the pre-switch model
@@ -6059,6 +5980,9 @@ pub async fn run(
 
     Ok(())
 }
+
+#[path = "session_adapter.rs"]
+mod session_adapter;
 
 // safety net (child module so fixtures can reach Agent internals the
 // same way `mod tests` does).
@@ -22187,8 +22111,8 @@ model_provider = "custom.only"
     /// construction-time snapshot, so a `config/set` followed by an explicit
     /// model switch dispatched on the old profiles while reporting the new
     /// capacity.
-    #[test]
-    fn config_set_then_model_switch_dispatches_and_reports_one_generation() {
+    #[tokio::test]
+    async fn config_set_then_model_switch_dispatches_and_reports_one_generation() {
         let live = zeroclaw_config::live::LiveConfig::new(generation_config(200_000, "large-v1"));
         let generation: ConfigGeneration =
             Arc::new(parking_lot::RwLock::new(Arc::new(live.snapshot())));
@@ -22236,12 +22160,15 @@ model_provider = "custom.only"
         // The next turn boundary republishes it.
         agent.sync_config_generation();
 
-        let switched = agent.try_apply_model_switch(
-            "large-v1",
-            None,
-            "custom.large".to_string(),
-            "large-v2".to_string(),
-        );
+        let switched = agent
+            .try_apply_model_switch(
+                "large-v1",
+                None,
+                "custom.large".to_string(),
+                "large-v2".to_string(),
+            )
+            .await
+            .expect("model switch observation");
         assert_eq!(
             switched.as_deref(),
             Some("large-v2"),
@@ -22370,28 +22297,179 @@ model_provider = "custom.only"
         );
     }
 
-    #[test]
-    fn try_apply_model_switch_noop_when_identical_to_current() {
-        let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
-        let result = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "openai".to_string(),
-            "gpt-4o-mini".to_string(),
-        );
-        assert_eq!(result, None, "same-provider/same-model is a no-op");
+    struct ModelSelectionCapture {
+        observations: Mutex<
+            Vec<(
+                zeroclaw_api::session_events::capture::ModelOverrideSelection,
+                zeroclaw_api::session_events::capture::ModelChangeDisposition,
+            )>,
+        >,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for ModelSelectionCapture {
+        async fn admit(
+            &self,
+            _: zeroclaw_api::session_events::capture::ProviderDispatchIntent,
+        ) -> Result<Arc<dyn zeroclaw_api::session_events::capture::ProviderObservationPort>>
+        {
+            unreachable!("switch observation does not dispatch a provider request")
+        }
+
+        async fn observe_model_change(
+            &self,
+            selection: zeroclaw_api::session_events::capture::ModelOverrideSelection,
+            outcome: zeroclaw_api::session_events::capture::ModelChangeDisposition,
+        ) -> Result<()> {
+            self.observations.lock().push((selection, outcome));
+            if self.fail {
+                anyhow::bail!("fixture_model_observation_failed");
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn model_switch_commits_observation_before_installing_the_route() {
+        use zeroclaw_api::session_events::capture::{
+            ModelChangeDisposition, ModelOverrideSelection, ModelRouteMode, is_capture_stopped,
+            scope_provider_capture,
+        };
+        for (configured, fail_capture) in [(true, false), (false, false), (true, true)] {
+            for route_mode in [ModelRouteMode::Manual, ModelRouteMode::Automatic] {
+                let config = configured.then(|| ProviderSwitchConfig {
+                    config: Some(Arc::new(Config::default())),
+                    ..Default::default()
+                });
+                let mut agent = build_test_agent("openai", "gpt-4o-mini", config);
+                agent.automatic_model_routing = route_mode == ModelRouteMode::Automatic;
+                let capture = Arc::new(ModelSelectionCapture {
+                    observations: Mutex::new(Vec::new()),
+                    fail: fail_capture,
+                });
+                let result = scope_provider_capture(
+                    capture.clone(),
+                    agent.try_apply_model_switch(
+                        "gpt-4o-mini",
+                        None,
+                        "ollama".into(),
+                        "llama3".into(),
+                    ),
+                )
+                .await;
+                let observations = capture.observations.lock();
+                assert_eq!(observations.len(), 1);
+                assert_eq!(
+                    observations[0].0,
+                    ModelOverrideSelection::Set {
+                        provider_ref: "ollama".into(),
+                        model: "llama3".into(),
+                        thinking: None,
+                        route_mode,
+                    }
+                );
+                if configured {
+                    assert_eq!(observations[0].1, ModelChangeDisposition::Applied);
+                } else {
+                    let ModelChangeDisposition::Rejected {
+                        reason_key,
+                        diagnostic: Some(diagnostic),
+                    } = &observations[0].1
+                    else {
+                        panic!(
+                            "failed construction must retain a rejected observation and diagnostic"
+                        );
+                    };
+                    assert_eq!(reason_key, "model_switch_construction_failed");
+                    assert!(diagnostic.contains("no provider_switch_config"));
+                }
+                if fail_capture {
+                    assert!(is_capture_stopped(&result.unwrap_err()));
+                } else {
+                    assert_eq!(result.unwrap().as_deref(), configured.then_some("llama3"));
+                }
+                assert_eq!(
+                    agent.model_provider_name,
+                    if configured && !fail_capture {
+                        "ollama"
+                    } else {
+                        "openai"
+                    }
+                );
+                assert_eq!(
+                    agent.model_name,
+                    if configured && !fail_capture {
+                        "llama3"
+                    } else {
+                        "gpt-4o-mini"
+                    }
+                );
+            }
+        }
     }
 
     #[test]
-    fn try_apply_model_switch_preserves_agent_without_switch_config() {
+    fn restoring_committed_model_selection_resolves_current_provider_configuration() {
+        use zeroclaw_api::session_events::capture::{ModelOverrideSelection, ModelRouteMode};
+        let mut agent = build_test_agent(
+            "openai",
+            "gpt-4o-mini",
+            Some(ProviderSwitchConfig {
+                config: Some(Arc::new(Config::default())),
+                ..Default::default()
+            }),
+        );
+        agent
+            .restore_session_model_selection(ModelOverrideSelection::Set {
+                provider_ref: "ollama".into(),
+                model: "llama3".into(),
+                thinking: None,
+                route_mode: ModelRouteMode::Manual,
+            })
+            .unwrap();
+        assert_eq!(agent.model_provider_name, "ollama");
+        assert_eq!(agent.model_name, "llama3");
+        assert!(!agent.automatic_model_routing);
+        assert!(
+            agent
+                .restore_session_model_selection(ModelOverrideSelection::Inherit { thinking: None })
+                .is_err()
+        );
+        assert_eq!(
+            agent.model_name, "llama3",
+            "missing current defaults must not replace an installed route"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_apply_model_switch_noop_when_identical_to_current() {
+        let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
+        let result = agent
+            .try_apply_model_switch(
+                "gpt-4o-mini",
+                None,
+                "openai".to_string(),
+                "gpt-4o-mini".to_string(),
+            )
+            .await
+            .expect("model switch observation");
+        assert_eq!(result, None, "same-provider/same-model is a no-op");
+    }
+
+    #[tokio::test]
+    async fn try_apply_model_switch_preserves_agent_without_switch_config() {
         // Agent has NO provider_switch_config — cannot rebuild provider.
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
-        let result = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "anthropic".to_string(),
-            "claude-haiku".to_string(),
-        );
+        let result = agent
+            .try_apply_model_switch(
+                "gpt-4o-mini",
+                None,
+                "anthropic".to_string(),
+                "claude-haiku".to_string(),
+            )
+            .await
+            .expect("model switch observation");
 
         // Returns None (failed switch) and leaves the agent unchanged.
         assert_eq!(result, None);
@@ -22506,12 +22584,15 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai.primary", "current-model", Some(switch_config));
         agent.agent_alias = "switcher".to_string();
 
-        let switched = agent.try_apply_model_switch(
-            "current-model",
-            None,
-            "hailo_ollama.edge".to_string(),
-            "edge-model".to_string(),
-        );
+        let switched = agent
+            .try_apply_model_switch(
+                "current-model",
+                None,
+                "hailo_ollama.edge".to_string(),
+                "edge-model".to_string(),
+            )
+            .await
+            .expect("model switch observation");
         assert_eq!(switched.as_deref(), Some("edge-model"));
         let response = agent
             .model_provider
@@ -22527,8 +22608,8 @@ model_provider = "custom.only"
         );
     }
 
-    #[test]
-    fn try_apply_model_switch_succeeds_with_switch_config() {
+    #[tokio::test]
+    async fn try_apply_model_switch_succeeds_with_switch_config() {
         let switch_cfg = ProviderSwitchConfig {
             config: Some(std::sync::Arc::new(
                 zeroclaw_config::schema::Config::default(),
@@ -22538,12 +22619,15 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
-        let result = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "ollama".to_string(),
-            "llama3".to_string(),
-        );
+        let result = agent
+            .try_apply_model_switch(
+                "gpt-4o-mini",
+                None,
+                "ollama".to_string(),
+                "llama3".to_string(),
+            )
+            .await
+            .expect("model switch observation");
 
         assert_eq!(
             result.as_deref(),
@@ -22566,8 +22650,8 @@ model_provider = "custom.only"
 
     /// Regression: model_provider_context_window_opt follows the in-turn
     /// provider switch, not the static agent alias.
-    #[test]
-    fn model_context_window_follows_in_turn_model_switch() {
+    #[tokio::test]
+    async fn model_context_window_follows_in_turn_model_switch() {
         let mut cfg = Config::default();
         let provider_a = cfg
             .providers
@@ -22602,12 +22686,15 @@ model_provider = "custom.only"
         assert_eq!(window_before, Some(128_000));
 
         // Apply in-turn switch
-        let result = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "ollama.provider-b".to_string(),
-            "llama3".to_string(),
-        );
+        let result = agent
+            .try_apply_model_switch(
+                "gpt-4o-mini",
+                None,
+                "ollama.provider-b".to_string(),
+                "llama3".to_string(),
+            )
+            .await
+            .expect("model switch observation");
         assert_eq!(
             result.as_deref(),
             Some("llama3"),
@@ -22623,8 +22710,8 @@ model_provider = "custom.only"
         assert_eq!(window_after, Some(1_000_000));
     }
 
-    #[test]
-    fn try_apply_model_switch_succeeds_on_provider_only_change() {
+    #[tokio::test]
+    async fn try_apply_model_switch_succeeds_on_provider_only_change() {
         let switch_cfg = ProviderSwitchConfig {
             config: Some(std::sync::Arc::new(
                 zeroclaw_config::schema::Config::default(),
@@ -22634,12 +22721,15 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "shared-name", Some(switch_cfg));
-        let result = agent.try_apply_model_switch(
-            "shared-name",
-            None,
-            "ollama".to_string(),
-            "shared-name".to_string(),
-        );
+        let result = agent
+            .try_apply_model_switch(
+                "shared-name",
+                None,
+                "ollama".to_string(),
+                "shared-name".to_string(),
+            )
+            .await
+            .expect("model switch observation");
 
         assert_eq!(
             result.as_deref(),
@@ -22678,8 +22768,8 @@ model_provider = "custom.only"
         );
     }
 
-    #[test]
-    fn model_switch_re_resolves_context_limits_for_new_route() {
+    #[tokio::test]
+    async fn model_switch_re_resolves_context_limits_for_new_route() {
         let switch_cfg = ProviderSwitchConfig {
             config: Some(std::sync::Arc::new(
                 zeroclaw_config::schema::Config::default(),
@@ -22712,12 +22802,15 @@ model_provider = "custom.only"
         }));
 
         assert_eq!(agent.context_limits().context_token_budget, 180_000);
-        let switched = agent.try_apply_model_switch(
-            "large",
-            None,
-            "ollama.small".to_string(),
-            "small".to_string(),
-        );
+        let switched = agent
+            .try_apply_model_switch(
+                "large",
+                None,
+                "ollama.small".to_string(),
+                "small".to_string(),
+            )
+            .await
+            .expect("model switch observation");
 
         assert_eq!(switched.as_deref(), Some("small"));
         let selected = agent.model_route_resolver.resolve("small");
@@ -22735,8 +22828,8 @@ model_provider = "custom.only"
         );
     }
 
-    #[test]
-    fn try_apply_model_switch_prefers_route_api_key() {
+    #[tokio::test]
+    async fn try_apply_model_switch_prefers_route_api_key() {
         let route = zeroclaw_config::schema::ModelRouteConfig {
             model_provider: "ollama".to_string(),
             model: "tinyllama".to_string(),
@@ -22755,12 +22848,15 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
-        let result = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "ollama".to_string(),
-            "tinyllama".to_string(),
-        );
+        let result = agent
+            .try_apply_model_switch(
+                "gpt-4o-mini",
+                None,
+                "ollama".to_string(),
+                "tinyllama".to_string(),
+            )
+            .await
+            .expect("model switch observation");
 
         assert_eq!(
             result.as_deref(),
@@ -24754,12 +24850,15 @@ mod capability_construction_tests {
         // The route and the requested switch may use the same model string on
         // different provider profiles. This still rebuilds the session handle.
         assert_eq!(
-            agent.try_apply_model_switch(
-                "local-model",
-                Some("openai.smart"),
-                "openai.fast".into(),
-                "local-model".into()
-            ),
+            agent
+                .try_apply_model_switch(
+                    "local-model",
+                    Some("openai.smart"),
+                    "openai.fast".into(),
+                    "local-model".into()
+                )
+                .await
+                .expect("model switch observation"),
             Some("local-model".into())
         );
         assert_eq!(agent.model_provider.alias(), "switched");
@@ -24804,12 +24903,10 @@ mod capability_construction_tests {
 
         // A model switch asks the same source through its switch entry, still
         // for the same principal.
-        let switched = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "openai.smart".into(),
-            "gpt-4o".into(),
-        );
+        let switched = agent
+            .try_apply_model_switch("gpt-4o-mini", None, "openai.smart".into(), "gpt-4o".into())
+            .await
+            .expect("model switch observation");
         assert_eq!(switched.as_deref(), Some("gpt-4o"));
         assert_eq!(
             *providers.switches.lock(),
@@ -24981,12 +25078,15 @@ mod capability_construction_tests {
         assert_eq!(construction(&supplied), construction(&adapter));
 
         for agent in [&mut supplied, &mut adapter] {
-            let switched = agent.try_apply_model_switch(
-                "gpt-4o-mini",
-                None,
-                "ollama".to_string(),
-                "tinyllama".to_string(),
-            );
+            let switched = agent
+                .try_apply_model_switch(
+                    "gpt-4o-mini",
+                    None,
+                    "ollama".to_string(),
+                    "tinyllama".to_string(),
+                )
+                .await
+                .expect("model switch observation");
             assert_eq!(switched.as_deref(), Some("tinyllama"));
             assert_eq!(agent.model_provider_name, "ollama");
             assert_eq!(
@@ -25158,12 +25258,10 @@ mod capability_construction_tests {
         );
         agent.sync_config_generation();
 
-        let switched = agent.try_apply_model_switch(
-            "gpt-4o-mini",
-            None,
-            "openai.smart".into(),
-            "gpt-4.1".into(),
-        );
+        let switched = agent
+            .try_apply_model_switch("gpt-4o-mini", None, "openai.smart".into(), "gpt-4.1".into())
+            .await
+            .expect("model switch observation");
         assert_eq!(switched.as_deref(), Some("gpt-4.1"));
         assert_eq!(
             *providers.switch_target_models.lock(),
