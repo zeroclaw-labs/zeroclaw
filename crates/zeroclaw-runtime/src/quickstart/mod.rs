@@ -724,11 +724,13 @@ pub fn snapshot_state(cfg: &Config) -> QuickstartState {
 /// the wire key so there's no parallel mapping.
 fn memory_kind_keys() -> Vec<String> {
     use zeroclaw_config::multi_agent::MemoryBackendKind as M;
+    // MariaDB is configured manually through `[storage.mariadb.<alias>]`; it is
+    // deliberately absent from fresh onboarding until the picker can collect a
+    // `db_url` and verify the compiled feature.
     [
         M::Sqlite,
         M::Markdown,
         M::Postgres,
-        M::Mariadb,
         M::Qdrant,
         M::Lucid,
         M::None,
@@ -2441,15 +2443,17 @@ mod tests {
     use zeroclaw_config::schema::Config;
 
     #[test]
-    fn memory_kind_keys_include_mariadb() {
+    fn memory_kind_keys_exclude_mariadb() {
         let kinds = memory_kind_keys();
-        let expected: Vec<String> = [
-            "sqlite", "markdown", "postgres", "mariadb", "qdrant", "lucid", "none",
-        ]
-        .iter()
-        .map(|kind| (*kind).to_string())
-        .collect();
+        let expected: Vec<String> = ["sqlite", "markdown", "postgres", "qdrant", "lucid", "none"]
+            .iter()
+            .map(|kind| (*kind).to_string())
+            .collect();
         assert_eq!(kinds, expected);
+        assert!(
+            !kinds.iter().any(|kind| kind == "mariadb"),
+            "MariaDB must stay out of fresh onboarding: {kinds:?}"
+        );
     }
 
     #[test]
@@ -2670,6 +2674,23 @@ mod tests {
         assert!(errors.is_empty(), "apply_memory errors: {errors:?}");
         assert_eq!(applied.as_deref(), Some("postgres.default"));
         assert_eq!(cfg.memory.backend, "postgres.default");
+    }
+
+    #[test]
+    fn existing_mariadb_memory_storage_ref_is_accepted() {
+        let mut cfg = Config::default();
+        cfg.storage.mariadb.insert(
+            "default".into(),
+            zeroclaw_config::schema::MariadbStorageConfig::default(),
+        );
+        let choice = SelectorChoice::Existing("mariadb.default".to_string());
+        let mut errors = Vec::new();
+
+        let applied = apply_memory(&mut cfg, &choice, &mut errors, None);
+
+        assert!(errors.is_empty(), "apply_memory errors: {errors:?}");
+        assert_eq!(applied.as_deref(), Some("mariadb.default"));
+        assert_eq!(cfg.memory.backend, "mariadb.default");
     }
 
     #[test]

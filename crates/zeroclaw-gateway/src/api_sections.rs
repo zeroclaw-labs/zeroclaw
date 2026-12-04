@@ -1818,7 +1818,10 @@ mod tests {
         // Mirrors zeroclaw_memory::selectable_memory_backends() exactly.
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
         assert!(keys.contains(&"sqlite"));
-        assert!(keys.contains(&"mariadb"));
+        assert!(
+            !keys.contains(&"mariadb"),
+            "MariaDB is config-driven and must stay out of the fresh memory picker: {keys:?}"
+        );
         assert!(keys.contains(&"none"));
         // Fresh onboarding should not imply the user selected the default.
         let active = items.iter().find(|i| i.badge.as_deref() == Some("active"));

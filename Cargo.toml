@@ -256,13 +256,17 @@ dist_extra_features = [
     "tools-compat",
 ]
 
-# Features whose build needs system C libraries or tooling the minimal static
-# container image (StageX, no system package manager) does not provide. Excluded
-# from the container kitchen-sink (Selection::All) so the all-features image
-# builds; still available via source --features or a nix override. Not derivable
-# from the feature graph, so it lives in the canonical registry.
+# Features kept out of the container kitchen-sink (Selection::All) and the
+# generated all-features install presets. `voice-wake` needs system C libraries
+# or tooling the minimal static container image (StageX, no system package
+# manager) does not provide. `memory-mariadb` is config-driven for now and is
+# not exposed through release presets until fresh onboarding can collect a
+# `db_url` and verify the compiled feature. Both remain available via source
+# `--features`, a nix override, and the `ci-all` build. Not derivable from the
+# feature graph, so the list lives in the canonical registry.
 container_excluded_features = [
     "voice-wake",
+    "memory-mariadb",
 ]
 
 # Features left out of the CLI-only build: the same features as the standard

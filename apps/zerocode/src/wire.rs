@@ -174,7 +174,6 @@ pub enum MemoryBackendKind {
     #[default]
     Sqlite,
     Postgres,
-    Mariadb,
     Qdrant,
     Markdown,
     Lucid,
