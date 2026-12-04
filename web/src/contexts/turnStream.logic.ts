@@ -63,8 +63,10 @@ export type CompletionOutcome =
  */
 export function visibleStreamText(content: string): string {
   // Drop leading blank lines but keep indentation, and drop trailing
-  // whitespace, which is never meaningful in the preview.
-  return content.replace(/^\n+/, '').replace(/\s+$/, '');
+  // whitespace, which is never meaningful in the preview. A provider that
+  // streams CRLF edges sends `"\r\n"`, so both characters are stripped —
+  // matching the runtime normalizer, which trims `['\n', '\r']`.
+  return content.replace(/^[\r\n]+/, '').replace(/\s+$/, '');
 }
 
 /** Classify a finished turn from its accumulated state and the terminal frame.

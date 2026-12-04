@@ -104,6 +104,12 @@ test('visibleStreamText drops whitespace-only and edge whitespace', () => {
   assert.equal(visibleStreamText('Checking the registry.\n\n'), 'Checking the registry.');
   // Leading indentation is meaningful and kept; only blank lines are dropped.
   assert.equal(visibleStreamText('\n\n  indented code'), '  indented code');
+  // CRLF edges are blank lines too; providers that emit them must not leave one.
+  assert.equal(visibleStreamText('\r\n\r\nLatest is 1.2.3.'), 'Latest is 1.2.3.');
+  // A blank line that opens with spaces keeps them, matching the runtime
+  // normalizer: until content arrives, those bytes are indistinguishable from
+  // the indentation of the first visible line.
+  assert.equal(visibleStreamText('  \n  indented'), '  \n  indented');
   // Blank lines inside the prose are meaningful and kept.
   assert.equal(visibleStreamText('Title\n\nBody'), 'Title\n\nBody');
 });
