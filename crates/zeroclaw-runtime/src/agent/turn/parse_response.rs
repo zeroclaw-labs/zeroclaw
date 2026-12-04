@@ -688,13 +688,13 @@ mod argument_preservation_tests {
         let id = call.tool_call_id.as_deref().expect("admitted identity");
         assert!(!id.is_empty());
         assert_ne!(Some(id), next.tool_calls[0].tool_call_id.as_deref());
-        assert_eq!(super::super::events::resolve_tool_call_id(call), id);
-        assert_eq!(super::super::events::resolve_tool_call_id(call), id);
+        assert_eq!(super::events::resolve_tool_call_id(call), id);
+        assert_eq!(super::events::resolve_tool_call_id(call), id);
         let history: Value = serde_json::from_str(&interpreted.assistant_history_content).unwrap();
         assert_eq!(history["tool_calls"][0]["id"], id);
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        super::super::events::emit_tool_call_pair(
+        super::events::emit_tool_call_pair(
             &tx,
             call,
             &crate::agent::tool_execution::ToolExecutionOutcome {
