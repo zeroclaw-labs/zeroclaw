@@ -1976,6 +1976,124 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_fresh_schema_acceptance() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let schema = format!("zc_mem_schema_{}", Uuid::new_v4().simple());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("should initialize MariaDB memory backend");
+
+            let mut conn = memory.pool.get_conn().expect("read fresh schema");
+            let columns: Vec<(String, String, Option<String>)> = conn
+                .exec(
+                    "SELECT column_name, data_type, collation_name \
+                     FROM information_schema.columns \
+                     WHERE table_schema = :schema AND table_name = 'memories'",
+                    params! { "schema" => schema.as_str() },
+                )
+                .expect("read columns");
+            let columns: HashMap<String, (String, Option<String>)> = columns
+                .into_iter()
+                .map(|(name, data_type, collation)| {
+                    (name.to_ascii_lowercase(), (data_type, collation))
+                })
+                .collect();
+            for required in MEMORY_SCHEMA_COLUMNS {
+                assert!(
+                    columns.contains_key(*required),
+                    "fresh schema is missing column {required}"
+                );
+            }
+            for timestamp in TIMESTAMP_COLUMNS {
+                assert_eq!(
+                    columns[*timestamp].0.to_ascii_lowercase(),
+                    "datetime",
+                    "column {timestamp} must be DATETIME"
+                );
+            }
+            for column in BINARY_COLLATION_COLUMNS {
+                assert_eq!(
+                    columns[*column].1.as_deref(),
+                    Some("utf8mb4_bin"),
+                    "column {column} must use utf8mb4_bin"
+                );
+            }
+            assert_eq!(
+                columns["content"].1.as_deref(),
+                Some("utf8mb4_unicode_ci"),
+                "content must stay case-insensitive"
+            );
+
+            let index_rows: Vec<(String, String)> = conn
+                .exec(
+                    "SELECT index_name, column_name FROM information_schema.statistics \
+                     WHERE table_schema = :schema AND table_name = 'memories' \
+                     ORDER BY index_name, seq_in_index",
+                    params! { "schema" => schema.as_str() },
+                )
+                .expect("read indexes");
+            let mut indexes: HashMap<String, Vec<String>> = HashMap::new();
+            for (index, column) in index_rows {
+                indexes
+                    .entry(index.to_ascii_lowercase())
+                    .or_default()
+                    .push(column.to_ascii_lowercase());
+            }
+            assert_eq!(
+                indexes["uq_memories_agent_key"],
+                vec!["agent_id".to_string(), "key".to_string()]
+            );
+            assert_eq!(indexes["idx_memories_key"], vec!["key".to_string()]);
+            assert_eq!(
+                indexes["idx_memories_created_at"],
+                vec!["created_at".to_string()]
+            );
+            assert_eq!(
+                indexes["idx_memories_updated_at"],
+                vec!["updated_at".to_string()]
+            );
+            drop(conn);
+
+            memory
+                .store("fresh_key", "fresh value", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let entry = memory.get("fresh_key").await.unwrap().unwrap();
+            assert_eq!(entry.content, "fresh value");
+            assert_eq!(entry.namespace, "default");
+            assert!(entry.session_id.is_none());
+            assert!(entry.importance.is_none());
+            assert!(entry.tenant_id.is_none());
+            assert!(entry.principal_id.is_none());
+            assert!(entry.superseded_by.is_none());
+            assert!(entry.kind.is_none());
+            assert!(!entry.pinned);
+        });
+
+        drop(runtime);
+
+        if let Ok(opts) = Opts::from_url(&db_url) {
+            let builder = OptsBuilder::from_opts(opts);
+            let pool = match Pool::new(builder) {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
+            if let Ok(mut conn) = pool.get_conn() {
+                let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+            }
+        }
+    }
+
     fn information_schema_columns(
         conn: &mut mysql::PooledConn,
         schema: &str,
