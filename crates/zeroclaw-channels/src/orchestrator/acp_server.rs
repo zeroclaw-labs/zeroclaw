@@ -6385,16 +6385,11 @@ mod tests {
                     }
                     1 => {
                         let correlated_result = request.messages.iter().find(|message| {
-                            if message.role != "tool" {
-                                return false;
-                            }
-                            let Ok(value) = serde_json::from_str::<Value>(&message.content) else {
-                                return false;
-                            };
-                            value["tool_call_id"] == "tc-deliver"
-                                && value["content"].as_str().is_some_and(|content| {
-                                    content.contains("Delivered out.pdf")
-                                        && content.contains("attachment://deliver/")
+                            message.role == "tool"
+                                && message.tool_result.as_ref().is_some_and(|result| {
+                                    result.tool_call_id == "tc-deliver"
+                                        && message.content.contains("Delivered out.pdf")
+                                        && message.content.contains("attachment://deliver/")
                                 })
                         });
                         anyhow::ensure!(

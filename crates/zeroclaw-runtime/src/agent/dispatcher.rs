@@ -1,4 +1,7 @@
 use crate::tools::{Tool, ToolSpec};
+use std::fmt::Write;
+use zeroclaw_api::media::AttachmentReference;
+use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
 use zeroclaw_providers::{ChatMessage, ConversationMessage};
 
 pub trait ToolDispatcher: Send + Sync {
@@ -41,6 +44,33 @@ impl ToolDispatcher for XmlToolDispatcher {
 
     fn should_send_tool_specs(&self) -> bool {
         false
+    }
+
+    fn to_provider_messages(&self, history: &[ConversationMessage]) -> Vec<ChatMessage> {
+        history
+            .iter()
+            .flat_map(|message| match message {
+                ConversationMessage::Chat(chat) => vec![chat.clone()],
+                ConversationMessage::AssistantToolCalls { text, .. } => {
+                    vec![ChatMessage::assistant(text.clone().unwrap_or_default())]
+                }
+                ConversationMessage::ToolResults(results) => {
+                    let mut content = String::new();
+                    for result in results {
+                        let _ = writeln!(
+                            content,
+                            "<tool_result id=\"{}\">\n{}\n</tool_result>",
+                            result.tool_call_id, result.content
+                        );
+                    }
+                    let attachments: Vec<AttachmentReference> = Vec::new();
+                    vec![ChatMessage::user(render_prompt_tool_carrier(
+                        &content,
+                        &attachments,
+                    ))]
+                }
+            })
+            .collect()
     }
 }
 
@@ -112,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn xml_dispatcher_preserves_canonical_calls_and_reasoning_for_edge_rendering() {
+    fn xml_dispatcher_renders_typed_rounds_at_provider_edge() {
         let dispatcher = XmlToolDispatcher;
         let history = vec![ConversationMessage::AssistantToolCalls {
             text: Some("answer".into()),
@@ -129,10 +159,22 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "assistant");
         assert_eq!(messages[0].content, "answer");
-        assert_eq!(messages[0].tool_calls[0].id, "tc_1");
-        assert_eq!(
-            messages[0].reasoning_content.as_deref(),
-            Some("opaque continuation")
+        assert!(messages[0].tool_calls.is_empty());
+        assert!(messages[0].reasoning_content.is_none());
+
+        let results = dispatcher.to_provider_messages(&[ConversationMessage::ToolResults(vec![
+            zeroclaw_providers::ToolResultMessage {
+                tool_call_id: "tc_1".into(),
+                content: "done".into(),
+                success: Some(true),
+                tool_name: "shell".into(),
+                attachments: Vec::new(),
+            },
+        ])]);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].content.contains("<tool_result id=\"tc_1\">")
+                && results[0].content.contains("done")
         );
     }
 }
