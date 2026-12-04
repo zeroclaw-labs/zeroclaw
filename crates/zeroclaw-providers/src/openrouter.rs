@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
-use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_api::tool_carrier::classify;
 use zeroclaw_config::schema::ToolResultImagePolicy;
@@ -380,12 +380,12 @@ impl OpenRouterModelProvider {
 
     fn tool_carrier_content(
         body: &str,
-        attachments: &[RenderedMarker],
+        attachments: &[AttachmentReference],
         policy: ToolResultImagePolicy,
     ) -> MessageContent {
         let image_refs: Vec<&str> = attachments
             .iter()
-            .filter(|marker| marker.kind == MarkerKind::Image)
+            .filter(|marker| marker.kind == AttachmentKind::Image)
             .map(|marker| marker.target.as_str())
             .collect();
         if image_refs.is_empty() {

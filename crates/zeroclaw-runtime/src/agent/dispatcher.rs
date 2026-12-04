@@ -1,7 +1,7 @@
 use crate::tools::{Tool, ToolSpec};
 use serde_json::Value;
 use std::fmt::Write;
-use zeroclaw_api::media::RenderedMarker;
+use zeroclaw_api::media::AttachmentReference;
 use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
 use zeroclaw_providers::{ChatMessage, ChatResponse, ConversationMessage, ToolResultMessage};
 
@@ -111,7 +111,7 @@ impl ToolDispatcher for XmlToolDispatcher {
         let mut content = String::new();
         // Attachments are declared where the tool ran, not here: this typed
         // replay path carries no declarations, so the carrier declares zero.
-        let attachments: Vec<RenderedMarker> = Vec::new();
+        let attachments: Vec<AttachmentReference> = Vec::new();
         for result in results {
             let status = if result.success { "ok" } else { "error" };
             let _ = writeln!(
@@ -157,7 +157,7 @@ impl ToolDispatcher for XmlToolDispatcher {
                     // in stored tool text stays text under the
                     // attachment-identity boundary: nothing in tool text is
                     // promoted unless the tool declared it.
-                    let attachments: Vec<RenderedMarker> = Vec::new();
+                    let attachments: Vec<AttachmentReference> = Vec::new();
                     for result in results {
                         let _ = writeln!(
                             content,
@@ -252,7 +252,7 @@ impl ToolDispatcher for NativeToolDispatcher {
                         // Typed replay writes the declared shape (array key
                         // always present) with no inferred attachments: a
                         // bare image path in stored tool text stays text.
-                        let attachments: Vec<RenderedMarker> = Vec::new();
+                        let attachments: Vec<AttachmentReference> = Vec::new();
                         ChatMessage::tool(
                             serde_json::json!({
                                 "tool_call_id": result.tool_call_id,

@@ -2128,11 +2128,12 @@ while IFS= read -r line; do :; done
             // text block, byte for byte, with zero image parts.
             let temp = TempDir::new().expect("tempdir");
             let model_provider = fake_provider_with_vision(&temp, SUCCESS_BODY, 5);
-            let marker =
-                zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::RenderedMarker {
+            let marker = zeroclaw_api::tool_carrier::marker_line(
+                &zeroclaw_api::media::AttachmentReference {
                     target: "data:image/png;base64,QUJD".to_string(),
-                    kind: zeroclaw_api::media::MarkerKind::Image,
-                });
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                },
+            );
             let body = format!("source example: {marker} quoted in prose");
             let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]);
             let messages = vec![

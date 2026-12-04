@@ -14,7 +14,7 @@ use zeroclaw_api::channel::{
     GateChoiceEmphasis, SendMessage,
 };
 use zeroclaw_api::media::{
-    MarkerKind, MediaAttachment, RenderedMarker, provider_loadable_image_mime_for,
+    AttachmentKind, AttachmentReference, MediaAttachment, provider_loadable_image_mime_for,
 };
 use zeroclaw_runtime::i18n;
 
@@ -1353,9 +1353,11 @@ async fn process_attachments(
             // identify the marker just rendered above — record the target and
             // disposition so a later stage reads the verdict rather than
             // re-deciding it from the payload.
-            marker: (saved_locally || marker_kind == MarkerKind::Image).then(|| RenderedMarker {
-                target: marker_target.clone(),
-                kind: marker_kind,
+            marker: (saved_locally || marker_kind == AttachmentKind::Image).then(|| {
+                AttachmentReference {
+                    target: marker_target.clone(),
+                    kind: marker_kind,
+                }
             }),
         });
     }
@@ -1450,35 +1452,40 @@ fn is_discord_audio_attachment(content_type: &str, filename: &str) -> bool {
 /// `process_attachments` so the dispatch can be unit-tested without a live HTTP
 /// download.
 ///
-/// An `image/*` content type is only an [`MarkerKind::Image`] when the provider
+/// An `image/*` content type is only an [`AttachmentKind::Image`] when the provider
 /// loader would actually accept the format; the same HEIC/TIFF/SVG/BMP the
 /// Telegram path keeps out of `[IMAGE:]` markers render as documents here too,
 /// so the shared pipeline never reclassifies them into an `[IMAGE:data:...]`
 /// copy the provider rejects.
-fn marker_kind_for(content_type: &str, file_name: &str, data: &[u8], is_audio: bool) -> MarkerKind {
+fn marker_kind_for(
+    content_type: &str,
+    file_name: &str,
+    data: &[u8],
+    is_audio: bool,
+) -> AttachmentKind {
     if content_type.starts_with("image/") {
         if provider_loadable_image_mime_for(file_name, data).is_some() {
-            MarkerKind::Image
+            AttachmentKind::Image
         } else {
-            MarkerKind::Document
+            AttachmentKind::Document
         }
     } else if is_audio {
-        MarkerKind::Audio
+        AttachmentKind::Audio
     } else if content_type.starts_with("video/") {
-        MarkerKind::Video
+        AttachmentKind::Video
     } else {
-        MarkerKind::Document
+        AttachmentKind::Document
     }
 }
 
 /// The uppercase `[KIND:target]` label Discord renders for a disposition. The
-/// label format is Discord's own; `MarkerKind` stays channel-agnostic.
-fn discord_marker_label(kind: MarkerKind) -> &'static str {
+/// label format is Discord's own; `AttachmentKind` stays channel-agnostic.
+fn discord_marker_label(kind: AttachmentKind) -> &'static str {
     match kind {
-        MarkerKind::Image => "IMAGE",
-        MarkerKind::Audio => "AUDIO",
-        MarkerKind::Video => "VIDEO",
-        MarkerKind::Document => "DOCUMENT",
+        AttachmentKind::Image => "IMAGE",
+        AttachmentKind::Audio => "AUDIO",
+        AttachmentKind::Video => "VIDEO",
+        AttachmentKind::Document => "DOCUMENT",
     }
 }
 
@@ -4526,7 +4533,7 @@ mod tests {
         assert_eq!(media.len(), 1, "one attachment in, one envelope out");
         assert_eq!(
             media[0].marker.as_ref().map(|m| m.kind),
-            Some(MarkerKind::Document),
+            Some(AttachmentKind::Document),
             "an unloadable image must be owned as a document, not an image"
         );
         assert!(
@@ -7201,27 +7208,27 @@ mod tests {
     fn marker_kind_for_classifies_each_mime_family() {
         assert_eq!(
             marker_kind_for("image/png", "photo.png", b"", false),
-            MarkerKind::Image
+            AttachmentKind::Image
         );
         assert_eq!(
             marker_kind_for("image/jpeg", "photo.jpg", b"", false),
-            MarkerKind::Image
+            AttachmentKind::Image
         );
         assert_eq!(
             marker_kind_for("video/mp4", "clip.mp4", b"", false),
-            MarkerKind::Video
+            AttachmentKind::Video
         );
         assert_eq!(
             marker_kind_for("application/pdf", "doc.pdf", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
         assert_eq!(
             marker_kind_for("application/zip", "archive.zip", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
         assert_eq!(
             marker_kind_for("", "blob", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
     }
 
@@ -7232,11 +7239,11 @@ mod tests {
         // rather than an image the shared pipeline would try to re-inline.
         assert_eq!(
             marker_kind_for("image/heic", "photo.heic", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
         assert_eq!(
             marker_kind_for("image/tiff", "scan.tiff", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
         // A recognized-but-rejected extension wins over the payload: BMP bytes
         // that carry a PNG magic prefix stay a document, matching the loader's
@@ -7249,7 +7256,7 @@ mod tests {
                 &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
                 false
             ),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
     }
 
@@ -7264,7 +7271,7 @@ mod tests {
                 &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
                 false
             ),
-            MarkerKind::Image
+            AttachmentKind::Image
         );
     }
 
@@ -7274,11 +7281,11 @@ mod tests {
         // as AUDIO, matching the unified inbound pipeline.
         assert_eq!(
             marker_kind_for("", "clip.ogg", b"", true),
-            MarkerKind::Audio
+            AttachmentKind::Audio
         );
         assert_eq!(
             marker_kind_for("application/octet-stream", "clip.ogg", b"", true),
-            MarkerKind::Audio
+            AttachmentKind::Audio
         );
     }
 
@@ -7289,7 +7296,7 @@ mod tests {
         // image bytes through the MediaAttachment path.
         assert_eq!(
             marker_kind_for("image/png", "photo.png", b"", true),
-            MarkerKind::Image
+            AttachmentKind::Image
         );
     }
 

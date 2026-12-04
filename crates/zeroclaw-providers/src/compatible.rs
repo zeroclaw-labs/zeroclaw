@@ -18,7 +18,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue, USER_AGENT},
 };
 use serde::{Deserialize, Serialize};
-use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
 use zeroclaw_config::schema::{CacheTtl, ToolResultImagePolicy};
 
@@ -3785,7 +3785,7 @@ impl OpenAiCompatibleModelProvider {
     fn tool_carrier_content(
         &self,
         body: &str,
-        attachments: &[RenderedMarker],
+        attachments: &[AttachmentReference],
         allow_image_parts: bool,
     ) -> MessageContent {
         if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
@@ -3804,7 +3804,7 @@ impl OpenAiCompatibleModelProvider {
         }
         let image_refs: Vec<&str> = attachments
             .iter()
-            .filter(|marker| marker.kind == MarkerKind::Image)
+            .filter(|marker| marker.kind == AttachmentKind::Image)
             .map(|marker| marker.target.as_str())
             .collect();
         if image_refs.is_empty() {

@@ -655,9 +655,9 @@ mod tests {
     /// A declared native tool-result carrier for one image: the envelope the
     /// runtime writes, with the attachment at the fixed position.
     fn image_tool_carrier(target: &str) -> String {
-        let attachments = vec![zeroclaw_api::media::RenderedMarker {
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
             target: target.to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         }];
         serde_json::json!({
             "tool_call_id": "call_image",

@@ -55,30 +55,7 @@ pub enum AttachmentKind {
     Document,
 }
 
-/// The disposition a receiving channel chose when it rendered an attachment's
-/// marker into the message text.
-///
-/// A channel resolves this against the provider's loadability contract before
-/// it renders: an image the multimodal loader will accept becomes [`Image`],
-/// and one it will not becomes [`Document`] so the saved path stays reachable
-/// without promising the provider bytes it drops.
-///
-/// [`Image`]: MarkerKind::Image
-/// [`Document`]: MarkerKind::Document
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MarkerKind {
-    /// A re-loadable `[IMAGE:<target>]` the multimodal loader accepts.
-    Image,
-    /// An `[AUDIO:<target>]` reference.
-    Audio,
-    /// A `[VIDEO:<target>]` reference.
-    Video,
-    /// A `[Document: name] <target>`, deliberately not an image.
-    Document,
-}
-
-impl MarkerKind {
+impl AttachmentKind {
     /// Whether a later enrichment stage must defer to this rendered marker
     /// rather than re-deciding the attachment's kind from its payload.
     ///
@@ -89,24 +66,8 @@ impl MarkerKind {
     /// copy the provider then rejects. Audio and video carry no such
     /// image/document ambiguity, so they keep the existing per-kind enrichment.
     pub fn defers_enrichment(self) -> bool {
-        matches!(self, MarkerKind::Image | MarkerKind::Document)
+        matches!(self, AttachmentKind::Image | AttachmentKind::Document)
     }
-}
-
-/// The marker a receiving channel rendered into the message text for an
-/// attachment's exact bytes: the target it referenced and the disposition it
-/// chose.
-///
-/// The two are kept together so they cannot drift apart. A target without a
-/// disposition cannot say whether the channel rendered an image or a document,
-/// which is exactly the distinction a downstream stage needs to avoid
-/// re-classifying a rendered document as an image.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenderedMarker {
-    /// The exact target the channel rendered (a saved path or a URL).
-    pub target: String,
-    /// The disposition the channel chose when it rendered the marker.
-    pub kind: MarkerKind,
 }
 
 /// A single media attachment on an inbound message.
@@ -134,7 +95,7 @@ pub struct MediaAttachment {
     ///
     /// `None` means the channel supplied bytes without rendering a marker for
     /// them; consumers must then treat the attachment as unreferenced.
-    pub marker: Option<RenderedMarker>,
+    pub marker: Option<AttachmentReference>,
 }
 
 impl MediaAttachment {
@@ -183,7 +144,7 @@ impl MediaAttachment {
     }
 
     /// The exact target the receiving channel rendered for these bytes, if it
-    /// rendered a marker. See [`RenderedMarker::target`].
+    /// rendered a marker. See [`AttachmentReference::target`].
     pub fn marker_target(&self) -> Option<&str> {
         self.marker.as_ref().map(|m| m.target.as_str())
     }
@@ -198,7 +159,7 @@ impl MediaAttachment {
     /// sender-authored marker as channel metadata.
     pub fn channel_rendered_remote_image_target(&self) -> Option<&str> {
         self.marker.as_ref().and_then(|marker| {
-            (marker.kind == MarkerKind::Image && is_remote_reference(&marker.target))
+            (marker.kind == AttachmentKind::Image && is_remote_reference(&marker.target))
                 .then_some(marker.target.as_str())
         })
     }
@@ -206,7 +167,7 @@ impl MediaAttachment {
     /// Whether the receiving channel already rendered a marker whose
     /// disposition a later enrichment stage must not override.
     ///
-    /// See [`MarkerKind::defers_enrichment`]. The channel saw the payload, the
+    /// See [`AttachmentKind::defers_enrichment`]. The channel saw the payload, the
     /// sender's declared type, and the transport's own notion of what was
     /// sent, so its image-or-document verdict wins over a second, payload-only
     /// classification downstream. A remote URL image fallback is excluded:

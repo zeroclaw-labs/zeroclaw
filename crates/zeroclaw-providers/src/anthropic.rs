@@ -1206,7 +1206,7 @@ impl AnthropicModelProvider {
     /// about text relative to image inside a block list.)
     fn tool_result_content(
         content: &str,
-        attachments: Option<&[zeroclaw_api::media::RenderedMarker]>,
+        attachments: Option<&[zeroclaw_api::media::AttachmentReference]>,
     ) -> ToolResultContent {
         let Some(attachments) = attachments else {
             // A legacy carrier is delivered as its bytes: it never declared
@@ -1218,7 +1218,7 @@ impl AnthropicModelProvider {
         // is never scanned for markers.
         let refs: Vec<String> = attachments
             .iter()
-            .filter(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+            .filter(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
             .map(|marker| marker.target.clone())
             .collect();
         if refs.is_empty() {
@@ -1913,7 +1913,7 @@ impl AnthropicModelProvider {
     fn tool_result_message(
         tool_use_id: String,
         carrier: &str,
-        attachments: Option<&[zeroclaw_api::media::RenderedMarker]>,
+        attachments: Option<&[zeroclaw_api::media::AttachmentReference]>,
     ) -> NativeMessage {
         NativeMessage {
             role: "user".to_string(),
@@ -7521,9 +7521,9 @@ data: {\"type\":\"message_stop\"}\n\n";
         std::fs::write(&png, &signature).unwrap();
         let body =
             format!("source example: [IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}] in prose");
-        let marker = zeroclaw_api::media::RenderedMarker {
+        let marker = zeroclaw_api::media::AttachmentReference {
             target: png.display().to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         };
         let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
             &body,
@@ -7613,9 +7613,9 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[tokio::test]
     async fn prompt_carrier_declared_image_builds_exactly_one_block() {
         let body = "<tool_result name=\"image_info\">File: /tmp/a.png</tool_result>";
-        let marker = zeroclaw_api::media::RenderedMarker {
+        let marker = zeroclaw_api::media::AttachmentReference {
             target: format!("data:image/png;base64,{DECODABLE_PNG_B64}"),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         };
         let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
             body,

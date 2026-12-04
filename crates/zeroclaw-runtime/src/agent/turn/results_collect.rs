@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use zeroclaw_api::media::RenderedMarker;
+use zeroclaw_api::media::AttachmentReference;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::PacingConfig;
 use zeroclaw_providers::ChatMessage;
@@ -25,7 +25,7 @@ use zeroclaw_tool_call_parser::ParsedToolCall;
 pub(crate) struct ToolRoundResult {
     pub(crate) tool_call_id: Option<String>,
     pub(crate) output: String,
-    pub(crate) attachments: Vec<RenderedMarker>,
+    pub(crate) attachments: Vec<AttachmentReference>,
 }
 
 /// One round's collected tool results.

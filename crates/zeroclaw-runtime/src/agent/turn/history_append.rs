@@ -77,16 +77,20 @@ fn native_tool_carrier(tool_call_id: Option<&str>, result: &ToolRoundResult) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+    use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 
-    fn image(target: &str) -> RenderedMarker {
-        RenderedMarker {
+    fn image(target: &str) -> AttachmentReference {
+        AttachmentReference {
             target: target.to_string(),
-            kind: MarkerKind::Image,
+            kind: AttachmentKind::Image,
         }
     }
 
-    fn result(id: Option<&str>, output: &str, attachments: Vec<RenderedMarker>) -> ToolRoundResult {
+    fn result(
+        id: Option<&str>,
+        output: &str,
+        attachments: Vec<AttachmentReference>,
+    ) -> ToolRoundResult {
         ToolRoundResult {
             tool_call_id: id.map(str::to_string),
             output: output.to_string(),

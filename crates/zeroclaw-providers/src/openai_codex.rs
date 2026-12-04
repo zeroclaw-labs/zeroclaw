@@ -415,7 +415,7 @@ fn responses_tool_output(value: &Value) -> Value {
         zeroclaw_api::tool_carrier::native_attachments(value.get("attachments"))
             .into_iter()
             .flatten()
-            .filter(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+            .filter(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
             .map(|marker| {
                 serde_json::json!({
                     "type": "input_image",

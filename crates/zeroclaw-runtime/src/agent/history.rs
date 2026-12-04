@@ -628,9 +628,9 @@ mod tests {
     fn native_image_carrier(body: &str, images: &[&str]) -> ChatMessage {
         let attachments: Vec<_> = images
             .iter()
-            .map(|target| zeroclaw_api::media::RenderedMarker {
+            .map(|target| zeroclaw_api::media::AttachmentReference {
                 target: (*target).to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             })
             .collect();
         ChatMessage::tool(

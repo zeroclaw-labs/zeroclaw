@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
-use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
@@ -1309,9 +1309,9 @@ impl BrowserTool {
                         output: output.into(),
                         error: None,
                     }
-                    .with_attachment(RenderedMarker {
+                    .with_attachment(AttachmentReference {
                         target: path_str.to_string(),
-                        kind: MarkerKind::Image,
+                        kind: AttachmentKind::Image,
                     }));
                 }
 
@@ -1431,9 +1431,9 @@ impl BrowserTool {
         // rust-native path still inlines the PNG instead of saving it.)
         match (result, screenshot_target) {
             (Ok(mut result), Some(target)) if result.success => {
-                result = result.with_attachment(RenderedMarker {
+                result = result.with_attachment(AttachmentReference {
                     target,
-                    kind: MarkerKind::Image,
+                    kind: AttachmentKind::Image,
                 });
                 Ok(result)
             }
@@ -4191,7 +4191,7 @@ mod tests {
             1,
             "the allocated workspace target must be declared as exactly one attachment"
         );
-        assert_eq!(attachments[0].kind, MarkerKind::Image);
+        assert_eq!(attachments[0].kind, AttachmentKind::Image);
         let target = attachments[0].target.as_str();
         let target_path = std::path::Path::new(target);
         assert!(
@@ -4292,7 +4292,7 @@ mod tests {
             1,
             "the explicit target must still be declared exactly once"
         );
-        assert_eq!(attachments[0].kind, MarkerKind::Image);
+        assert_eq!(attachments[0].kind, AttachmentKind::Image);
         let ws_canonical = std::fs::canonicalize(&ws).unwrap();
         let target = std::path::Path::new(attachments[0].target.as_str());
         assert_eq!(
@@ -4869,7 +4869,7 @@ mod tests {
         );
         assert_eq!(
             result.output.attachments()[0].kind,
-            zeroclaw_api::media::MarkerKind::Image
+            zeroclaw_api::media::AttachmentKind::Image
         );
         let expected_target = std::fs::canonicalize(ws.join("screenshot.png"))
             .expect("canonical target")

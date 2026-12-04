@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroclaw_api::media::{
-    MarkerKind, PROVIDER_IMAGE_MIME_TYPES, RenderedMarker, image_mime_from_extension,
+    AttachmentKind, AttachmentReference, PROVIDER_IMAGE_MIME_TYPES, image_mime_from_extension,
     image_mime_from_magic, is_provider_image_mime,
 };
 use zeroclaw_api::model_provider::ChatMessage;
@@ -914,10 +914,10 @@ pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
             // The user arm's delivered text: image attachment lines lift out
             // as image parts, non-image lines stay, and the count header
             // re-renders with the retained attachments.
-            let retained: Vec<RenderedMarker> = parts
+            let retained: Vec<AttachmentReference> = parts
                 .attachments
                 .iter()
-                .filter(|marker| marker.kind != MarkerKind::Image)
+                .filter(|marker| marker.kind != AttachmentKind::Image)
                 .cloned()
                 .collect();
             ImageMarkerSummary {
@@ -1170,7 +1170,7 @@ pub const MEDIA_PLACEHOLDER: &str = "(media attachment omitted)";
 pub fn strip_message_media(message: &ChatMessage) -> ChatMessage {
     if let Some(parts) = classify(&message.role, &message.content) {
         if parts.declared {
-            let emptied: Vec<RenderedMarker> = Vec::new();
+            let emptied: Vec<AttachmentReference> = Vec::new();
             return ChatMessage {
                 content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
                 ..message.clone()
@@ -1353,7 +1353,7 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                     && parts
                         .attachments
                         .iter()
-                        .any(|marker| marker.kind == MarkerKind::Audio)
+                        .any(|marker| marker.kind == AttachmentKind::Audio)
             }
             None => AUDIO_MARKER_RE.is_match(&m.content),
         })
@@ -1379,10 +1379,10 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                     // body.
                     return m.clone();
                 }
-                let retained: Vec<RenderedMarker> = parts
+                let retained: Vec<AttachmentReference> = parts
                     .attachments
                     .iter()
-                    .filter(|marker| marker.kind != MarkerKind::Audio)
+                    .filter(|marker| marker.kind != AttachmentKind::Audio)
                     .cloned()
                     .collect();
                 if retained.len() != parts.attachments.len() {
@@ -1500,7 +1500,7 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
             Some(parts) => {
                 parts.declared
                     && parts.attachments.iter().any(|marker| {
-                        marker.kind == MarkerKind::Image
+                        marker.kind == AttachmentKind::Image
                             && is_undeliverable_image_reference(&collapse_wrapped_marker(
                                 &marker.target,
                             ))
@@ -1530,11 +1530,11 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                     // body.
                     return m.clone();
                 }
-                let retained: Vec<RenderedMarker> = parts
+                let retained: Vec<AttachmentReference> = parts
                     .attachments
                     .iter()
                     .filter(|marker| {
-                        marker.kind != MarkerKind::Image
+                        marker.kind != AttachmentKind::Image
                             || !is_undeliverable_image_reference(&collapse_wrapped_marker(
                                 &marker.target,
                             ))
@@ -1640,7 +1640,7 @@ pub fn parse_user_message_image_refs(content: &str) -> (String, Vec<String>) {
         let mut refs = Vec::new();
         let mut retained = Vec::new();
         for marker in &parts.attachments {
-            if marker.kind == MarkerKind::Image {
+            if marker.kind == AttachmentKind::Image {
                 refs.push(marker.target.clone());
             } else {
                 retained.push(marker.clone());
@@ -1777,7 +1777,7 @@ fn strip_tool_result_image_markers(message: &ChatMessage) -> ChatMessage {
     else {
         return message.clone();
     };
-    let emptied: Vec<RenderedMarker> = Vec::new();
+    let emptied: Vec<AttachmentReference> = Vec::new();
     ChatMessage {
         content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
         ..message.clone()
@@ -1837,15 +1837,15 @@ async fn normalize_carrier_attachments(
     // Non-image attachments carry through untouched; image entries become the
     // successfully normalized URIs (in declaration order). Entries that could
     // not be loaded drop out of the list and are reported in the body note.
-    let mut rebuilt: Vec<RenderedMarker> = parts
+    let mut rebuilt: Vec<AttachmentReference> = parts
         .attachments
         .iter()
-        .filter(|marker| marker.kind != MarkerKind::Image)
+        .filter(|marker| marker.kind != AttachmentKind::Image)
         .cloned()
         .collect();
-    rebuilt.extend(normalized.data_uris.iter().map(|uri| RenderedMarker {
+    rebuilt.extend(normalized.data_uris.iter().map(|uri| AttachmentReference {
         target: uri.clone(),
-        kind: MarkerKind::Image,
+        kind: AttachmentKind::Image,
     }));
     let text = if normalized.skipped_count > 0 {
         append_skipped_image_note(&parts.text, normalized.skipped_count, refs.len())
@@ -2246,11 +2246,11 @@ pub fn omit_provider_image_ids(
             }
 
             if let Some(parts) = classify(&message.role, &message.content) {
-                let retained: Vec<RenderedMarker> = parts
+                let retained: Vec<AttachmentReference> = parts
                     .attachments
                     .iter()
                     .filter(|marker| {
-                        marker.kind != MarkerKind::Image
+                        marker.kind != AttachmentKind::Image
                             || !omitted.contains(&ProviderImageId::from_reference(&marker.target))
                     })
                     .cloned()
@@ -2473,11 +2473,11 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
         && parts.declared
     {
         let mut dropped = 0usize;
-        let retained: Vec<RenderedMarker> = parts
+        let retained: Vec<AttachmentReference> = parts
             .attachments
             .iter()
             .filter(|marker| {
-                if marker.kind == MarkerKind::Image && dropped < drop_here {
+                if marker.kind == AttachmentKind::Image && dropped < drop_here {
                     dropped += 1;
                     false
                 } else {
@@ -5402,10 +5402,10 @@ mod tests {
         assert_eq!(message_image_summary(&ordinary).image_refs, 1);
     }
 
-    fn image_marker(target: impl Into<String>) -> zeroclaw_api::media::RenderedMarker {
-        zeroclaw_api::media::RenderedMarker {
+    fn image_marker(target: impl Into<String>) -> zeroclaw_api::media::AttachmentReference {
+        zeroclaw_api::media::AttachmentReference {
             target: target.into(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         }
     }
 
@@ -5436,7 +5436,7 @@ mod tests {
                 parsed
                     .attachments
                     .into_iter()
-                    .filter(|m| m.kind == zeroclaw_api::media::MarkerKind::Image)
+                    .filter(|m| m.kind == zeroclaw_api::media::AttachmentKind::Image)
                     .map(|m| m.target)
                     .collect()
             })
@@ -6370,7 +6370,7 @@ mod tests {
         assert_eq!(parsed.attachments[0].target, inline_target);
         assert_eq!(
             parsed.attachments[0].kind,
-            zeroclaw_api::media::MarkerKind::Image
+            zeroclaw_api::media::AttachmentKind::Image
         );
         assert_eq!(parsed.text, body, "the body is byte-identical");
         assert!(
@@ -6412,13 +6412,13 @@ mod tests {
         // and a bare audio path is not actionable. (A legacy carrier's
         // body keeps its bytes verbatim, audio markers included.)
         let attachments = vec![
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: "/tmp/report.pdf".to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Document,
+                kind: zeroclaw_api::media::AttachmentKind::Document,
             },
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: "/tmp/note.wav".to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Audio,
+                kind: zeroclaw_api::media::AttachmentKind::Audio,
             },
         ];
         let envelope = serde_json::json!({
@@ -6449,7 +6449,7 @@ mod tests {
         );
         assert_eq!(
             parsed.attachments[0].kind,
-            zeroclaw_api::media::MarkerKind::Document
+            zeroclaw_api::media::AttachmentKind::Document
         );
         assert_eq!(parsed.text, "generated", "the body is verbatim");
         assert!(
@@ -11593,7 +11593,7 @@ mod tests {
         let refs: Vec<String> = parsed
             .attachments
             .into_iter()
-            .filter(|m| m.kind == zeroclaw_api::media::MarkerKind::Image)
+            .filter(|m| m.kind == zeroclaw_api::media::AttachmentKind::Image)
             .map(|m| m.target)
             .collect();
         assert_eq!(refs.len(), 1);
@@ -13058,8 +13058,8 @@ mod tests {
         let first = "data:image/png;base64,AAAA";
         let second = "data:image/png;base64,BBBB";
         let body = format!("quoted [IMAGE:{first}] and [IMAGE:{second}]\n  keep indentation\n");
-        let audio = RenderedMarker {
-            kind: MarkerKind::Audio,
+        let audio = AttachmentReference {
+            kind: AttachmentKind::Audio,
             target: "/tmp/clip.wav".to_string(),
         };
         let attachments = vec![image_marker(first), image_marker(second), audio.clone()];
@@ -13507,9 +13507,9 @@ mod tests {
             "<tool_result name=\"shell\">ls\n</tool_result>",
             &[
                 image_marker("/tmp/a.png"),
-                zeroclaw_api::media::RenderedMarker {
+                zeroclaw_api::media::AttachmentReference {
                     target: "/tmp/clip.ogg".to_string(),
-                    kind: zeroclaw_api::media::MarkerKind::Audio,
+                    kind: zeroclaw_api::media::AttachmentKind::Audio,
                 },
             ],
         );
@@ -13518,9 +13518,9 @@ mod tests {
         // The image line lifts; the audio line stays as a carried, non-image
         // attachment line, and the header count reflects what is left.
         let audio_line =
-            zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::AttachmentReference {
                 target: "/tmp/clip.ogg".to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Audio,
+                kind: zeroclaw_api::media::AttachmentKind::Audio,
             });
         assert_eq!(
             text.lines().take(3).collect::<Vec<_>>(),
@@ -13559,9 +13559,9 @@ mod tests {
         std::fs::write(&image_path, valid_png()).unwrap();
         let attachments = vec![
             image_marker(image_path.display().to_string()),
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: "/tmp/clip.ogg".to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Audio,
+                kind: zeroclaw_api::media::AttachmentKind::Audio,
             },
         ];
         let body = "tool text body";
@@ -13587,7 +13587,7 @@ mod tests {
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(
             parsed.attachments[0].kind,
-            zeroclaw_api::media::MarkerKind::Image
+            zeroclaw_api::media::AttachmentKind::Image
         );
         assert!(parsed.attachments[0].target.starts_with("data:image/"));
     }
