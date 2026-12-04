@@ -19,7 +19,7 @@ pub(crate) mod post_exec;
 pub(crate) mod progress;
 pub(crate) mod protocol_detect;
 pub(crate) mod provider_call;
-pub(crate) mod redact;
+pub(crate) use zeroclaw_infra::redact;
 pub(crate) mod repetition;
 pub(crate) mod results_collect;
 pub(crate) mod steering;
