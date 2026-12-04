@@ -2706,6 +2706,26 @@ mod tests {
     }
 
     #[test]
+    fn chat_contents_reads_declared_images_and_keeps_marker_like_body_literal() {
+        let text = "literal [IMAGE:data:image/png;base64,not-an-image]";
+        let image = "data:image/png;base64,cHJvdmlkZXItZml4dHVyZQ==";
+        let message = ChatMessage::user(text).with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: image.into(),
+            },
+        ]);
+        let (contents, _) = GeminiModelProvider::build_chat_contents(&[message], None).unwrap();
+        let wire = serde_json::to_value(&contents).unwrap();
+        assert_eq!(wire[0]["parts"][0]["text"], text);
+        assert_eq!(
+            wire[0]["parts"][1]["inline_data"]["data"],
+            "cHJvdmlkZXItZml4dHVyZQ=="
+        );
+        assert_eq!(wire[0]["parts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn build_parts_empty_string_returns_single_text_part() {
         let parts = build_parts("");
         assert_eq!(parts.len(), 1);
