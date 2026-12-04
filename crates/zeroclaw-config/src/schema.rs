@@ -18924,7 +18924,7 @@ pub struct MatrixConfig {
     /// of the turned-away message, plus an authorization hint. Blank values
     /// behave as unset. Unlike the Telegram owner notice there is no
     /// sender-echo guard: Matrix sends no public stub to the turned-away
-    /// sender, so the notice is the only signal — an operator testing from an
+    /// sender, so the notice is the only signal: an operator testing from an
     /// unauthorized MXID still receives it. Notices are throttled to one per
     /// (sender, room) pair per 5 minutes.
     #[tab(Behavior)]
