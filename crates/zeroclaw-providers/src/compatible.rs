@@ -2214,9 +2214,6 @@ struct RawResponseMessage {
 
 impl From<RawResponseMessage> for ResponseMessage {
     fn from(raw: RawResponseMessage) -> Self {
-        // Canonical field wins when both are present; the alias fills in only
-        // when the canonical name is absent or null.
-        let reasoning_content = raw.reasoning_content.or(raw.reasoning);
         let mut output_blocks = match &raw.content {
             Some(OpenAiAssistantContent::Text(text)) => {
                 vec![zeroclaw_api::model_provider::ProviderOutputBlock::Text { text: text.clone() }]
@@ -2226,16 +2223,14 @@ impl From<RawResponseMessage> for ResponseMessage {
         };
         if let Some(blocks) = &raw.thinking_blocks {
             output_blocks.splice(0..0, blocks.iter().flat_map(crate::output::content_blocks));
-        } else if let Some(reasoning) = &reasoning_content {
-            output_blocks.insert(
-                0,
-                zeroclaw_api::model_provider::ProviderOutputBlock::Reasoning {
-                    representation: "provider_replay".into(),
-                    bytes: reasoning.to_owned().into_bytes(),
-                    replay_requirement: "provider_defined".into(),
-                },
-            );
         }
+        drop(output_blocks.splice(
+            0..0,
+            crate::output::chat_reasoning_fields(
+                raw.reasoning_content.as_deref(),
+                raw.reasoning.as_deref(),
+            ),
+        ));
         if let Some(calls) = &raw.tool_calls {
             for call in calls {
                 output_blocks.extend(crate::output::chat_tool_metadata(
@@ -2249,7 +2244,8 @@ impl From<RawResponseMessage> for ResponseMessage {
         ResponseMessage {
             output_blocks,
             content: openai_assistant_content_plaintext(raw.content),
-            reasoning_content,
+            // Display/replay precedence does not discard the other raw fields.
+            reasoning_content: raw.reasoning_content.or(raw.reasoning),
             tool_calls: raw.tool_calls,
             thinking_blocks: raw.thinking_blocks,
         }
@@ -2538,11 +2534,19 @@ impl<'de> Deserialize<'de> for StreamDelta {
         D: serde::Deserializer<'de>,
     {
         let raw = RawStreamDelta::deserialize(deserializer)?;
+        let mut extensions = raw.extensions;
+        // The preferred field still drives the visible stream. Preserve a
+        // simultaneous alias as received content, not a second visible delta.
+        if raw.reasoning_content.is_some()
+            && let Some(reasoning) = &raw.reasoning
+        {
+            extensions.insert("reasoning".into(), reasoning.clone().into());
+        }
         Ok(StreamDelta {
             content: raw.content,
             reasoning_content: raw.reasoning_content.or(raw.reasoning),
             tool_calls: raw.tool_calls,
-            extensions: raw.extensions,
+            extensions,
         })
     }
 }
@@ -2889,7 +2893,37 @@ fn sse_choice_content_events(
                     .get("index")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(index as u64);
-                for block in crate::output::content_blocks(block) {
+                emit(
+                    ProviderOutputBlock::ProtocolMetadata {
+                        metadata: serde_json::json!({
+                            "kind":"partial_content", "protocol":"chat_completions",
+                            "type_name":"chat_completions.thinking_blocks", "component":"reasoning",
+                            "content":block,
+                        }),
+                    },
+                    Some(content_index),
+                );
+            }
+        } else if name == "reasoning" || (name == "reasoning_details" && value.is_array()) {
+            emit(
+                ProviderOutputBlock::ProtocolMetadata {
+                    metadata: serde_json::json!({
+                        "kind":"partial_content", "protocol":"chat_completions",
+                        "type_name":format!("chat_completions.{name}"), "component":"reasoning",
+                        "content":value,
+                    }),
+                },
+                None,
+            );
+        } else if name == "images"
+            && let Some(images) = value.as_array()
+        {
+            for (index, image) in images.iter().enumerate() {
+                let content_index = image
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(index as u64);
+                for block in crate::output::chat_image_blocks(image) {
                     emit(block, Some(content_index));
                 }
             }

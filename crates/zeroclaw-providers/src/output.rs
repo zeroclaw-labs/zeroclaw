@@ -9,6 +9,27 @@ pub(crate) mod chat_completions;
 #[cfg(test)]
 mod tests;
 
+/// Keep every buffered reasoning field independently of the public adapter's
+/// preferred display/replay projection. The received field name is its format.
+pub(crate) fn chat_reasoning_fields(
+    reasoning_content: Option<&str>,
+    reasoning: Option<&str>,
+) -> Vec<ProviderOutputBlock> {
+    [
+        ("reasoning_content", reasoning_content),
+        ("reasoning", reasoning),
+    ]
+    .into_iter()
+    .filter_map(|(representation, text)| {
+        text.map(|text| ProviderOutputBlock::Reasoning {
+            representation: representation.into(),
+            bytes: text.as_bytes().to_vec(),
+            replay_requirement: "provider_defined".into(),
+        })
+    })
+    .collect()
+}
+
 /// Chat Completions assistant fields outside the main content array. Unknown
 /// fields retain their original name and value; received media is never fetched.
 pub(crate) fn chat_assistant_extensions(
@@ -24,15 +45,8 @@ pub(crate) fn chat_assistant_extensions(
                 &serde_json::json!({"type":"audio","source":content}),
             )),
             ("images", serde_json::Value::Array(images)) => {
-                for mut image in images {
-                    // OpenRouter's separate image array has an implicit
-                    // image_url type; keep any explicitly supplied type.
-                    if let Some(fields) = image.as_object_mut()
-                        && fields.contains_key("image_url")
-                    {
-                        fields.entry("type").or_insert_with(|| "image_url".into());
-                    }
-                    blocks.extend(crate::output::content_blocks(&image));
+                for image in images {
+                    blocks.extend(chat_image_blocks(&image));
                 }
             }
             ("reasoning_details", content @ Value::Array(_)) => {
@@ -49,6 +63,18 @@ pub(crate) fn chat_assistant_extensions(
         }
     }
     blocks
+}
+
+/// The separate Chat Completions image array has an implicit image_url type.
+/// Explicit types and all extra fields still belong to the received content.
+pub(crate) fn chat_image_blocks(image: &Value) -> Vec<ProviderOutputBlock> {
+    let mut image = image.clone();
+    if let Some(fields) = image.as_object_mut()
+        && fields.contains_key("image_url")
+    {
+        fields.entry("type").or_insert_with(|| "image_url".into());
+    }
+    content_blocks(&image)
 }
 
 pub(crate) fn content_block(value: &Value) -> ProviderOutputBlock {

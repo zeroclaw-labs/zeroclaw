@@ -128,6 +128,18 @@ The shared schema also recognizes separate generated-image arrays and opaque
 `reasoning_details`. Inline image data retains its declared data-URI media type;
 opaque reasoning details retain their data and signatures as reasoning content.
 
+The compatible adapter preserves both buffered `reasoning_content` and
+`reasoning`, even when a signed `thinking_blocks` array takes precedence in its
+existing replay projection. Shared field and image projection helpers retain
+the original received values independently of that public preference.
+For streaming replies, a simultaneous reasoning alias is recorded without
+adding a second visible thinking delta. `thinking_blocks` and `reasoning_details`
+arriving in deltas remain partial, display-only observations; an overall stream
+completion does not establish a complete signed reasoning block. Separate image
+arrays use the same received-media projection as buffered replies and retain
+their stream coordinates. Unknown fields remain opaque content; URLs are never
+fetched by this projection.
+
 Bedrock's Converse adapter retains signed and redacted reasoning as complete
 wire blocks, alongside typed text, tool calls, received media and unknown union
 variants. Visible text keeps its existing trimming; stored text retains the

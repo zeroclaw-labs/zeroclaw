@@ -1118,7 +1118,13 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
             ]);
             if mode.starts_with("stream") {
                 let mut frames = vec![
-                    serde_json::json!({"model":"fixture-served","choices":[{"index":0,"delta":{"reasoning_content":"consider","content":content}}]}),
+                    serde_json::json!({"model":"fixture-served","choices":[{"index":0,"delta":{
+                        "reasoning_content":"consider","reasoning":"alternate\nraw","content":content,
+                        "thinking_blocks":[{"index":2,"type":"thinking","thinking":"signed thought","signature":"opaque-signature"}],
+                        "reasoning_details":[{"type":"reasoning.encrypted","data":"opaque-data","signature":"opaque-signature"}],
+                        "images":[{"index":3,"image_url":{"url":"data:image/png;base64,AAEC"},"future_image":7}],
+                        "future_field":{"retained":true}
+                    }}]}),
                     serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"fixture","arguments":"nu"}}]}}]}),
                     serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ll"}}]}}]}),
                 ];
@@ -1129,12 +1135,18 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                 if mode == "stream_complete" { wire.push_str("data: [DONE]\n\n"); }
                 return axum::response::IntoResponse::into_response(([("content-type", "text/event-stream")], wire));
             }
-            axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({
+            let mut response = serde_json::json!({
                 "model":"fixture-served","choices":[{"message":{
-                    "role":"assistant","content":content,"reasoning_content":"consider",
+                    "role":"assistant","content":content,"reasoning_content":"consider","reasoning":"alternate\nraw",
                     "tool_calls":[{"id":"call_fixture","type":"function","function":{"name":"fixture","arguments":"null"}}]
                 },"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":4}
-            })))
+            });
+            if mode == "thinking" {
+                response["choices"][0]["message"]["thinking_blocks"] = serde_json::json!([
+                    {"type":"thinking","thinking":"signed thought","signature":"opaque-signature"}
+                ]);
+            }
+            axum::response::IntoResponse::into_response(axum::Json(response))
         }
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1147,19 +1159,25 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
     for backend in ["sqlite", "jsonl"] {
         for mode in [
             "structured",
+            "thinking",
             "system",
             "history",
             "stream_complete",
             "stream_interrupted",
         ] {
             let h = Harness::new(backend);
-            let provider = crate::compatible::OpenAiCompatibleModelProvider::builder("fixture")
+            let builder = crate::compatible::OpenAiCompatibleModelProvider::builder("fixture")
                 .display_name("mistral")
                 .auth_style(crate::compatible::AuthStyle::Bearer)
                 .base_url(&format!("http://{address}/{mode}"))
                 .credential(None)
-                .with_native_tools(true)
-                .build();
+                .with_native_tools(true);
+            let provider = if mode == "thinking" {
+                builder.with_thinking_passthrough()
+            } else {
+                builder
+            }
+            .build();
             let messages = [ChatMessage::user("fixture")];
             scope_provider_capture(h.admission.clone(), async {
                 let dispatch = ProviderDispatch::from_ref(&provider);
@@ -1178,7 +1196,7 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                             .expect("text"),
                         "answer"
                     ),
-                    "structured" => {
+                    "structured" | "thinking" => {
                         let response = dispatch
                             .chat(
                                 ChatRequest {
@@ -1191,6 +1209,19 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                             )
                             .await
                             .expect("response");
+                        if mode == "thinking" {
+                            let replay: serde_json::Value = serde_json::from_str(
+                                response
+                                    .reasoning_content
+                                    .as_deref()
+                                    .expect("signed replay"),
+                            )
+                            .expect("signed JSON");
+                            assert_eq!(replay["signature"], "opaque-signature");
+                            assert_eq!(replay["thinking"], "signed thought");
+                        } else {
+                            assert_eq!(response.reasoning_content.as_deref(), Some("consider"));
+                        }
                         assert_eq!(
                             response.tool_calls[0].arguments, "{}",
                             "existing execution normalization remains"
@@ -1215,6 +1246,14 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                             .collect::<Vec<_>>()
                             .await;
                         assert_eq!(events.iter().all(Result::is_ok), mode == "stream_complete");
+                        let visible_reasoning: Vec<_> = events
+                            .iter()
+                            .filter_map(|event| match event {
+                                Ok(StreamEvent::TextDelta(chunk)) => chunk.reasoning.as_deref(),
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(visible_reasoning, ["consider"]);
                         assert_eq!(
                             events
                                 .iter()
@@ -1259,8 +1298,45 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
             );
             let mut raw_fragments = String::new();
             let mut saw_original_identity = false;
+            let mut reasoning_fields = std::collections::BTreeMap::new();
+            let mut partial_reasoning = std::collections::BTreeMap::new();
+            let mut captured_image = false;
+            let mut signed_thinking = false;
+            let mut future_field = false;
             for block in &stored.blocks {
                 match block {
+                    ResponseBlock::Reasoning {
+                        representation_kind,
+                        payload_ref,
+                        completion,
+                        replay_requirement,
+                    } => {
+                        if representation_kind.starts_with("chat_completions.") {
+                            assert_eq!(*completion, ContentCompletion::Partial);
+                            assert_eq!(replay_requirement, "display_only");
+                            let value: serde_json::Value = h.payload(payload_ref);
+                            if representation_kind == "chat_completions.thinking_blocks" {
+                                assert_eq!(value["content"]["index"], 2);
+                            }
+                            partial_reasoning.insert(representation_kind.as_str(), value);
+                        } else if representation_kind == "thinking" {
+                            let value: serde_json::Value = h.payload(payload_ref);
+                            assert_eq!(value["signature"], "opaque-signature");
+                            signed_thinking = true;
+                        } else {
+                            reasoning_fields.insert(
+                                representation_kind.as_str(),
+                                String::from_utf8(h.bytes(payload_ref)).expect("raw reasoning"),
+                            );
+                        }
+                    }
+                    ResponseBlock::Media {
+                        received: MediaReceived::Captured { representation_ref },
+                        ..
+                    } => {
+                        assert_eq!(h.bytes(representation_ref), [0, 1, 2]);
+                        captured_image = true;
+                    }
                     ResponseBlock::ToolCall { tool_call_ref } if !mode.starts_with("stream") => {
                         let call: serde_json::Value = h.payload(tool_call_ref);
                         let arguments_ref: StoredPayloadRef =
@@ -1273,10 +1349,15 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                         );
                     }
                     ResponseBlock::Other {
+                        type_name,
                         classified_body_ref,
                         ..
                     } => {
                         let value: serde_json::Value = h.payload(classified_body_ref);
+                        if type_name == "assistant.future_field" {
+                            assert_eq!(value["retained"], true);
+                            future_field = true;
+                        }
                         if value["type_name"] == "tool_call_identity" {
                             assert_eq!(value["fields"]["provider_call_id"], "call_fixture");
                             saw_original_identity = true;
@@ -1293,11 +1374,29 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                 }
             }
             if mode.starts_with("stream") {
+                assert_eq!(reasoning_fields["human_readable_delta"], "consider");
+                assert_eq!(
+                    partial_reasoning["chat_completions.reasoning"]["content"],
+                    "alternate\nraw"
+                );
+                assert_eq!(
+                    partial_reasoning["chat_completions.thinking_blocks"]["content"]["signature"],
+                    "opaque-signature"
+                );
+                assert_eq!(
+                    partial_reasoning["chat_completions.reasoning_details"]["content"][0]["data"],
+                    "opaque-data"
+                );
+                assert!(captured_image);
+                assert!(future_field);
                 assert_eq!(
                     raw_fragments, "null",
                     "interruption retains received tool arguments"
                 );
             } else {
+                assert_eq!(reasoning_fields["reasoning_content"], "consider");
+                assert_eq!(reasoning_fields["reasoning"], "alternate\nraw");
+                assert_eq!(signed_thinking, mode == "thinking");
                 assert!(saw_original_identity);
             }
         }
