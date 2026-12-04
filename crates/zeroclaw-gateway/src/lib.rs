@@ -1696,7 +1696,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                         security: &security,
                         built: all_tools_result,
                         // The gateway registers no skills today; unifying the two
-                        // skill loaders through this seam is the Epic F follow-up.
+                        // skill loaders through this seam is follow-up work.
                         skills: &[],
                         runtime: Arc::clone(&runtime),
                         caller_allowed: None,
@@ -1866,7 +1866,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             security: &security,
             built: agent_tools_result,
             // Same divergence note as the dashboard seed: no skills on the
-            // gateway until Epic F unifies the loaders.
+            // gateway until the two skill loaders are unified.
             skills: &[],
             runtime: Arc::clone(&runtime),
             caller_allowed: None,
@@ -2508,7 +2508,9 @@ pub async fn run_gateway_with_plugin_webhooks(
         pairing,
         trust_forwarded_headers: config.gateway.trust_forwarded_headers,
         rate_limiter,
-        auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::new()),
+        auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::with_max_keys(
+            rate_limit_max_keys,
+        )),
         idempotency_store,
         #[cfg(feature = "channel-whatsapp-cloud")]
         whatsapp: whatsapp_channel,
@@ -2756,6 +2758,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/memory", post(api::handle_api_memory_store))
         .route("/api/memory/{key}", delete(api::handle_api_memory_delete))
         .route("/api/cost", get(api::handle_api_cost))
+        .route(
+            "/api/openrouter/credits",
+            get(api::handle_api_openrouter_credits),
+        )
         .route("/api/cli-tools", get(api::handle_api_cli_tools))
         .route("/api/channels", get(api::handle_api_channels))
         .route(
@@ -3959,26 +3965,32 @@ fn authorize_webhook_request(
     let mut secret_verified = false;
 
     if require_pairing {
-        if let Err(e) = state.auth_limiter.check_rate_limit(&rate_key) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"rate_key": rate_key})),
-                "webhook: auth rate limit exceeded for"
-            );
-            let err = serde_json::json!({
-                "error": format!("Too many auth attempts. Try again in {}s.", e.retry_after_secs),
-                "retry_after": e.retry_after_secs,
-            });
-            return Err((StatusCode::TOO_MANY_REQUESTS, Json(err)));
-        }
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
-        if !state.pairing.is_authenticated(token) {
+        let authenticated = match state
+            .auth_limiter
+            .check_paired_bearer(&rate_key, || state.pairing.token_is_paired(token))
+        {
+            Ok(authenticated) => authenticated,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"rate_key": rate_key})),
+                    "webhook: auth rate limit exceeded for"
+                );
+                let err = serde_json::json!({
+                    "error": format!("Too many auth attempts. Try again in {}s.", e.retry_after_secs),
+                    "retry_after": e.retry_after_secs,
+                });
+                return Err((StatusCode::TOO_MANY_REQUESTS, Json(err)));
+            }
+        };
+        if !authenticated {
             state.auth_limiter.record_attempt(&rate_key);
             ::zeroclaw_log::record!(
                 WARN,
@@ -4884,8 +4896,15 @@ async fn dispatch_gateway_turn_streaming_with_agent(
 ) -> anyhow::Result<String> {
     let config = state.config.read().clone();
     let agent_alias = require_gateway_chat_agent_alias(&config, agent_override)?;
+    // Same lifecycle authority the WebSocket turn passes: tools built for this
+    // turn, notably a plugin's `dispatch.wake`, admit and pin their targets
+    // against it rather than running without a lease.
+    let execution_capability = zeroclaw_runtime::AgentExecutionCapability::from_parts(
+        state.config.clone(),
+        state.agent_lifecycle.clone(),
+    );
     let mut agent =
-        zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel(
+        zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
             state.config.clone(),
             &agent_alias,
             None,
@@ -4895,6 +4914,7 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             state.sop_engine.clone(),
             state.sop_audit.clone(),
             Some(state.canvas_store.clone()),
+            Some(execution_capability),
         )
         .await?;
     #[cfg(test)]
@@ -5421,11 +5441,45 @@ fn gmail_bearer_matches(provided: &str, secret: &str) -> bool {
     zeroclaw_config::pairing::constant_time_eq(provided, secret)
 }
 
+#[cfg(feature = "channel-email")]
+fn gmail_webhook_authorized(
+    configured_secret: &str,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), &'static str> {
+    let secret = configured_secret.trim();
+    if secret.is_empty() {
+        return Err("Gmail push webhook_secret is not configured");
+    }
+    let provided_bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|auth| auth.strip_prefix("Bearer "));
+    let authorized = provided_bearer.is_some_and(|tok| gmail_bearer_matches(tok, secret))
+        || query_token.is_some_and(|tok| gmail_bearer_matches(tok, secret));
+    if authorized {
+        Ok(())
+    } else {
+        Err("Unauthorized")
+    }
+}
+
+#[cfg(feature = "channel-email")]
+#[derive(serde::Deserialize, Default)]
+struct GmailWebhookQuery {
+    token: Option<String>,
+}
+
 /// POST /webhook/gmail — incoming Gmail Pub/Sub push notification
+///
+/// Accepts the configured `webhook_secret` either via `Authorization: Bearer <secret>`
+/// or as the `?token=<secret>` query parameter (Google Cloud Pub/Sub's documented
+/// shared-secret push-endpoint pattern).
 #[cfg(feature = "channel-email")]
 async fn handle_gmail_push_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<GmailWebhookQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
     let Some(ref gmail_push) = state.gmail_push else {
@@ -5443,28 +5497,23 @@ async fn handle_gmail_push_webhook(
         );
     }
 
-    // Authenticate the webhook request using a shared secret.
-    let secret = gmail_push.config.webhook_secret.clone();
-    if !secret.is_empty() {
-        let provided = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|auth| auth.strip_prefix("Bearer "))
-            .unwrap_or("");
-
-        if !gmail_bearer_matches(provided, &secret) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"channel": "gmail_push"})),
-                "webhook: unauthorized request"
-            );
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Unauthorized"})),
-            );
-        }
+    // Authenticate the webhook request using a shared secret (fail closed when unconfigured).
+    if let Err(err_msg) = gmail_webhook_authorized(
+        &gmail_push.config.webhook_secret,
+        &headers,
+        query.token.as_deref(),
+    ) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"channel": "gmail_push", "reason": err_msg})),
+            "webhook: rejected gmail push request"
+        );
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": err_msg})),
+        );
     }
 
     let body_str = String::from_utf8_lossy(&body);
@@ -5567,8 +5616,17 @@ fn require_gateway_admin_token(
 async fn handle_admin_shutdown(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    require_localhost(&peer)?;
+    let trust_forwarded = state.config.read().gateway.trust_forwarded_headers;
+    if !request_is_local(Some(peer), &headers, trust_forwarded) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Admin endpoints are restricted to localhost"
+            })),
+        ));
+    }
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -5629,12 +5687,19 @@ async fn handle_admin_reload(
     // unless the operator opted in via `gateway.allow_remote_admin`, and even
     // then must pass pairing auth — which requires pairing to be enabled, so
     // opting in without pairing is rejected rather than left unauthenticated.
-    let allow_remote = state.config.read().gateway.allow_remote_admin;
+    let (allow_remote, trust_forwarded) = {
+        let cfg = state.config.read();
+        (
+            cfg.gateway.allow_remote_admin,
+            cfg.gateway.trust_forwarded_headers,
+        )
+    };
     // Source pairing status from the guard `require_auth` consults, not the
     // raw config field, so the gate's `RequireAuth` decision can never
     // diverge from what `require_auth` will actually enforce.
     let require_pairing = state.pairing.require_pairing();
-    match admin_reload_gate(peer.ip().is_loopback(), allow_remote, require_pairing) {
+    let is_local = request_is_local(Some(peer), &headers, trust_forwarded);
+    match admin_reload_gate(is_local, allow_remote, require_pairing) {
         AdminReloadGate::Allow => {}
         AdminReloadGate::RequireAuth => api::require_auth(&state, &headers)?,
         AdminReloadGate::Forbidden => {
@@ -11182,6 +11247,164 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
+    async fn webhook_sse_production_agent_tools_admit_against_the_gateway_lifecycle() {
+        // The streamed constructor must hand its tools the gateway's lifecycle
+        // authority, as the WebSocket turn does. A plugin's `dispatch.wake`
+        // pins and leases its target through it; `send_message_to_peer` admits
+        // its recipient through the same capability, which this fixture can
+        // drive without a WASM backend. With the recipient reserved for
+        // deletion the send must be refused; without the capability it was
+        // queued for an agent that is being deleted.
+        use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig};
+        use zeroclaw_config::policy::AutonomyLevel;
+
+        let peer_tool_stream = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_peer\",\"type\":\"function\",\"function\":{\"name\":\"send_message_to_peer\",\"arguments\":\"{\\\"channel\\\":\\\"telegram.prod\\\",\\\"target\\\":\\\"peer\\\",\\\"message\\\":\\\"hello\\\"}\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+data: [DONE]\n\n";
+        let request_bodies = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let responses = Arc::new(vec![
+            peer_tool_stream.to_string(),
+            PRODUCTION_FIXTURE_FINAL_STREAM.to_string(),
+            peer_tool_stream.to_string(),
+            PRODUCTION_FIXTURE_FINAL_STREAM.to_string(),
+        ]);
+        let app = {
+            let request_bodies = Arc::clone(&request_bodies);
+            Router::new().route(
+                "/v1/chat/completions",
+                post(
+                    move |axum::extract::Json(request): axum::extract::Json<serde_json::Value>| {
+                        let request_bodies = Arc::clone(&request_bodies);
+                        let responses = Arc::clone(&responses);
+                        async move {
+                            let index = {
+                                let mut bodies = request_bodies.lock();
+                                bodies.push(request);
+                                bodies.len() - 1
+                            };
+                            let body = responses
+                                .get(index)
+                                .or_else(|| responses.last())
+                                .cloned()
+                                .unwrap_or_default();
+                            (
+                                [(
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("text/event-stream"),
+                                )],
+                                Body::from(body),
+                            )
+                                .into_response()
+                        }
+                    },
+                ),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind recording provider fixture");
+        let address = listener.local_addr().expect("recording fixture address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve recording provider fixture");
+        });
+
+        // The recipient answers from its own provider, so a delivered message's
+        // turn cannot consume the sender's scripted responses.
+        let peer_provider = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
+        let tmp = tempfile::tempdir().expect("production gateway temp dir");
+        let (state, _tracker) =
+            production_sse_state(&tmp, &format!("http://{address}/v1"), 1.0, false);
+        {
+            let mut config = state.config.read().clone();
+            config.tools.optional = vec!["send_message_to_peer".to_string()];
+            let risk = config
+                .risk_profiles
+                .get_mut("fixture")
+                .expect("fixture risk profile");
+            risk.level = AutonomyLevel::Full;
+            risk.allowed_tools = vec!["send_message_to_peer".to_string()];
+            config
+                .runtime_profiles
+                .get_mut("fixture")
+                .expect("fixture runtime profile")
+                .max_tool_iterations = 2;
+            let web = config.agents.get_mut("web").expect("web agent");
+            web.channels = vec!["telegram.prod".into()];
+            let mut peer = web.clone();
+            peer.workspace.path = Some(tmp.path().join("peer-workspace"));
+            peer.model_provider = "custom.peer".into();
+            config.agents.insert("peer".to_string(), peer);
+            let mut peer_provider_config = config
+                .providers
+                .models
+                .custom
+                .get("fixture")
+                .expect("fixture provider")
+                .clone();
+            peer_provider_config.base.uri = Some(peer_provider.base_url());
+            config
+                .providers
+                .models
+                .custom
+                .insert("peer".to_string(), peer_provider_config);
+            config.peer_groups.insert(
+                "mesh".to_string(),
+                PeerGroupConfig {
+                    channel: "telegram".into(),
+                    agents: vec![AgentAlias::new("web"), AgentAlias::new("peer")],
+                    ..PeerGroupConfig::default()
+                },
+            );
+            state.config_authority.publish_for_test(config);
+        }
+
+        // The fixture does not echo tool results back into the next request,
+        // so the send is observed through its durable effect: a delivered
+        // peer message registers an inbox task for the recipient before the
+        // tool returns.
+        let data_dir = state.config.read().data_dir.clone();
+        let peer_tasks = || async {
+            zeroclaw_runtime::control_plane::ControlPlaneHandle::open(&data_dir)
+                .expect("open the gateway task store")
+                .store
+                .list_by_agent("peer")
+                .await
+                .expect("list peer tasks")
+        };
+
+        let deletion = state
+            .agent_lifecycle
+            .begin_delete("peer")
+            .expect("an idle peer can be reserved for deletion");
+        let text = collect_production_sse(&state, "message the peer", "peer-delete").await;
+        assert!(text.contains("event: done"), "{text}");
+        assert_eq!(
+            request_bodies.lock().len(),
+            2,
+            "one tool round, then the answer"
+        );
+        assert!(
+            peer_tasks().await.is_empty(),
+            "a peer reserved for deletion must not be sent a message"
+        );
+
+        // Control: with the reservation rolled back the same turn delivers,
+        // so the refusal above came from admission, not from a tool that
+        // never ran.
+        drop(deletion);
+        let text = collect_production_sse(&state, "message the peer", "peer-delete").await;
+        assert!(text.contains("event: done"), "{text}");
+        assert_eq!(
+            peer_tasks().await.len(),
+            1,
+            "an admitted peer send registers one inbox task"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn webhook_sse_production_budget_exhaustion_skips_provider_request() {
         let fixture = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
         let tmp = tempfile::tempdir().expect("production gateway temp dir");
@@ -13299,6 +13522,31 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
+    async fn shared_overflow_preserves_verified_webhook_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = admin_paircode_state(&tmp, false, false);
+        let token = format!("zc_{}", generate_test_secret());
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            std::slice::from_ref(&token),
+            PairingCodePolicy::default(),
+        ));
+        state.auth_limiter = Arc::new(auth_rate_limit::AuthRateLimiter::with_max_keys(1));
+        let peer: SocketAddr = "192.0.2.2:1234".parse().unwrap();
+        for _ in 0..auth_rate_limit::MAX_ATTEMPTS {
+            state.auth_limiter.record_attempt("192.0.2.1");
+        }
+        assert!(state.auth_limiter.check_rate_limit("192.0.2.1").is_err());
+        for _ in 0..auth_rate_limit::MAX_ATTEMPTS {
+            state.auth_limiter.record_attempt("192.0.2.2");
+        }
+        let rejected = authorize_webhook_request(&state, peer, &HeaderMap::new()).unwrap_err();
+        assert_eq!(rejected.0, StatusCode::TOO_MANY_REQUESTS);
+        let valid = authorize_webhook_request(&state, peer, &bearer_headers(&token)).unwrap();
+        assert!(valid.pairing_verified);
+    }
+
+    #[tokio::test]
     async fn sop_dispatch_succeeds_with_paired_bearer_token() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut state, provider) = webhook_sop_state(&tmp, "/sop/deploy");
@@ -15001,6 +15249,48 @@ data: [DONE]\n\n";
         ));
         let err = require_localhost(&peer).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(feature = "channel-email")]
+    #[test]
+    fn gmail_webhook_authorization_fails_closed_and_accepts_bearer_or_query_token() {
+        let empty_headers = HeaderMap::new();
+        // Empty or whitespace-only configured secret must fail closed.
+        assert_eq!(
+            gmail_webhook_authorized("", &empty_headers, None),
+            Err("Gmail push webhook_secret is not configured")
+        );
+        assert_eq!(
+            gmail_webhook_authorized("   ", &empty_headers, Some("anything")),
+            Err("Gmail push webhook_secret is not configured")
+        );
+        // Valid Pub/Sub `?token=` query parameter succeeds.
+        assert!(gmail_webhook_authorized("s3cr3t", &empty_headers, Some("s3cr3t")).is_ok());
+        assert!(gmail_webhook_authorized("s3cr3t", &empty_headers, Some("wrong")).is_err());
+
+        // Valid `Authorization: Bearer` header succeeds.
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer s3cr3t"),
+        );
+        assert!(gmail_webhook_authorized("s3cr3t", &bearer_headers, None).is_ok());
+    }
+
+    #[test]
+    fn request_is_local_respects_forwarded_headers_for_admin_routes() {
+        let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 44321)));
+        let mut proxied = HeaderMap::new();
+        proxied.insert(
+            "X-Forwarded-For",
+            axum::http::HeaderValue::from_static("203.0.113.42"),
+        );
+        // With trust_forwarded_headers = true, reverse-proxied traffic is NOT local.
+        assert!(!request_is_local(loopback, &proxied, true));
+        // Direct loopback without forwarded headers stays local.
+        assert!(request_is_local(loopback, &HeaderMap::new(), true));
+        // With trust_forwarded_headers = false, raw peer IP decides.
+        assert!(request_is_local(loopback, &proxied, false));
     }
 
     #[test]

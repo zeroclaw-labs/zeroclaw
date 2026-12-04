@@ -24,8 +24,9 @@ import ChatWorkspace from '@/pages/ChatWorkspace';
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
-import { resolveContextBarState } from '@/lib/contextBar';
+import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
+import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
@@ -42,6 +43,12 @@ const markdownComponents: Components = {
 };
 
 /** Format token count with commas (e.g., 12345 -> "12,345"). */
+/** Grow the message box to fit its text, up to the height at which it scrolls. */
+function fitComposerHeight(field: HTMLTextAreaElement): void {
+  field.style.height = 'auto';
+  field.style.height = `${Math.min(field.scrollHeight, 200)}px`;
+}
+
 function fmtTokens(n: number): string {
   return n.toLocaleString();
 }
@@ -60,14 +67,38 @@ function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens, 
   );
   if (!state) return null;
 
-  // Reuse the separator cells so measured and derived labels have equal width.
+  // Keep the approx marker in a fixed slot so measured and derived labels have
+  // equal width.
   const approx = contextInputTokensSource === 'estimate' || contextInputTokensSource === 'calibrated' ? '~' : ' ';
-  const label = `${t('agent.context_usage')}:${approx}${fmtTokens(state.used).padStart(7)} / ${fmtTokens(state.denominator).padStart(7)}  [${state.cells}] ${approx}${state.percent.toFixed(0)}%`;
+  const counts = `${t('agent.context_usage')}:${approx}${fmtTokens(state.used).padStart(7)} / ${fmtTokens(state.denominator).padStart(7)}`;
 
   return (
     <div className="px-4 py-1.5 border-b text-[11px] font-mono flex items-center gap-2" style={{ borderColor: 'var(--pc-border)', background: 'var(--pc-bg-surface)' }}>
       <BarChart2 className="h-3 w-3 shrink-0" style={{ color: 'var(--pc-text-muted)' }} />
-      <span style={{ color: 'var(--pc-text-secondary)' }}>{label}</span>
+      <span style={{ color: 'var(--pc-text-secondary)' }}>
+        {counts}  [
+        {/* Draw the meter with CSS cells: the █/░ glyphs are missing from the
+            bundled web font, so Chrome falls back per glyph and the filled and
+            empty blocks can end up different heights. */}
+        <span
+          aria-hidden="true"
+          data-context-bar-trim={state.trimMarkerIndex ?? undefined}
+          className="inline-flex align-middle mx-[0.15em]"
+          style={{ height: '0.8em', gap: '1px' }}
+        >
+          {Array.from({ length: CONTEXT_BAR_WIDTH }, (_, index) => (
+            <span
+              key={index}
+              style={{
+                width: '0.5em',
+                background: index < state.filled ? 'var(--pc-text-secondary)' : 'var(--pc-hover-strong)',
+                borderLeft: index === state.trimMarkerIndex ? '1px solid var(--pc-text-primary)' : undefined,
+              }}
+            />
+          ))}
+        </span>
+        ] {approx}{state.percent.toFixed(0)}%
+      </span>
     </div>
   );
 }
@@ -161,13 +192,18 @@ export interface AgentChatStatus {
  * `onStatus` lets the host (the workspace) observe live typing / message-count
  * changes per pane without itself subscribing to the agent context — used to
  * drive the streaming and unread indicators in the tab bar.
+ *
+ * `takeUrlPrompt` is given to the one pane a `?q=` link opened. It returns the
+ * link's prompt the first time it is called and null after that.
  */
 export function AgentChatInner({
   agentAlias,
   onStatus,
+  takeUrlPrompt,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
+  takeUrlPrompt?: () => string | null;
 }) {
   const {
     messages,
@@ -209,6 +245,9 @@ export function AgentChatInner({
   // With one conversation per socket, no socket is open between
   // conversations, and a message is what opens the next one.
   const canSend = connected || startsConversationOnSend;
+  // Nothing can be typed while the conversation is connecting, still loading,
+  // or mid-turn.
+  const composerDisabled = !canSend || typing || !hydrated;
 
   // Keyed by conversation, not just alias: with the same agent open in two
   // panes an alias-only key would make both share one draft, so typing in one
@@ -252,7 +291,7 @@ export function AgentChatInner({
     saveDraftRef.current(value);
   }, [writeInput]);
   const [showModelDropdown, setShowModelDropdown] = useState(false);
-  // Slash-command autocomplete popover (#7137). Shown while the input begins
+  // Slash-command autocomplete popover. Shown while the input begins
   // with a single '/' and the token still matches at least one command.
   const [showCommandHint, setShowCommandHint] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -279,7 +318,7 @@ export function AgentChatInner({
   // The decision is based on the pane's current distance from the bottom, not
   // on the input gesture that produced it, so wheel, touch, keyboard, and
   // native scrollbar drags all behave the same — and the component's own
-  // scroll-to-bottom cannot be mistaken for a manual scroll-up (#9562).
+  // scroll-to-bottom cannot be mistaken for a manual scroll-up.
   const followTailRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
@@ -295,13 +334,43 @@ export function AgentChatInner({
     writeInput(draft);
   }, [draftKey, draft, writeInput]);
 
-  // A message that never reached a conversation comes back to the composer,
-  // ahead of anything typed since.
+  // Text that reaches the composer from outside it goes ahead of anything
+  // typed since, and is kept as the conversation's draft like a keystroke.
+  const prependToComposer = useCallback((text: string) => {
+    applyInput((typed) => (typed ? `${text}\n${typed}` : text));
+  }, [applyInput]);
+
+  // A message that never reached a conversation comes back to the composer.
   useEffect(() => {
     if (unsentMessage === null) return;
-    applyInput((typed) => (typed ? `${unsentMessage}\n${typed}` : unsentMessage));
+    prependToComposer(unsentMessage);
     takeUnsentMessage();
-  }, [unsentMessage, applyInput, takeUnsentMessage]);
+  }, [unsentMessage, prependToComposer, takeUnsentMessage]);
+
+  // A prompt the page URL carried (`?q=`) is put in the composer and left
+  // there: a link can fill the box, and only the operator's Enter sends it.
+  const [focusComposerWhenReady, setFocusComposerWhenReady] = useState(false);
+  useEffect(() => {
+    const prompt = takeUrlPrompt?.();
+    if (!prompt) return;
+    prependToComposer(prompt);
+    setFocusComposerWhenReady(true);
+  }, [takeUrlPrompt, prependToComposer]);
+
+  // A disabled field cannot take focus, so the caret goes to the end of the
+  // prompt once the conversation has loaded and the composer can be typed in.
+  // The box grows to the prompt as it does for typed text, so a prompt of
+  // several lines is in view before it can be sent.
+  useEffect(() => {
+    if (!focusComposerWhenReady || composerDisabled) return;
+    const field = inputRef.current;
+    if (field) {
+      fitComposerHeight(field);
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+    }
+    setFocusComposerWhenReady(false);
+  }, [focusComposerWhenReady, composerDisabled]);
 
   // Report live status (typing + message count) up to the host workspace so it
   // can render streaming / unread indicators in the tab bar. Fires on every
@@ -310,6 +379,32 @@ export function AgentChatInner({
   useEffect(() => {
     onStatus?.({ typing, messageCount: messages.length });
   }, [typing, messages.length, onStatus]);
+
+  // The message box is disabled for the whole turn, which drops the focus
+  // handleSend gave it. Give it back when the turn ends, unless this pane is
+  // hidden or the user focused something else meanwhile.
+  const refocusArmedRef = useRef(false);
+  const composerActionRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const el = inputRef.current;
+    const action = nextChatInputRefocus({
+      armed: refocusArmedRef.current,
+      typing,
+      // Same readiness as the textarea's `disabled` prop: with one conversation
+      // per socket, a close mid-turn leaves the box usable while disconnected.
+      inputEnabled: canSend && hydrated,
+      inputVisible: el !== null && el.getClientRects().length > 0,
+      focusOwner: chatInputFocusOwner(
+        document.activeElement,
+        document.body,
+        el,
+        composerActionRef.current?.querySelector('button') ?? null,
+      ),
+    });
+    if (action === 'arm') refocusArmedRef.current = true;
+    if (action === 'focus' || action === 'skip') refocusArmedRef.current = false;
+    if (action === 'focus') el?.focus();
+  }, [typing, canSend, hydrated]);
 
   const scrollToTail = useCallback(() => {
     const pane = messagesContainerRef.current;
@@ -332,9 +427,9 @@ export function AgentChatInner({
 
   // Scroll to the tail on new messages / streaming, but only while the reader
   // is following. Reading the position instead of tracking gestures is what
-  // lets a manual scroll-up survive the stream (#9562).
+  // lets a manual scroll-up survive the stream.
   // Note: WebSocket lifecycle, hydration, and tool_call/tool_result handling
-  // moved to AgentContext (PR #6101). Tool activity is filtered at render
+  // moved to AgentContext. Tool activity is filtered at render
   // time below using `showToolActivity`, not at the message-handler layer.
   useEffect(() => {
     if (!followTailRef.current) return;
@@ -380,7 +475,7 @@ export function AgentChatInner({
   }, [modelMenuOpen]);
 
   /**
-   * Slash-command dispatcher (#7137). Returns true when `trimmed` was handled
+   * Slash-command dispatcher. Returns true when `trimmed` was handled
    * as a command (and therefore must NOT be sent to the model as a prompt).
    * Commands drive existing session primitives — clear/reset and model switch —
    * and surface their feedback as local info messages, never to the gateway.
@@ -401,7 +496,7 @@ export function AgentChatInner({
 
       // Was an alias for /clear, which deleted the conversation. Now that an
       // agent can hold several, "new" means what it says: start another one and
-      // leave this one on the gateway (issue #7543).
+      // leave this one on the gateway.
       case 'new':
         if (!startNewSession()) {
           addLocalMessage(t('agent.sessions_unavailable'));
@@ -448,7 +543,7 @@ export function AgentChatInner({
           return true;
         }
         // switchModel silently no-ops while another switch is in flight, which
-        // looks like the command was ignored. Surface that state explicitly. #7137
+        // looks like the command was ignored. Surface that state explicitly.
         if (modelLoading) {
           addLocalMessage(t('agent.cmd_model_busy'));
           return true;
@@ -484,12 +579,12 @@ export function AgentChatInner({
     // Slash commands are dispatched BEFORE the connectivity check so purely
     // local commands like /help still work during transient disconnects.
     // Network-dependent commands (/clear, /model) self-recover via their own
-    // reconnect paths inside the context. #7137
+    // reconnect paths inside the context.
     if (command) {
       runCommand(trimmed);
     } else {
       if (!canSend) return;
-      // `//` is the documented escape for a literal leading slash (#7223);
+      // `//` is the documented escape for a literal leading slash;
       // strip one `/` so `//foo` is sent to the agent as `/foo`.
       sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed);
     }
@@ -600,8 +695,7 @@ export function AgentChatInner({
     // the token no longer matches any command.
     const showHint = /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0;
     setShowCommandHint(showHint);
-    e.target.style.height = 'auto';
-    e.target.style.height = `${Math.min(e.target.scrollHeight, 200)}px`;
+    fitComposerHeight(e.target);
   };
 
   // Apply a command from the autocomplete popover: fill the input with the
@@ -711,7 +805,7 @@ export function AgentChatInner({
   };
 
   return (
-    /* translate="no" / notranslate (#7057): browser auto-translation (e.g.
+    /* translate="no" / notranslate: browser auto-translation (e.g.
        Chrome → Google Translate) rewrites text nodes into <font> wrappers.
        React reconciliation then trips "Failed to execute 'removeChild' on
        'Node'" and unmounts the view. The crash repro surface spans every
@@ -829,7 +923,6 @@ export function AgentChatInner({
         </div>
       </div>
 
-      {/* Connection status bar */}
       {error && (
         <div className="px-4 py-2 border-b border-status-error/20 bg-status-error/10 text-status-error flex items-center gap-2 text-sm animate-fade-in">
           <AlertCircle className="h-4 w-4 shrink-0" />
@@ -849,7 +942,6 @@ export function AgentChatInner({
         </div>
       )}
 
-      {/* Chat toolbar */}
       {messages.length > 0 && (
         <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
           <Button
@@ -969,14 +1061,13 @@ export function AgentChatInner({
         )}
       </div>
 
-      {/* Tool approval banner — supervised-mode consent prompt (#6522). */}
+      {/* Tool approval banner — supervised-mode consent prompt. */}
       {pendingApproval && (
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
       )}
 
-      {/* Input area */}
       <div className="border-t border-pc-border bg-pc-surface p-4">
-        {/* Slash-command autocomplete popover (#7137) */}
+        {/* Slash-command autocomplete popover */}
         {showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">
             <div
@@ -1052,10 +1143,13 @@ export function AgentChatInner({
                 : typing
                   ? t('agent.running')
                   : t('agent.type_message')}
-            disabled={!canSend || typing || !hydrated}
+            disabled={composerDisabled}
             className="flex-1 px-4 text-sm resize-none rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-muted transition-colors focus:outline-none focus:border-pc-accent focus:ring-2 focus:ring-pc-accent/30 disabled:opacity-40"
             style={{ minHeight: '40px', maxHeight: '200px', paddingTop: '9px', paddingBottom: '9px' }}
           />
+          {/* Stop and Send render as the same <button>; the refocus effect
+              reads it here so pressing Stop still returns focus to the box. */}
+          <span ref={composerActionRef} className="contents">
           {typing ? (
             <Button
               variant="danger"
@@ -1079,6 +1173,7 @@ export function AgentChatInner({
               <Send className="h-4 w-4" />
             </Button>
           )}
+          </span>
         </div>
         <div className="flex items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
           <div className="flex items-center gap-2">
@@ -1114,7 +1209,7 @@ export function AgentChatInner({
 // typing into the input does not re-render every existing message (and
 // re-run ReactMarkdown on each one). Keep the prop surface small and pass
 // `isCopied` rather than the parent's full copiedId so only the affected
-// row re-renders when the copy indicator flips. See #5125.
+// row re-renders when the copy indicator flips.
 interface MessageItemProps {
   msg: ChatMessage;
   idx: number;
