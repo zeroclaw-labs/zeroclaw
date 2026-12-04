@@ -195,23 +195,7 @@ pub const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
 /// placeholders keeps the plain-text formula. Single-sourced so the history
 /// and system-floor estimates stay in lock-step.
 fn estimate_message_tokens(message: &ChatMessage, disposition: ImageMarkerDisposition) -> usize {
-    let metadata_bytes = message
-        .tool_calls
-        .iter()
-        .map(|call| {
-            call.id.len()
-                + call.name.len()
-                + call.arguments.len()
-                + call
-                    .extra_content
-                    .as_ref()
-                    .map_or(0, |extra| extra.to_string().len())
-        })
-        .sum::<usize>()
-        + message.tool_result.as_ref().map_or(0, |result| {
-            result.tool_call_id.len() + result.tool_name.len()
-        })
-        + message.reasoning_content.as_ref().map_or(0, String::len);
+    let metadata_bytes = message.context_text_bytes() - message.content.len();
     let text_estimate = (message.content.len() + metadata_bytes).div_ceil(4) + 4;
     if disposition == ImageMarkerDisposition::Literal {
         return text_estimate;
