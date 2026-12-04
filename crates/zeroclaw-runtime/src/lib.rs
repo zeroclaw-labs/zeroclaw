@@ -12,7 +12,7 @@ mod generated_locales;
 pub mod identity;
 pub mod live_config_authority;
 pub mod migration;
-pub mod util;
+pub use zeroclaw_infra::util;
 
 pub mod agent;
 pub mod agent_lifecycle;
@@ -26,7 +26,7 @@ pub mod cron;
 pub mod daemon;
 pub mod doctor;
 pub mod enroll;
-pub mod health;
+pub use zeroclaw_infra::health;
 pub mod heartbeat;
 pub mod hooks;
 pub mod i18n;
