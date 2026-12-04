@@ -143,7 +143,7 @@ fn build_parts_from_parts(original: &str, text: &str, image_refs: &[String]) -> 
     if !trimmed.is_empty() {
         parts.push(Part::text(trimmed));
     }
-    for uri in &image_refs {
+    for uri in image_refs {
         if let Some(rest) = uri.strip_prefix("data:")
             && let Some(semi_pos) = rest.find(';')
         {
