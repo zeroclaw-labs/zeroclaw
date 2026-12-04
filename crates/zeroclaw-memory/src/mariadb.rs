@@ -44,7 +44,7 @@ const MEMORY_SCHEMA_COLUMNS: &[&str] = &[
 ];
 
 /// Columns whose equality must be case-sensitive. They are created with
-/// `utf8mb4_bin`, and an existing table that still uses the old collation is
+/// `utf8mb4_0900_bin`, and an existing table that still uses the old collation is
 /// rejected rather than served with case-insensitive comparisons.
 const BINARY_COLLATION_COLUMNS: &[&str] = &[
     "key",
@@ -122,11 +122,11 @@ fn check_binary_column_collations(
 ) -> Result<()> {
     for column in columns {
         let collation = collations.get(*column).and_then(Option::as_deref);
-        if !collation.is_some_and(|value| value.eq_ignore_ascii_case("utf8mb4_bin")) {
+        if !collation.is_some_and(|value| value.eq_ignore_ascii_case("utf8mb4_0900_bin")) {
             let found = collation.unwrap_or("none");
             return Err(incompatible_schema_error(
                 qualified_table,
-                &format!("column `{column}` must use utf8mb4_bin, found {found}"),
+                &format!("column `{column}` must use utf8mb4_0900_bin, found {found}"),
             ));
         }
     }
@@ -348,7 +348,7 @@ impl MariadbMemory {
             "
             CREATE TABLE IF NOT EXISTS {qualified_agents} (
                 id VARCHAR(64) NOT NULL PRIMARY KEY,
-                alias VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
+                alias VARCHAR(255) COLLATE utf8mb4_0900_bin NOT NULL,
                 created_at DATETIME(6) NOT NULL,
                 UNIQUE KEY uq_agents_alias (alias)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
@@ -360,20 +360,20 @@ impl MariadbMemory {
                 "
                 CREATE TABLE IF NOT EXISTS {qualified_table} (
                     id VARCHAR(64) NOT NULL PRIMARY KEY,
-                    `key` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
+                    `key` VARCHAR(255) COLLATE utf8mb4_0900_bin NOT NULL,
                     content LONGTEXT NOT NULL,
-                    category VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+                    category VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL,
                     created_at DATETIME(6) NOT NULL,
                     updated_at DATETIME(6) NOT NULL,
-                    session_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
-                    agent_id VARCHAR(64) COLLATE utf8mb4_bin NULL,
-                    namespace VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT 'default',
+                    session_id VARCHAR(255) COLLATE utf8mb4_0900_bin NULL,
+                    agent_id VARCHAR(64) COLLATE utf8mb4_0900_bin NULL,
+                    namespace VARCHAR(255) COLLATE utf8mb4_0900_bin NOT NULL DEFAULT 'default',
                     importance DOUBLE NULL,
                     superseded_by VARCHAR(64) NULL,
                     pinned TINYINT(1) NOT NULL DEFAULT 0,
-                    tenant_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
+                    tenant_id VARCHAR(255) COLLATE utf8mb4_0900_bin NULL,
                     kind VARCHAR(32) NULL,
-                    principal_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
+                    principal_id VARCHAR(255) COLLATE utf8mb4_0900_bin NULL,
                     UNIQUE KEY uq_memories_agent_key (agent_id, `key`),
                     KEY idx_memories_key (`key`),
                     KEY idx_memories_category (category),
@@ -1181,7 +1181,7 @@ mod tests {
     fn non_binary_collation_is_rejected() {
         let mut collations = HashMap::new();
         for column in BINARY_COLLATION_COLUMNS {
-            collations.insert((*column).to_string(), Some("utf8mb4_bin".to_string()));
+            collations.insert((*column).to_string(), Some("utf8mb4_0900_bin".to_string()));
         }
         assert!(
             check_binary_column_collations(
@@ -1201,7 +1201,16 @@ mod tests {
         .expect_err("unicode_ci must be rejected");
         let message = error.to_string();
         assert!(message.contains("`key`"), "{message}");
-        assert!(message.contains("utf8mb4_bin"), "{message}");
+        assert!(message.contains("utf8mb4_0900_bin"), "{message}");
+
+        collations.insert("key".to_string(), Some("utf8mb4_bin".to_string()));
+        let error = check_binary_column_collations(
+            &collations,
+            BINARY_COLLATION_COLUMNS,
+            "`db`.`memories`",
+        )
+        .expect_err("the PAD SPACE utf8mb4_bin collation must be rejected");
+        assert!(error.to_string().contains("utf8mb4_0900_bin"), "{error}");
     }
 
     #[test]
@@ -1806,6 +1815,23 @@ mod tests {
             assert!(memory.get("key").await.unwrap().is_some());
 
             memory
+                .store("trail", "without space", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            memory
+                .store("trail ", "with space", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                memory.get("trail").await.unwrap().unwrap().content,
+                "without space"
+            );
+            assert_eq!(
+                memory.get("trail ").await.unwrap().unwrap().content,
+                "with space"
+            );
+
+            memory
                 .store("session_upper", "S", MemoryCategory::Core, Some("S"))
                 .await
                 .unwrap();
@@ -1848,6 +1874,9 @@ mod tests {
             let upper = memory.ensure_agent_uuid("Alpha").await.unwrap();
             let lower = memory.ensure_agent_uuid("alpha").await.unwrap();
             assert_ne!(upper, lower, "agent aliases are case-sensitive");
+            let no_space = memory.ensure_agent_uuid("Trail").await.unwrap();
+            let space = memory.ensure_agent_uuid("Trail ").await.unwrap();
+            assert_ne!(no_space, space, "agent aliases keep trailing spaces");
 
             memory
                 .store("percent_key", "100% done", MemoryCategory::Core, None)
@@ -2018,8 +2047,8 @@ mod tests {
             for column in BINARY_COLLATION_COLUMNS {
                 assert_eq!(
                     columns[*column].1.as_deref(),
-                    Some("utf8mb4_bin"),
-                    "column {column} must use utf8mb4_bin"
+                    Some("utf8mb4_0900_bin"),
+                    "column {column} must use utf8mb4_0900_bin"
                 );
             }
             assert_eq!(
@@ -2103,20 +2132,20 @@ mod tests {
         conn.query_drop(format!(
             "CREATE TABLE `{schema}`.`memories` (
                 id VARCHAR(64) NOT NULL PRIMARY KEY,
-                `key` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
+                `key` VARCHAR(255) COLLATE utf8mb4_0900_bin NOT NULL,
                 content LONGTEXT NOT NULL,
-                category VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+                category VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL,
                 created_at VARCHAR(40) NOT NULL,
                 updated_at VARCHAR(40) NOT NULL,
-                session_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
-                agent_id VARCHAR(64) COLLATE utf8mb4_bin NULL,
-                namespace VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT 'default',
+                session_id VARCHAR(255) COLLATE utf8mb4_0900_bin NULL,
+                agent_id VARCHAR(64) COLLATE utf8mb4_0900_bin NULL,
+                namespace VARCHAR(255) COLLATE utf8mb4_0900_bin NOT NULL DEFAULT 'default',
                 importance DOUBLE NULL,
                 superseded_by VARCHAR(64) NULL,
                 pinned TINYINT(1) NOT NULL DEFAULT 0,
-                tenant_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
+                tenant_id VARCHAR(255) COLLATE utf8mb4_0900_bin NULL,
                 kind VARCHAR(32) NULL,
-                principal_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
+                principal_id VARCHAR(255) COLLATE utf8mb4_0900_bin NULL,
                 UNIQUE KEY uq_memories_agent_key (agent_id, `key`),
                 KEY idx_memories_key (`key`),
                 KEY idx_memories_category (category),
