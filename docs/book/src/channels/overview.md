@@ -197,8 +197,10 @@ instead of the model's final answer and suppresses the terminal recovery marker.
 The in-memory history is reconciled with the accepted persisted rows, so a
 restart does not imply that an unrecorded tool result was saved.
 
-A superseded or cancelled turn also sends this notice if its checkpoint fails;
-ordinary cancellation without a checkpoint failure keeps its existing behavior.
+A superseded or cancelled turn also sends this notice if its checkpoint fails.
+A timed-out turn whose checkpoint fails sends the incomplete-operation notice
+instead of the timeout message. Ordinary cancellation without a checkpoint
+failure keeps its existing behavior.
 Operators should verify completed external effects before retrying an incomplete
 operation. The notice does not mean those effects were rolled back.
 
