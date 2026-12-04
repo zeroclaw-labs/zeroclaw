@@ -404,7 +404,7 @@ impl OllamaModelProvider {
     }
 
     fn convert_user_message(&self, message: &ChatMessage) -> (Option<String>, Option<Vec<String>>) {
-        if message.attachments.is_empty() {
+        if message.attachments.is_empty() && message.tool_result.is_none() {
             return self.convert_user_message_content(&message.content);
         }
         let (text, refs) = multimodal::parse_user_message(message);
@@ -911,7 +911,8 @@ impl ModelProvider for OllamaModelProvider {
     ) -> anyhow::Result<String> {
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
 
-        let api_messages = self.convert_messages(messages);
+        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
+        let api_messages = self.convert_messages(&messages);
 
         let response = self
             .send_request(
@@ -992,6 +993,7 @@ impl ModelProvider for OllamaModelProvider {
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
         let messages =
             self.with_prompt_guided_tool_instructions(request.messages, request.tools)?;
+        let messages = crate::tool_protocol::render_text_tool_protocol(&messages);
         let api_messages = self.convert_messages(&messages);
         let response = self
             .send_request(
@@ -1278,8 +1280,6 @@ mod tests {
             .await
             .expect("ollama chat request should succeed");
 
-        server.abort();
-
         assert_eq!(response.text.as_deref(), Some("done"));
         assert_eq!(
             response.usage.as_ref().and_then(|usage| usage.input_tokens),
@@ -1319,6 +1319,81 @@ mod tests {
             }),
             "prompt-guided tool instructions should be generated from ToolSpec: {body}"
         );
+
+        for declared_image in [false, true] {
+            for history_api in [false, true] {
+                let mut history = messages.clone();
+                history.push(ChatMessage::assistant_tool_calls(
+                    r#"{"tool_calls":[{"id":"body-only"}]}"#,
+                    ["one", "two"]
+                        .into_iter()
+                        .map(|id| ToolCall {
+                            id: id.into(),
+                            name: "file_read".into(),
+                            arguments: "{}".into(),
+                            extra_content: None,
+                        })
+                        .collect(),
+                    Some("private continuation".into()),
+                ));
+                for id in ["one", "two"] {
+                    history.push(ChatMessage::tool_result(crate::ToolResultMessage {
+                        tool_call_id: id.into(),
+                        tool_name: "file_read".into(),
+                        content: format!("result-{id} [IMAGE:data:image/png;base64,Qk9EWQ==]"),
+                        success: Some(id == "two"),
+                        attachments: if declared_image && id == "one" {
+                            vec![zeroclaw_api::media::AttachmentReference {
+                                kind: zeroclaw_api::media::AttachmentKind::Image,
+                                target: "data:image/png;base64,cG5n".into(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    }));
+                }
+                let original = serde_json::to_value(&history).unwrap();
+                if history_api {
+                    provider
+                        .chat_with_history(&history, "llama3", None)
+                        .await
+                        .unwrap();
+                } else {
+                    provider
+                        .chat(
+                            ChatRequest {
+                                messages: &history,
+                                tools: Some(&tools),
+                                thinking: None,
+                            },
+                            "llama3",
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+                let wire = captured.lock().unwrap().take().unwrap();
+                let outgoing = wire["messages"].as_array().unwrap();
+                assert!(outgoing.iter().all(
+                    |message| message["role"] != "tool" && message.get("tool_calls").is_none()
+                ));
+                let result = outgoing.last().unwrap();
+                assert_eq!(result["role"], "user");
+                let text = result["content"].as_str().unwrap();
+                assert!(text.contains("result-one [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+                assert!(text.contains("result-two [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+                assert!(text.contains("status=\"error\""));
+                assert!(text.contains("status=\"ok\""));
+                if declared_image {
+                    assert_eq!(result["images"], serde_json::json!(["cG5n"]));
+                } else {
+                    assert!(result.get("images").is_none());
+                }
+                assert!(!wire.to_string().contains("private continuation"));
+                assert_eq!(serde_json::to_value(history).unwrap(), original);
+            }
+        }
+        server.abort();
     }
 
     #[test]

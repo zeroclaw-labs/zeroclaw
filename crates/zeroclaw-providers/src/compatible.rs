@@ -4309,8 +4309,9 @@ impl OpenAiCompatibleModelProvider {
         if self.native_tool_calling {
             return messages.to_vec();
         }
+        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
         let intermediate = messages.iter().enumerate().filter_map(|(index, msg)| {
-            if ChatMessage::should_skip_internal_pruning_marker(messages, index) {
+            if ChatMessage::should_skip_internal_pruning_marker(&messages, index) {
                 return None;
             }
             if msg.role == "tool" {
@@ -4337,7 +4338,11 @@ impl OpenAiCompatibleModelProvider {
         let mut coalesced: Vec<ChatMessage> = Vec::with_capacity(messages.len());
         for msg in intermediate {
             match coalesced.last_mut() {
-                Some(last) if last.role == msg.role && msg.role != "system" => {
+                Some(last)
+                    if last.role == msg.role
+                        && msg.role != "system"
+                        && last.tool_result.is_some() == msg.tool_result.is_some() =>
+                {
                     if !last.content.is_empty() && !msg.content.is_empty() {
                         last.content.push_str("\n\n");
                     }
@@ -12530,6 +12535,84 @@ mod tests {
             converted[0].tool_call_id.as_deref(),
             Some("call_unterminated")
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_guided_history_delivers_typed_results_and_declared_media() {
+        for declared_image in [false, true] {
+            let (mut provider, captured, server) = mock_non_streaming_response(serde_json::json!({
+                "choices": [{"message": {"content": "ok"}}]
+            }))
+            .await;
+            provider.native_tool_calling = false;
+            provider.tool_result_image_policy = ToolResultImagePolicy::ImageUrl;
+            let mut messages = vec![ChatMessage::user("request")];
+            if declared_image {
+                messages.push(ChatMessage::assistant_tool_calls(
+                    r#"{"tool_calls":[{"id":"body-only"}]}"#,
+                    ["one", "two"]
+                        .into_iter()
+                        .map(|id| ProviderToolCall {
+                            id: id.into(),
+                            name: "fixture".into(),
+                            arguments: "{}".into(),
+                            extra_content: None,
+                        })
+                        .collect(),
+                    Some("private continuation".into()),
+                ));
+            }
+            for id in ["one", "two"] {
+                messages.push(ChatMessage::tool_result(crate::ToolResultMessage {
+                    tool_call_id: id.into(),
+                    tool_name: "fixture".into(),
+                    content: format!("result-{id} [IMAGE:data:image/png;base64,Qk9EWQ==]"),
+                    success: Some(id == "two"),
+                    attachments: if declared_image && id == "one" {
+                        vec![AttachmentReference {
+                            kind: AttachmentKind::Image,
+                            target: MINIMAL_PNG_DATA_URI.into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }));
+            }
+            let original = serde_json::to_value(&messages).unwrap();
+            assert_eq!(
+                provider
+                    .chat_with_history(&messages, "fixture-model", None)
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            let request = captured.lock().unwrap().pop().unwrap();
+            let wire_messages = request["messages"].as_array().unwrap();
+            assert_eq!(wire_messages[0]["content"], "request");
+            let result = wire_messages.last().unwrap();
+            assert_eq!(result["role"], "user");
+            let content = &result["content"];
+            let text = if declared_image {
+                assert_eq!(content.as_array().unwrap().len(), 2);
+                assert_eq!(content[1]["image_url"]["url"], MINIMAL_PNG_DATA_URI);
+                content[0]["text"].as_str().unwrap()
+            } else {
+                assert_eq!(
+                    wire_messages.len(),
+                    2,
+                    "ordinary user and tool provenance must remain distinct"
+                );
+                content.as_str().unwrap()
+            };
+            assert!(text.contains("result-one [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+            assert!(text.contains("result-two [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+            assert!(text.contains("status=\"error\""));
+            assert!(text.contains("status=\"ok\""));
+            assert!(wire_messages.iter().all(|message| message["role"] != "tool" && message.get("tool_calls").is_none()));
+            assert!(!request.to_string().contains("private continuation"));
+            assert_eq!(serde_json::to_value(messages).unwrap(), original);
+            server.abort();
+        }
     }
 
     #[tokio::test]
