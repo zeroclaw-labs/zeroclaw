@@ -13603,16 +13603,20 @@ mod tests {
         let call = second_turn
             .iter()
             .filter(|message| message.role == "assistant")
-            .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
-            .find(|message| message["tool_calls"][0]["id"] == "local-call")
+            .flat_map(|message| &message.tool_calls)
+            .find(|call| call.id == "local-call")
             .expect("the next turn must retain the structured assistant tool call");
         let result = second_turn
             .iter()
             .find(|message| message.role == "tool")
             .expect("the next turn must retain the structured tool result");
-        let result: serde_json::Value = serde_json::from_str(&result.content).unwrap();
-        assert_eq!(result["tool_call_id"], call["tool_calls"][0]["id"]);
-        assert_eq!(result["content"], "tool-out");
+        let metadata = result
+            .tool_result
+            .as_ref()
+            .expect("typed tool result metadata");
+        assert_eq!(metadata.tool_call_id, call.id);
+        assert_eq!(metadata.tool_name, call.name);
+        assert_eq!(result.content, "tool-out");
     }
 
     #[tokio::test]
