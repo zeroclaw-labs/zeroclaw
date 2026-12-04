@@ -1649,10 +1649,20 @@ fn message_image_references(message: &ChatMessage) -> Vec<String> {
             .map(|attachment| attachment.target.clone())
             .collect();
     }
-    classify(&message.role, &message.content)
-        .filter(|parts| parts.declared)
-        .map(|parts| image_refs(&parts))
-        .unwrap_or_default()
+    if let Some(parts) = classify(&message.role, &message.content) {
+        return if parts.declared {
+            image_refs(&parts)
+        } else {
+            Vec::new()
+        };
+    }
+    // Ordinary untyped user messages are the only compatibility path that
+    // still scans body markers. Tool-result bodies are deliberately excluded.
+    if message.role == "user" {
+        parse_image_markers(&message.content).1
+    } else {
+        Vec::new()
+    }
 }
 
 fn message_image_count(message: &ChatMessage) -> usize {
