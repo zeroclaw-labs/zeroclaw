@@ -556,7 +556,7 @@ ci-all = [
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
-    "webauthn", "memory-postgres",
+    "webauthn", "memory-postgres", "memory-turso",
     "tools-saas", "tools-coding-cli", "tools-external",
 ]
 
