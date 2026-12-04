@@ -3485,6 +3485,7 @@ async fn run_tool_call_loop_impl<'a>(
             mut executable_indices,
             mut executable_calls,
             mut stream_calls,
+            mut prepared_tools,
         } = match prepare_tool_calls(
             &ctx,
             tools_registry,
@@ -3506,6 +3507,7 @@ async fn run_tool_call_loop_impl<'a>(
                     executable_indices: Vec::new(),
                     executable_calls: Vec::new(),
                     stream_calls: Vec::new(),
+                    prepared_tools: Vec::new(),
                 }
             }
             Err(aborted) => return Err(aborted.error),
@@ -3581,6 +3583,19 @@ async fn run_tool_call_loop_impl<'a>(
             executable_indices = retained_indices;
             executable_calls = retained_calls;
             stream_calls = retained_stream_calls;
+            let retained_ids: std::collections::HashSet<_> = executable_calls
+                .iter()
+                .filter_map(|call| call.tool_call_id.as_deref())
+                .collect();
+            let mut retained_tools = Vec::with_capacity(prepared_tools.len());
+            for (call_id, prepared) in prepared_tools.drain(..) {
+                if retained_ids.contains(call_id.as_str()) {
+                    retained_tools.push((call_id, prepared));
+                } else if let Err(error) = prepared.invalidate("repeated_tool_failure").await {
+                    return Err(error);
+                }
+            }
+            prepared_tools = retained_tools;
         }
 
         // Hooks and preparation may rewrite tool names or arguments. Decide
@@ -3630,6 +3645,8 @@ async fn run_tool_call_loop_impl<'a>(
                     .await
                 }
             });
+        let execution =
+            zeroclaw_api::session_events::capture::scope_tool_batch(prepared_tools, execution);
         let execution = scope_model_switch_provider_allowlist(
             knobs.provider_attempt_allowlist.clone(),
             execution,
