@@ -440,13 +440,17 @@ async fn execute_one_tool_with_provenance(
     let execute = context
         .run(tool.execute_with_context(call_arguments.clone(), &context))
         .instrument(tool_span.clone());
-    let execute = async {
+    // The tool future captures the full execution context (provider route,
+    // cancellation and model-switch state). Keep that state on the heap so
+    // the existing 2 MiB test workers and production task stacks do not grow
+    // with the capture adapter's additional scopes.
+    let execute = Box::pin(async {
         if let Some(model_switch_callback) = dispatch.model_switch_callback {
             scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
         } else {
             execute.await
         }
-    };
+    });
     let tool_result = capture::execute(call_name, tool_call_id, &call_arguments, execute).await?;
     if tool_result
         .as_ref()
