@@ -12,7 +12,7 @@
 use super::traits::{Memory, MemoryCategory, MemoryEntry, normalize_recent_recall_query};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use mysql::prelude::Queryable;
 use mysql::{Opts, OptsBuilder, Params, Pool, SslOpts, TxOpts, Value, params};
 use std::collections::{HashMap, HashSet};
@@ -56,6 +56,15 @@ const BINARY_COLLATION_COLUMNS: &[&str] = &[
     "principal_id",
 ];
 
+/// Timestamp columns that must be `DATETIME`, not the legacy text form.
+const TIMESTAMP_COLUMNS: &[&str] = &["created_at", "updated_at"];
+
+fn parse_timestamp_bound(value: &str, field: &str) -> Result<NaiveDateTime> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|parsed| parsed.with_timezone(&Utc).naive_utc())
+        .with_context(|| format!("invalid `{field}` timestamp `{value}`; expected RFC 3339"))
+}
+
 /// Escape LIKE metacharacters so a query is matched literally. The pattern is
 /// bound as a parameter and the SQL supplies `ESCAPE '\\'`.
 fn escape_like(value: &str) -> String {
@@ -81,6 +90,23 @@ fn check_binary_column_collations(
             return Err(incompatible_schema_error(
                 qualified_table,
                 &format!("column `{column}` must use utf8mb4_bin, found {found}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_datetime_columns(
+    data_types: &HashMap<String, String>,
+    columns: &[&str],
+    qualified_table: &str,
+) -> Result<()> {
+    for column in columns {
+        let data_type = data_types.get(*column).map(String::as_str).unwrap_or("");
+        if !data_type.eq_ignore_ascii_case("datetime") {
+            return Err(incompatible_schema_error(
+                qualified_table,
+                &format!("column `{column}` must be DATETIME, found {data_type}"),
             ));
         }
     }
@@ -279,7 +305,7 @@ impl MariadbMemory {
             CREATE TABLE IF NOT EXISTS {qualified_agents} (
                 id VARCHAR(64) NOT NULL PRIMARY KEY,
                 alias VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
-                created_at VARCHAR(40) NOT NULL,
+                created_at DATETIME(6) NOT NULL,
                 UNIQUE KEY uq_agents_alias (alias)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             "
@@ -293,8 +319,8 @@ impl MariadbMemory {
                     `key` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
                     content LONGTEXT NOT NULL,
                     category VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
-                    created_at VARCHAR(40) NOT NULL,
-                    updated_at VARCHAR(40) NOT NULL,
+                    created_at DATETIME(6) NOT NULL,
+                    updated_at DATETIME(6) NOT NULL,
                     session_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
                     agent_id VARCHAR(64) COLLATE utf8mb4_bin NULL,
                     namespace VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT 'default',
@@ -308,6 +334,7 @@ impl MariadbMemory {
                     KEY idx_memories_key (`key`),
                     KEY idx_memories_category (category),
                     KEY idx_memories_session_id (session_id),
+                    KEY idx_memories_created_at (created_at),
                     KEY idx_memories_updated_at (updated_at),
                     KEY idx_memories_namespace (namespace)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
@@ -315,7 +342,7 @@ impl MariadbMemory {
             ))?;
         }
 
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now().naive_utc();
         conn.exec_drop(
             format!(
                 "INSERT INTO {qualified_agents} (id, alias, created_at) \
@@ -350,22 +377,22 @@ impl MariadbMemory {
         table: &str,
         qualified_table: &str,
     ) -> Result<()> {
-        // Fresh tables still store timestamps as RFC 3339 text, so a column
-        // type check cannot distinguish them from the legacy table yet. The
-        // required columns, unique indexes, and binary collations are
-        // sufficient for that schema.
-        let columns: Vec<(String, Option<String>)> = conn.exec(
-            "SELECT column_name, collation_name FROM information_schema.columns \
+        let columns: Vec<(String, Option<String>, String)> = conn.exec(
+            "SELECT column_name, collation_name, data_type FROM information_schema.columns \
              WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
             (schema, table),
         )?;
         let existing: HashSet<String> = columns
             .iter()
-            .map(|(name, _)| name.to_ascii_lowercase())
+            .map(|(name, _, _)| name.to_ascii_lowercase())
             .collect();
         let collations: HashMap<String, Option<String>> = columns
+            .iter()
+            .map(|(name, collation, _)| (name.to_ascii_lowercase(), collation.clone()))
+            .collect();
+        let data_types: HashMap<String, String> = columns
             .into_iter()
-            .map(|(name, collation)| (name.to_ascii_lowercase(), collation))
+            .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
             .collect();
 
         let unique_rows: Vec<(String, String)> = conn.exec(
@@ -385,7 +412,8 @@ impl MariadbMemory {
         let unique: Vec<Vec<String>> = unique.into_values().collect();
 
         check_memory_schema(&existing, &unique, qualified_table)?;
-        check_binary_column_collations(&collations, BINARY_COLLATION_COLUMNS, qualified_table)
+        check_binary_column_collations(&collations, BINARY_COLLATION_COLUMNS, qualified_table)?;
+        check_datetime_columns(&data_types, TIMESTAMP_COLUMNS, qualified_table)
     }
 
     fn validate_existing_agents_schema(
@@ -393,14 +421,14 @@ impl MariadbMemory {
         schema: Option<&str>,
         qualified_agents: &str,
     ) -> Result<()> {
-        let columns: Vec<(String, Option<String>)> = conn.exec(
-            "SELECT column_name, collation_name FROM information_schema.columns \
+        let columns: Vec<(String, Option<String>, String)> = conn.exec(
+            "SELECT column_name, collation_name, data_type FROM information_schema.columns \
              WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
             (schema, "agents"),
         )?;
         let existing: HashSet<String> = columns
             .iter()
-            .map(|(name, _)| name.to_ascii_lowercase())
+            .map(|(name, _, _)| name.to_ascii_lowercase())
             .collect();
         for required in ["id", "alias", "created_at"] {
             if !existing.contains(required) {
@@ -411,10 +439,15 @@ impl MariadbMemory {
             }
         }
         let collations: HashMap<String, Option<String>> = columns
-            .into_iter()
-            .map(|(name, collation)| (name.to_ascii_lowercase(), collation))
+            .iter()
+            .map(|(name, collation, _)| (name.to_ascii_lowercase(), collation.clone()))
             .collect();
-        check_binary_column_collations(&collations, &["alias"], qualified_agents)
+        let data_types: HashMap<String, String> = columns
+            .into_iter()
+            .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
+            .collect();
+        check_binary_column_collations(&collations, &["alias"], qualified_agents)?;
+        check_datetime_columns(&data_types, &["created_at"], qualified_agents)
     }
 
     fn category_to_str(category: &MemoryCategory) -> String {
@@ -451,8 +484,8 @@ impl MariadbMemory {
         // `Row::get::<T>` calls `from_value::<T>`, which panics when a SQL NULL
         // is converted to a non-Option type. Read nullable columns through
         // `Option<T>` and flatten the row-presence wrapper instead.
-        let timestamp: String = row
-            .get::<Option<String>, _>(4)
+        let created_at: NaiveDateTime = row
+            .get::<Option<NaiveDateTime>, _>(4)
             .flatten()
             .context("missing created_at column in memory row")?;
         let namespace: Option<String> = row.get::<Option<String>, _>(7).flatten();
@@ -475,7 +508,7 @@ impl MariadbMemory {
                     .flatten()
                     .context("missing category column in memory row")?,
             ),
-            timestamp,
+            timestamp: created_at.and_utc().to_rfc3339(),
             session_id: row.get::<Option<String>, _>(5).flatten(),
             score: row.get::<Option<f64>, _>(6).flatten(),
             namespace: namespace.unwrap_or_else(|| "default".to_string()),
@@ -508,8 +541,12 @@ impl MariadbMemory {
         let query = normalize_recent_recall_query(query).trim().to_string();
         let pattern = format!("%{}%", escape_like(&query.to_lowercase()));
         let session_id = session_id.map(str::to_string);
-        let since = since.map(str::to_string);
-        let until = until.map(str::to_string);
+        let since = since
+            .map(|value| parse_timestamp_bound(value, "since"))
+            .transpose()?;
+        let until = until
+            .map(|value| parse_timestamp_bound(value, "until"))
+            .transpose()?;
         let allowed: Vec<String> = allowed_agent_ids
             .map(|ids| ids.iter().map(|id| (*id).to_string()).collect())
             .unwrap_or_default();
@@ -958,7 +995,7 @@ impl Memory for MariadbMemory {
 
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut conn = pool.get_conn()?;
-            let now = Utc::now().to_rfc3339();
+            let now = Utc::now().naive_utc();
             let sql = format!(
                 "INSERT INTO {qualified_table} \
                     (id, `key`, content, category, created_at, updated_at, session_id, \
@@ -983,7 +1020,7 @@ impl Memory for MariadbMemory {
                     "key" => key,
                     "content" => content,
                     "category" => category,
-                    "created_at" => now.clone(),
+                    "created_at" => now,
                     "updated_at" => now,
                     "session_id" => session_id,
                     "agent_id" => agent_id,
@@ -1019,7 +1056,7 @@ impl Memory for MariadbMemory {
 
         tokio::task::spawn_blocking(move || -> Result<String> {
             let mut conn = pool.get_conn()?;
-            let now = Utc::now().to_rfc3339();
+            let now = Utc::now().naive_utc();
             conn.exec_drop(
                 format!(
                     "INSERT INTO {qualified_agents} (id, alias, created_at) \
@@ -1055,6 +1092,7 @@ impl ::zeroclaw_api::attribution::Attributable for MariadbMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Duration, FixedOffset, SecondsFormat};
 
     #[test]
     fn valid_identifiers_pass_validation() {
@@ -1120,6 +1158,30 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("`key`"), "{message}");
         assert!(message.contains("utf8mb4_bin"), "{message}");
+    }
+
+    #[test]
+    fn non_datetime_timestamp_is_rejected() {
+        let mut types = HashMap::from([
+            ("created_at".to_string(), "datetime".to_string()),
+            ("updated_at".to_string(), "datetime".to_string()),
+        ]);
+        assert!(check_datetime_columns(&types, TIMESTAMP_COLUMNS, "`db`.`memories`").is_ok());
+
+        types.insert("updated_at".to_string(), "varchar".to_string());
+        let error = check_datetime_columns(&types, TIMESTAMP_COLUMNS, "`db`.`memories`")
+            .expect_err("VARCHAR timestamps must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("`updated_at`"), "{message}");
+        assert!(message.contains("DATETIME"), "{message}");
+    }
+
+    #[test]
+    fn parse_timestamp_bound_normalizes_to_utc() {
+        let utc = parse_timestamp_bound("2026-01-02T03:04:05.123456Z", "since").unwrap();
+        let plus_two = parse_timestamp_bound("2026-01-02T05:04:05.123456+02:00", "since").unwrap();
+        assert_eq!(utc, plus_two);
+        assert!(parse_timestamp_bound("not-a-date", "since").is_err());
     }
 
     #[test]
@@ -1265,6 +1327,10 @@ mod tests {
             assert_eq!(stored.namespace, "default");
             assert_eq!(memory.count().await.unwrap(), 1);
             assert!(memory.health_check().await);
+
+            let reopened = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("fresh schema should validate on reopen");
+            assert_eq!(reopened.count().await.unwrap(), 1);
 
             let recalled = memory.recall("mariadb", 5, None, None, None).await.unwrap();
             assert_eq!(recalled.len(), 1);
@@ -1728,6 +1794,76 @@ mod tests {
 
             let slash = memory.recall(r"\", 20, None, None, None).await.unwrap();
             assert!(slash.iter().any(|entry| entry.key == "slash_key"));
+        });
+
+        drop(runtime);
+
+        if let Ok(opts) = Opts::from_url(&db_url) {
+            let builder = OptsBuilder::from_opts(opts);
+            let pool = match Pool::new(builder) {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
+            if let Ok(mut conn) = pool.get_conn() {
+                let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_recall_time_bounds_compare_instants() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let schema = format!("zc_mem_time_{}", Uuid::new_v4().simple());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("should initialize MariaDB memory backend");
+            memory
+                .store("time_key", "bounded", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let stored = memory.get("time_key").await.unwrap().unwrap().timestamp;
+            let stored = DateTime::parse_from_rfc3339(&stored)
+                .unwrap()
+                .with_timezone(&Utc);
+
+            let exact = stored.to_rfc3339_opts(SecondsFormat::Micros, true);
+            let plus_two = stored
+                .with_timezone(&FixedOffset::east_opt(2 * 3600).unwrap())
+                .to_rfc3339_opts(SecondsFormat::Micros, false);
+            let after =
+                (stored + Duration::microseconds(1)).to_rfc3339_opts(SecondsFormat::Micros, true);
+
+            for bound in [exact, plus_two] {
+                let rows = memory
+                    .recall("time_key", 5, None, Some(&bound), Some(&bound))
+                    .await
+                    .unwrap();
+                assert!(
+                    rows.iter().any(|entry| entry.key == "time_key"),
+                    "bound {bound} should include the stored instant"
+                );
+            }
+
+            let out_of_range = memory
+                .recall("time_key", 5, None, Some(&after), None)
+                .await
+                .unwrap();
+            assert!(out_of_range.is_empty());
+
+            let error = memory
+                .recall("time_key", 5, None, Some("not-a-date"), None)
+                .await
+                .expect_err("an invalid since bound must fail");
+            assert!(error.to_string().contains("invalid `since` timestamp"));
         });
 
         drop(runtime);
