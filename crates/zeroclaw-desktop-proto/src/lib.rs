@@ -1,10 +1,10 @@
 //! Wire protocol `zeroclaw.desktop.v1` between ZeroClaw and a private,
-//! session-bound desktop sidecar (RFC #6909, tracker #11015).
+//! session-bound desktop sidecar.
 //!
 //! # Security boundary
 //!
 //! - **ZeroClaw owns** capability admission, application allowlists, trusted
-//!   confirmation (RFC #7155 `ActionFingerprint` / `TrustedConfirmation`),
+//!   confirmation (`ActionFingerprint` / `TrustedConfirmation`),
 //!   non-interactive session arming, observation privacy/retention, and sidecar
 //!   process lifecycle.
 //! - **The sidecar owns** OS display, accessibility (AX / AT-SPI / UIA),
@@ -44,7 +44,7 @@ pub const PROTOCOL_VERSION: &str = "zeroclaw.desktop.v1";
 pub const MAX_FRAME_BYTES: usize = 24 * 1024 * 1024;
 
 /// Maximum number of accessibility nodes a single `InspectAxTree` response may
-/// carry (bounds untrusted application UI trees per RFC #6909).
+/// carry (bounds untrusted application UI trees).
 pub const MAX_AX_NODES_LIMIT: u32 = 2_000;
 
 /// Maximum traversal depth for `InspectAxTree`.
@@ -212,7 +212,7 @@ pub struct AxElementRef {
 
 /// One node in an inspected accessibility tree.
 ///
-/// **Secure-field suppression invariant (RFC #6909):** whenever `is_secure` is
+/// **Secure-field suppression invariant:** whenever `is_secure` is
 /// `true` (e.g. `AXSecureTextField` / password input), `value` MUST be `None`
 /// and the sidecar must never read or transmit the field's text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,8 +317,8 @@ pub struct KeyChord {
 // ── Execution-Time Revalidation & Bounded Mutation Actions ───────────
 
 /// Preconditions the sidecar MUST re-verify against live OS state immediately
-/// before emitting any accessibility or synthetic input event (RFC #6909
-/// execution-time revalidation).
+/// before emitting any accessibility or synthetic input event (execution-time
+/// revalidation).
 ///
 /// Any mismatch must abort with [`ProtocolErrorCode::TargetDrift`] and emit
 /// zero OS events.
@@ -350,12 +350,11 @@ pub struct RevalidationPrecondition {
     /// target point still equals `expected_window_id` and `expected_pid`.
     #[serde(default)]
     pub verify_window_under_point: bool,
-    /// Audit correlation: hex digest of the consumed RFC #7155
-    /// `ActionFingerprint` (for correlation only; the sidecar never grants
-    /// approval itself).
+    /// Audit correlation: hex digest of the consumed `ActionFingerprint` (for
+    /// correlation only; the sidecar never grants approval itself).
     pub action_fingerprint_hex: String,
     /// Hard upper bound on low-level driver events this single approved action
-    /// may emit (bounded approval unit per RFC #6909).
+    /// may emit (bounded approval unit).
     pub max_events: u32,
     /// Hard execution deadline in milliseconds.
     pub max_duration_ms: u64,

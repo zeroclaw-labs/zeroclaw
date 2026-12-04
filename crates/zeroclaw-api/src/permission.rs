@@ -1,8 +1,7 @@
-//! Reusable trusted-confirmation and action-fingerprint contract (RFC #7155 Phase 0).
+//! Reusable trusted-confirmation and action-fingerprint contract.
 //!
-//! This module freezes the cross-surface confirmation primitives ratified by
-//! RFC #7155 §5.2 and consumed by high-risk execution surfaces including shell
-//! and desktop computer-use (RFC #6909):
+//! This module freezes the cross-surface confirmation primitives consumed by
+//! high-risk execution surfaces including shell and desktop computer-use:
 //!
 //! - [`ActionFingerprint`]: domain-separated SHA-256 digest over canonical
 //!   action facts (never the display string or untrusted model-stated `intent`).
@@ -158,8 +157,8 @@ pub enum ApproveOrDeny {
 ///
 /// In v1, only [`ApproverKind::Human`] is an authorized approver for desktop
 /// and shell confirmation. `Automated` is reserved for separately ratified
-/// automated-approval work (RFC #7155 Phase 5) and must be rejected by
-/// consumers that require human confirmation.
+/// automated-approval support and must be rejected by consumers that require
+/// human confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -222,7 +221,7 @@ impl RouteId {
 }
 
 /// Untrusted model-stated intent displayed side-by-side with the real action in
-/// approval prompts (RFC #7155 §5.5).
+/// approval prompts.
 ///
 /// Structural security invariant: `UntrustedIntent` is a display aid only and
 /// must never be hashed into an [`ActionFingerprint`] or used as an
@@ -266,11 +265,11 @@ impl UntrustedIntent {
 }
 
 /// Structured confirmation produced by a trusted approval manager or
-/// authenticated client backchannel (RFC #7155 §5.2).
+/// authenticated client backchannel.
 ///
 /// Marked `#[non_exhaustive]` so reserved provenance fields
-/// (`authentication_strength` per #3767, automated-approver `evidence` per
-/// #7155 §6.6) can be added without breaking consumers.
+/// (`authentication_strength`, automated-approver `evidence`) can be added
+/// without breaking consumers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TrustedConfirmation {
@@ -321,7 +320,7 @@ impl TrustedConfirmation {
 }
 
 /// Deterministic terminal state of attempting to consume a
-/// [`TrustedConfirmation`] (RFC #7155 §5.2 single-use lifecycle table).
+/// [`TrustedConfirmation`] under the single-use lifecycle table.
 ///
 /// Only [`ConsumeOutcome::Consumed`] authorizes execution; every other variant
 /// fails closed.

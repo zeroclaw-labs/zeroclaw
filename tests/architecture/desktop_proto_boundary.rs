@@ -1,7 +1,7 @@
 //! `zeroclaw-desktop-proto` is the private wire contract between ZeroClaw's
-//! `computer_use` client and platform desktop sidecar binaries (RFC #6909,
-//! tracker #11015). It must remain a serde-only leaf crate with zero
-//! dependencies on `zeroclaw-runtime` or OS GUI/accessibility frameworks.
+//! `computer_use` client and platform desktop sidecar binaries. It must remain
+//! a serde-only leaf crate with zero dependencies on `zeroclaw-runtime` or OS
+//! GUI/accessibility frameworks.
 
 use std::collections::BTreeSet;
 use std::fs;

@@ -6,9 +6,9 @@ license.workspace = true
 description = "Versioned private wire protocol (`zeroclaw.desktop.v1`) between ZeroClaw's computer_use tool client and platform desktop sidecars."
 repository.workspace = true
 homepage.workspace = true
-# Experimental source-only crate (RFC #6909 / #11015): kept out of the
-# coordinated crates.io release until `zeroclaw-tools` wires it under the
-# source-only `tool-computer-use` feature.
+# Experimental source-only crate: kept out of the coordinated crates.io
+# release until `zeroclaw-tools` wires it under the source-only
+# `tool-computer-use` feature.
 publish = false
 
 # Serde-only protocol leaf crate. Must never depend on `zeroclaw-runtime` or any
