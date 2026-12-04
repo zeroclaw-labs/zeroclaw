@@ -51,6 +51,12 @@ pub(crate) struct PreparedToolCalls {
     pub(crate) executable_calls: Vec<ParsedToolCall>,
     /// Per-call immutable snapshot for draft start/completion events.
     pub(crate) stream_calls: Vec<Option<StreamToolCall>>,
+    /// Native preparation handles keyed by the stable physical call id. This
+    /// is a transient binding for the execution batch, never a runtime cache.
+    pub(crate) prepared_tools: Vec<(
+        String,
+        Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>,
+    )>,
 }
 
 /// Per-call draft metadata retained only until the matching completion event.
@@ -159,6 +165,19 @@ async fn abandon_prepared_context(ctx: &TurnCtx<'_>, context: &ToolCallHookConte
     }
 }
 
+async fn invalidate_native_prepared(
+    prepared_tools: &mut Vec<(
+        String,
+        Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>,
+    )>,
+    reason: &str,
+) -> anyhow::Result<()> {
+    for (_, prepared) in prepared_tools.drain(..) {
+        prepared.invalidate(reason).await?;
+    }
+    Ok(())
+}
+
 /// Fire the abandonment callback for every executable call position of a
 /// preparation batch that never reached post-execution handling.
 ///
@@ -204,6 +223,7 @@ pub(crate) async fn prepare_tool_calls(
     let mut executable_indices: Vec<usize> = Vec::new();
     let mut executable_calls: Vec<ParsedToolCall> = Vec::new();
     let mut executable_stream_calls = Vec::new();
+    let mut prepared_tools = Vec::new();
     let mut prompt_approval_tool_signatures_this_round: HashSet<(String, String)> = HashSet::new();
     // Contexts whose before phase ran and that are still awaiting a terminal
     // lifecycle operation (before hook continued, no cancel/deny/dedup yet).
@@ -390,6 +410,15 @@ pub(crate) async fn prepare_tool_calls(
                     abandon_prepared_context(ctx, retained_context, retained_tool).await;
                 }
                 abandon_prepared_context(ctx, &hook_context, &tool_name).await;
+                if let Err(error) =
+                    invalidate_native_prepared(&mut prepared_tools, "repeated_prompt_required_call")
+                        .await
+                {
+                    return Err(PreparationAborted {
+                        error,
+                        ordered_results,
+                    });
+                }
                 return Err(PreparationAborted {
                     error: TurnStop::close_out(TurnStopCode::PromptRequiredRepeat, repeated).into(),
                     ordered_results,
@@ -405,36 +434,112 @@ pub(crate) async fn prepare_tool_calls(
             index: u32::try_from(idx + 1).unwrap_or(u32::MAX),
             total: u32::try_from(tool_calls.len()).unwrap_or(u32::MAX),
         };
-        let approved =
-            match gate_tool_approval(ctx, &tool_name, &tool_args, iteration, position).await {
-                ApprovalGateOutcome::Proceed { approved } => approved,
-                ApprovalGateOutcome::Deny(outcome) | ApprovalGateOutcome::Replace(outcome) => {
-                    // The before phase ran but this call will never execute:
-                    // its only terminal lifecycle operation is abandonment.
-                    abandon_prepared_context(ctx, &hook_context, &tool_name).await;
-                    // Streaming consumers see the denied/replaced call and its
-                    // synthesized result (e.g. a DenyWithEdit replacement) as a
-                    // ToolCall/ToolResult pair, as the direct path always did.
-                    if let Some(tx) = ctx.event_tx {
-                        emit_tool_call_pair(tx, call, &outcome).await;
-                    }
-                    ordered_results[idx] =
-                        Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
-                    continue;
-                }
-                ApprovalGateOutcome::Cancelled => {
-                    // Preparation aborts before execution takes ownership of
-                    // the retained contexts or the call awaiting approval.
+        let prepared_call_id = super::events::resolve_tool_call_id(call);
+        let native_prepared = if let Some(admission) =
+            zeroclaw_api::session_events::capture::current_tool_admission()
+        {
+            let intent = zeroclaw_api::session_events::capture::ToolPreparationIntent {
+                proposed_name: call.name.clone(),
+                provider_call_id: call.tool_call_id.clone(),
+                name: tool_name.clone(),
+                arguments: tool_args.clone(),
+                approval_requirement: if requires_prompt {
+                    "prompt".into()
+                } else {
+                    "not_required".into()
+                },
+                trusted_route: serde_json::json!({
+                    "provider_ref": ctx.provider_name,
+                    "model": ctx.model,
+                }),
+            };
+            match admission.prepare(intent).await {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
                     for (retained_context, retained_tool) in &retained_hook_contexts {
                         abandon_prepared_context(ctx, retained_context, retained_tool).await;
                     }
                     abandon_prepared_context(ctx, &hook_context, &tool_name).await;
+                    let _ = invalidate_native_prepared(&mut prepared_tools, "tool_prepare_failed")
+                        .await;
                     return Err(PreparationAborted {
-                        error: ToolLoopCancelled.into(),
+                        error,
                         ordered_results,
                     });
                 }
-            };
+            }
+        } else {
+            None
+        };
+        let gate = gate_tool_approval(ctx, &tool_name, &tool_args, iteration, position);
+        let gate_result = match native_prepared.as_ref() {
+            Some(prepared) => {
+                zeroclaw_api::session_events::capture::scope_tool_preparation(
+                    Arc::clone(prepared),
+                    gate,
+                )
+                .await
+            }
+            None => gate.await,
+        };
+        let approved = match gate_result {
+            ApprovalGateOutcome::Proceed { approved } => approved,
+            ApprovalGateOutcome::Deny(outcome) | ApprovalGateOutcome::Replace(outcome) => {
+                if let Some(prepared) = native_prepared {
+                    if let Err(error) = prepared.invalidate("approval_denied").await {
+                        return Err(PreparationAborted {
+                            error,
+                            ordered_results,
+                        });
+                    }
+                }
+                // The before phase ran but this call will never execute:
+                // its only terminal lifecycle operation is abandonment.
+                abandon_prepared_context(ctx, &hook_context, &tool_name).await;
+                // Streaming consumers see the denied/replaced call and its
+                // synthesized result (e.g. a DenyWithEdit replacement) as a
+                // ToolCall/ToolResult pair, as the direct path always did.
+                if let Some(tx) = ctx.event_tx {
+                    emit_tool_call_pair(tx, call, &outcome).await;
+                }
+                ordered_results[idx] =
+                    Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
+                continue;
+            }
+            ApprovalGateOutcome::Cancelled => {
+                // Preparation aborts before execution takes ownership of
+                // the retained contexts or the call awaiting approval.
+                for (retained_context, retained_tool) in &retained_hook_contexts {
+                    abandon_prepared_context(ctx, retained_context, retained_tool).await;
+                }
+                abandon_prepared_context(ctx, &hook_context, &tool_name).await;
+                let _ = invalidate_native_prepared(&mut prepared_tools, "approval_wait_cancelled")
+                    .await;
+                return Err(PreparationAborted {
+                    error: ToolLoopCancelled.into(),
+                    ordered_results,
+                });
+            }
+            ApprovalGateOutcome::Error(error) => {
+                // A capture failure is a turn failure, not a denial that
+                // can be shown to the model. The prepared action remains
+                // unexecutable and its hook context must be abandoned
+                // exactly once before the error leaves preparation.
+                for (retained_context, retained_tool) in &retained_hook_contexts {
+                    abandon_prepared_context(ctx, retained_context, retained_tool).await;
+                }
+                abandon_prepared_context(ctx, &hook_context, &tool_name).await;
+                if let Some(prepared) = native_prepared {
+                    let _ = prepared.invalidate("approval_capture_failed").await;
+                }
+                let _ = invalidate_native_prepared(&mut prepared_tools, "approval_capture_failed")
+                    .await;
+                return Err(PreparationAborted {
+                    error,
+                    ordered_results,
+                });
+            }
+        };
         // An approved call is not an approval loop: drop its signature from
         // the turn-scoped guard so a later identical call (a rerun the user
         // asked for, a re-check after an edit) gets a fresh approval prompt.
@@ -459,6 +564,14 @@ pub(crate) async fn prepare_tool_calls(
         let dedup_exempt =
             ctx.dedup_exempt_tools.iter().any(|e| e == &tool_name) || reentrant_agent_tool;
         if dedup_enabled && !dedup_exempt && !seen_tool_signatures.insert(signature) {
+            if let Some(prepared) = native_prepared {
+                if let Err(error) = prepared.invalidate("duplicate_tool_call").await {
+                    return Err(PreparationAborted {
+                        error,
+                        ordered_results,
+                    });
+                }
+            }
             let duplicate =
                 record_duplicate_tool_call(ctx, &tool_name, &tool_args, iteration).await;
             abandon_prepared_context(ctx, &hook_context, &tool_name).await;
@@ -513,11 +626,7 @@ pub(crate) async fn prepare_tool_calls(
         // responsibility: the after hook on completion, or abandonment if the
         // execution phase aborts before post-execution handling.
         retained_hook_contexts.push((hook_context, tool_name.clone()));
-        let call_id = super::events::resolve_tool_call_id(&ParsedToolCall {
-            name: tool_name.clone(),
-            arguments: tool_args.clone(),
-            tool_call_id: call.tool_call_id.clone(),
-        });
+        let call_id = prepared_call_id;
         // Pin the resolved id onto the executable call so the pending ToolCall
         // and the terminal ToolResult (both emitted by the executor at dispatch
         // and completion) share one correlation id, even for id-less
@@ -525,8 +634,11 @@ pub(crate) async fn prepare_tool_calls(
         executable_calls.push(ParsedToolCall {
             name: tool_name,
             arguments: tool_args,
-            tool_call_id: Some(call_id),
+            tool_call_id: Some(call_id.clone()),
         });
+        if let Some(prepared) = native_prepared {
+            prepared_tools.push((call_id, prepared));
+        }
     }
 
     Ok(PreparedToolCalls {
@@ -534,6 +646,7 @@ pub(crate) async fn prepare_tool_calls(
         executable_indices,
         executable_calls,
         stream_calls: executable_stream_calls,
+        prepared_tools,
     })
 }
 
