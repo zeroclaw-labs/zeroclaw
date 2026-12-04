@@ -191,11 +191,11 @@ fn check_memory_schema(
 }
 
 fn incompatible_schema_error(qualified_table: &str, detail: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    anyhow::Error::msg(format!(
         "legacy or incompatible MariaDB memory table {qualified_table}: {detail}. \
          Automatic upgrades are disabled; create a new table or storage alias, \
          or migrate the existing rows manually"
-    )
+    ))
 }
 
 /// MariaDB/MySQL-backed persistent memory.
