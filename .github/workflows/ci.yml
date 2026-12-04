@@ -208,6 +208,16 @@ jobs:
 
       - name: Test CLI and hardware path-label ownership
         run: bash scripts/ci/path_labeler_matrix.test.sh
+      # Bespoke gate: see "Dead Path Rules" in the gate registry in README.md.
+      - name: Dead path rules gate (labeler globs and CODEOWNERS patterns match tracked files)
+        run: |
+          bash scripts/ci/dead_path_rules_gate.test.sh
+          bash scripts/ci/dead_path_rules_gate.sh
+      # Bespoke gate: see "Unused Dashboard i18n Keys" in the gate registry in README.md.
+      - name: Unused dashboard i18n keys gate
+        run: |
+          python3 scripts/ci/unused_i18n_keys_gate_test.py
+          python3 scripts/ci/unused_i18n_keys_gate.py
       - name: Test hardware feature test-lane contract
         run: bash scripts/ci/hardware_feature_test_lane.test.sh
 
@@ -336,6 +346,12 @@ jobs:
             --log-name cargo-clippy.log
         env:
           RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+      # Bespoke gate: see "Orphan Rust Sources" in the gate registry in README.md.
+      # It reads the dep-info the Clippy step above writes, so it must run after it.
+      - name: Orphan Rust sources gate (every tracked src/ file is compiled by the Clippy above)
+        run: |
+          python3 scripts/ci/orphan_rust_sources_gate_test.py
+          python3 scripts/ci/orphan_rust_sources_gate.py
       - name: Rustdoc warnings gate
         # Exclude zeroclaw-desktop: same surface as xtask build_api / docs-deploy.
         # Desktop pulls glib-sys on Linux; the lint runner does not install GTK libs.
@@ -1258,7 +1274,7 @@ jobs:
           inputs = ['Cargo.toml', 'Cargo.lock', 'crates/zeroclaw-plugins/tests/fixtures/tool-fixture/Cargo.toml',
                     'crates/zeroclaw-plugins/tests/fixtures/tool-fixture/src/lib.rs']
           inputs += [str(path.relative_to(workspace)) for path in sorted((workspace / 'wit/v0').iterdir()) if path.is_file()]
-          if len(inputs) != 18:
+          if len(inputs) != 19:
               raise RuntimeError('unexpected WIT input inventory')
           input_rows = [{'path': path, **digest(workspace / path, 4 * 1024 * 1024)} for path in inputs]
           components = {}
@@ -2160,6 +2176,8 @@ jobs:
         run: bash scripts/ci/install_target_triple_test.sh
       - name: Test installer CLI package-version parsing
         run: bash scripts/ci/install_cli_package_version_test.sh
+      - name: Test installer gateway feature selection
+        run: bash scripts/ci/install_gateway_selection_test.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: 1.100.1
@@ -2212,6 +2230,9 @@ jobs:
         run: npm ci
       - name: Typecheck generated dashboard contract
         run: cargo web check
+      - name: Run dashboard logic tests
+        working-directory: web
+        run: npm run test:logic
       - name: Run permission and catalog regressions
         working-directory: web
         run: npm run test:permissions

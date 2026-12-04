@@ -10814,6 +10814,18 @@ mod tests {
     use zeroclaw_config::schema::{Config, TelegramConfig};
     use zeroclaw_runtime::LiveConfigAuthority;
 
+    const TELEGRAM_MOCK_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn await_telegram_mock<T>(
+        deadline: Instant,
+        operation: &str,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        tokio::time::timeout_at(deadline.into(), future)
+            .await
+            .unwrap_or_else(|_| panic!("Telegram mock test timed out during {operation}"))
+    }
+
     fn telegram_alias_config(alias: &str, multi_message_delay_ms: u64) -> LiveConfigAuthority {
         let mut config = Config::default();
         config.channels.telegram.insert(
@@ -17642,19 +17654,24 @@ mod tests {
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/answerCallbackQuery$"))
-            .respond_with(ResponseTemplate::new(503))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/editMessageReplyMarkup$"))
-            .respond_with(ResponseTemplate::new(502))
-            .expect(1)
-            .mount(&server)
-            .await;
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let server = await_telegram_mock(deadline, "model picker mock setup", async {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/answerCallbackQuery$"))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"/bot[^/]+/editMessageReplyMarkup$"))
+                .respond_with(ResponseTemplate::new(502))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        })
+        .await;
         let channel = TelegramChannel::new(
             "123456:ABC-secret-token".into(),
             "main",
@@ -17662,47 +17679,50 @@ mod tests {
             false,
         )
         .with_mock_api_base(server.uri());
-        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
-        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("Telegram mock test timed out during model picker log writer lock acquisition");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("Telegram mock test timed out during model picker log hook lock acquisition");
         let _hook_cleanup = BroadcastHookGuard;
         zeroclaw_log::try_install_capture_subscriber();
         let mut rx = zeroclaw_log::subscribe_or_install();
-        while rx.try_recv().is_ok() {}
 
-        channel
-            .answer_model_picker_callback("callback-secret-id", "queued".into())
-            .await;
-        channel.disable_model_picker_keyboard_at(-10042, 77).await;
+        await_telegram_mock(
+            deadline,
+            "answerCallbackQuery",
+            channel.answer_model_picker_callback("callback-secret-id", "queued".into()),
+        )
+        .await;
+        await_telegram_mock(
+            deadline,
+            "editMessageReplyMarkup",
+            channel.disable_model_picker_keyboard_at(-10042, 77),
+        )
+        .await;
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut failure_events = Vec::new();
-        while failure_events.len() < 2 && Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(remaining.min(Duration::from_millis(50)), rx.recv()).await {
-                Ok(Ok(event)) => {
-                    let is_picker_failure = event
-                        .get("message")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|message| {
-                            matches!(
-                                message,
-                                "Telegram model picker callback acknowledgement failed"
-                                    | "Telegram model picker keyboard cleanup failed"
-                            )
-                        });
-                    if is_picker_failure {
-                        failure_events.push(event);
-                    }
-                }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {}
-            }
+        let expected = [
+            ("Telegram model picker callback acknowledgement failed", 503),
+            ("Telegram model picker keyboard cleanup failed", 502),
+        ];
+        // The subscriber publishes these events before the HTTP helpers return.
+        // Read the queued events without waiting for concurrent tests to stop logging.
+        let failure_events: Vec<_> = (0..rx.len())
+            .map(|_| rx.try_recv().expect("read queued model picker diagnostic"))
+            .filter(|event| {
+                expected
+                    .iter()
+                    .any(|(message, _)| event["message"] == *message)
+            })
+            .collect();
+        for (message, status) in expected {
+            assert!(
+                failure_events.iter().any(|event| {
+                    event["message"] == message && event["attributes"]["status"] == status
+                }),
+                "expected model picker diagnostic '{message}' with HTTP {status}"
+            );
         }
         let serialized = serde_json::to_string(&failure_events).unwrap();
-        assert!(serialized.contains("Telegram model picker callback acknowledgement failed"));
-        assert!(serialized.contains("Telegram model picker keyboard cleanup failed"));
-        assert!(serialized.contains("503"));
-        assert!(serialized.contains("502"));
         assert!(!serialized.contains("callback-secret-id"));
         assert!(!serialized.contains("123456:ABC-secret-token"));
     }
@@ -20899,15 +20919,21 @@ mod tests {
     async fn telegram_send_photo_bytes_with_caption() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/botfake-token/sendPhoto"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(
-                serde_json::json!({"ok": false, "description": "synthetic photo rejection"}),
-            ))
-            .expect(2)
-            .mount(&server)
-            .await;
+
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let server = await_telegram_mock(deadline, "sendPhoto mock setup", async {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(path("/botfake-token/sendPhoto"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"ok": false, "description": "synthetic photo rejection"}),
+                ))
+                .expect(2)
+                .mount(&server)
+                .await;
+            server
+        })
+        .await;
         let mention_only = false;
         let ch = TelegramChannel::new(
             "fake-token".into(),
@@ -20916,41 +20942,41 @@ mod tests {
             mention_only,
         )
         .with_mock_api_base(server.uri());
-        let file_bytes = vec![0x89, 0x50, 0x4E, 0x47];
 
-        // With caption
-        let result = ch
-            .send_photo_bytes(
-                "123456",
-                None,
-                file_bytes.clone(),
-                "test.png",
-                Some("Photo caption"),
+        for (caption, operation) in [
+            (Some("Photo caption"), "sendPhoto with caption"),
+            (None, "sendPhoto without caption"),
+        ] {
+            let error = await_telegram_mock(
+                deadline,
+                operation,
+                ch.send_photo_bytes(
+                    "123456",
+                    None,
+                    vec![0x89, 0x50, 0x4E, 0x47],
+                    "test.png",
+                    caption,
+                ),
             )
-            .await;
-        assert!(
-            result
-                .expect_err("controlled rejection")
-                .to_string()
-                .contains("synthetic photo rejection")
-        );
-
-        // Without caption
-        let result = ch
-            .send_photo_bytes("123456", None, file_bytes, "test.png", None)
-            .await;
-        assert!(
-            result
-                .expect_err("controlled rejection")
-                .to_string()
-                .contains("synthetic photo rejection")
-        );
-        let requests = server
-            .received_requests()
             .await
-            .expect("captured multipart requests");
-        assert!(String::from_utf8_lossy(&requests[0].body).contains("Photo caption"));
-        assert!(!String::from_utf8_lossy(&requests[1].body).contains("name=\"caption\""));
+            .expect_err("controlled rejection");
+            assert!(
+                error.to_string().contains("synthetic photo rejection"),
+                "expected synthetic rejection during {operation}"
+            );
+        }
+        let requests = await_telegram_mock(
+            deadline,
+            "sendPhoto request capture",
+            server.received_requests(),
+        )
+        .await
+        .expect("captured multipart requests");
+        let [with_caption, without_caption] = requests.as_slice() else {
+            panic!("expected two multipart requests, got {}", requests.len());
+        };
+        assert!(String::from_utf8_lossy(&with_caption.body).contains("Photo caption"));
+        assert!(!String::from_utf8_lossy(&without_caption.body).contains("name=\"caption\""));
     }
 
     // ── Empty/edge case tests ───────────────────────────────────────

@@ -461,32 +461,7 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
     }
 }
 
-/// Heuristic for argument keys that should have their value redacted in
-/// human-readable summaries. Matches anywhere in the (lowercased) key:
-/// covers `api_key`, `api-key`, `apiKey`, `oauth_token`, `secret`,
-/// `password`, `auth_token`, `bearer`, `client_secret`, `private_key`, etc.
-/// Shared conservative heuristic for summary surfaces. A caller must still
-/// avoid rendering untrusted composite values by default.
-pub fn looks_like_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    [
-        "secret",
-        "password",
-        "passwd",
-        "token",
-        "api_key",
-        "api-key",
-        "apikey",
-        "auth",
-        "bearer",
-        "private_key",
-        "private-key",
-        "privatekey",
-        "credential",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
+pub use zeroclaw_infra::redact::looks_like_secret_key;
 
 fn truncate_for_summary(input: &str, max_chars: usize) -> String {
     let mut chars = input.chars();
