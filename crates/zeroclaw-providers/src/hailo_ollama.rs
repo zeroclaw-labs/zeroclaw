@@ -530,6 +530,18 @@ impl HailoOllamaModelProvider {
         (content, Some(images))
     }
 
+    fn convert_user_message(message: &ChatMessage) -> (Option<String>, Option<Vec<String>>) {
+        if message.attachments.is_empty() {
+            return Self::convert_user_message_content(&message.content);
+        }
+        let (text, refs) = multimodal::parse_user_message(message);
+        let images = refs
+            .iter()
+            .filter_map(|reference| multimodal::extract_ollama_image_payload(reference))
+            .collect::<Vec<_>>();
+        (Some(text), (!images.is_empty()).then_some(images))
+    }
+
     fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<Message> {
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
 
@@ -600,7 +612,7 @@ impl HailoOllamaModelProvider {
                 }
 
                 if message.role == "user" {
-                    let (content, images) = Self::convert_user_message_content(&message.content);
+                    let (content, images) = Self::convert_user_message(message);
                     return Message {
                         role: "user".to_string(),
                         content,

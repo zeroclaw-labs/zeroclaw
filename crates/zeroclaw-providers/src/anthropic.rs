@@ -1753,8 +1753,7 @@ impl AnthropicModelProvider {
                     // user text keeps its marker behavior. The raw
                     // `parse_image_markers` call this replaced let a carrier
                     // body quoting a marker attach the file it named.
-                    let (text, image_refs) =
-                        crate::multimodal::parse_user_message_image_refs(&msg.content);
+                    let (text, image_refs) = crate::multimodal::parse_user_message(msg);
                     let mut content_blocks: Vec<NativeContentOut> = Vec::new();
                     let mut omitted = 0usize;
 
