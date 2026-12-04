@@ -293,29 +293,14 @@ pub async fn handle_sections(State(state): State<AppState>) -> Response {
         roots.remove(*hidden);
     }
 
-    let all_map_paths: Vec<&'static str> = zeroclaw_config::schema::Config::map_key_sections()
-        .iter()
-        .map(|s| s.path)
-        .collect();
-    let section_has_picker_for_key = |key: &str| -> bool {
-        let key_dot = format!("{key}.");
-        all_map_paths.iter().any(|p| {
-            *p == key
-                || p.strip_prefix(&key_dot)
-                    .is_some_and(|rest| !rest.contains('.'))
-        })
-    };
-
     // Ensure map-keyed sections surface as sidebar entries even when their
     // HashMap is empty (prop_fields() only yields paths for populated
     // entries). First segments only — the prefix-dedup pass below drops
     // bare parent segments when a multi-segment child is present.
-    let map_keyed_roots: std::collections::HashSet<&'static str> = all_map_paths
-        .iter()
-        .filter_map(|p| p.split('.').next())
-        .collect();
-    for &prefix in &map_keyed_roots {
-        roots.insert(prefix.to_string());
+    for map in zeroclaw_config::schema::Config::map_key_sections() {
+        if let Some(root) = map.path.split('.').next() {
+            roots.insert(root.to_string());
+        }
     }
 
     // Synthetic curated sections — keys that aren't fields on Config
@@ -353,22 +338,13 @@ pub async fn handle_sections(State(state): State<AppState>) -> Response {
         .into_iter()
         .map(|key| {
             let wizard = zeroclaw_config::sections::Section::from_key(&key);
-            let has_picker = match wizard {
-                Some(w) => !matches!(
-                    w,
-                    zeroclaw_config::sections::Section::Hardware
-                        | zeroclaw_config::sections::Section::Mcp
-                        | zeroclaw_config::sections::Section::Skills
-                ),
-                None => section_has_picker_for_key(&key),
-            };
             let group = zeroclaw_config::sections::section_group_for_key(&key);
             ConfigSectionEntry {
                 completed: completed.contains(&key),
                 ready: section_ready(&cfg, &key, completed.contains(&key)),
                 label: zeroclaw_config::sections::humanize_section_key(&key),
                 help: section_help(&key).to_string(),
-                has_picker,
+                has_picker: wizard.is_some_and(zeroclaw_config::sections::Section::has_picker),
                 group: group.label().to_string(),
                 group_key: group.key().to_string(),
                 is_quickstart: wizard.is_some(),
@@ -1693,6 +1669,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugins_section_lists_fields_instead_of_advertising_a_picker() {
+        use crate::principal_gate::{ConfigRouteAuth, GatewayInboundAuth};
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::admin_paircode_state(&tmp, false, false);
+        let auth = Arc::new(
+            GatewayInboundAuth::from_config(&state.config.read(), state.pairing.clone()).unwrap(),
+        );
+        let app = crate::config_admin_router(ConfigRouteAuth::new(&auth, &state.config))
+            .with_state(state);
+        let get = async |path: &str| {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+
+        let response = get("/api/config/sections").await;
+        let sections: ConfigSectionsResult = serde_json::from_value(response).unwrap();
+        let section = |key: &str| sections.sections.iter().find(|s| s.key == key).unwrap();
+        assert!(!section("plugins").has_picker);
+        assert!(section("channels").has_picker);
+
+        let fields = get("/api/config/list?prefix=plugins").await;
+        assert!(
+            fields["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["path"] == "plugins.enabled")
+        );
+    }
+
+    #[tokio::test]
     async fn handle_sections_emits_stable_group_key_with_english_fallback() {
         use http_body_util::BodyExt;
 
@@ -2477,48 +2495,14 @@ mod tests {
     }
 
     #[test]
-    fn picker_dispatch_covers_every_section_variant() {
-        use zeroclaw_config::sections::Section;
+    fn picker_dispatch_matches_each_curated_shape() {
         let cfg = empty_cfg();
-        // The full Section surface = wizard steps + explorer-only.
-        // Spelling them out here pins both groups, so adding a row to
-        // the `sections!` macro forces an update here too.
-        let all: &[Section] = &[
-            Section::ModelProviders,
-            Section::TtsProviders,
-            Section::TranscriptionProviders,
-            Section::Channels,
-            Section::Memory,
-            Section::Hardware,
-            Section::Tunnel,
-            Section::Agents,
-            Section::PeerGroups,
-            Section::Storage,
-            Section::Cron,
-            Section::Mcp,
-            Section::McpBundles,
-            Section::KnowledgeBundles,
-            Section::SkillBundles,
-            Section::RiskProfiles,
-            Section::RuntimeProfiles,
-        ];
-        let direct_form = [Section::Hardware, Section::Mcp];
-        for section in all {
-            match picker_items_for(*section, &cfg) {
-                PickerDispatch::Items(_items) => {
-                    assert!(
-                        !direct_form.contains(section),
-                        "{section:?} is marked DirectForm but dispatched to Items",
-                    );
-                }
-                PickerDispatch::DirectForm => {
-                    assert!(
-                        direct_form.contains(section),
-                        "{section:?} returned DirectForm but is not in the DirectForm set; \
-                         either give it a picker arm or add it to the DirectForm list",
-                    );
-                }
-            }
+        for &section in zeroclaw_config::sections::QUICKSTART_SECTIONS {
+            assert_eq!(
+                section.has_picker(),
+                matches!(picker_items_for(section, &cfg), PickerDispatch::Items(_)),
+                "{section}"
+            );
         }
     }
 

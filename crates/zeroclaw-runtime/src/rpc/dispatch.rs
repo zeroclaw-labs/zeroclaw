@@ -12068,7 +12068,7 @@ impl RpcDispatcher {
     fn handle_config_sections(&self) -> RpcResult {
         use zeroclaw_config::schema::Config;
         use zeroclaw_config::sections::{
-            QUICKSTART_SECTIONS, Section, SectionShape, section_help, section_index_for_key,
+            QUICKSTART_SECTIONS, Section, section_help, section_index_for_key,
         };
 
         let config = self.ctx.config.read().clone();
@@ -12096,14 +12096,10 @@ impl RpcDispatcher {
         }
 
         // Map-keyed sections surface even when empty.
-        let all_map_paths: Vec<&'static str> =
-            Config::map_key_sections().iter().map(|s| s.path).collect();
-        for &prefix in &all_map_paths
-            .iter()
-            .filter_map(|p| p.split('.').next())
-            .collect::<std::collections::HashSet<_>>()
-        {
-            roots.insert(prefix.to_string());
+        for map in Config::map_key_sections() {
+            if let Some(root) = map.path.split('.').next() {
+                roots.insert(root.to_string());
+            }
         }
 
         // Inject synthetic onboarding sections (e.g. personality).
@@ -12149,28 +12145,10 @@ impl RpcDispatcher {
             },
         );
 
-        // Picker eligibility: map-keyed section or onboarding section
-        // with a picker shape.
-        let section_has_picker_for_key = |key: &str| -> bool {
-            let key_dot = format!("{key}.");
-            all_map_paths.iter().any(|p| {
-                *p == key
-                    || p.strip_prefix(&key_dot)
-                        .is_some_and(|rest| !rest.contains('.'))
-            })
-        };
-
         let sections: Vec<ConfigSectionEntry> = ordered
             .into_iter()
             .map(|key| {
                 let wizard = Section::from_key(&key);
-                let has_picker = match wizard {
-                    Some(w) => matches!(
-                        w.shape(),
-                        SectionShape::TypedFamilyMap | SectionShape::OneTierAliasMap
-                    ),
-                    None => section_has_picker_for_key(&key),
-                };
                 let completed = wizard
                     .map(|w| zeroclaw_config::sections::section_has_signal(&config, w))
                     .unwrap_or(false);
@@ -12178,7 +12156,7 @@ impl RpcDispatcher {
                 let group = zeroclaw_config::sections::section_group_for_key(&key);
                 ConfigSectionEntry {
                     help: section_help(&key).to_string(),
-                    has_picker,
+                    has_picker: wizard.is_some_and(Section::has_picker),
                     completed,
                     ready: false,
                     group: group.label().to_string(),
