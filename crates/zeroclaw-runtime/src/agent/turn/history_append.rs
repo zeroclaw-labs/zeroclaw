@@ -2,13 +2,11 @@
 //! `role=tool` messages (native) or a `[Tool results]` user message (prompt
 //! mode).
 //!
-//! Attachments ride the carrier grammar from `zeroclaw_api::tool_carrier` at
-//! a fixed position the parsers reach without scanning body text: a sibling
-//! `attachments` array in each native envelope (always present, `[]` for
-//! none) and a `[Tool attachments: N]` count line plus N marker lines in the
-//! prompt-mode carrier (N aggregated across the round's tools).
+//! Native history keeps tool calls, results and attachments as structured
+//! fields. Prompt-mode providers receive the existing textual projection at
+//! their provider edge.
 
-use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
+use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
 use zeroclaw_providers::{ChatMessage, ToolCall};
 
 use super::results_collect::ToolRoundResult;
@@ -21,7 +19,14 @@ pub(crate) fn append_tool_round_to_history(
     tool_results: &str,
     use_native_tools: bool,
 ) {
-    history.push(ChatMessage::assistant(assistant_history_content));
+    if use_native_tools && !native_tool_calls.is_empty() {
+        history.push(structured_assistant_message(
+            &assistant_history_content,
+            native_tool_calls,
+        ));
+    } else {
+        history.push(ChatMessage::assistant(assistant_history_content));
+    }
     if native_tool_calls.is_empty() {
         let all_results_have_ids = use_native_tools
             && !individual_results.is_empty()
@@ -30,10 +35,7 @@ pub(crate) fn append_tool_round_to_history(
                 .all(|result| result.tool_call_id.is_some());
         if all_results_have_ids {
             for result in individual_results {
-                history.push(ChatMessage::tool(native_tool_carrier(
-                    result.tool_call_id.as_deref(),
-                    result,
-                )));
+                history.push(structured_tool_result(result));
             }
         } else {
             let round_attachments: Vec<_> = individual_results
@@ -54,24 +56,47 @@ pub(crate) fn append_tool_round_to_history(
                 .tool_call_id
                 .clone()
                 .or_else(|| native_tool_calls.get(idx).map(|call| call.id.clone()));
-            history.push(ChatMessage::tool(native_tool_carrier(
-                resolved_id.as_deref(),
-                result,
-            )));
+            history.push(ChatMessage::tool_result(
+                zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: resolved_id.unwrap_or_default(),
+                    tool_name: result.tool_name.clone(),
+                    content: result.output.clone(),
+                    success: Some(result.success),
+                    attachments: result.attachments.clone(),
+                },
+            ));
         }
     }
 }
 
-/// Serialize one native tool-result envelope with its attachments sibling.
-/// `content` stays the verbatim result text; the array is always present so
-/// a reader can tell a zero-attachment carrier from a legacy one.
-fn native_tool_carrier(tool_call_id: Option<&str>, result: &ToolRoundResult) -> String {
-    let tool_msg = serde_json::json!({
-        "tool_call_id": tool_call_id,
-        "content": result.output,
-        "attachments": render_native_attachments(&result.attachments),
-    });
-    tool_msg.to_string()
+fn structured_assistant_message(content: &str, tool_calls: &[ToolCall]) -> ChatMessage {
+    let (text, reasoning) = serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .map(|value| {
+            (
+                value
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                value
+                    .get("reasoning_content")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string),
+            )
+        })
+        .unwrap_or_else(|| (content.to_string(), None));
+    ChatMessage::assistant_tool_calls(text, tool_calls.to_vec(), reasoning)
+}
+
+fn structured_tool_result(result: &ToolRoundResult) -> ChatMessage {
+    ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+        tool_call_id: result.tool_call_id.clone().unwrap_or_default(),
+        tool_name: result.tool_name.clone(),
+        content: result.output.clone(),
+        success: Some(result.success),
+        attachments: result.attachments.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -93,13 +118,15 @@ mod tests {
     ) -> ToolRoundResult {
         ToolRoundResult {
             tool_call_id: id.map(str::to_string),
+            tool_name: "fixture".into(),
             output: output.to_string(),
+            success: true,
             attachments,
         }
     }
 
     #[test]
-    fn native_carrier_writes_attachments_sibling_always_present() {
+    fn native_history_keeps_tool_result_fields_structured() {
         let mut history = Vec::new();
         append_tool_round_to_history(
             &mut history,
@@ -116,17 +143,13 @@ mod tests {
 
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].role, "tool");
-        let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
-        assert_eq!(value["tool_call_id"], "call-1");
-        assert_eq!(value["content"], "File: /tmp/shot.png");
-        assert_eq!(
-            value["attachments"],
-            serde_json::json!([{"kind": "image", "target": "/tmp/shot.png"}])
-        );
+        assert_eq!(history[1].tool_result.as_ref().unwrap().tool_call_id, "call-1");
+        assert_eq!(history[1].content, "File: /tmp/shot.png");
+        assert_eq!(history[1].attachments, vec![image("/tmp/shot.png")]);
     }
 
     #[test]
-    fn native_carrier_reports_empty_array_for_text_only_results() {
+    fn native_history_keeps_text_only_result_without_attachments() {
         let mut history = Vec::new();
         append_tool_round_to_history(
             &mut history,
@@ -137,13 +160,8 @@ mod tests {
             true,
         );
 
-        let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
-        assert_eq!(value["content"], "plain output");
-        assert_eq!(
-            value["attachments"],
-            serde_json::json!([]),
-            "the array key is always written so zero is distinguishable from legacy"
-        );
+        assert_eq!(history[1].content, "plain output");
+        assert!(history[1].attachments.is_empty());
     }
 
     #[test]

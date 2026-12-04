@@ -24,7 +24,9 @@ use zeroclaw_tool_call_parser::ParsedToolCall;
 #[derive(Debug, Clone)]
 pub(crate) struct ToolRoundResult {
     pub(crate) tool_call_id: Option<String>,
+    pub(crate) tool_name: String,
     pub(crate) output: String,
+    pub(crate) success: bool,
     pub(crate) attachments: Vec<AttachmentReference>,
 }
 
@@ -178,7 +180,9 @@ pub(crate) fn collect_tool_results(
         }
         individual_results.push(ToolRoundResult {
             tool_call_id,
+            tool_name: tool_name.clone(),
             output: result_output.clone(),
+            success: outcome.success,
             attachments,
         });
         let _ = writeln!(
