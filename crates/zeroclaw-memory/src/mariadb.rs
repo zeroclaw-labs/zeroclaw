@@ -59,6 +59,43 @@ const BINARY_COLLATION_COLUMNS: &[&str] = &[
 /// Timestamp columns that must be `DATETIME`, not the legacy text form.
 const TIMESTAMP_COLUMNS: &[&str] = &["created_at", "updated_at"];
 
+fn url_query_value<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let query = url.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        name.eq_ignore_ascii_case(key).then_some(value)
+    })
+}
+
+/// Reject connection options that would let `tls = true` fall back to a
+/// local socket or explicitly disable TLS. The MySQL driver rejects unknown
+/// `sslmode` keys before it can report the conflict, so the URL is checked
+/// first.
+fn reject_tls_url_options(db_url: &str) -> Result<()> {
+    if url_query_value(db_url, "socket").is_some() {
+        anyhow::bail!("tls = true requires a TCP connection; remove the socket option from db_url");
+    }
+    if url_query_value(db_url, "prefer_socket")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
+    {
+        anyhow::bail!("tls = true conflicts with prefer_socket=true; remove it from db_url");
+    }
+    for key in ["sslmode", "ssl-mode"] {
+        if url_query_value(db_url, key).is_some_and(|value| value.eq_ignore_ascii_case("disabled"))
+        {
+            anyhow::bail!("tls = true conflicts with {key}=DISABLED");
+        }
+    }
+    Ok(())
+}
+
+fn reject_tls_parsed_options(opts: &Opts) -> Result<()> {
+    if opts.get_socket().is_some() {
+        anyhow::bail!("tls = true requires a TCP connection; remove the socket option from db_url");
+    }
+    Ok(())
+}
+
 fn parse_timestamp_bound(value: &str, field: &str) -> Result<NaiveDateTime> {
     DateTime::parse_from_rfc3339(value)
         .map(|parsed| parsed.with_timezone(&Utc).naive_utc())
@@ -237,9 +274,14 @@ impl MariadbMemory {
         let init_handle = std::thread::Builder::new()
             .name("mariadb-memory-init".to_string())
             .spawn(move || -> Result<Pool> {
-                let mut builder = OptsBuilder::from_opts(
-                    Opts::from_url(&db_url).context("invalid MariaDB connection URL")?,
-                );
+                if tls {
+                    reject_tls_url_options(&db_url)?;
+                }
+                let opts = Opts::from_url(&db_url).context("invalid MariaDB connection URL")?;
+                if tls {
+                    reject_tls_parsed_options(&opts)?;
+                }
+                let mut builder = OptsBuilder::from_opts(opts);
 
                 if let Some(timeout_secs) = connect_timeout_secs {
                     let bounded = timeout_secs.min(MARIADB_CONNECT_TIMEOUT_CAP_SECS);
@@ -247,7 +289,9 @@ impl MariadbMemory {
                 }
 
                 if tls {
-                    builder = builder.ssl_opts(Some(SslOpts::default()));
+                    builder = builder
+                        .prefer_socket(false)
+                        .ssl_opts(Some(SslOpts::default()));
                 }
 
                 let pool = Pool::new(builder).context("failed to create MariaDB pool")?;
@@ -1182,6 +1226,58 @@ mod tests {
         let plus_two = parse_timestamp_bound("2026-01-02T05:04:05.123456+02:00", "since").unwrap();
         assert_eq!(utc, plus_two);
         assert!(parse_timestamp_bound("not-a-date", "since").is_err());
+    }
+
+    #[test]
+    fn tls_rejects_socket_and_downgrade_options() {
+        for url in [
+            "mysql://user:secret@db.example:3306/zeroclaw?socket=/tmp/mysql.sock",
+            "mysql://user:secret@db.example:3306/zeroclaw?prefer_socket=true",
+            "mysql://user:secret@db.example:3306/zeroclaw?sslmode=DISABLED",
+            "mysql://user:secret@db.example:3306/zeroclaw?ssl-mode=disabled",
+        ] {
+            let error = reject_tls_url_options(url).unwrap_err();
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+
+        let url = "mysql://user:secret@db.example:3306/zeroclaw?prefer_socket=false";
+        let opts = Opts::from_url(url).unwrap();
+        assert!(reject_tls_url_options(url).is_ok());
+        assert!(reject_tls_parsed_options(&opts).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_PLAINTEXT_URL"]
+    fn mariadb_tls_rejects_plaintext_server() {
+        let Ok(db_url) = std::env::var("ZEROCLAW_TEST_MARIADB_PLAINTEXT_URL") else {
+            return;
+        };
+        let password = Opts::from_url(&db_url)
+            .ok()
+            .and_then(|opts| opts.get_pass().map(str::to_owned));
+        let schema = format!("zc_mem_tls_{}", Uuid::new_v4().simple());
+
+        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), true)
+            .err()
+            .expect("TLS against a plaintext server must fail");
+        let message = format!("{error:#}");
+        if let Some(password) = password.as_deref().filter(|value| !value.is_empty()) {
+            assert!(
+                !message.contains(password),
+                "error leaked password: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_connection_error_does_not_leak_credentials() {
+        let url = "mysql://zeroclaw:secret-marker@127.0.0.1:1/zeroclaw";
+        let error = MariadbMemory::new("test", url, "", "memories", Some(1), true)
+            .err()
+            .expect("unreachable endpoint should fail");
+        let message = format!("{error:#}");
+        assert!(!message.contains("secret-marker"), "{message}");
+        assert!(!message.contains("mysql://"), "{message}");
     }
 
     #[test]
