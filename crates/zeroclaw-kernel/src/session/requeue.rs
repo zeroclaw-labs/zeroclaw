@@ -103,6 +103,22 @@ impl SessionCoordinator {
                 return Ok(None);
             }
             let pending = pending_requeues(&history, &branch)?;
+            // A duplicate of the running turn waits on the foreground lane
+            // and reads its committed outcome. Once that turn has started it
+            // is no longer in `pending`, so the next queued input must not
+            // make the duplicate look like newer work skipping the queue.
+            // Requeued started turns still appear in `pending` and must keep
+            // their original ordering; post-lane checks forbid re-execution.
+            if !pending
+                .iter()
+                .any(|(accepted, _)| accepted.turn_id.as_ref() == Some(&turn))
+                && history.iter().any(|event| {
+                    event.turn_id.as_ref() == Some(&turn)
+                        && event.body.kind() == EventKind::TurnStarted
+                })
+            {
+                return Ok(None);
+            }
             if let Some((accepted, recovery)) = pending.first() {
                 if accepted.turn_id.as_ref() != Some(&turn) {
                     return Err(SessionError::StaleTarget(
