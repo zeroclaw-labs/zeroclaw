@@ -2289,9 +2289,9 @@ mod tests {
     }
 
     fn image_marker(target: &str) -> String {
-        zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::RenderedMarker {
+        zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::AttachmentReference {
             target: target.to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         })
     }
 
@@ -2343,9 +2343,9 @@ mod tests {
         );
         let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
             &body,
-            &[zeroclaw_api::media::RenderedMarker {
+            &[zeroclaw_api::media::AttachmentReference {
                 target: declared.to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             }],
         );
         let messages = vec![ChatMessage::user(carrier)];
