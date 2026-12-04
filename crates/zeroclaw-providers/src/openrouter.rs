@@ -358,7 +358,7 @@ impl OpenRouterModelProvider {
 
                 NativeMessage {
                     role: m.role.clone(),
-                    content: Some(Self::to_message_content(&m.role, &m.content)),
+                    content: Some(Self::message_content(m)),
                     tool_call_id: None,
                     tool_calls: None,
                     reasoning_content: None,
@@ -567,9 +567,24 @@ impl OpenRouterModelProvider {
         if image_refs.is_empty() {
             return MessageContent::Text(content.to_string());
         }
+        Self::content_with_image_references(&cleaned_text, image_refs)
+    }
+
+    fn message_content(message: &ChatMessage) -> MessageContent {
+        if message.role != "user" || message.attachments.is_empty() {
+            return Self::to_message_content(&message.role, &message.content);
+        }
+        let (text, references) = multimodal::parse_user_message(message);
+        Self::content_with_image_references(&text, references)
+    }
+
+    fn content_with_image_references(text: &str, image_refs: Vec<String>) -> MessageContent {
+        if image_refs.is_empty() {
+            return MessageContent::Text(text.to_string());
+        }
 
         let mut parts = Vec::with_capacity(image_refs.len() + 1);
-        let trimmed_text = cleaned_text.trim();
+        let trimmed_text = text.trim();
         if !trimmed_text.is_empty() {
             parts.push(MessagePart::Text {
                 text: trimmed_text.to_string(),
@@ -2005,6 +2020,22 @@ data: [DONE]
             Some("done")
         );
         assert!(converted[0].tool_calls.is_none());
+    }
+
+    #[test]
+    fn native_user_media_uses_declared_reference_without_scanning_literal_body() {
+        let body = "literal [IMAGE:/tmp/not-owned.png]";
+        let image = "data:image/png;base64,Zml4dHVyZQ==";
+        let message = ChatMessage::user(body).with_attachments(vec![AttachmentReference {
+            kind: AttachmentKind::Image,
+            target: image.into(),
+        }]);
+        let converted = OpenRouterModelProvider::convert_messages(&[message]);
+        let wire = serde_json::to_value(&converted).unwrap();
+        assert_eq!(wire[0]["role"], "user");
+        assert_eq!(wire[0]["content"][0]["text"], body);
+        assert_eq!(wire[0]["content"][1]["image_url"]["url"], image);
+        assert_eq!(wire[0]["content"].as_array().unwrap().len(), 2);
     }
 
     #[test]
