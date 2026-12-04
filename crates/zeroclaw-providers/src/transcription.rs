@@ -230,7 +230,7 @@ fn classify_transcription_http_status(status: reqwest::StatusCode) -> Transcript
 
 /// Recover the retry classification from a transcription error chain.
 ///
-/// Defaults to `Transient` when no [`TranscriptionError`] is in the chain:
+/// Defaults to `Transient` when no `TranscriptionError` is in the chain:
 /// absence of evidence is not evidence of permanence, so transport errors,
 /// timeouts, and legacy plain-string failures all stay retryable.
 pub fn failure_kind(error: &anyhow::Error) -> TranscriptionFailure {
