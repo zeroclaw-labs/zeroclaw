@@ -14300,6 +14300,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "portable-atomic",
+ "regex",
  "rusqlite",
  "schemars 1.2.3",
  "serde",

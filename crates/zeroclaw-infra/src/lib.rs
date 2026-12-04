@@ -8,12 +8,14 @@ pub mod debounce;
 pub mod health;
 pub mod net_guard;
 pub mod plugin_webhook;
+pub mod redact;
 pub mod session_backend;
 pub mod session_queue;
 pub mod session_sqlite;
 pub mod session_store;
 pub mod shell_output;
 pub mod stall_watchdog;
+pub mod truncate;
 pub mod util;
 
 use std::net::SocketAddr;
