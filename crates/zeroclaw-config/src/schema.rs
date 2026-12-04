@@ -51073,13 +51073,23 @@ api_key = "op://zeroclaw/provider/openai-api-key"
     )]
     #[test(flavor = "multi_thread", worker_threads = 1)]
     async fn onepassword_reference_load_does_not_block_runtime_worker() {
-        let _env_guard = env_override_lock().await;
-        let dir = TempDir::new().unwrap();
-        let bin_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        write_fake_op(
-            &bin_dir,
-            r#"#!/bin/sh
+        const CHILD_ENV: &str = "ZEROCLAW_ONEPASSWORD_RESPONSIVENESS_CHILD";
+        const TEST_NAME: &str =
+            "schema::tests::onepassword_reference_load_does_not_block_runtime_worker";
+
+        // PATH, ZEROCLAW_CONFIG_DIR and ZEROCLAW_WORKSPACE are process-global,
+        // and the check needs a multi-thread runtime whose single worker must
+        // stay free. Changing the environment here would mutate it underneath
+        // the runtime this test already owns, so the environment is handed to a
+        // dedicated subprocess that starts with it and builds its own runtime.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let _env_guard = env_override_lock().await;
+            let dir = TempDir::new().unwrap();
+            let bin_dir = dir.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            write_fake_op(
+                &bin_dir,
+                r#"#!/bin/sh
 if [ "$1" = "read" ] && [ "$2" = "op://zeroclaw/provider/openai-api-key" ]; then
   sleep 3
   printf '%s\n' 'sk-proj-from-onepassword'
@@ -51087,20 +51097,41 @@ if [ "$1" = "read" ] && [ "$2" = "op://zeroclaw/provider/openai-api-key" ]; then
 fi
 exit 65
 "#,
-        );
-        let path = match std::env::var_os("PATH") {
-            Some(existing) if !existing.is_empty() => {
-                format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
-            }
-            _ => bin_dir.display().to_string(),
-        };
-        let _path_guard = EnvValueGuard::set("PATH", path);
-        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
-        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+            );
+            let path = match std::env::var_os("PATH") {
+                Some(existing) if !existing.is_empty() => {
+                    format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
+                }
+                _ => bin_dir.display().to_string(),
+            };
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("test executable must be available"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("PATH", path)
+            .env("ZEROCLAW_CONFIG_DIR", dir.path())
+            .env_remove("ZEROCLAW_WORKSPACE")
+            .output()
+            .expect("spawn responsiveness test subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "responsiveness test subprocess failed with status {}:\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
 
-        let config_path = dir.path().join("config.toml");
+        // Subprocess: the environment arrived with the process, before this
+        // runtime existed, so nothing below has to change it.
+        let config_dir = PathBuf::from(
+            std::env::var_os("ZEROCLAW_CONFIG_DIR")
+                .expect("the spawning test passes ZEROCLAW_CONFIG_DIR"),
+        );
         std::fs::write(
-            &config_path,
+            config_dir.join("config.toml"),
             r#"
 schema_version = 4
 
