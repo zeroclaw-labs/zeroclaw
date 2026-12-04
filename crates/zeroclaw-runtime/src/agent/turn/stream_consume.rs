@@ -33,7 +33,9 @@ impl RoundVisibleText {
     fn push(&mut self, delta: &str) -> String {
         let mut text = delta;
         if !self.visible_sent {
-            text = text.trim_start();
+            // Drop leading blank lines, not indentation: a response that opens
+            // with an indented line must keep its spaces.
+            text = text.trim_start_matches(['\n', '\r']);
         }
         if text.is_empty() {
             return String::new();
@@ -60,6 +62,9 @@ impl RoundVisibleText {
     /// cannot consume a partially held separator.
     fn finish(&mut self) -> String {
         let trailing = std::mem::take(&mut self.trailing);
+        if !self.visible_sent {
+            return String::new();
+        }
         if trailing.contains('\n') || trailing.contains('\r') {
             String::new()
         } else {
@@ -2057,15 +2062,28 @@ mod tests {
     }
 
     #[test]
-    fn round_visible_text_drops_leading_and_trailing_whitespace() {
+    fn round_visible_text_preserves_leading_indentation() {
         let mut text = RoundVisibleText::default();
         assert_eq!(text.push("\n\n"), "");
         assert_eq!(
             text.push("  Checking the registry.  "),
-            "Checking the registry."
+            "  Checking the registry."
         );
         // The held trailing whitespace is internal once the next word arrives.
         assert_eq!(text.push("Next"), "  Next");
+    }
+
+    #[test]
+    fn round_visible_text_preserves_an_indented_first_line() {
+        let mut text = RoundVisibleText::default();
+        assert_eq!(text.push("\n\n  indented code"), "  indented code");
+    }
+
+    #[test]
+    fn round_visible_text_drops_whitespace_only_spaces() {
+        let mut text = RoundVisibleText::default();
+        assert_eq!(text.push("   "), "");
+        assert_eq!(text.finish(), "");
     }
 
     #[test]
