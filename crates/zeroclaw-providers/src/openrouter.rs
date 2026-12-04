@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 use zeroclaw_api::tool::ToolSpec;
-use zeroclaw_api::tool_carrier::classify;
 use zeroclaw_config::schema::ToolResultImagePolicy;
 
 const TOOL_RESULT_IMAGE_OMITTED_NOTICE: &str = "[tool-result image omitted by provider policy]";
@@ -287,7 +286,7 @@ impl OpenRouterModelProvider {
             .iter()
             .map(|m| {
                 if m.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&m.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(m)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -328,18 +327,17 @@ impl OpenRouterModelProvider {
                 }
 
                 if m.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&m.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(m)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
                         .and_then(serde_json::Value::as_str)
                         .map(ToString::to_string);
-                    // Declared attachments on the native tool-result envelope are
-                    // the sole image source; the body text is never scanned.
-                    let attachments = classify("tool", &m.content)
-                        .filter(|parts| parts.declared)
-                        .map(|parts| parts.attachments)
-                        .unwrap_or_default();
+                    // Read explicit declarations from the request-local view;
+                    // the literal tool result body is never scanned.
+                    let attachments =
+                        zeroclaw_api::tool_carrier::native_attachments(value.get("attachments"))
+                            .unwrap_or_default();
                     let body = value
                         .get("content")
                         .and_then(serde_json::Value::as_str)
@@ -2722,17 +2720,26 @@ data: [DONE]
         let data_uri = "data:image/png;base64,iVBORw0KGgo=";
         let messages = vec![
             ChatMessage::user("take a screenshot"),
-            ChatMessage::assistant(
-                r#"{"content":null,"tool_calls":[{"id":"call_shot","name":"computer_use","arguments":"{\"action\":\"screenshot\"}"}]}"#,
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ProviderToolCall {
+                    id: "call_shot".into(),
+                    name: "computer_use".into(),
+                    arguments: r#"{"action":"screenshot"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
             ),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id": "call_shot",
-                    "content": r#"{"action":"screenshot","width":1280,"height":800}"#,
-                    "attachments": [{"kind": "image", "target": data_uri}],
-                })
-                .to_string(),
-            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call_shot".into(),
+                tool_name: "computer_use".into(),
+                content: r#"{"action":"screenshot","width":1280,"height":800}"#.into(),
+                success: Some(true),
+                attachments: vec![zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: data_uri.into(),
+                }],
+            }),
         ];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);

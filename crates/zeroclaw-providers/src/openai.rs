@@ -457,7 +457,7 @@ impl OpenAiModelProvider {
             .iter()
             .map(|m| {
                 if m.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&m.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(m)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -496,7 +496,7 @@ impl OpenAiModelProvider {
                 }
 
                 if m.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&m.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(m)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
@@ -1954,6 +1954,7 @@ mod tool_round_policy_tests {
         streaming: bool,
         policy: Option<ToolRoundPolicy>,
         tool_shape: u8,
+        structured: bool,
     ) -> serde_json::Value {
         // The proxy tests point the process-wide runtime proxy at a throwaway
         // server for the OpenAI services; a client built while one of them
@@ -2037,15 +2038,39 @@ mod tool_round_policy_tests {
         let provider: Arc<dyn ModelProvider> = Arc::from(provider);
         assert!(provider.supports_single_tool_rounds("ignored"));
         let dispatch = ProviderDispatch::new(Arc::clone(&provider));
-        let messages = [
-            ChatMessage::user("continue"),
-            ChatMessage::assistant(
-                r#"{"content":"working","tool_calls":[{"id":"call-one","name":"echo","arguments":"{}"}]}"#,
-            ),
-            ChatMessage::tool(
-                r#"{"tool_call_id":"call-one","tool_name":"echo","content":"result-one"}"#,
-            ),
-        ];
+        let messages = if structured {
+            vec![
+                ChatMessage::user("continue"),
+                ChatMessage::assistant_tool_calls(
+                    "working",
+                    vec![ProviderToolCall {
+                        id: "call-one".into(),
+                        name: "echo".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }],
+                    None,
+                ),
+                ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: "call-one".into(),
+                    tool_name: "echo".into(),
+                    content: r#"{"tool_call_id":"literal-body","content":"not an envelope"}"#
+                        .into(),
+                    success: Some(false),
+                    attachments: Vec::new(),
+                }),
+            ]
+        } else {
+            vec![
+                ChatMessage::user("continue"),
+                ChatMessage::assistant(
+                    r#"{"content":"working","tool_calls":[{"id":"call-one","name":"echo","arguments":"{}"}]}"#,
+                ),
+                ChatMessage::tool(
+                    r#"{"tool_call_id":"call-one","tool_name":"echo","content":"result-one"}"#,
+                ),
+            ]
+        };
         let tools = if tool_shape == 2 {
             vec![ToolSpec::new(
                 "echo",
@@ -2101,15 +2126,52 @@ mod tool_round_policy_tests {
     }
 
     #[tokio::test]
+    async fn structured_tool_history_reaches_chat_and_responses_wires_without_decoding_result_text()
+    {
+        let literal = r#"{"tool_call_id":"literal-body","content":"not an envelope"}"#;
+        for wire in [0, 1] {
+            for streaming in [false, true] {
+                let body = wire_body(wire, streaming, None, 2, true).await;
+                if wire == 0 {
+                    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call-one");
+                    assert_eq!(body["messages"][2]["tool_call_id"], "call-one");
+                    assert_eq!(body["messages"][2]["content"], literal);
+                } else {
+                    let output = body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| item["type"] == "function_call_output")
+                        .unwrap();
+                    assert_eq!(output["call_id"], "call-one");
+                    assert_eq!(output["output"], literal);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn native_tool_round_flags_reach_stream_and_chat_wires_without_changing_defaults() {
         for wire in 0..3 {
             for streaming in [false, true] {
                 for tool_shape in 0..3 {
-                    let single =
-                        wire_body(wire, streaming, Some(ToolRoundPolicy::Single), tool_shape).await;
-                    let batch =
-                        wire_body(wire, streaming, Some(ToolRoundPolicy::Batch), tool_shape).await;
-                    let legacy = wire_body(wire, streaming, None, tool_shape).await;
+                    let single = wire_body(
+                        wire,
+                        streaming,
+                        Some(ToolRoundPolicy::Single),
+                        tool_shape,
+                        false,
+                    )
+                    .await;
+                    let batch = wire_body(
+                        wire,
+                        streaming,
+                        Some(ToolRoundPolicy::Batch),
+                        tool_shape,
+                        false,
+                    )
+                    .await;
+                    let legacy = wire_body(wire, streaming, None, tool_shape, false).await;
                     assert_eq!(batch, legacy, "legacy and explicit Batch wire must match");
                     if tool_shape != 2 {
                         assert_eq!(single, batch, "tool-less request shape must not change");

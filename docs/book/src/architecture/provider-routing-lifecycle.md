@@ -103,6 +103,15 @@ identity in supplemental metadata. Native text-returning dispatch already uses
 the structured response path before projection, so this adapter adds no second
 capture owner. Input marker and tool-result rendering remain unchanged here.
 
+OpenAI, Responses, OpenRouter and compatible native request builders prefer
+`ChatMessage.tool_calls`, `tool_result`, `reasoning_content` and explicit
+attachments through the crate-private `request_payload` projection. A structured
+tool result's content stays literal, including JSON that resembles a tool
+envelope. The projection exists only for request construction, not persistence.
+The still-active flat runtime producers retain their existing provider-edge
+reader until their coordinated cutover; media normalization and text-only tool
+rendering have not yet switched to the structured pipeline.
+
 OpenRouter uses the same streaming decoder and one buffered response projection
 for both native tool entrypoints. Buffered observations retain structured content,
 opaque tool continuation data, served model, finish reason and unknown response

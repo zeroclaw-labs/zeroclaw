@@ -1452,7 +1452,7 @@ impl OpenAiCompatibleModelProvider {
         if message.role != "assistant" {
             return None;
         }
-        let value = serde_json::from_str::<serde_json::Value>(&message.content).ok()?;
+        let value = crate::request_payload::tool_message_value(message)?;
         self.assistant_thinking_replay(&value).thinking_blocks
     }
 
@@ -3889,7 +3889,7 @@ impl OpenAiCompatibleModelProvider {
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -3952,7 +3952,7 @@ impl OpenAiCompatibleModelProvider {
                 }
 
                 if message.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && value.get("tool_calls").is_none()
                     && Self::assistant_reasoning_value(&value).is_some()
                     && matches!(
@@ -3980,7 +3980,7 @@ impl OpenAiCompatibleModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                 {
                     let mut tool_call_id = value
                         .get("tool_call_id")
@@ -4003,14 +4003,11 @@ impl OpenAiCompatibleModelProvider {
                     if tool_call_id.is_none() && !last_assistant_tool_call_ids.is_empty() {
                         tool_call_id = last_assistant_tool_call_ids.first().cloned();
                     }
-                    // The envelope's attachments are the only image source:
-                    // the content string is never scanned for markers.
-                    // Declaredness comes from the one classifier, so this
-                    // seam cannot drift from the adapters on what counts as
-                    // a declaration.
-                    let attachments = classify("tool", &message.content)
-                        .filter(|parts| parts.declared)
-                        .map(|parts| parts.attachments)
+                    // Explicit declarations own attachments, including on
+                    // structured messages whose body happens to be JSON.
+                    let attachments = zeroclaw_api::tool_carrier::native_attachments(
+                        value.get("attachments"),
+                    )
                         .unwrap_or_default();
                     let content = value
                         .get("content")
@@ -4298,7 +4295,7 @@ impl OpenAiCompatibleModelProvider {
                 return None;
             }
             if msg.role == "assistant"
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&msg.content)
+                && let Some(value) = crate::request_payload::tool_message_value(msg)
                 && value.get("tool_calls").is_some()
             {
                 let text = value
@@ -16602,18 +16599,17 @@ mod tests {
 
     #[test]
     fn convert_messages_for_native_round_trips_reasoning_content() {
-        // Simulate stored assistant history JSON that includes reasoning_content
-        let history_json = serde_json::json!({
-            "content": "I will check",
-            "tool_calls": [{
-                "id": "tc_1",
-                "name": "shell",
-                "arguments": "{\"cmd\":\"ls\"}"
+        let literal = r#"{"tool_calls":[],"reasoning_content":"literal, not metadata"}"#;
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            literal,
+            vec![ProviderToolCall {
+                id: "tc_1".into(),
+                name: "shell".into(),
+                arguments: r#"{"cmd":"ls"}"#.into(),
+                extra_content: None,
             }],
-            "reasoning_content": "Let me think about this..."
-        });
-
-        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+            Some("Let me think about this...".into()),
+        )];
         let provider = make_model_provider("test", "https://example.com", None);
         let native = provider.convert_messages_for_native(&messages, true);
         assert_eq!(native.len(), 1);
@@ -16623,6 +16619,10 @@ mod tests {
             Some("Let me think about this...")
         );
         assert!(native[0].tool_calls.is_some());
+        assert_eq!(
+            serde_json::to_value(&native[0]).unwrap()["content"],
+            literal
+        );
     }
 
     #[test]

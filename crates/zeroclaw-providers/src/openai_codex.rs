@@ -526,7 +526,7 @@ pub(crate) fn build_responses_input(
                 input.push(response_message_item("user", content_items));
             }
             "assistant" => {
-                if let Ok(value) = serde_json::from_str::<Value>(&msg.content)
+                if let Some(value) = crate::request_payload::tool_message_value(msg)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -587,7 +587,7 @@ pub(crate) fn build_responses_input(
                 }
             }
             "tool" => {
-                if let Ok(value) = serde_json::from_str::<Value>(&msg.content) {
+                if let Some(value) = crate::request_payload::tool_message_value(msg) {
                     if let Some(call_id) = value
                         .get("tool_call_id")
                         .and_then(Value::as_str)
