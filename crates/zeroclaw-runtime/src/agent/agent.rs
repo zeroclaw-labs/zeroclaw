@@ -1585,7 +1585,8 @@ impl Agent {
     }
 
     fn new_turn_id() -> String {
-        uuid::Uuid::new_v4().to_string()
+        zeroclaw_api::session_events::capture::current_engine_turn_id()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
     }
 
     fn observer_agent_alias(&self) -> Option<String> {
@@ -14440,6 +14441,247 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn native_context_restore_replaces_without_trimming_and_is_atomic_on_prompt_failure() {
+        use zeroclaw_api::session_events::capture::ContextSnapshot;
+        let observer = Arc::new(CapturingObserver::default());
+        let mut agent = trim_history_test_agent(1, observer.clone());
+        agent.history = vec![ConversationMessage::Chat(ChatMessage::user("stale"))];
+        let messages = vec![
+            ConversationMessage::Chat(ChatMessage::system("committed summary")),
+            ConversationMessage::Chat(ChatMessage::user(crate::i18n::get_required_cli_string(
+                "history-trim-breadcrumb",
+            ))),
+            ConversationMessage::Chat(ChatMessage::user("older request")),
+            ConversationMessage::AssistantToolCalls {
+                text: Some("checking".into()),
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: "restore-call".into(),
+                    name: "echo".into(),
+                    arguments: "{ \"value\": 1 }".into(),
+                    extra_content: Some(serde_json::json!({"signature":"opaque"})),
+                }],
+                reasoning_content: Some("provider replay reasoning".into()),
+            },
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                tool_call_id: "restore-call".into(),
+                tool_name: "echo".into(),
+                content: "original failure".into(),
+                success: Some(false),
+                attachments: Vec::new(),
+            }]),
+            ConversationMessage::Chat(ChatMessage::user("latest request")),
+        ];
+        let snapshot = ContextSnapshot {
+            messages: messages.clone(),
+            history_has_trim_breadcrumb: Some(true),
+        };
+        for _ in 0..2 {
+            agent.restore_session_context(snapshot.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&agent.history[1..]).unwrap(),
+                serde_json::to_value(&messages).unwrap()
+            );
+            assert!(agent.history_has_trim_breadcrumb);
+            assert_eq!(agent.history_trim_generation, 0);
+        }
+        assert!(observer.events.lock().is_empty());
+
+        let before = serde_json::to_value(&agent.history).unwrap();
+        agent.prompt_builder =
+            SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
+        assert!(
+            agent
+                .restore_session_context(ContextSnapshot {
+                    messages: Vec::new(),
+                    history_has_trim_breadcrumb: Some(false),
+                })
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&agent.history).unwrap(), before);
+        assert!(agent.history_has_trim_breadcrumb);
+
+        agent.prompt_builder = SystemPromptBuilder::default();
+        agent
+            .restore_session_context(ContextSnapshot {
+                messages: vec![ConversationMessage::Chat(ChatMessage::user(
+                    crate::i18n::get_required_cli_string("history-trim-breadcrumb"),
+                ))],
+                history_has_trim_breadcrumb: None,
+            })
+            .unwrap();
+        assert!(!agent.history_has_trim_breadcrumb);
+    }
+
+    struct NativeSummaryFixture {
+        request: Vec<ConversationMessage>,
+        fail_commit: bool,
+    }
+
+    #[async_trait]
+    impl zeroclaw_api::session_events::capture::SessionContextPort for NativeSummaryFixture {
+        async fn summarize_context(
+            &self,
+            purpose: zeroclaw_api::session_events::ProviderPurpose,
+            summarize: zeroclaw_api::session_events::capture::ContextSummaryExecutor<'_>,
+        ) -> Result<zeroclaw_api::session_events::capture::ContextSnapshot> {
+            assert_eq!(
+                purpose,
+                zeroclaw_api::session_events::ProviderPurpose::Summary
+            );
+            let summary = summarize(self.request.clone()).await?;
+            if self.fail_commit {
+                anyhow::bail!("fixture_summary_commit_failed");
+            }
+            Ok(zeroclaw_api::session_events::capture::ContextSnapshot {
+                messages: vec![ConversationMessage::Chat(ChatMessage::system(summary))],
+                history_has_trim_breadcrumb: Some(false),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn native_summary_installs_only_committed_context_and_continues_from_it() {
+        for (fail_commit, fail_prompt) in [(false, false), (true, false), (false, true)] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let mut agent = trim_history_test_agent(1, Arc::new(CapturingObserver::default()));
+            agent.history = vec![ConversationMessage::Chat(ChatMessage::user(
+                "stale local history",
+            ))];
+            agent.model_provider = Box::new(TranscriptCaptureModelProvider {
+                alias: "summary-fixture".into(),
+                responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    text: Some("committed compressed context".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                    output_blocks: Vec::new(),
+                }]),
+                seen_messages: requests.clone(),
+            });
+            let native = NativeSummaryFixture {
+                request: vec![
+                    ConversationMessage::Chat(ChatMessage::user("frozen request")),
+                    ConversationMessage::AssistantToolCalls {
+                        text: Some("checking".into()),
+                        tool_calls: vec![zeroclaw_providers::ToolCall {
+                            id: "summary-call".into(),
+                            name: "echo".into(),
+                            arguments: "{ \"value\": 1 }".into(),
+                            extra_content: Some(serde_json::json!({"signature":"opaque"})),
+                        }],
+                        reasoning_content: Some("provider replay reasoning".into()),
+                    },
+                    ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        tool_call_id: "summary-call".into(),
+                        tool_name: "echo".into(),
+                        content: "original failure".into(),
+                        success: Some(false),
+                        attachments: Vec::new(),
+                    }]),
+                    ConversationMessage::Chat(ChatMessage::user("summarize the frozen context")),
+                ],
+                fail_commit,
+            };
+            let before = serde_json::to_value(&agent.history).unwrap();
+            if fail_prompt {
+                agent.prompt_builder =
+                    SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
+            }
+            let result = agent.compact_native_context(&native).await;
+            if fail_prompt {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("synthetic prompt rebuild failure")
+                );
+                assert!(requests.lock().is_empty());
+                assert_eq!(serde_json::to_value(&agent.history).unwrap(), before);
+                continue;
+            }
+            let sent = requests.lock()[0].clone();
+            let expected: Vec<_> = native
+                .request
+                .iter()
+                .flat_map(ConversationMessage::chat_messages)
+                .collect();
+            assert_eq!(
+                serde_json::to_value(sent).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            if fail_commit {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("fixture_summary_commit_failed")
+                );
+                assert_eq!(serde_json::to_value(&agent.history).unwrap(), before);
+                assert!(!agent.history_has_trim_breadcrumb);
+                continue;
+            }
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(agent.history.len(), 2);
+            assert!(matches!(&agent.history[1], ConversationMessage::Chat(chat)
+                if chat.role == "system" && chat.content == "committed compressed context"));
+            assert!(!agent.history_has_trim_breadcrumb);
+
+            agent.turn("next request").await.unwrap();
+            let requests = requests.lock();
+            assert_eq!(requests.len(), 2);
+            let next = serde_json::to_string(&requests[1]).unwrap();
+            assert!(next.contains("committed compressed context"));
+            assert!(next.contains("next request"));
+            assert!(!next.contains("stale local history"));
+            assert!(!next.contains("frozen request"));
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_turn_identity_reaches_buffered_and_streamed_agent_lifecycle() {
+        use zeroclaw_api::session_events::capture::{
+            EngineInputPart, EngineTurnInput, scope_engine_input,
+        };
+        for streaming in [false, true] {
+            let observer = Arc::new(CapturingObserver::default());
+            let mut agent = trim_history_test_agent(32, observer.clone());
+            let turn_id = uuid::Uuid::new_v4().to_string();
+            let input = EngineTurnInput {
+                execution_workspace: None,
+                turn_id: turn_id.clone(),
+                agent_alias: None,
+                ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
+                reply_route: None,
+                parts: vec![EngineInputPart::Text("request".into())],
+                provider_ref: agent.model_provider_name.clone(),
+                model: agent.model_name.clone(),
+            };
+            scope_engine_input(input, async {
+                if streaming {
+                    let (tx, _rx) = tokio::sync::mpsc::channel(256);
+                    agent.turn_streamed("request", tx, None).await.unwrap();
+                } else {
+                    agent.turn("request").await.unwrap();
+                }
+            })
+            .await;
+            let events = observer.events.lock();
+            let observed: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ObserverEvent::AgentStart { turn_id, .. }
+                    | ObserverEvent::AgentEnd { turn_id, .. } => Some(turn_id.as_deref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                observed,
+                vec![Some(turn_id.as_str()), Some(turn_id.as_str())]
+            );
+        }
     }
 
     #[test]

@@ -1,12 +1,79 @@
-//! Model installation adapter for the runtime Agent. The kernel owns durable
-//! selection semantics; provider construction stays with the configured source.
+//! Installation adapters for the runtime Agent. The kernel owns committed
+//! context and model selection; provider construction stays with its source.
 use super::*;
 use zeroclaw_api::session_events::capture::{
-    ModelChangeDisposition, ModelOverrideSelection, ModelRouteMode,
+    ContextSnapshot, ContextSummaryExecutor, ModelChangeDisposition, ModelOverrideSelection,
+    ModelRouteMode, SessionContextPort,
 };
 use zeroclaw_kernel::session::model_selection::ResolvedModelSelection;
 
 impl Agent {
+    /// Replace the local projection with the exact committed working context.
+    /// Restoration must not append, infer breadcrumb ownership from text, or
+    /// silently trim: subsequent maintenance records any retention change.
+    pub fn restore_session_context(&mut self, context: ContextSnapshot) -> Result<()> {
+        let system = self.build_system_prompt()?;
+        self.install_working_context(context, system);
+        Ok(())
+    }
+
+    fn install_working_context(&mut self, context: ContextSnapshot, system: String) {
+        let mut history = Vec::with_capacity(context.messages.len() + 1);
+        history.push(ConversationMessage::Chat(ChatMessage::system(system)));
+        history.extend(context.messages);
+        self.history = history;
+        self.history_has_trim_breadcrumb = context.history_has_trim_breadcrumb.unwrap_or(false);
+    }
+
+    /// The session owner freezes, records and installs the summary. This
+    /// adapter only executes its model request and restores the committed result.
+    pub async fn compact_native_context(
+        &mut self,
+        native: &dyn SessionContextPort,
+    ) -> Result<usize> {
+        // Finish fallible local preparation before the durable operation, so
+        // a committed summary can always replace this Agent's projection.
+        let system = self.build_system_prompt()?;
+        let provider = self.model_provider.as_ref();
+        let provider_ref = self.model_provider_name.as_str();
+        let model = self.model_name.as_str();
+        let temperature = self.temperature;
+        let summarize: ContextSummaryExecutor<'_> = Box::new(move |conversation| {
+            Box::pin(async move {
+                // Preserve structured calls, results and reasoning until the
+                // provider's own final protocol conversion.
+                let messages: Vec<_> = conversation
+                    .iter()
+                    .flat_map(ConversationMessage::chat_messages)
+                    .collect();
+                let response = zeroclaw_providers::dispatch::with_exact_dispatch_route(
+                    provider_ref.to_owned(),
+                    model.to_owned(),
+                    zeroclaw_providers::dispatch::ProviderDispatch::from_ref(provider).chat(
+                        zeroclaw_api::model_provider::ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        model,
+                        temperature,
+                    ),
+                )
+                .await?;
+                Ok(response.text_or_empty().to_owned())
+            })
+        });
+        let installed = native
+            .summarize_context(
+                zeroclaw_api::session_events::ProviderPurpose::Summary,
+                summarize,
+            )
+            .await?;
+        let count = installed.messages.len();
+        self.install_working_context(installed, system);
+        Ok(count)
+    }
+
     fn prepare_model_switch(
         &self,
         current_effective_model: &str,
