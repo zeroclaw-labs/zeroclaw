@@ -424,20 +424,19 @@ async fn execute_one_tool_with_provenance(
         tool = %call_name,
     );
 
-    // Auto tool I/O propagation: emit Start with full input, run the
-    // tool, then emit Complete or Fail with full output. Per-tool
-    // execute() impls add zero logging.
+    let tool_meta = || ::serde_json::json!({"tool": call_name, "tool_call_id": tool_call_id});
     let _start_guard = tool_span.clone().entered();
     ::zeroclaw_log::record!(
         DEBUG,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Invoke)
             .with_category(::zeroclaw_log::EventCategory::Tool)
-            .with_attrs(::serde_json::json!({
-                "tool": call_name,
-                "tool_call_id": tool_call_id,
+            .with_attrs(tool_meta()),
+        format!("tool call: {call_name}"),
+        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(tool.name(), call_name, || {
+            super::turn::redact::scrub_credentials_value(::serde_json::json!({
                 "input": call_arguments,
-            })),
-        format!("tool call: {call_name}")
+            }))
+        })
     );
     drop(_start_guard);
 
@@ -490,13 +489,16 @@ async fn execute_one_tool_with_provenance(
                         .with_category(::zeroclaw_log::EventCategory::Tool)
                         .with_outcome(::zeroclaw_log::EventOutcome::Success)
                         .with_duration(duration.as_millis() as u64)
-                        .with_attrs(::serde_json::json!({
-                            "tool": call_name,
-                            "tool_call_id": tool_call_id,
-                            "input": call_arguments,
-                            "output": r.output,
-                        })),
-                        format!("tool result: {call_name}")
+                        .with_attrs(tool_meta()),
+                        format!("tool result: {call_name}"),
+                        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
+                            tool.name(),
+                            call_name,
+                            || super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                                "input": call_arguments,
+                                "output": r.output,
+                            }))
+                        )
                     );
                 } else {
                     ::zeroclaw_log::record!(
@@ -505,14 +507,19 @@ async fn execute_one_tool_with_provenance(
                             .with_category(::zeroclaw_log::EventCategory::Tool)
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_duration(duration.as_millis() as u64)
-                            .with_attrs(::serde_json::json!({
-                                "tool": call_name,
-                                "tool_call_id": tool_call_id,
-                                "input": call_arguments,
-                                "error": r.error.clone().unwrap_or_default(),
-                                "output": r.output,
-                            })),
-                        format!("tool failed: {call_name}")
+                            .with_attrs(tool_meta()),
+                        format!("tool failed: {call_name}"),
+                        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
+                            tool.name(),
+                            call_name,
+                            || {
+                                super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                                    "input": call_arguments,
+                                    "error": r.error.clone().unwrap_or_default(),
+                                    "output": r.output,
+                                }))
+                            }
+                        )
                     );
                 }
                 if r.success {
@@ -606,13 +613,16 @@ async fn execute_one_tool_with_provenance(
                         .with_category(::zeroclaw_log::EventCategory::Tool)
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_duration(duration.as_millis() as u64)
-                        .with_attrs(::serde_json::json!({
-                            "tool": call_name,
-                            "tool_call_id": tool_call_id,
+                        .with_attrs(tool_meta()),
+                    format!("tool error: {call_name}"),
+                    tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
+                        tool.name(),
+                        call_name,
+                        || super::turn::redact::scrub_credentials_value(::serde_json::json!({
                             "input": call_arguments,
                             "error": format!("{e:?}"),
-                        })),
-                    format!("tool error: {call_name}")
+                        }))
+                    )
                 );
                 let reason = format!("Error executing {}: {e}", tool.name());
                 // Same model-visible egress boundary as the
@@ -1257,6 +1267,81 @@ mod tests {
             turn_id: "test-turn-id",
             channel_name: "test",
         }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn failed_tool_trace_applies_io_policy_to_input_and_error() {
+        use zeroclaw_log::LogConfig;
+
+        const TOOL: &str = "failing_tool_returning_err";
+        const INPUT: &str = "synthetic-input-marker";
+        const ERROR: &str = "synthetic-error-marker";
+        let _guard = zeroclaw_log::__private_test_writer_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let temp = tempfile::tempdir().unwrap();
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(FailingToolReturningErr { message: ERROR })];
+        for (mode, denied, captures) in [
+            ("off", false, false),
+            ("full", true, false),
+            ("redacted", false, true),
+        ] {
+            let path = temp.path().join(format!("{mode}.jsonl"));
+            zeroclaw_log::init_from_config(
+                &LogConfig {
+                    log_persistence_path: path.display().to_string(),
+                    log_tool_io: mode.into(),
+                    log_tool_io_denylist: if denied { vec![TOOL.into()] } else { vec![] },
+                    ..Default::default()
+                },
+                temp.path(),
+            );
+            let outcome = execute_one_tool(
+                TOOL,
+                serde_json::json!({"value": INPUT}),
+                Some("policy-test-call"),
+                ToolDispatchContext {
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    model_switch_callback: None,
+                },
+                &test_turn_meta(),
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!outcome.success);
+            zeroclaw_log::flush().unwrap();
+            let trace = std::fs::read_to_string(path).unwrap();
+            let failure = trace
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|row| {
+                    row["attributes"]["tool_call_id"] == "policy-test-call"
+                        && row["message"] == "tool error: failing_tool_returning_err"
+                })
+                .expect("executor failure in persisted trace");
+            assert_eq!(failure["attributes"]["tool"], TOOL);
+            for marker in [INPUT, ERROR] {
+                assert_eq!(
+                    failure.to_string().contains(marker),
+                    captures,
+                    "{mode}/{denied}"
+                );
+                assert_eq!(trace.contains(marker), captures, "{mode}/{denied}");
+            }
+        }
+        zeroclaw_log::init_from_config(
+            &LogConfig {
+                log_persistence: "none".into(),
+                ..Default::default()
+            },
+            temp.path(),
+        );
     }
 
     #[tokio::test]
