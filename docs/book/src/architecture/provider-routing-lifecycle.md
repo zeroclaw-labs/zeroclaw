@@ -230,15 +230,16 @@ protocol signals each adapter accepts as completion.
 
 ## Construction and selection
 
-GLM, Telnyx and the one-shot CLI bridges project explicit assistant calls and
+GLM, Telnyx and the Kilo CLI bridge project explicit assistant calls and
 tool results through a shared request-only text renderer. Adjacent results form one
 user-role protocol message with their declared attachments and outcomes; normal
-user messages remain separate. Kilo, Grok and Antigravity's one-shot CLI bridges
-select the final user message after this projection, so the complete result
-round reaches the subprocess. Native adapters keep their own protocol builders;
+user messages remain separate. The Kilo bridge selects the final user message
+after this projection, so the complete result round reaches the subprocess.
+Native adapters keep their own protocol builders;
 Hailo keeps its dedicated tool-result classification. History remains typed and
 literal. Multimodal prompt adapters join this projection only when their typed
-attachment boundary replaces body-marker scanning, so a result's literal marker
+attachment boundary replaces body-marker scanning, including the optional vision
+paths in the Grok and Antigravity CLI bridges, so a result's literal marker
 syntax cannot become an unintended attachment. Active flat producer handling
 remains transitional until the coordinated runtime and media cutover.
 
