@@ -1353,28 +1353,12 @@ pub(crate) fn stream_read_error(
 
 /// Build a sanitized model_provider error from a failed HTTP response.
 pub async fn api_error(model_provider: &str, response: reqwest::Response) -> anyhow::Error {
-    let status = response.status();
-    let request_id = ["x-request-id", "request-id", "x-goog-request-id"]
-        .into_iter()
-        .find_map(|key| {
-            response
-                .headers()
-                .get(key)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        });
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let mut failure = dispatch::ProviderHttpFailure::from_response(model_provider, &response);
     let body = response
         .text()
         .await
         .unwrap_or_else(|_| "<failed to read model_provider error body>".to_string());
-    let mut failure = api_error_from_parts(model_provider, status, &body);
-    failure.request_id = request_id;
-    failure.retry_after = retry_after;
+    failure.detail = api_error_from_parts(model_provider, failure.status, &body).detail;
     failure.into()
 }
 

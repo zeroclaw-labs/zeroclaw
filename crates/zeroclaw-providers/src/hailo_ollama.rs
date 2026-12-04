@@ -33,28 +33,6 @@ enum QuarantineReason {
     WorkerTerminated,
 }
 
-#[derive(Debug)]
-enum IncompleteHailoResponseError {
-    MissingCompletion { done: Option<bool> },
-    MalformedJson,
-}
-
-impl std::fmt::Display for IncompleteHailoResponseError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingCompletion { done } => write!(
-                formatter,
-                "Hailo-Ollama returned an incomplete non-streaming response (done={done:?})",
-            ),
-            Self::MalformedJson => formatter.write_str(
-                "Hailo-Ollama returned a malformed successful response before completion could be verified",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for IncompleteHailoResponseError {}
-
 impl QuarantineReason {
     fn as_str(self) -> &'static str {
         match self {
@@ -402,10 +380,13 @@ impl HailoOllamaModelProvider {
     }
 
     fn quarantine_reason(error: &anyhow::Error) -> Option<QuarantineReason> {
-        if error
-            .chain()
-            .any(|source| source.is::<IncompleteHailoResponseError>())
-        {
+        if error.chain().any(|source| {
+            source.is::<serde_json::Error>()
+                || matches!(
+                    source.downcast_ref::<crate::traits::StreamError>(),
+                    Some(crate::traits::StreamError::MissingFinal(_))
+                )
+        }) {
             return Some(QuarantineReason::IncompleteResponse);
         }
         error.chain().find_map(|source| {
@@ -1016,9 +997,12 @@ impl HailoOllamaModelProvider {
             .send()
             .await?;
         let status = response.status();
+        let http_failure = (!status.is_success()).then(|| {
+            crate::dispatch::ProviderHttpFailure::from_response("Hailo-Ollama", &response)
+        });
         let body = response.bytes().await?;
 
-        if !status.is_success() {
+        if let Some(mut http_failure) = http_failure {
             let raw = String::from_utf8_lossy(&body);
             let sanitized = self.sanitize_response_body(&raw);
             ::zeroclaw_log::record!(
@@ -1033,12 +1017,9 @@ impl HailoOllamaModelProvider {
                     })),
                 "Hailo-Ollama API error response"
             );
-            anyhow::bail!(
-                "Hailo-Ollama API error ({}): {}. Check that Hailo-Ollama is running and the \
-                 model is loaded",
-                status,
-                sanitized
-            );
+            http_failure.detail =
+                format!("{sanitized}. Check that Hailo-Ollama is running and the model is loaded");
+            return Err(http_failure.into());
         }
 
         let parsed: ApiChatResponse = serde_json::from_slice(&body).map_err(|error| {
@@ -1058,19 +1039,9 @@ impl HailoOllamaModelProvider {
             );
             anyhow::Error::new(NonRetryableProviderError::with_source(
                 format!("Failed to parse Hailo-Ollama response: {error}"),
-                IncompleteHailoResponseError::MalformedJson,
+                error,
             ))
         })?;
-        if parsed.done != Some(true) {
-            let incomplete = IncompleteHailoResponseError::MissingCompletion { done: parsed.done };
-            return Err(anyhow::Error::new(NonRetryableProviderError::with_source(
-                format!(
-                    "Hailo-Ollama rejected an incomplete non-streaming response (done={:?})",
-                    parsed.done
-                ),
-                incomplete,
-            )));
-        }
         Ok(parsed)
     }
 
@@ -1158,7 +1129,14 @@ impl HailoOllamaModelProvider {
             let result = provider
                 .send_request_inner(&messages, &model, temperature)
                 .await;
-            if let Err(error) = &result
+            if result
+                .as_ref()
+                .is_ok_and(|response| response.done != Some(true))
+            {
+                // The worker must quarantine the device before releasing its
+                // permit. The parent retains the received response for capture.
+                in_flight.quarantine(QuarantineReason::IncompleteResponse);
+            } else if let Err(error) = &result
                 && let Some(reason) = Self::quarantine_reason(error)
             {
                 in_flight.quarantine(reason);
@@ -1171,7 +1149,21 @@ impl HailoOllamaModelProvider {
         let result = worker
             .await
             .map_err(|error| self.request_worker_failure(&gate, &error))?;
-        result.map_err(|error| self.redact_transport_error(error))
+        let response = result.map_err(|error| self.redact_transport_error(error))?;
+        if response.done != Some(true) {
+            let message = format!(
+                "Hailo-Ollama rejected an incomplete non-streaming response (done={:?})",
+                response.done
+            );
+            let observed = Self::response_to_chat_response(response)?;
+            crate::dispatch::capture::observe_adapter_response(&observed, false).await?;
+            return Err(NonRetryableProviderError::with_source(
+                message.clone(),
+                crate::traits::StreamError::MissingFinal(message),
+            )
+            .into());
+        }
+        Ok(response)
     }
 
     fn strip_think_tags(content: &str) -> String {

@@ -152,6 +152,16 @@ an in-flight durable observation settles before another read or write checks
 that deadline. The process owner still tears down the child tree. Public ACP
 remote errors retain their phase-only display and opaque source-chain policy.
 
+Ollama and Hailo-Ollama require `done: true` for a complete buffered response.
+Valid received content and usage are observed before a missing/false completion
+marker is reported as `MissingFinal`; the durable attempt remains unresolved.
+Hailo's worker quarantines an incomplete device generation before releasing its
+permit, then returns the received response to the parent for capture. Capture
+does not run inside the worker. Malformed responses retain their JSON decoder
+cause and existing Hailo quarantine policy. Both adapters use the canonical HTTP
+failure type with selected response IDs and retry metadata, while retaining
+their existing public-error sanitizers and diagnostic guidance.
+
 Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
 thinking and inline think-tag representations remain reasoning blocks; inline
 bytes include their delimiters, so an unclosed tag remains distinguishable.

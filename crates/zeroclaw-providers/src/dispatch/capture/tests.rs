@@ -513,7 +513,18 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
     let app = axum::Router::new().route("/{mode}/api/chat", axum::routing::post(
         |axum::extract::Path(mode): axum::extract::Path<String>| async move {
-            let content = match mode.as_str() {
+            let mode = mode.split_once('-').map_or(mode.as_str(), |(_, mode)| mode);
+            if mode == "http_error" {
+                return axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    [("x-request-id", "fixture-request"), ("retry-after", "7")],
+                    axum::Json(serde_json::json!({"error":"fixture limit"})),
+                ));
+            }
+            if mode == "malformed" {
+                return axum::response::IntoResponse::into_response("{broken-json");
+            }
+            let content = match mode {
                 "thinking_only" => "",
                 "unterminated" => "before<think>unfinished",
                 _ => "before<think>inline thought</think>answer",
@@ -525,10 +536,18 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                     {"function":{"name":"tool_call","arguments":" { \"name\": \"second\", \"arguments\": { \"value\": 7 } } \n"}}
                 ]);
             }
-            axum::Json(serde_json::json!({
+            let mut body = serde_json::json!({
                 "model":"fixture-served","message":message,"done":true,"done_reason":"stop",
                 "prompt_eval_count":120,"eval_count":40,"future_response":7
-            }))
+            });
+            if ["incomplete", "missing_done"].contains(&mode) {
+                body["done"] = false.into();
+                body["done_reason"] = serde_json::Value::Null;
+                if mode == "missing_done" {
+                    body.as_object_mut().expect("object").remove("done");
+                }
+            }
+            axum::response::IntoResponse::into_response(axum::Json(body))
         }
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -540,12 +559,23 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
     });
     for backend in ["sqlite", "jsonl"] {
         for adapter in ["ollama", "hailo"] {
-            for mode in ["full", "thinking_only", "unterminated", "tools"] {
+            for mode in [
+                "full",
+                "thinking_only",
+                "unterminated",
+                "tools",
+                "incomplete",
+                "missing_done",
+                "malformed",
+                "http_error",
+            ] {
                 if adapter == "hailo" && mode == "tools" {
                     continue;
                 }
                 let h = Harness::new(backend);
-                let base = format!("http://{address}/{mode}");
+                // Quarantined device generations are endpoint-scoped. Keep
+                // each backend's failure case independent.
+                let base = format!("http://{address}/{backend}-{mode}");
                 let provider: Box<dyn ModelProvider> = if adapter == "ollama" {
                     Box::new(
                         crate::ollama::OllamaModelProvider::builder("fixture")
@@ -567,7 +597,7 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                 };
                 let messages = [ChatMessage::user("fixture")];
                 scope_provider_capture(h.admission.clone(), async {
-                    let response = ProviderDispatch::from_ref(provider.as_ref())
+                    let result = ProviderDispatch::from_ref(provider.as_ref())
                         .chat(
                             ChatRequest {
                                 messages: &messages,
@@ -577,8 +607,29 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                             "fixture",
                             None,
                         )
-                        .await
-                        .expect("response");
+                        .await;
+                    if ["incomplete", "missing_done", "malformed", "http_error"].contains(&mode) {
+                        let error = result.expect_err("classified failure");
+                        match mode {
+                            "http_error" => {
+                                let failure = error
+                                    .downcast_ref::<crate::dispatch::ProviderHttpFailure>()
+                                    .expect("canonical HTTP error");
+                                assert_eq!(failure.status(), 429);
+                                assert_eq!(failure.request_id(), Some("fixture-request"));
+                                assert_eq!(failure.retry_after(), Some("7"));
+                            }
+                            "malformed" => {
+                                assert!(error.chain().any(|cause| cause.is::<serde_json::Error>()))
+                            }
+                            _ => assert!(error.chain().any(|cause| matches!(
+                                cause.downcast_ref::<StreamError>(),
+                                Some(StreamError::MissingFinal(_))
+                            ))),
+                        }
+                        return;
+                    }
+                    let response = result.expect("response");
                     if mode == "tools" {
                         assert_eq!(
                             response.tool_calls[0].name, "fixture",
@@ -597,17 +648,73 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                 })
                 .await;
                 let events = h.events();
-                let EventData::ProviderAttemptCompleted {
-                    response_ref,
-                    served_attribution_ref: Some(served_ref),
-                    ..
-                } = &events.last().expect("terminal").body.data
-                else {
-                    panic!("complete response")
+                let response_ref = match &events.last().expect("terminal").body.data {
+                    EventData::ProviderAttemptCompleted {
+                        response_ref,
+                        served_attribution_ref: Some(served_ref),
+                        ..
+                    } => {
+                        let served: serde_json::Value = h.payload(served_ref);
+                        assert_eq!(served["model"], "fixture-served");
+                        response_ref
+                    }
+                    EventData::ProviderAttemptFailed { error_ref, .. } => {
+                        assert_eq!(mode, "http_error");
+                        let diagnostic: ProviderDiagnostic = h.payload(error_ref);
+                        assert_eq!(diagnostic.error_key, "provider_http_error");
+                        assert!(diagnostic.protocol_evidence.iter().any(|evidence| matches!(evidence,
+                            ProtocolEvidence::Http {status_code:429, provider_request_id:Some(id), retry_after:Some(after), ..} if id=="fixture-request" && after=="7"
+                        )));
+                        continue;
+                    }
+                    EventData::InvocationOutcomeUnknown {
+                        observed_partial_ref,
+                        error_ref: Some(error_ref),
+                        ..
+                    } => {
+                        let diagnostic: ProviderDiagnostic = h.payload(error_ref);
+                        assert_eq!(
+                            diagnostic.error_key,
+                            if mode == "malformed" {
+                                "provider_decode_error"
+                            } else {
+                                "provider_missing_final"
+                            }
+                        );
+                        if adapter == "hailo" {
+                            let error = provider
+                                .chat(
+                                    ChatRequest {
+                                        messages: &messages,
+                                        tools: None,
+                                        thinking: None,
+                                    },
+                                    "fixture",
+                                    None,
+                                )
+                                .await
+                                .expect_err("device quarantined");
+                            assert!(error.to_string().contains("quarantined"));
+                        }
+                        if mode == "malformed" {
+                            assert!(observed_partial_ref.is_none());
+                            continue;
+                        }
+                        observed_partial_ref
+                            .as_ref()
+                            .expect("received content survives missing completion")
+                    }
+                    _ => panic!("unexpected terminal event"),
                 };
-                let served: serde_json::Value = h.payload(served_ref);
-                assert_eq!(served["model"], "fixture-served");
                 let stored: ProviderResponsePayload = h.payload(response_ref);
+                assert_eq!(
+                    stored.completion,
+                    if ["incomplete", "missing_done"].contains(&mode) {
+                        ContentCompletion::Partial
+                    } else {
+                        ContentCompletion::Complete
+                    }
+                );
                 let usage: serde_json::Value = h.payload(stored.usage_ref.as_ref().expect("usage"));
                 assert_eq!(usage["input_tokens"], 120);
                 assert_eq!(usage["output_tokens"], 40);

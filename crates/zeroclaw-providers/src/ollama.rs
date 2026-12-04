@@ -620,6 +620,8 @@ impl OllamaModelProvider {
 
         let response = request_builder.send().await?;
         let status = response.status();
+        let http_failure = (!status.is_success())
+            .then(|| crate::dispatch::ProviderHttpFailure::from_response("Ollama", &response));
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -633,7 +635,7 @@ impl OllamaModelProvider {
             &format!("response body length: {} bytes", body.len())
         );
 
-        if !status.is_success() {
+        if let Some(mut http_failure) = http_failure {
             let raw = String::from_utf8_lossy(&body);
             let sanitized = super::sanitize_api_error(&raw);
             ::zeroclaw_log::record!(
@@ -645,11 +647,9 @@ impl OllamaModelProvider {
                     status, sanitized
                 )
             );
-            anyhow::bail!(
-                "Ollama API error ({}): {}. Is Ollama running? (brew install ollama && ollama serve)",
-                status,
-                sanitized
-            );
+            http_failure.detail =
+                format!("{sanitized}. Is Ollama running? (brew install ollama && ollama serve)");
+            return Err(http_failure.into());
         }
 
         let chat_response: ApiChatResponse = match serde_json::from_slice(&body) {
@@ -666,7 +666,8 @@ impl OllamaModelProvider {
                         sanitized
                     )
                 );
-                anyhow::bail!("Failed to parse Ollama response: {e}");
+                let message = format!("Failed to parse Ollama response: {e}");
+                return Err(anyhow::Error::new(e).context(message));
             }
         };
 
@@ -692,7 +693,7 @@ impl OllamaModelProvider {
             )
             .await;
 
-        match result {
+        let response = match result {
             Ok(resp) => Ok(resp),
             Err(first_err) if self.reasoning_enabled == Some(true) => {
                 ::zeroclaw_log::record!(
@@ -715,7 +716,17 @@ impl OllamaModelProvider {
                     })
             }
             Err(e) => Err(e),
+        }?;
+        if response.done != Some(true) {
+            let done = response.done;
+            let observed = self.response_to_chat_response(response, model);
+            crate::dispatch::capture::observe_adapter_response(&observed, false).await?;
+            return Err(crate::traits::StreamError::MissingFinal(format!(
+                "Ollama returned an incomplete non-streaming response (done={done:?})"
+            ))
+            .into());
         }
+        Ok(response)
     }
 
     fn format_tool_calls_for_loop(&self, tool_calls: &[OllamaToolCall]) -> String {
@@ -1198,6 +1209,7 @@ mod tests {
         ) -> Json<serde_json::Value> {
             *captured.lock().expect("capture mutex poisoned") = Some(body);
             Json(serde_json::json!({
+                "done": true,
                 "message": {
                     "role": "assistant",
                     "content": "done"
