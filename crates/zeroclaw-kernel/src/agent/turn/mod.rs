@@ -3486,7 +3486,7 @@ async fn run_tool_call_loop_impl<'a>(
             mut executable_calls,
             mut stream_calls,
             mut prepared_tools,
-        } = match prepare_tool_calls(
+        } = match Box::pin(prepare_tool_calls(
             &ctx,
             tools_registry,
             activated_tools,
@@ -3496,7 +3496,7 @@ async fn run_tool_call_loop_impl<'a>(
             &mut prompt_approval_tool_signatures,
             iteration,
             knobs.dedup_enabled,
-        )
+        ))
         .await
         {
             Ok(prepared) => prepared,
