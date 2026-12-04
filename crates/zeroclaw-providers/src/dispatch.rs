@@ -31,6 +31,30 @@ pub struct ProviderHttpFailure {
 }
 
 impl ProviderHttpFailure {
+    /// Capture selected response facts before a caller consumes the body.
+    /// Adapters fill the public detail with their existing sanitizer/policy.
+    pub(crate) fn from_response(provider_ref: &str, response: &reqwest::Response) -> Self {
+        Self {
+            provider_ref: provider_ref.into(),
+            status: response.status(),
+            detail: String::new(),
+            request_id: ["x-request-id", "request-id", "x-goog-request-id"]
+                .into_iter()
+                .find_map(|key| {
+                    response
+                        .headers()
+                        .get(key)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned)
+                }),
+            retry_after: response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        }
+    }
+
     /// Numeric status observed at the HTTP response boundary.
     #[must_use]
     pub fn status(&self) -> u16 {
