@@ -3,6 +3,7 @@
 
 pub mod acp_session_store;
 pub mod conversation_owners;
+pub mod cron_expr;
 pub mod debounce;
 pub mod net_guard;
 pub mod session_backend;
