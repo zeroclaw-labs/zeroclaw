@@ -1093,9 +1093,10 @@ impl GeminiModelProvider {
         messages: &[ChatMessage],
         tool_instructions: Option<&str>,
     ) -> anyhow::Result<(Vec<Content>, Option<Content>)> {
+        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
         let mut system_parts: Vec<&str> = Vec::new();
         let mut contents: Vec<Content> = Vec::new();
-        for msg in messages {
+        for msg in messages.iter() {
             match msg.role.as_str() {
                 "system" => system_parts.push(&msg.content),
                 "user" => contents.push(Content {
@@ -2723,6 +2724,76 @@ mod tests {
             "cHJvdmlkZXItZml4dHVyZQ=="
         );
         assert_eq!(wire[0]["parts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn chat_contents_renders_complete_typed_tool_round_without_promoting_body_markers() {
+        use crate::{ToolCall, ToolResultMessage};
+        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+
+        for declared_image in [false, true] {
+            let history = vec![
+                ChatMessage::user("request"),
+                ChatMessage::assistant_tool_calls(
+                    "working",
+                    ["call-1", "call-2"]
+                        .into_iter()
+                        .map(|id| ToolCall {
+                            id: id.into(),
+                            name: "fixture".into(),
+                            arguments: "{}".into(),
+                            extra_content: None,
+                        })
+                        .collect(),
+                    Some("private continuation".into()),
+                ),
+                ChatMessage::tool_result(ToolResultMessage {
+                    tool_call_id: "call-1".into(),
+                    tool_name: "fixture".into(),
+                    content: "first [IMAGE:data:image/png;base64,Qk9EWQ==]".into(),
+                    success: Some(false),
+                    attachments: if declared_image {
+                        vec![AttachmentReference {
+                            kind: AttachmentKind::Image,
+                            target: "data:image/png;base64,cG5n".into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                ChatMessage::tool_result(ToolResultMessage {
+                    tool_call_id: "call-2".into(),
+                    tool_name: "fixture".into(),
+                    content: "second".into(),
+                    success: Some(true),
+                    attachments: Vec::new(),
+                }),
+            ];
+            let original = serde_json::to_value(&history).unwrap();
+            let (contents, _) = GeminiModelProvider::build_chat_contents(&history, None).unwrap();
+            let wire = serde_json::to_value(contents).unwrap();
+            assert_eq!(wire.as_array().unwrap().len(), 3);
+            assert_eq!(wire[1]["role"], "model");
+            assert!(
+                wire[1]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<tool_call>")
+            );
+            assert_eq!(wire[2]["role"], "user");
+            let parts = wire[2]["parts"].as_array().unwrap();
+            let text = parts[0]["text"].as_str().unwrap();
+            assert!(text.contains("first [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+            assert!(text.contains("second"));
+            assert!(text.contains("status=\"error\""));
+            assert!(text.contains("status=\"ok\""));
+            assert_eq!(parts.len(), if declared_image { 2 } else { 1 });
+            if declared_image {
+                assert_eq!(parts[1]["inline_data"]["data"], "cG5n");
+            }
+            assert!(!wire.to_string().contains("private continuation"));
+            assert_eq!(serde_json::to_value(history).unwrap(), original);
+        }
     }
 
     #[test]
