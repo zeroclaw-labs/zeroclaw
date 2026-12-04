@@ -56,7 +56,7 @@ async fn matrix_goal_objective_controls_use_owned_session_and_safe_replies() {
     assert!(replies[0].content.contains("Status: ⏸️ paused"));
     assert!(replies[1].content.contains("Objective: Original criterion"));
     assert!(!replies[1].content.contains("Status:"));
-    assert_eq!(replies[2].content, "Goal objective updated.");
+    assert_eq!(replies[2].content, "📝 Goal objective updated.");
     assert!(replies[3].content.contains("epoch: 1"));
     assert!(replies[6].content.contains("epoch: 2"));
     for index in [3, 6] {
@@ -9189,19 +9189,19 @@ fn matrix_goal_queued_acknowledgements_name_the_control_boundary() {
     for (control, expected) in [
         (
             GoalQueuedControl::Start,
-            "Goal creation queued; it applies after the current turn.",
+            "⏳ Goal creation queued; it applies after the current turn.",
         ),
         (
             GoalQueuedControl::Resume,
-            "Goal resume queued; it continues after the current turn.",
+            "⏳ Goal resume queued; it continues after the current turn.",
         ),
         (
             GoalQueuedControl::Pause,
-            "Goal pause queued; it applies after the current step.",
+            "⏳ Goal pause queued; it applies after the current step.",
         ),
         (
             GoalQueuedControl::Budget,
-            "Goal budget change queued; it applies after the current step.",
+            "⏳ Goal budget change queued; it applies after the current step.",
         ),
     ] {
         assert_eq!(

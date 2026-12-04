@@ -14803,7 +14803,7 @@ mod tests {
     fn goal_catalogue_help_lists_commands() {
         assert_eq!(
             goal_response_message(&crate::wire::GoalResponse::Help),
-            "Goal commands: start (optionally --paused), status, objective, budget, pause, resume, cancel, help."
+            "🎯 Goal commands: start (optionally --paused), status, objective, budget, pause, resume, cancel, help."
         );
     }
 
@@ -14910,10 +14910,13 @@ mod tests {
         let lookup = goal_response_message(&crate::wire::GoalResponse::Budget(status.clone()));
         let updated = goal_response_message(&crate::wire::GoalResponse::BudgetUpdated(status));
         assert!(
-            lookup.starts_with("Goal budget is available.\n"),
+            lookup.starts_with("ℹ️ Goal budget is available.\n"),
             "{lookup}"
         );
-        assert!(updated.starts_with("Goal budget updated.\n"), "{updated}");
+        assert!(
+            updated.starts_with("📝 Goal budget updated.\n"),
+            "{updated}"
+        );
         assert!(lookup.contains("token limit: 100"), "{lookup}");
         assert!(updated.contains("token limit: 100"), "{updated}");
     }
@@ -14950,7 +14953,10 @@ mod tests {
         .unwrap();
         let rendered = goal_response_message(&crate::wire::GoalResponse::Status(projection));
 
-        assert_eq!(rendered.lines().next(), Some("Goal status is available."));
+        assert_eq!(
+            rendered.lines().next(),
+            Some("ℹ️ Goal status is available.")
+        );
     }
 
     #[test]
@@ -14973,23 +14979,23 @@ mod tests {
         for (control, message) in [
             (
                 "start",
-                "Goal creation queued; it applies after the current turn.",
+                "⏳ Goal creation queued; it applies after the current turn.",
             ),
             (
                 "resume",
-                "Goal resume queued; it continues after the current turn.",
+                "⏳ Goal resume queued; it continues after the current turn.",
             ),
             (
                 "pause",
-                "Goal pause queued; it applies after the current step.",
+                "⏳ Goal pause queued; it applies after the current step.",
             ),
             (
                 "budget",
-                "Goal budget change queued; it applies after the current step.",
+                "⏳ Goal budget change queued; it applies after the current step.",
             ),
             (
                 "objective",
-                "Goal objective change queued; it applies after the current step.",
+                "⏳ Goal objective change queued; it applies after the current step.",
             ),
         ] {
             let value = serde_json::json!({"kind": "queued", "status": control});
@@ -15030,10 +15036,13 @@ mod tests {
         };
         assert_eq!(status.token_limit, Some(100));
         let rendered = goal_response_message(&response);
-        assert_eq!(rendered.lines().next(), Some("Goal budget updated."));
+        assert_eq!(rendered.lines().next(), Some("📝 Goal budget updated."));
         assert_eq!(
             rendered,
-            format!("Goal budget updated.\n{}", goal_projection_message(status))
+            format!(
+                "📝 Goal budget updated.\n{}",
+                goal_projection_message(status)
+            )
         );
     }
 
@@ -28548,31 +28557,31 @@ mod tests {
         let cases = [
             (
                 -32602,
-                "That is not a valid Goal command. Use `/goal help` to see the supported commands.",
+                "⚠️ That is not a valid Goal command. Use `/goal help` to see the supported commands.",
             ),
             (
                 -32003,
-                "Another ZeroCode client controls this session, so this client cannot run Goal commands for it.",
+                "⚠️ Another ZeroCode client controls this session, so this client cannot run Goal commands for it.",
             ),
             (
                 -32000,
-                "This session is no longer available. Refresh it and try again.",
+                "⚠️ This session is no longer available. Refresh it and try again.",
             ),
             (
                 -32012,
-                "The daemon refused this Goal command for this session.",
+                "⚠️ The daemon refused this Goal command for this session.",
             ),
             (
                 -32010,
-                "The daemon refused this Goal command for this session.",
+                "⚠️ The daemon refused this Goal command for this session.",
             ),
             (
                 -32603,
-                "Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs.",
+                "⚠️ Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs.",
             ),
             (
                 12345,
-                "Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs.",
+                "⚠️ Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs.",
             ),
         ];
 
@@ -28674,7 +28683,7 @@ mod tests {
         assert!(matches!(
             &entries[0],
             ChatEntry::SystemMessage(text)
-                if text.as_ref() == "Goal paused: resolution is required before it can continue."
+                if text.as_ref() == "⏸️ Goal paused: resolution is required before it can continue."
         ));
         assert!(matches!(
             &entries[1],
@@ -29146,16 +29155,20 @@ mod tests {
         }
     }
 
+    // The test backend flattens the pause emoji's second cell into a space.
+    const RECONNECT_PAUSE_ON_SCREEN: &str =
+        "⏸️  Goal paused: resolution is required before it can continue.";
+
     fn assert_reconnect_question_in_terminal(chat: &mut Chat) {
         let rendered = render_reconnect_transcript(chat);
-        let paused = crate::i18n::t("zc-goal-paused-blocked");
+        let paused = RECONNECT_PAUSE_ON_SCREEN;
         assert_eq!(
             rendered.matches(RECONNECT_QUESTION).count(),
             2,
             "{rendered}"
         );
-        assert_eq!(rendered.matches(&paused).count(), 1, "{rendered}");
-        assert!(rendered.rfind(RECONNECT_QUESTION).unwrap() < rendered.find(&paused).unwrap());
+        assert_eq!(rendered.matches(paused).count(), 1, "{rendered}");
+        assert!(rendered.rfind(RECONNECT_QUESTION).unwrap() < rendered.find(paused).unwrap());
     }
 
     fn render_reconnect_transcript(chat: &mut Chat) -> String {
@@ -29193,7 +29206,7 @@ mod tests {
     }
 
     fn assert_received_pause_follows_one_question(chat: &mut Chat) {
-        let paused = crate::i18n::t("zc-goal-paused-blocked");
+        let paused = RECONNECT_PAUSE_ON_SCREEN;
         // The second tick must not reapply either the snapshot or the live notice.
         for _ in 0..2 {
             chat.tick_transport_events();
@@ -29204,11 +29217,11 @@ mod tests {
                 "{rendered}"
             );
             assert_eq!(
-                rendered.matches(&paused).count(),
+                rendered.matches(paused).count(),
                 1,
                 "received post-snapshot Goal pause must render exactly once: {rendered}"
             );
-            assert!(rendered.find(RECONNECT_QUESTION).unwrap() < rendered.find(&paused).unwrap());
+            assert!(rendered.find(RECONNECT_QUESTION).unwrap() < rendered.find(paused).unwrap());
         }
     }
 

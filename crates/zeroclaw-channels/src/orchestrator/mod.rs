@@ -12581,11 +12581,11 @@ mod goal_command_message_tests {
     fn matrix_renders_deferred_pause_and_cancel_acknowledgements() {
         assert_eq!(
             render_goal_response(&GoalResponse::TransitionPending(GoalPendingAction::Pause)),
-            "Goal pause accepted; waiting for the active operation to settle."
+            "⏳ Goal pause accepted; waiting for the active operation to settle."
         );
         assert_eq!(
             render_goal_response(&GoalResponse::TransitionPending(GoalPendingAction::Cancel)),
-            "Goal cancellation accepted; waiting for the active operation to settle."
+            "⏳ Goal cancellation accepted; waiting for the active operation to settle."
         );
     }
 
@@ -12611,7 +12611,7 @@ mod goal_command_message_tests {
     fn matrix_renders_session_unavailable_without_goal_details() {
         assert_eq!(
             render_goal_response(&GoalResponse::SessionUnavailable),
-            "This session is unavailable."
+            "⚠️ This session is unavailable."
         );
     }
 
@@ -12619,11 +12619,11 @@ mod goal_command_message_tests {
     fn goal_command_errors_are_actionable_without_internal_details() {
         assert_eq!(
             channel_runtime_cli_string("goal-mode-command-invalid"),
-            "That is not a valid Goal command. Use `/goal help` to see the supported commands."
+            "⚠️ That is not a valid Goal command. Use `/goal help` to see the supported commands."
         );
         assert_eq!(
             channel_runtime_cli_string("goal-mode-command-failed"),
-            "Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs."
+            "⚠️ Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs."
         );
     }
 }

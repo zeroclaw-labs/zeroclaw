@@ -471,6 +471,10 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     }
     super::process_channel_message(context.clone(), start, CancellationToken::new()).await;
     wait_for_notice(&channel, "goal-mode-paused-blocked").await;
+    assert!(channel.events.lock().await.iter().any(|(kind, text)| {
+        *kind == DeliveryKind::Message
+            && text == "⏸️ Goal paused: resolution is required before it can continue."
+    }));
     assert_turn_delivery(
         &channel,
         mode,
