@@ -7,20 +7,13 @@
 use super::context::TurnCtx;
 use super::events::StreamDelta;
 use super::redact::scrub_credentials;
-use crate::agent::tool_execution::ToolExecutionOutcome;
 use crate::approval::ApprovalRequest;
 use std::io;
 use tokio::sync::mpsc::Sender;
 use zeroclaw_api::channel::Channel;
 use zeroclaw_kernel::approval_gate as kernel_gate;
 
-pub(crate) enum ApprovalGateOutcome {
-    Proceed { approved: bool },
-    Deny(ToolExecutionOutcome),
-    Replace(ToolExecutionOutcome),
-    Cancelled,
-    Error(anyhow::Error),
-}
+pub(crate) use zeroclaw_kernel::approval_gate::ApprovalGateOutcome;
 
 struct RuntimeApprovalProgress<'a> {
     channel: Option<&'a dyn Channel>,
@@ -96,23 +89,8 @@ pub(crate) async fn gate_tool_approval(
         render_arguments_summary: &render_arguments_summary,
         scrub_credentials,
     };
-    match kernel_gate::gate_tool_approval(
-        &kernel_context,
-        tool_name,
-        tool_args,
-        iteration,
-        position,
-    )
-    .await
-    {
-        kernel_gate::ApprovalGateOutcome::Proceed { approved } => {
-            ApprovalGateOutcome::Proceed { approved }
-        }
-        kernel_gate::ApprovalGateOutcome::Deny(outcome) => ApprovalGateOutcome::Deny(outcome),
-        kernel_gate::ApprovalGateOutcome::Replace(outcome) => ApprovalGateOutcome::Replace(outcome),
-        kernel_gate::ApprovalGateOutcome::Cancelled => ApprovalGateOutcome::Cancelled,
-        kernel_gate::ApprovalGateOutcome::Error(error) => ApprovalGateOutcome::Error(error),
-    }
+    kernel_gate::gate_tool_approval(&kernel_context, tool_name, tool_args, iteration, position)
+        .await
 }
 
 #[cfg(test)]

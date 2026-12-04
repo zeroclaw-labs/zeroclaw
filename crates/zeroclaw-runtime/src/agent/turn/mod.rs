@@ -1706,7 +1706,12 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, Some(subject), reported_usage, repetition_guard)
+    Box::pin(run_tool_call_loop_impl(
+        p,
+        Some(subject),
+        reported_usage,
+        repetition_guard,
+    ))
 }
 
 /// Non-streamed Agent turns own the guard without steering ingress.
@@ -1715,13 +1720,13 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, None, None, repetition_guard)
+    Box::pin(run_tool_call_loop_impl(p, None, None, repetition_guard))
 }
 
 pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_tool_call_loop_impl(p, None, None, None)
+    Box::pin(run_tool_call_loop_impl(p, None, None, None))
 }
 
 async fn run_tool_call_loop_impl<'a>(
@@ -3485,8 +3490,7 @@ async fn run_tool_call_loop_impl<'a>(
             mut executable_indices,
             mut executable_calls,
             mut stream_calls,
-            mut prepared_tools,
-        } = match Box::pin(prepare_tool_calls(
+        } = match prepare_tool_calls(
             &ctx,
             tools_registry,
             activated_tools,
@@ -3496,7 +3500,7 @@ async fn run_tool_call_loop_impl<'a>(
             &mut prompt_approval_tool_signatures,
             iteration,
             knobs.dedup_enabled,
-        ))
+        )
         .await
         {
             Ok(prepared) => prepared,
@@ -3507,7 +3511,6 @@ async fn run_tool_call_loop_impl<'a>(
                     executable_indices: Vec::new(),
                     executable_calls: Vec::new(),
                     stream_calls: Vec::new(),
-                    prepared_tools: Vec::new(),
                 }
             }
             Err(aborted) => return Err(aborted.error),
@@ -3583,19 +3586,6 @@ async fn run_tool_call_loop_impl<'a>(
             executable_indices = retained_indices;
             executable_calls = retained_calls;
             stream_calls = retained_stream_calls;
-            let retained_ids: std::collections::HashSet<_> = executable_calls
-                .iter()
-                .filter_map(|call| call.tool_call_id.as_deref())
-                .collect();
-            let mut retained_tools = Vec::with_capacity(prepared_tools.len());
-            for (call_id, prepared) in prepared_tools.drain(..) {
-                if retained_ids.contains(call_id.as_str()) {
-                    retained_tools.push((call_id, prepared));
-                } else {
-                    prepared.invalidate("repeated_tool_failure").await?;
-                }
-            }
-            prepared_tools = retained_tools;
         }
 
         // Hooks and preparation may rewrite tool names or arguments. Decide
@@ -3645,8 +3635,6 @@ async fn run_tool_call_loop_impl<'a>(
                     .await
                 }
             });
-        let execution =
-            zeroclaw_api::session_events::capture::scope_tool_batch(prepared_tools, execution);
         let execution = scope_model_switch_provider_allowlist(
             knobs.provider_attempt_allowlist.clone(),
             execution,
