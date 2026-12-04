@@ -1,7 +1,7 @@
 use crate::tools::{Tool, ToolSpec};
 use std::fmt::Write;
 use zeroclaw_api::media::AttachmentReference;
-use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
+use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
 use zeroclaw_providers::{ChatMessage, ConversationMessage};
 
 pub trait ToolDispatcher: Send + Sync {
@@ -83,40 +83,7 @@ impl ToolDispatcher for NativeToolDispatcher {
     fn to_provider_messages(&self, history: &[ConversationMessage]) -> Vec<ChatMessage> {
         history
             .iter()
-            .flat_map(|msg| match msg {
-                ConversationMessage::Chat(chat) => vec![chat.clone()],
-                ConversationMessage::AssistantToolCalls {
-                    text,
-                    tool_calls,
-                    reasoning_content,
-                } => {
-                    let mut payload = serde_json::json!({
-                        "content": text,
-                        "tool_calls": tool_calls,
-                    });
-                    if let Some(rc) = reasoning_content {
-                        payload["reasoning_content"] = serde_json::json!(rc);
-                    }
-                    vec![ChatMessage::assistant(payload.to_string())]
-                }
-                ConversationMessage::ToolResults(results) => results
-                    .iter()
-                    .map(|result| {
-                        // Typed replay writes the declared shape (array key
-                        // always present) with no inferred attachments: a
-                        // bare image path in stored tool text stays text.
-                        let attachments: Vec<AttachmentReference> = Vec::new();
-                        ChatMessage::tool(
-                            serde_json::json!({
-                                "tool_call_id": result.tool_call_id,
-                                "content": result.content,
-                                "attachments": render_native_attachments(&attachments),
-                            })
-                            .to_string(),
-                        )
-                    })
-                    .collect(),
-            })
+            .flat_map(ConversationMessage::chat_messages)
             .collect()
     }
 
@@ -150,10 +117,13 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "assistant");
 
-        let payload: serde_json::Value = serde_json::from_str(&messages[0].content).unwrap();
-        assert_eq!(payload["reasoning_content"].as_str(), Some("thinking step"));
-        assert_eq!(payload["content"].as_str(), Some("answer"));
-        assert!(payload["tool_calls"].is_array());
+        assert_eq!(
+            messages[0].reasoning_content.as_deref(),
+            Some("thinking step")
+        );
+        assert_eq!(messages[0].content, "answer");
+        assert_eq!(messages[0].tool_calls.len(), 1);
+        assert_eq!(messages[0].tool_calls[0].id, "tc_1");
     }
 
     #[test]
@@ -173,8 +143,8 @@ mod tests {
         let messages = dispatcher.to_provider_messages(&history);
         assert_eq!(messages.len(), 1);
 
-        let payload: serde_json::Value = serde_json::from_str(&messages[0].content).unwrap();
-        assert!(payload.get("reasoning_content").is_none());
+        assert!(messages[0].reasoning_content.is_none());
+        assert_eq!(messages[0].content, "answer");
     }
 
     #[test]

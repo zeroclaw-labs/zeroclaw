@@ -1536,22 +1536,21 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].role, "tool");
     assert_eq!(messages[1].role, "tool");
-    let payload: serde_json::Value = serde_json::from_str(&messages[0].content).unwrap();
-    let content = payload["content"].as_str().unwrap();
-    // A bare image path in stored tool text is text: typed replay declares no
-    // attachments — the attachment-identity boundary — and the body keeps
-    // the path.
+    assert!(messages[0].attachments.is_empty());
     assert_eq!(
-        payload["attachments"],
-        serde_json::json!([]),
-        "no attachment may be inferred from a bare path in replayed text"
+        messages[0].content,
+        format!("Saved image to {}", image_path.display())
     );
-    assert!(!content.contains("[IMAGE:"));
-    assert!(content.contains(&image_path.display().to_string()));
-    // The second result declared nothing.
-    let second: serde_json::Value = serde_json::from_str(&messages[1].content).unwrap();
-    assert_eq!(second["attachments"], serde_json::json!([]));
-    assert_eq!(second["content"].as_str(), Some("output2"));
+    assert_eq!(
+        messages[0].tool_result.as_ref().unwrap().tool_call_id,
+        "tc1"
+    );
+    assert!(messages[1].attachments.is_empty());
+    assert_eq!(messages[1].content, "output2");
+    assert_eq!(
+        messages[1].tool_result.as_ref().unwrap().tool_call_id,
+        "tc2"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

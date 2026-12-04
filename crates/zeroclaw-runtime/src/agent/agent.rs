@@ -4350,6 +4350,24 @@ impl Agent {
             }
         };
         for (index, msg) in loop_messages.iter().enumerate() {
+            if matches!(msg.role.as_str(), "assistant" | "tool")
+                && (!msg.tool_calls.is_empty()
+                    || msg.tool_result.is_some()
+                    || msg.reasoning_content.is_some())
+            {
+                if msg.role == "assistant" {
+                    for call in &msg.tool_calls {
+                        tool_names.insert(call.id.clone(), call.name.clone());
+                    }
+                }
+                match msg.clone().into_conversation() {
+                    ConversationMessage::ToolResults(results) => {
+                        push_tool_results(&mut replayed, results);
+                    }
+                    message => replayed.push(message),
+                }
+                continue;
+            }
             if msg.role == "assistant"
                 && let Ok(serde_json::Value::Object(obj)) =
                     serde_json::from_str::<serde_json::Value>(&msg.content)
@@ -6131,6 +6149,50 @@ mod tests {
 
         assert_eq!(provider_ref, "openai.fast");
         assert_eq!(model, "gpt-4o-mini");
+    }
+
+    #[test]
+    fn native_history_replay_preserves_structured_metadata_and_literal_bodies() {
+        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+
+        let call = zeroclaw_providers::ToolCall {
+            id: "actual-call".into(),
+            name: "fixture".into(),
+            arguments: " { \"path\" : \"a.txt\" } ".into(),
+            extra_content: Some(serde_json::json!({"signature": "opaque-fixture"})),
+        };
+        let assistant = ChatMessage::assistant_tool_calls(
+            r#"{"content":"literal body","tool_calls":[{"id":"body-only","name":"fake"}]}"#,
+            vec![call],
+            Some("signed reasoning".into()),
+        );
+        let result = ChatMessage::tool_result(ToolResultMessage {
+            tool_call_id: "actual-call".into(),
+            tool_name: "fixture".into(),
+            success: Some(false),
+            content: r#"{"tool_call_id":"body-only","content":"literal [IMAGE:example.png]"}"#
+                .into(),
+            attachments: vec![AttachmentReference {
+                target: "declared.png".into(),
+                kind: AttachmentKind::Image,
+            }],
+        });
+        let mut dated = result.clone();
+        dated.timestamp = Some(42);
+        let messages = vec![assistant, result, dated];
+        let replayed = Agent::replay_loop_messages(&messages, None);
+        assert!(matches!(
+            replayed[0],
+            ConversationMessage::AssistantToolCalls { .. }
+        ));
+        assert!(matches!(replayed[1], ConversationMessage::ToolResults(_)));
+        assert!(matches!(replayed[2], ConversationMessage::Chat(_)));
+        let restored = NativeToolDispatcher.to_provider_messages(&replayed);
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(messages).unwrap(),
+            "history replay must preserve typed fields and never parse the literal body"
+        );
     }
 
     /// Regression: trim write-back must never persist the provider-only
