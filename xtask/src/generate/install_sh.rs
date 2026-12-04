@@ -551,15 +551,14 @@ fi"#
 }
 
 fn render_quickstart_handoff() -> &'static str {
-    r#"if [ "$SKIP_QUICKSTART" = false ] && [ "$DRY_RUN" != true ] && [ -f "$BIN" ]; then
+    r#"if [ "$SKIP_QUICKSTART" = false ] && [ "$DRY_RUN" != true ] && [ "$WANT_AGENT_RUNTIME" = true ] && [ -f "$BIN" ]; then
   # Skip the prompt entirely when the operator already has a configured
   # ZeroClaw — re-installs should not re-prompt.
   if ! quickstart_needed; then
     info "Existing ZeroClaw config detected at $PREFIX/.zeroclaw/config.toml — skipping setup prompt."
     info "Run '$QUICKSTART_COMMAND' to reconfigure."
-  elif [ "$GUIDED_QUICKSTART_MODE" = "offer" ] && [ -t 0 ] && [ "$PRESET" = "cli-only" ]; then
-    # A CLI-only build has no dashboard to finish setup in, so it offers the
-    # CLI quickstart alone. Bare Enter accepts it.
+  elif [ "$GUIDED_QUICKSTART_MODE" = "offer" ] && [ -t 0 ] && [ "$WANT_GATEWAY" = false ]; then
+    # A build without the gateway offers CLI quickstart. Bare Enter accepts it.
     echo
     printf "%s" "$(bold "ZeroClaw installed. Run the CLI quickstart ($QUICKSTART_COMMAND) now? [Y/n] ")"
     read -r quickstart_choice
@@ -914,7 +913,7 @@ mod tests {
             ),
             (
                 "Quickstart outer guard",
-                "if [ \"$SKIP_QUICKSTART\" = false ] && [ \"$DRY_RUN\" != true ] && [ -f \"$BIN\" ]; then",
+                "if [ \"$SKIP_QUICKSTART\" = false ] && [ \"$DRY_RUN\" != true ] && [ \"$WANT_AGENT_RUNTIME\" = true ] && [ -f \"$BIN\" ]; then",
                 "if false; then",
             ),
             (
@@ -1013,7 +1012,7 @@ mod tests {
         assert!(render_route_decision().contains(source_route));
         let handoff = render_quickstart_handoff();
         let (_, cli_only) = handoff
-            .split_once("[ -t 0 ] && [ \"$PRESET\" = \"cli-only\" ]; then")
+            .split_once("[ -t 0 ] && [ \"$WANT_GATEWAY\" = false ]; then")
             .expect("CLI-only quickstart branch");
         let (cli_only, _) = cli_only
             .split_once("\n  elif ")
