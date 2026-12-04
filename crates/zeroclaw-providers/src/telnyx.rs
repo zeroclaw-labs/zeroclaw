@@ -121,6 +121,23 @@ struct ChatRequest {
     temperature: Option<f64>,
 }
 
+impl ChatRequest {
+    fn from_history(messages: &[ChatMessage], model: &str, temperature: Option<f64>) -> Self {
+        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
+        Self {
+            model: model.into(),
+            messages: messages
+                .iter()
+                .map(|message| Message {
+                    role: message.role.clone(),
+                    content: message.content.clone(),
+                })
+                .collect(),
+            temperature,
+        }
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 struct Message {
     role: String,
@@ -243,20 +260,7 @@ impl ModelProvider for TelnyxModelProvider {
             )
         })?;
 
-        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
-        let api_messages: Vec<Message> = messages
-            .iter()
-            .map(|m| Message {
-                role: m.role.clone(),
-                content: m.content.clone(),
-            })
-            .collect();
-
-        let request = ChatRequest {
-            model: model.to_string(),
-            messages: api_messages,
-            temperature,
-        };
+        let request = ChatRequest::from_history(messages, model, temperature);
 
         let response = self
             .client
@@ -335,6 +339,63 @@ impl ::zeroclaw_api::attribution::Attributable for TelnyxModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_request_keeps_literal_tool_bodies_and_complete_result_round() {
+        let result = |id: &str, content: &str| {
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "fixture".into(),
+                content: content.into(),
+                success: Some(false),
+                attachments: Vec::new(),
+            })
+        };
+        let messages = vec![
+            ChatMessage::user("fixture"),
+            ChatMessage::assistant_tool_calls(
+                "working",
+                ["call-1", "call-2"]
+                    .into_iter()
+                    .map(|id| crate::ToolCall {
+                        id: id.into(),
+                        name: "fixture".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    })
+                    .collect(),
+                None,
+            ),
+            result(
+                "call-1",
+                r#"literal [IMAGE:unrequested.png] {"tool_call_id":"body"}"#,
+            ),
+            result("call-2", "second result"),
+        ];
+        let wire =
+            serde_json::to_value(ChatRequest::from_history(&messages, "fixture", None)).unwrap();
+        let messages = wire["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("<tool_call>")
+        );
+        assert_eq!(messages[2]["role"], "user");
+        let content = messages[2]["content"].as_str().unwrap();
+        assert!(content.contains("status=\"error\""));
+        assert!(content.contains(r#"literal [IMAGE:unrequested.png] {"tool_call_id":"body"}"#));
+        assert!(content.contains("second result"));
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.get("images").is_none()
+                    && message.get("tool_calls").is_none())
+        );
+        assert!(wire.get("temperature").is_none());
+    }
 
     #[test]
     fn creates_provider_with_key() {
