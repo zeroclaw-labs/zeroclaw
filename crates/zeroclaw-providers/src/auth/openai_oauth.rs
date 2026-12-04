@@ -131,23 +131,19 @@ where
 }
 
 fn compute_device_expires_in_secs(expires_in: Option<u64>, expires_at: Option<&str>) -> u64 {
-    if let Some(secs) = expires_in
-        && secs > 0
-    {
-        return secs;
-    }
-    if let Some(raw) = expires_at
-        && let Ok(ts) = chrono::DateTime::parse_from_rfc3339(raw.trim())
-    {
-        let remaining = ts
-            .with_timezone(&Utc)
-            .signed_duration_since(Utc::now())
-            .num_seconds();
-        if remaining > 0 {
-            return u64::try_from(remaining).unwrap_or(OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS);
-        }
-    }
-    OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS
+    let absolute_remaining = expires_at
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+        .map(|expiry| {
+            let remaining = expiry
+                .with_timezone(&Utc)
+                .signed_duration_since(Utc::now())
+                .num_seconds();
+            u64::try_from(remaining).unwrap_or(0)
+        });
+    expires_in
+        .into_iter()
+        .chain(absolute_remaining)
+        .fold(OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS, u64::min)
 }
 
 pub fn build_authorize_url(pkce: &PkceState) -> String {
@@ -310,7 +306,11 @@ async fn poll_device_code_tokens_at(
     device: &DeviceCodeStart,
 ) -> Result<TokenSet> {
     let started = Instant::now();
-    let max_wait = Duration::from_secs(device.expires_in.max(1));
+    let max_wait = Duration::from_secs(
+        device
+            .expires_in
+            .min(OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS),
+    );
     let mut interval_secs = device.interval.max(1);
 
     loop {
@@ -321,22 +321,34 @@ async fn poll_device_code_tokens_at(
 
         let sleep_for = Duration::from_secs(interval_secs).min(max_wait - elapsed);
         tokio::time::sleep(sleep_for).await;
+        let remaining = max_wait.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            anyhow::bail!("Device-code flow timed out before authorization completed");
+        }
 
-        let response = client
+        let poll = client
             .post(device_token_url)
             .json(&DeviceTokenPollRequest {
                 device_auth_id: device.device_code.as_str(),
                 user_code: device.user_code.as_str(),
             })
-            .send()
-            .await
-            .context("Failed polling OpenAI Codex device-code token endpoint")?;
-
-        let status = response.status();
-        if status.is_success() {
-            let code_resp: DeviceAuthCodeSuccess = response
-                .json()
+            .send();
+        let (status, body) = tokio::time::timeout(remaining, async {
+            let response = poll
                 .await
+                .context("Failed polling OpenAI Codex device-code token endpoint")?;
+            let status = response.status();
+            let body = response
+                .bytes()
+                .await
+                .context("Failed reading OpenAI Codex device-code response")?;
+            anyhow::Ok((status, body))
+        })
+        .await
+        .context("Device-code flow timed out before authorization completed")??;
+
+        if status.is_success() {
+            let code_resp: DeviceAuthCodeSuccess = serde_json::from_slice(&body)
                 .context("Failed to parse OpenAI Codex device-code authorization response")?;
             return exchange_authorization_code_at(
                 client,
@@ -348,8 +360,8 @@ async fn poll_device_code_tokens_at(
             .await;
         }
 
-        let text = response.text().await.unwrap_or_default();
-        if let Ok(envelope) = serde_json::from_str::<DeviceAuthErrorEnvelope>(&text) {
+        let error = serde_json::from_slice::<DeviceAuthErrorEnvelope>(&body).ok();
+        if let Some(envelope) = &error {
             match envelope.error.code.as_deref() {
                 Some("deviceauth_authorization_pending" | "authorization_pending") => {
                     continue;
@@ -374,10 +386,9 @@ async fn poll_device_code_tokens_at(
             continue;
         }
 
-        let detail = serde_json::from_str::<DeviceAuthErrorEnvelope>(&text)
-            .ok()
+        let detail = error
             .and_then(|env| env.error.message.or(env.error.code))
-            .unwrap_or(text);
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
         anyhow::bail!(
             "OpenAI device-code polling failed ({status}): {}",
             crate::sanitize_api_error(&detail)
@@ -559,10 +570,9 @@ fn explicit_chatgpt_account_id(claims: &serde_json::Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
-    let claims = decode_jwt_claims(token)?;
-    if let Some(value) = explicit_chatgpt_account_id(&claims) {
-        return Some(value);
+fn explicit_account_id(claims: &serde_json::Value) -> Option<String> {
+    if let Some(account) = explicit_chatgpt_account_id(claims) {
+        return Some(account);
     }
 
     for key in [
@@ -570,7 +580,6 @@ pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
         "accountId",
         "acct",
         "https://api.openai.com/account_id",
-        "sub",
     ] {
         if let Some(value) = claims.get(key).and_then(|v| v.as_str())
             && !value.trim().is_empty()
@@ -580,6 +589,59 @@ pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
     }
 
     None
+}
+
+fn select_account_id(
+    access: Option<&serde_json::Value>,
+    identity: Option<&serde_json::Value>,
+    saved: Option<&str>,
+) -> Option<String> {
+    access
+        .and_then(explicit_account_id)
+        .or_else(|| identity.and_then(explicit_account_id))
+        .or_else(|| {
+            saved
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            [access, identity]
+                .into_iter()
+                .flatten()
+                .filter_map(|claims| claims.get("sub")?.as_str())
+                .find(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+}
+
+pub(super) fn account_id_for_tokens(
+    access_token: &str,
+    id_token: Option<&str>,
+    saved: Option<&str>,
+) -> Option<String> {
+    let access = decode_jwt_claims(access_token);
+    let identity = id_token.and_then(decode_jwt_claims);
+    select_account_id(access.as_ref(), identity.as_ref(), saved)
+}
+
+/// Imported profiles may explicitly select a workspace. Older profiles could
+/// also store the access-token subject before examining the identity token.
+pub(crate) fn request_account_id(tokens: &TokenSet, saved: Option<&str>) -> Option<String> {
+    let access = decode_jwt_claims(&tokens.access_token);
+    let subject = access
+        .as_ref()
+        .and_then(|claims| claims.get("sub")?.as_str());
+    if let Some(account) = saved.filter(|value| !value.trim().is_empty())
+        && Some(account) != subject
+    {
+        return Some(account.to_owned());
+    }
+    let identity = tokens.id_token.as_deref().and_then(decode_jwt_claims);
+    select_account_id(access.as_ref(), identity.as_ref(), saved)
+}
+
+pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
+    account_id_for_tokens(token, None, None)
 }
 
 pub fn extract_expiry_from_jwt(token: &str) -> Option<chrono::DateTime<Utc>> {
@@ -709,10 +771,9 @@ async fn import_codex_auth_profile_inner(
         scope: None,
     };
 
-    let account_id = imported
-        .tokens
-        .account_id
-        .or_else(|| extract_account_id_from_jwt(&token_set.access_token));
+    let account_id = imported.tokens.account_id.or_else(|| {
+        account_id_for_tokens(&token_set.access_token, token_set.id_token.as_deref(), None)
+    });
     if account_id.is_none() {
         ::zeroclaw_log::record!(
             WARN,
@@ -759,6 +820,100 @@ mod tests {
             } else {
                 assert_eq!(error.to_string(), original);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_poll_response_expires_before_token_exchange() {
+        use axum::{Router, body::Body, routing::post};
+        use futures_util::{StreamExt, stream};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let started_response = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&started_response);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let poll_url = format!("http://{}/poll", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/poll",
+            post(move || {
+                let observed = Arc::clone(&observed);
+                async move {
+                    let first = stream::once(async move {
+                        observed.store(true, Ordering::Relaxed);
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{"))
+                    });
+                    Body::from_stream(first.chain(stream::pending()))
+                }
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let device = DeviceCodeStart {
+            device_code: "fixture".into(),
+            user_code: "fixture".into(),
+            verification_uri: String::new(),
+            verification_uri_complete: None,
+            expires_in: 2,
+            interval: 1,
+            message: None,
+        };
+
+        let client = Client::new();
+        let poll = poll_device_code_tokens_at(&client, &poll_url, "", "", &device);
+        let result = tokio::time::timeout(Duration::from_secs(6), poll).await;
+        server.abort();
+        assert!(
+            started_response.load(Ordering::Relaxed),
+            "poll response body started"
+        );
+        let error = result
+            .expect("device deadline should finish the poll")
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out before authorization"));
+    }
+
+    #[test]
+    fn device_lifetime_respects_explicit_expiry_and_local_limit() {
+        let past = "2000-01-01T00:00:00Z";
+        assert_eq!(compute_device_expires_in_secs(Some(0), None), 0);
+        assert_eq!(compute_device_expires_in_secs(None, Some(past)), 0);
+        assert_eq!(compute_device_expires_in_secs(Some(60), Some(past)), 0);
+        assert_eq!(compute_device_expires_in_secs(Some(30), None), 30);
+        assert_eq!(
+            compute_device_expires_in_secs(Some(u64::MAX), None),
+            OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS
+        );
+        assert_eq!(
+            compute_device_expires_in_secs(None, None),
+            OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_device_codes_never_start_a_poll() {
+        let client = Client::new();
+        for expires_in in [0, 1] {
+            let device = DeviceCodeStart {
+                device_code: String::new(),
+                user_code: String::new(),
+                verification_uri: String::new(),
+                verification_uri_complete: None,
+                expires_in,
+                interval: 5,
+                message: None,
+            };
+            // Invalid URLs make an accidental request fail distinctly without network I/O.
+            let err = poll_device_code_tokens_at(&client, "", "", "", &device)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Device-code flow timed out before authorization completed"
+            );
         }
     }
 
@@ -830,6 +985,30 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("OpenAI OAuth error: access_denied")
+        );
+    }
+
+    #[test]
+    fn explicit_workspace_and_saved_account_take_precedence_over_subject() {
+        let access = serde_json::json!({"sub": "subject"});
+        let identity =
+            serde_json::json!({"https://api.openai.com/auth": {"chatgpt_account_id": "workspace"}});
+        let preferred = serde_json::json!({"account_id": "access-workspace"});
+        assert_eq!(
+            select_account_id(Some(&access), Some(&identity), Some("saved")).as_deref(),
+            Some("workspace")
+        );
+        assert_eq!(
+            select_account_id(Some(&access), None, Some("saved")).as_deref(),
+            Some("saved")
+        );
+        assert_eq!(
+            select_account_id(Some(&access), None, None).as_deref(),
+            Some("subject")
+        );
+        assert_eq!(
+            select_account_id(Some(&preferred), Some(&identity), None).as_deref(),
+            Some("access-workspace")
         );
     }
 
