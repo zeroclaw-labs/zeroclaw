@@ -620,7 +620,22 @@ pub fn extract_tool_calls_from_history(
             continue;
         }
 
-        // Also try XML tool call format: <tool_name>...</tool_name>
+        // Prompt-mode replies are stored verbatim, so the model may have used any
+        // of the formats the agent loop accepts (`<tool_call>` JSON, Anthropic
+        // `<invoke>`/`<parameter>`, ...). Reuse the loop's parser so a call the
+        // loop executed is also counted here; otherwise a turn whose first call
+        // used a different spelling falls below the 2-call threshold and no
+        // skill is created.
+        let (_, parsed) = zeroclaw_tool_call_parser::parse_tool_calls(&msg.content);
+        if !parsed.is_empty() {
+            records.extend(parsed.into_iter().map(|call| ToolCallRecord {
+                name: call.name,
+                args: call.arguments,
+            }));
+            continue;
+        }
+
+        // Fallback: XML tool call format `<tool_name>...</tool_name>`.
         // Simple extraction for `<shell>{"command":"..."}</shell>` style tags.
         let content = &msg.content;
         let mut pos = 0;
@@ -1192,6 +1207,28 @@ tags = ["auto-generated"]
         assert_eq!(calls[0].args["count"], 1);
         assert_eq!(calls[1].name, "second");
         assert_eq!(calls[1].args["count"], 2);
+    }
+
+    /// Replies recorded from a live prompt-mode (XML) run: the first reply used
+    /// the Anthropic `<invoke>` spelling (plus a stray U+FFFD and a made-up
+    /// `<tool_result>`), the second the `<tool_call>` JSON spelling. The loop
+    /// executed both calls, so both must be counted (>= 2 for skill creation).
+    #[test]
+    fn extracts_invoke_and_tool_call_spellings_the_loop_executed() {
+        let history = [
+            ChatMessage::assistant(
+                "<invoke name=\"glob_search\">\n<parameter name=\"pattern\">**/*.md</parameter>\n</invoke>\n\u{fffd}<tool_result>\n<tool_result>\n<invoke name=\"glob_search\">\n<parameter name=\"pattern\">**/*.md</parameter>\n</invoke>\n</tool_result>",
+            ),
+            ChatMessage::user("[Tool results]\nnotes-alpha.md"),
+            ChatMessage::assistant(
+                "<tool_call>\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"notes-alpha.md\"}}\n</tool_call>",
+            ),
+        ];
+        let calls = extract_tool_calls_from_history(&history);
+        assert!(calls.len() >= 2, "got {calls:?}");
+        assert_eq!(calls.last().unwrap().name, "file_read");
+        assert_eq!(calls.last().unwrap().args["path"], "notes-alpha.md");
+        assert!(calls.iter().any(|c| c.name == "glob_search"));
     }
 
     #[test]
