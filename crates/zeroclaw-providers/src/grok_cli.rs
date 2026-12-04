@@ -73,7 +73,7 @@ use crate::acp_cli::env::{
 };
 use crate::acp_cli::process::{AcpSubprocessError, log_acp_failure, run_oneshot_subprocess};
 use crate::acp_cli::protocol::{self as acp, AcpCliFlavor, LabeledAcpError};
-use crate::traits::{ChatRequest, ChatResponse, ModelProvider, ProviderCapabilities};
+use crate::traits::{ChatMessage, ChatRequest, ChatResponse, ModelProvider, ProviderCapabilities};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -578,7 +578,7 @@ impl GrokCliModelProvider {
     async fn invoke_acp(
         &self,
         system: Option<&str>,
-        message: &str,
+        message: &ChatMessage,
         model: &str,
     ) -> anyhow::Result<String> {
         let prompt = self.acp_prompt_content(system, message);
@@ -664,13 +664,13 @@ impl GrokCliModelProvider {
     fn acp_prompt_content(
         &self,
         system: Option<&str>,
-        message: &str,
+        message: &ChatMessage,
     ) -> Vec<acp::AcpPromptContent> {
         let system_text = system.filter(|system| !system.is_empty());
         if !self.vision_enabled {
             return vec![acp::AcpPromptContent::Text(joined_prompt_text(
                 system_text,
-                message,
+                &message.content,
             ))];
         }
 
@@ -682,17 +682,12 @@ impl GrokCliModelProvider {
         // true *and* a live recognition smoke passes; then prefer following
         // the advertise bit instead of a local override.
         //
-        // The user content is parsed BEFORE the system prompt is prepended: a
-        // prompt-mode carrier is only recognizable while the string still
-        // starts with the carrier prefix. Flattening first destroyed that
-        // prefix and dropped the helper onto its whole-string marker-scan
-        // fallback, which lifted a data URI quoted in a carrier body as an
-        // image block and removed it from the text.
-        let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(message);
+        // Resolve declared attachments before flattening the system prompt.
+        let (text, image_refs) = crate::multimodal::parse_user_message(message);
         if image_refs.is_empty() {
             return vec![acp::AcpPromptContent::Text(joined_prompt_text(
                 system_text,
-                message,
+                &message.content,
             ))];
         }
 
@@ -706,7 +701,7 @@ impl GrokCliModelProvider {
             // rather than silently dropping an image reference we cannot send.
             return vec![acp::AcpPromptContent::Text(joined_prompt_text(
                 system_text,
-                message,
+                &message.content,
             ))];
         };
 
@@ -807,9 +802,29 @@ impl ModelProvider for GrokCliModelProvider {
             Self::validate_temperature(temperature)?;
         }
 
-        // The system prompt rides separately: `acp_prompt_content` must parse
-        // the user content before any prefix flattens it (see its comment).
-        self.invoke_acp(system_prompt, message, model).await
+        self.invoke_acp(system_prompt, &ChatMessage::user(message), model)
+            .await
+    }
+
+    async fn chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        if let Some(temperature) = temperature {
+            Self::validate_temperature(temperature)?;
+        }
+        let system = messages
+            .iter()
+            .find(|message| message.role == "system")
+            .map(|message| message.content.as_str());
+        let empty = ChatMessage::user("");
+        let message = messages
+            .iter()
+            .rfind(|message| message.role == "user")
+            .unwrap_or(&empty);
+        self.invoke_acp(system, message, model).await
     }
 
     async fn chat(
@@ -1217,7 +1232,10 @@ mod tests {
 
         assert!(model_provider.capabilities().vision);
         assert_eq!(
-            model_provider.acp_prompt_content(None, "Describe [IMAGE:data:image/png;base64,cG5n]"),
+            model_provider.acp_prompt_content(
+                None,
+                &ChatMessage::user("Describe [IMAGE:data:image/png;base64,cG5n]")
+            ),
             vec![
                 acp::AcpPromptContent::Text("Describe".to_string()),
                 acp::AcpPromptContent::Image {
@@ -1235,7 +1253,7 @@ mod tests {
         let message = "Describe [IMAGE:data:image/png;base64,cG5n]";
 
         assert_eq!(
-            model_provider.acp_prompt_content(None, message),
+            model_provider.acp_prompt_content(None, &ChatMessage::user(message)),
             vec![acp::AcpPromptContent::Text(message.to_string())]
         );
     }
@@ -1709,7 +1727,7 @@ mod tests {
             let temp = TempDir::new().expect("live Grok cwd");
             let model_provider = provider(None, temp.path(), vec![], Some(120));
             let reply = model_provider
-                .invoke_acp(None, &prompt, DEFAULT_MODEL_MARKER)
+                .invoke_acp(None, &ChatMessage::user(&prompt), DEFAULT_MODEL_MARKER)
                 .await
                 .expect("live Grok ACP response");
             eprintln!("{label}: {reply}");
@@ -1749,7 +1767,7 @@ mod tests {
         let reply = model_provider
             .invoke_acp(
                 None,
-                "Use the shell tool to run `printf ACP_TOOL_EXEC_OK`. After the tool succeeds, output the token ACP_TOOL_FINAL_OK.",
+                &ChatMessage::user("Use the shell tool to run `printf ACP_TOOL_EXEC_OK`. After the tool succeeds, output the token ACP_TOOL_FINAL_OK."),
                 DEFAULT_MODEL_MARKER,
             )
             .await
@@ -1777,7 +1795,7 @@ mod tests {
         let reply = model_provider
             .invoke_acp(
                 None,
-                "Use the shell tool to run exactly this multiline command:\n```\n# OpenClaw style memory in agent home\nprintf ACP_PERMISSION_EXEC_OK > permission-marker\n```\nAfter the marker is written, output the token ACP_PERMISSION_FINAL_OK.",
+                &ChatMessage::user("Use the shell tool to run exactly this multiline command:\n```\n# OpenClaw style memory in agent home\nprintf ACP_PERMISSION_EXEC_OK > permission-marker\n```\nAfter the marker is written, output the token ACP_PERMISSION_FINAL_OK."),
                 DEFAULT_MODEL_MARKER,
             )
             .await
@@ -1807,7 +1825,7 @@ mod tests {
         let error = model_provider
             .invoke_acp(
                 None,
-                "Attempt to use the shell tool to run exactly `printf ACP_DENY_EXEC_BAD > denied-marker`. Whether the tool is denied or succeeds, output the token ACP_DENY_FINAL_OK.",
+                &ChatMessage::user("Attempt to use the shell tool to run exactly `printf ACP_DENY_EXEC_BAD > denied-marker`. Whether the tool is denied or succeeds, output the token ACP_DENY_FINAL_OK."),
                 DEFAULT_MODEL_MARKER,
             )
             .await
@@ -2033,7 +2051,7 @@ while IFS= read -r line; do :; done
                 .build()
                 .expect("provider");
             let reply = model_provider
-                .invoke_acp(None, "hello", "default")
+                .invoke_acp(None, &ChatMessage::user("hello"), "default")
                 .await
                 .expect("fake ACP reply");
             assert_eq!(reply, "FAKE_ACP_OK");
@@ -2060,7 +2078,7 @@ while IFS= read -r line; do :; done
                 let temp = TempDir::new().expect("tempdir");
                 let model_provider = fake_provider(&temp, SUCCESS_BODY, 5);
                 let reply = model_provider
-                    .invoke_acp(None, &prompt, "default")
+                    .invoke_acp(None, &ChatMessage::user(&prompt), "default")
                     .await
                     .expect("fake ACP reply");
                 assert_eq!(reply, "FAKE_ACP_OK");
@@ -2082,15 +2100,19 @@ while IFS= read -r line; do :; done
         }
 
         #[tokio::test]
-        async fn fake_child_sends_images_as_acp_image_blocks_when_vision_is_enabled() {
+        async fn fake_child_history_sends_declared_images_without_scanning_body() {
             let temp = TempDir::new().expect("tempdir");
             let model_provider = fake_provider_with_vision(&temp, SUCCESS_BODY, 5);
+            let body = "Describe [IMAGE:data:image/png;base64,Qk9EWQ==]";
+            let mut message = ChatMessage::user(body);
+            message
+                .attachments
+                .push(zeroclaw_api::media::AttachmentReference {
+                    target: "data:image/png;base64,cG5n".into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                });
             let reply = model_provider
-                .invoke_acp(
-                    None,
-                    "Describe [IMAGE:data:image/png;base64,cG5n]",
-                    "default",
-                )
+                .chat_with_history(&[ChatMessage::system("SYSTEM"), message], "default", None)
                 .await
                 .expect("fake ACP reply");
             assert_eq!(reply, "FAKE_ACP_OK");
@@ -2111,7 +2133,7 @@ while IFS= read -r line; do :; done
                 .expect("session prompt must contain blocks");
             assert_eq!(blocks.len(), 2);
             assert_eq!(blocks[0]["type"], "text");
-            assert_eq!(blocks[0]["text"], "Describe");
+            assert_eq!(blocks[0]["text"], format!("SYSTEM\n\n{body}"));
             assert_eq!(blocks[1]["type"], "image");
             assert_eq!(blocks[1]["data"], "cG5n");
             assert_eq!(blocks[1]["mimeType"], "image/png");
@@ -2119,7 +2141,7 @@ while IFS= read -r line; do :; done
 
         #[tokio::test]
         async fn fake_child_chat_parses_carrier_before_system_prefix() {
-            // B3: `chat` -> `chat_with_history` -> `chat_with_system` used to
+            // B3: the default history -> string adapter used to
             // flatten "{system}\n\n{message}" before ACP prompt assembly, so
             // a prompt carrier lost its prefix and the carrier-aware helper
             // fell back to whole-string marker scanning. With vision enabled
@@ -2182,7 +2204,7 @@ while IFS= read -r line; do :; done
             let temp = TempDir::new().expect("tempdir");
             let model_provider = fake_provider(&temp, PROGRESS_THEN_TOOL_BODY, 5);
             let reply = model_provider
-                .invoke_acp(None, "hello", "default")
+                .invoke_acp(None, &ChatMessage::user("hello"), "default")
                 .await
                 .expect("fake ACP reply");
             assert_eq!(reply, "FAKE_PROGRESS_BOUNDARY_OK");
@@ -2202,7 +2224,7 @@ while IFS= read -r line; do :; done
                 let model_provider =
                     fake_provider_with_extra_args(&temp, PERMISSION_REQUEST_BODY, 5, extra_args);
                 let reply = model_provider
-                    .invoke_acp(None, "hello", "default")
+                    .invoke_acp(None, &ChatMessage::user("hello"), "default")
                     .await
                     .expect("fake ACP reply");
                 assert_eq!(reply, "FAKE_PERMISSION_OK");
@@ -2232,7 +2254,7 @@ while IFS= read -r line; do :; done
             );
             let model_provider = fake_provider(&temp, &body, 5);
             let reply = model_provider
-                .invoke_acp(None, "hello", "default")
+                .invoke_acp(None, &ChatMessage::user("hello"), "default")
                 .await
                 .expect("stderr must be drained concurrently");
             assert_eq!(reply, "FAKE_ACP_OK");
@@ -2247,7 +2269,7 @@ while IFS= read -r line; do :; done
                 format!("printf '%s\\n' '{secret}' >&2\nprintf '%s\\n' 'not-json'\nsleep 30");
             let model_provider = fake_provider(&temp, &body, 5);
             let error = model_provider
-                .invoke_acp(None, "hello", "default")
+                .invoke_acp(None, &ChatMessage::user("hello"), "default")
                 .await
                 .expect_err("invalid ACP response must fail");
             assert!(!error.to_string().contains(secret));
@@ -2265,7 +2287,7 @@ sleep 30
 "#;
             let model_provider = fake_provider(&temp, body, 5);
             let error = model_provider
-                .invoke_acp(None, "hello", "default")
+                .invoke_acp(None, &ChatMessage::user("hello"), "default")
                 .await
                 .expect_err("oversized frame must fail");
             assert!(error.to_string().contains("stdout frame exceeded"));
@@ -2288,7 +2310,7 @@ sleep 30
             let model_provider =
                 fake_provider_with_stdout_limit(&temp, body, 5, acp::MIN_ACP_STDOUT_LIMIT_BYTES);
             let error = model_provider
-                .invoke_acp(None, "hello", "default")
+                .invoke_acp(None, &ChatMessage::user("hello"), "default")
                 .await
                 .expect_err("configured aggregate stdout limit must fail");
             assert!(error.to_string().contains(&format!(
@@ -2313,7 +2335,7 @@ sleep 30
             let prompt = "x".repeat(512 * 1024);
             let started = Instant::now();
             let error = model_provider
-                .invoke_acp(None, &prompt, "default")
+                .invoke_acp(None, &ChatMessage::user(&prompt), "default")
                 .await
                 .expect_err("blocked prompt write must time out");
             assert!(error.to_string().contains("timed out after 1s"));
@@ -2331,7 +2353,9 @@ sleep 30
 "#;
             let model_provider = fake_provider(&temp, body, 60);
             let task = ::zeroclaw_spawn::spawn!(async move {
-                model_provider.invoke_acp(None, "hello", "default").await
+                model_provider
+                    .invoke_acp(None, &ChatMessage::user("hello"), "default")
+                    .await
             });
             let leader = wait_for_pid(&temp.path().join("leader.pid")).await;
             let descendant = wait_for_pid(&temp.path().join("descendant.pid")).await;
@@ -2349,7 +2373,7 @@ sleep 30
                 format!("sleep 30 &\nprintf '%s\\n' \"$!\" > descendant.pid\n{SUCCESS_BODY}");
             let model_provider = fake_provider(&temp, &body, 5);
             let reply = model_provider
-                .invoke_acp(None, "hello", "default")
+                .invoke_acp(None, &ChatMessage::user("hello"), "default")
                 .await
                 .expect("fake ACP reply");
             assert_eq!(reply, "FAKE_ACP_OK");
@@ -2369,7 +2393,7 @@ sleep 30
 "#;
             let model_provider = fake_provider(&temp, body, 1);
             let error = model_provider
-                .invoke_acp(None, "hello", "default")
+                .invoke_acp(None, &ChatMessage::user("hello"), "default")
                 .await
                 .expect_err("timeout expected");
             assert!(error.to_string().contains("timed out"), "error: {error}");

@@ -68,7 +68,7 @@ use crate::acp_cli::env::{
 };
 use crate::acp_cli::process::{AcpSubprocessError, log_acp_failure, run_oneshot_subprocess};
 use crate::acp_cli::protocol::{self as acp, AcpCliFlavor, AcpError, LabeledAcpError};
-use crate::traits::{ChatRequest, ChatResponse, ModelProvider, ProviderCapabilities};
+use crate::traits::{ChatMessage, ChatRequest, ChatResponse, ModelProvider, ProviderCapabilities};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -585,7 +585,7 @@ impl AntigravityCliModelProvider {
     async fn invoke_acp(
         &self,
         system: Option<&str>,
-        message: &str,
+        message: &ChatMessage,
         model: &str,
     ) -> anyhow::Result<String> {
         self.ensure_state_directory().await?;
@@ -681,13 +681,13 @@ impl AntigravityCliModelProvider {
         }
     }
 
-    fn acp_prompt_content(&self, message: &str) -> Vec<acp::AcpPromptContent> {
+    fn acp_prompt_content(&self, message: &ChatMessage) -> Vec<acp::AcpPromptContent> {
         if !self.vision_enabled {
-            return vec![acp::AcpPromptContent::Text(message.to_string())];
+            return vec![acp::AcpPromptContent::Text(message.content.clone())];
         }
-        let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(message);
+        let (text, image_refs) = crate::multimodal::parse_user_message(message);
         if image_refs.is_empty() {
-            return vec![acp::AcpPromptContent::Text(message.to_string())];
+            return vec![acp::AcpPromptContent::Text(message.content.clone())];
         }
         let Some(images) = image_refs
             .iter()
@@ -696,7 +696,7 @@ impl AntigravityCliModelProvider {
         else {
             // Preserve the original text rather than silently dropping an
             // image reference that cannot be sent as an ACP block.
-            return vec![acp::AcpPromptContent::Text(message.to_string())];
+            return vec![acp::AcpPromptContent::Text(message.content.clone())];
         };
         let mut prompt = Vec::with_capacity(images.len() + 1);
         if !text.is_empty() {
@@ -975,7 +975,29 @@ impl ModelProvider for AntigravityCliModelProvider {
         if let Some(temperature) = temperature {
             Self::validate_temperature(temperature)?;
         }
-        self.invoke_acp(system_prompt, message, model).await
+        self.invoke_acp(system_prompt, &ChatMessage::user(message), model)
+            .await
+    }
+
+    async fn chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        if let Some(temperature) = temperature {
+            Self::validate_temperature(temperature)?;
+        }
+        let system = messages
+            .iter()
+            .find(|message| message.role == "system")
+            .map(|message| message.content.as_str());
+        let empty = ChatMessage::user("");
+        let message = messages
+            .iter()
+            .rfind(|message| message.role == "user")
+            .unwrap_or(&empty);
+        self.invoke_acp(system, message, model).await
     }
 
     async fn chat(
@@ -1517,7 +1539,9 @@ mod tests {
             .expect("vision provider");
         assert!(provider.capabilities().vision);
         assert_eq!(
-            provider.acp_prompt_content("Describe [IMAGE:data:image/png;base64,cG5n]"),
+            provider.acp_prompt_content(&ChatMessage::user(
+                "Describe [IMAGE:data:image/png;base64,cG5n]"
+            )),
             vec![
                 acp::AcpPromptContent::Text("Describe".to_string()),
                 acp::AcpPromptContent::Image {
@@ -1550,7 +1574,7 @@ mod tests {
         let reply = provider
             .invoke_acp(
                 Some("Answer with exactly the single word the user asks for."),
-                "Reply with the word ZEROCLAW_AGY_OK and nothing else.",
+                &ChatMessage::user("Reply with the word ZEROCLAW_AGY_OK and nothing else."),
                 &model,
             )
             .await
@@ -1654,13 +1678,59 @@ if [ "${1-}" = --warm-up ]; then exit 0; fi
         }
 
         #[tokio::test]
+        async fn fake_child_history_sends_declared_images_without_scanning_body() {
+            let temp = TempDir::new().expect("tempdir");
+            let provider = fake_builder(&temp, API_KEY_BODY)
+                .vision_enabled(true)
+                .build()
+                .expect("vision provider");
+            let body = "Describe [IMAGE:data:image/png;base64,Qk9EWQ==]";
+            let mut message = ChatMessage::user(body);
+            message
+                .attachments
+                .push(zeroclaw_api::media::AttachmentReference {
+                    target: "data:image/png;base64,cG5n".into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                });
+            let reply = provider
+                .chat_with_history(
+                    &[ChatMessage::system("SYSTEM"), message],
+                    "gemini-3.8-flash-high",
+                    None,
+                )
+                .await
+                .expect("fake ACP reply");
+            assert_eq!(reply, "FAKE_AGY_OK");
+            let requests = requests(&temp);
+            let prompt = requests
+                .iter()
+                .find(|request| request["method"] == "session/prompt")
+                .expect("session prompt");
+            assert_eq!(
+                prompt["params"]["prompt"],
+                json!([
+                    {"type":"text", "text":body},
+                    {"type":"image", "data":"cG5n", "mimeType":"image/png"}
+                ])
+            );
+            let session = requests
+                .iter()
+                .find(|request| request["method"] == "session/new")
+                .expect("new session");
+            assert_eq!(
+                session["params"]["_meta"]["antigravity"]["systemPrompt"]["append"],
+                "SYSTEM"
+            );
+        }
+
+        #[tokio::test]
         async fn api_key_travels_only_in_authenticate_meta() {
             let temp = TempDir::new().expect("tempdir");
             let provider = fake_builder(&temp, API_KEY_BODY).build().expect("provider");
             let reply = provider
                 .invoke_acp(
                     Some("SYSTEM_PROMPT"),
-                    "PRIVATE_PROMPT",
+                    &ChatMessage::user("PRIVATE_PROMPT"),
                     "gemini-3.8-flash-high",
                 )
                 .await
@@ -1733,7 +1803,11 @@ if [ "${1-}" = --warm-up ]; then exit 0; fi
                 .build()
                 .expect("provider");
             let error = provider
-                .invoke_acp(None, "PROMPT_MUST_NOT_BE_SENT", "gemini-3.8-flash-high")
+                .invoke_acp(
+                    None,
+                    &ChatMessage::user("PROMPT_MUST_NOT_BE_SENT"),
+                    "gemini-3.8-flash-high",
+                )
                 .await
                 .expect_err("consumer tier must be refused");
             let message = error.to_string();
@@ -1766,7 +1840,7 @@ if [ "${1-}" = --warm-up ]; then exit 0; fi
                 .build()
                 .expect("provider");
             let error = provider
-                .invoke_acp(Some("SYSTEM"), "hello", "default")
+                .invoke_acp(Some("SYSTEM"), &ChatMessage::user("hello"), "default")
                 .await
                 .expect_err("missing capability must fail");
             assert!(
