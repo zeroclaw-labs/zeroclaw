@@ -62,13 +62,15 @@ ENV ZEROCLAW_BUILD_ID=${ZEROCLAW_BUILD_ID}
 
 # Install build dependencies. g++ is required by inkjet (zerocode's syntax
 # highlighter) to compile its tree-sitter grammars; the slim base ships cc but
-# not a C++ compiler. For arm64 cross-builds, also install the aarch64 GNU
+# not a C++ compiler. jq reads workspace package names from Cargo metadata.
+# For arm64 cross-builds, also install the aarch64 GNU
 # cross toolchain (C and C++, for cc-crate-built C/C++ deps such as inkjet's
 # grammars), the arm64 libc dev files, and the Rust target.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y \
         pkg-config \
+        jq \
         g++ \
     && if [ "$TARGETARCH" = "arm64" ]; then \
         dpkg --add-architecture arm64 && apt-get update && apt-get install -y \
@@ -184,13 +186,9 @@ COPY web/src/ web/src/
 COPY locales.toml .
 COPY *.rs .
 RUN touch src/main.rs apps/zerocode/src/main.rs
-# Bust the stubbed workspace crates so the real sources rebuild. zerocode is
-# purged from BOTH the target tree and the host tree (target/release/): with
-# --target, build scripts compile in the host tree, so its real build.rs (which
-# generates theme_presets.rs into OUT_DIR) must replace the no-op stub compiled
-# during the dependency pre-fetch, otherwise the include! finds no file.
-# Cargo 1.100 stores these units under build/<package>/<unit-id>; invalidate
-# the same package set there while retaining the legacy-layout cleanup below.
+# Let Cargo invalidate workspace stubs in both the host and target layouts.
+# Resolve every workspace package from metadata so new members are covered;
+# package-scoped cleanup preserves third-party dependency artifacts.
 RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target,target=/app/target,sharing=locked \
@@ -204,27 +202,12 @@ RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/regist
     else \
       export RUST_TARGET=x86_64-unknown-linux-gnu STRIP=strip; \
     fi && \
-    rm -rf target/"$RUST_TARGET"/release/build/zeroclaw \
-           target/"$RUST_TARGET"/release/build/zeroclaw-* \
-           target/"$RUST_TARGET"/release/build/xtask \
-           target/"$RUST_TARGET"/release/build/fill-translations \
-           target/"$RUST_TARGET"/release/build/zerocode \
-           target/release/build/zerocode \
-           target/"$RUST_TARGET"/release/.fingerprint/zeroclaw-* \
-           target/"$RUST_TARGET"/release/deps/zeroclaw-* \
-           target/"$RUST_TARGET"/release/incremental/zeroclaw-* \
-           target/"$RUST_TARGET"/release/deps/zeroclaw_* \
-           target/"$RUST_TARGET"/release/incremental/zeroclaw_* \
-           target/"$RUST_TARGET"/release/.fingerprint/xtask-* \
-           target/"$RUST_TARGET"/release/deps/xtask-* \
-           target/"$RUST_TARGET"/release/.fingerprint/fill-translations-* \
-           target/"$RUST_TARGET"/release/deps/fill_translations-* \
-           target/"$RUST_TARGET"/release/.fingerprint/zerocode-* \
-           target/"$RUST_TARGET"/release/deps/zerocode-* \
-           target/"$RUST_TARGET"/release/incremental/zerocode-* \
-           target/"$RUST_TARGET"/release/build/zerocode-* \
-           target/release/.fingerprint/zerocode-* \
-           target/release/build/zerocode-* && \
+    cargo metadata --locked --no-deps --format-version 1 > /tmp/workspace.json && \
+    workspace_packages="$(jq -er '.packages[].name' /tmp/workspace.json)" && \
+    set -- && \
+    for package in $workspace_packages; do set -- "$@" -p "$package"; done && \
+    test "$#" -gt 0 && \
+    cargo clean --release --target "$RUST_TARGET" "$@" && \
     if [ -n "$ZEROCLAW_CARGO_FLAGS" ]; then \
       cargo build --release --locked --target "$RUST_TARGET" -p zeroclaw -p zerocode $ZEROCLAW_CARGO_FLAGS; \
     else \

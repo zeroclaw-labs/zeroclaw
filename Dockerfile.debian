@@ -60,11 +60,12 @@ ARG ZEROCLAW_CARGO_FLAGS="--no-default-features --features acp-bridge,agent-runt
 ARG ZEROCLAW_BUILD_ID=""
 ENV ZEROCLAW_BUILD_ID=${ZEROCLAW_BUILD_ID}
 
-# Install build dependencies
+# Install build dependencies; jq reads workspace names from Cargo metadata.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y \
         pkg-config \
+        jq \
         g++ \
     && rm -rf /var/lib/apt/lists/*
 
@@ -161,28 +162,17 @@ COPY locales.toml .
 COPY *.rs .
 COPY --from=web-builder /app/web/dist web/dist
 RUN touch src/main.rs src/lib.rs apps/zerocode/src/main.rs
-# Cargo 1.100 stores intermediate units under build/<package>/<unit-id>.
-# Keep invalidation scoped to the packages covered by the legacy paths.
+# Let Cargo invalidate workspace stubs without depending on its directory layout.
+# Metadata covers new workspace members; package selectors retain third-party caches.
 RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target,target=/app/target,sharing=locked \
-    rm -rf target/release/build/zeroclaw \
-           target/release/build/zeroclaw-* \
-           target/release/build/xtask \
-           target/release/build/fill-translations \
-           target/release/build/zerocode \
-           target/release/.fingerprint/zeroclaw-* \
-           target/release/deps/zeroclaw-* \
-           target/release/incremental/zeroclaw-* \
-           target/release/deps/zeroclaw_* \
-           target/release/incremental/zeroclaw_* \
-           target/release/.fingerprint/xtask-* \
-           target/release/deps/xtask-* \
-           target/release/.fingerprint/fill-translations-* \
-           target/release/deps/fill_translations-* \
-           target/release/.fingerprint/zerocode-* \
-           target/release/deps/zerocode-* \
-           target/release/incremental/zerocode-* && \
+    cargo metadata --locked --no-deps --format-version 1 > /tmp/workspace.json && \
+    workspace_packages="$(jq -er '.packages[].name' /tmp/workspace.json)" && \
+    set -- && \
+    for package in $workspace_packages; do set -- "$@" -p "$package"; done && \
+    test "$#" -gt 0 && \
+    cargo clean --release "$@" && \
     if [ -n "$ZEROCLAW_CARGO_FLAGS" ]; then \
       cargo build --release --locked -p zeroclaw -p zerocode $ZEROCLAW_CARGO_FLAGS; \
     else \
