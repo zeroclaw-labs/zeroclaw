@@ -7580,6 +7580,9 @@ pub struct SkillImprovementConfig {
     pub cooldown_secs: u64,
     /// Spawn a review fork once at least this many tool-call iterations have
     /// accumulated in the current run. `0` disables iteration-based triggering.
+    /// Native tool calling counts one iteration per call, while prompt-mode
+    /// (text tool calls) counts one per tool round, so a round of parallel
+    /// calls counts once and reaches the threshold later in prompt mode.
     /// Default: `10`.
     #[serde(default = "default_nudge_interval_iterations")]
     pub nudge_interval_iterations: u32,

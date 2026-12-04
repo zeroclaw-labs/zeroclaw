@@ -408,6 +408,29 @@ mod tests {
     }
 
     #[test]
+    fn count_ignores_assistant_messages_that_start_with_carrier_prefix() {
+        let history = vec![
+            msg("assistant", "[Tool results]\nquoted by the model"),
+            msg("user", "[Tool results]\nreal round"),
+        ];
+        assert_eq!(count_tool_iterations(&history), 1);
+    }
+
+    #[test]
+    fn count_mixes_native_and_prompt_mode_rounds() {
+        let history = vec![
+            msg("tool", "native result"),
+            msg("assistant", "<tool_call>{}</tool_call>"),
+            msg("user", "[Tool results]\nprompt round"),
+            msg("tool", "native result"),
+            msg("user", "plain user text"),
+        ];
+        assert_eq!(count_tool_iterations(&history), 3);
+        assert!(should_trigger(&history, 3));
+        assert!(!should_trigger(&history, 4));
+    }
+
+    #[test]
     fn should_trigger_zero_threshold_disables() {
         let history = vec![msg("tool", "ok"); 10];
         assert!(!should_trigger(&history, 0));
