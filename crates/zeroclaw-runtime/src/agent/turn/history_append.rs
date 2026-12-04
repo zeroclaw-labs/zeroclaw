@@ -143,7 +143,10 @@ mod tests {
 
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].role, "tool");
-        assert_eq!(history[1].tool_result.as_ref().unwrap().tool_call_id, "call-1");
+        assert_eq!(
+            history[1].tool_result.as_ref().unwrap().tool_call_id,
+            "call-1"
+        );
         assert_eq!(history[1].content, "File: /tmp/shot.png");
         assert_eq!(history[1].attachments, vec![image("/tmp/shot.png")]);
     }
