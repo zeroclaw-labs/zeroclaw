@@ -21,13 +21,13 @@ fn assistant_is_unresolved_dispatch(
     prev_idx: usize,
     next_idx: usize,
 ) -> bool {
-    match extract_assistant_tool_call_ids(&messages[prev_idx].content) {
+    match extract_assistant_tool_call_ids(&messages[prev_idx]) {
         Some(ids) if !ids.is_empty() => {
             let between = &messages[prev_idx + 1..next_idx];
             !ids.iter().all(|id| {
-                between.iter().any(|m| {
-                    m.role == "tool" && extract_tool_call_id(&m.content).as_ref() == Some(id)
-                })
+                between
+                    .iter()
+                    .any(|m| m.role == "tool" && extract_tool_call_id(m).as_ref() == Some(id))
             })
         }
         _ => false,
@@ -45,7 +45,7 @@ pub fn remove_orphaned_tool_messages(messages: &mut Vec<ChatMessage>) -> PrunedO
     let mut i = 0;
     while i < messages.len() {
         let assistant_tool_call_ids = if messages[i].role == "assistant" {
-            extract_assistant_tool_call_ids(&messages[i].content)
+            extract_assistant_tool_call_ids(&messages[i])
         } else {
             None
         };
@@ -60,7 +60,7 @@ pub fn remove_orphaned_tool_messages(messages: &mut Vec<ChatMessage>) -> PrunedO
             messages.remove(i);
             outcome.removed += 1;
             while i < messages.len() && messages[i].role == "tool" {
-                let dominated = match extract_tool_call_id(&messages[i].content) {
+                let dominated = match extract_tool_call_id(&messages[i]) {
                     Some(id) => doomed_ids.iter().any(|d| d == &id),
                     None => true,
                 };
@@ -90,9 +90,9 @@ pub fn remove_orphaned_tool_messages(messages: &mut Vec<ChatMessage>) -> PrunedO
 
         let is_orphan = match assistant_idx {
             None => true,
-            Some(idx) => match extract_assistant_tool_call_ids(&messages[idx].content) {
+            Some(idx) => match extract_assistant_tool_call_ids(&messages[idx]) {
                 None => true,
-                Some(ids) => match extract_tool_call_id(&messages[i].content) {
+                Some(ids) => match extract_tool_call_id(&messages[i]) {
                     Some(tool_call_id) => !ids.iter().any(|id| id == &tool_call_id),
                     None => false,
                 },
@@ -100,7 +100,7 @@ pub fn remove_orphaned_tool_messages(messages: &mut Vec<ChatMessage>) -> PrunedO
         };
 
         if is_orphan {
-            if let Some(id) = extract_tool_call_id(&messages[i].content) {
+            if let Some(id) = extract_tool_call_id(&messages[i]) {
                 outcome.orphan_tool_call_ids.push(id);
             }
             messages.remove(i);
@@ -112,23 +112,35 @@ pub fn remove_orphaned_tool_messages(messages: &mut Vec<ChatMessage>) -> PrunedO
     outcome
 }
 
-/// Try to extract a `tool_call_id` from a tool-role message's JSON content.
-/// Tool messages are stored as JSON like:
-/// `{"content": "...", "tool_call_id": "toolu_01Abc..."}`
-fn extract_tool_call_id(content: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+/// Prefer explicit identity. The flat reader remains only until the active
+/// runtime producer switches with the media and provider consumers.
+fn extract_tool_call_id(message: &ChatMessage) -> Option<String> {
+    if let Some(result) = &message.tool_result {
+        return Some(result.tool_call_id.clone());
+    }
+    let value: serde_json::Value = serde_json::from_str(&message.content).ok()?;
     value
         .get("tool_call_id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
 }
 
-/// Extract the list of structured tool-call IDs an assistant message
-/// is claiming to have invoked, if any. Returns `None` when the content
-/// does not parse as a JSON object with a `tool_calls` array — meaning the
-/// assistant has no native tool_use blocks backing any tool_results.
-pub(crate) fn extract_assistant_tool_call_ids(content: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+/// Explicit calls own identity; reasoning-only messages keep their body literal.
+/// The existing flat producer is accepted until the coordinated cutover.
+pub(crate) fn extract_assistant_tool_call_ids(message: &ChatMessage) -> Option<Vec<String>> {
+    if !message.tool_calls.is_empty() {
+        return Some(
+            message
+                .tool_calls
+                .iter()
+                .map(|call| call.id.clone())
+                .collect(),
+        );
+    }
+    if message.reasoning_content.is_some() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&message.content).ok()?;
     let arr = value.get("tool_calls")?.as_array()?;
     let ids: Vec<String> = arr
         .iter()
@@ -145,65 +157,102 @@ pub(crate) fn strip_orphaned_tool_calls_from_assistants(messages: &mut Vec<ChatM
     while idx > 0 {
         idx -= 1;
 
+        // Providers can reuse a call ID on a later turn. Such a result cannot
+        // answer a call interrupted before the next user input.
+        if messages[idx].role == "user" {
+            seen_tool_ids.clear();
+            continue;
+        }
         if messages[idx].role == "tool" {
-            if let Some(id) = extract_tool_call_id(&messages[idx].content) {
+            if let Some(id) = extract_tool_call_id(&messages[idx]) {
                 seen_tool_ids.insert(id);
             }
             continue;
         }
-        if messages[idx].role != "assistant" || !messages[idx].content.contains("tool_calls") {
+        if messages[idx].role != "assistant" {
             continue;
         }
-        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&messages[idx].content)
-        else {
-            continue;
-        };
-        let Some(calls) = value.get("tool_calls").and_then(|v| v.as_array()) else {
-            continue;
-        };
-
-        let paired_calls: Vec<serde_json::Value> = calls
-            .iter()
-            .filter(|call| {
-                call.get("id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| seen_tool_ids.contains(id))
-            })
-            .cloned()
-            .collect();
-
-        if paired_calls.len() == calls.len() {
-            continue; // every tool_call is paired — nothing to do
-        }
-
-        let orphan_ids: Vec<String> = calls
-            .iter()
-            .filter_map(|call| call.get("id").and_then(|v| v.as_str()).map(str::to_owned))
-            .filter(|id| !seen_tool_ids.contains(id))
-            .collect();
-
-        if paired_calls.is_empty() {
-            let salvaged_text = value
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(ToString::to_string);
-            match salvaged_text {
-                Some(text) => messages[idx].content = text,
-                None => {
-                    messages.remove(idx);
-                }
+        let orphan_ids = if !messages[idx].tool_calls.is_empty() {
+            let orphan_ids: Vec<String> = messages[idx]
+                .tool_calls
+                .iter()
+                .filter(|call| !seen_tool_ids.contains(&call.id))
+                .map(|call| call.id.clone())
+                .collect();
+            if orphan_ids.is_empty() {
+                continue;
             }
+            messages[idx]
+                .tool_calls
+                .retain(|call| seen_tool_ids.contains(&call.id));
+            if messages[idx].tool_calls.is_empty()
+                && messages[idx].content.trim().is_empty()
+                && messages[idx].attachments.is_empty()
+                && messages[idx].reasoning_content.is_none()
+            {
+                messages.remove(idx);
+            }
+            orphan_ids
         } else {
-            if let serde_json::Value::Object(ref mut map) = value {
-                map.insert(
-                    "tool_calls".to_string(),
-                    serde_json::Value::Array(paired_calls),
-                );
+            // Transitional reader for the still-active flat producer. Explicit
+            // reasoning prevents interpreting visible JSON as tool metadata.
+            if messages[idx].reasoning_content.is_some()
+                || !messages[idx].content.contains("tool_calls")
+            {
+                continue;
             }
-            messages[idx].content = value.to_string();
-        }
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&messages[idx].content)
+            else {
+                continue;
+            };
+            let Some(calls) = value.get("tool_calls").and_then(|v| v.as_array()) else {
+                continue;
+            };
+
+            let paired_calls: Vec<serde_json::Value> = calls
+                .iter()
+                .filter(|call| {
+                    call.get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| seen_tool_ids.contains(id))
+                })
+                .cloned()
+                .collect();
+
+            if paired_calls.len() == calls.len() {
+                continue; // every tool_call is paired — nothing to do
+            }
+
+            let orphan_ids: Vec<String> = calls
+                .iter()
+                .filter_map(|call| call.get("id").and_then(|v| v.as_str()).map(str::to_owned))
+                .filter(|id| !seen_tool_ids.contains(id))
+                .collect();
+
+            if paired_calls.is_empty() {
+                let salvaged_text = value
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(ToString::to_string);
+                match salvaged_text {
+                    Some(text) => messages[idx].content = text,
+                    None => {
+                        messages.remove(idx);
+                    }
+                }
+            } else {
+                if let serde_json::Value::Object(ref mut map) = value {
+                    map.insert(
+                        "tool_calls".to_string(),
+                        serde_json::Value::Array(paired_calls),
+                    );
+                }
+                messages[idx].content = value.to_string();
+            }
+            orphan_ids
+        };
         stripped += 1;
 
         ::zeroclaw_log::record!(
@@ -225,6 +274,112 @@ pub(crate) fn strip_orphaned_tool_calls_from_assistants(messages: &mut Vec<ChatM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_tool_id_in_a_later_turn_cannot_complete_an_interrupted_call() {
+        let call = || zeroclaw_api::model_provider::ToolCall {
+            id: "reused-call".into(),
+            name: "search".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        let mut messages = vec![
+            ChatMessage::user("old turn"),
+            ChatMessage::assistant_tool_calls("interrupted", vec![call()], None),
+            ChatMessage::user("new turn"),
+            ChatMessage::assistant_tool_calls("", vec![call()], None),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "reused-call".into(),
+                tool_name: "search".into(),
+                content: "new result".into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+        ];
+        assert_eq!(strip_orphaned_tool_calls_from_assistants(&mut messages), 1);
+        assert_eq!(messages[1].content, "interrupted");
+        assert!(messages[1].tool_calls.is_empty());
+        assert_eq!(messages[3].tool_calls.len(), 1);
+        assert!(remove_orphaned_tool_messages(&mut messages).is_empty());
+    }
+
+    #[test]
+    fn structured_pairing_preserves_literal_output_and_only_removes_unanswered_calls() {
+        let call = |id: &str| zeroclaw_api::model_provider::ToolCall {
+            id: id.into(),
+            name: "search".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        let literal = r#"{"tool_call_id":"from-body","tool_calls":[],"content":"literal"}"#;
+        let mut messages = vec![
+            ChatMessage::user("search"),
+            ChatMessage::assistant_tool_calls(
+                literal,
+                vec![call("paired"), call("unanswered")],
+                Some("signed reasoning".into()),
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "paired".into(),
+                tool_name: "search".into(),
+                content: literal.into(),
+                success: Some(false),
+                attachments: Vec::new(),
+            }),
+        ];
+        assert!(remove_orphaned_tool_messages(&mut messages).is_empty());
+        assert_eq!(strip_orphaned_tool_calls_from_assistants(&mut messages), 1);
+        assert_eq!(messages[1].tool_calls.len(), 1);
+        assert_eq!(messages[1].tool_calls[0].id, "paired");
+        assert_eq!(messages[1].content, literal);
+        assert_eq!(
+            messages[1].reasoning_content.as_deref(),
+            Some("signed reasoning")
+        );
+        assert_eq!(messages[2].content, literal);
+        assert_eq!(
+            messages[2].tool_result.as_ref().unwrap().tool_call_id,
+            "paired"
+        );
+    }
+
+    #[test]
+    fn stripping_all_structured_calls_keeps_reasoning_and_attachments() {
+        let literal = r#"{"tool_calls":[{"id":"from-body"}]}"#;
+        for (reasoning, attachments) in [(true, false), (false, true), (true, true)] {
+            let mut message = ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "unanswered".into(),
+                    name: "search".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                reasoning.then(|| "signed reasoning".into()),
+            );
+            if attachments {
+                message
+                    .attachments
+                    .push(zeroclaw_api::media::AttachmentReference {
+                        target: "https://example.invalid/result.png".into(),
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
+                    });
+            }
+            let original = message.clone();
+            let mut messages = vec![message];
+            assert_eq!(strip_orphaned_tool_calls_from_assistants(&mut messages), 1);
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].tool_calls.is_empty());
+            assert_eq!(messages[0].reasoning_content, original.reasoning_content);
+            assert_eq!(messages[0].attachments, original.attachments);
+            // A second pass cannot discover new calls in a reasoning body.
+            if reasoning {
+                messages[0].content = literal.into();
+                assert_eq!(strip_orphaned_tool_calls_from_assistants(&mut messages), 0);
+                assert_eq!(messages[0].content, literal);
+            }
+        }
+    }
 
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
