@@ -1547,7 +1547,7 @@ impl OpenAiCompatibleModelProvider {
             .iter()
             .map(|m| Message {
                 role: m.role.clone(),
-                content: self.message_content_for_role(&m.role, &m.content, !merge),
+                content: self.message_content_for_role(m, !merge),
                 thinking_blocks: self.fallback_thinking_replay(m),
             })
             .collect();
@@ -3699,6 +3699,14 @@ impl OpenAiCompatibleModelProvider {
                 .iter()
                 .map(|message| {
                     if message.role == "tool" {
+                        if message.tool_result.is_some() {
+                            let mut sanitized = message.clone();
+                            if !sanitized.attachments.is_empty() {
+                                sanitized.append_note(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
+                                sanitized.attachments.clear();
+                            }
+                            return sanitized;
+                        }
                         ChatMessage {
                             content: Self::sanitize_tool_result_message(&message.content),
                             ..message.clone()
@@ -3759,9 +3767,16 @@ impl OpenAiCompatibleModelProvider {
         if image_refs.is_empty() {
             return MessageContent::Text(content.to_string());
         }
+        Self::content_with_image_references(&cleaned_text, image_refs)
+    }
+
+    fn content_with_image_references(text: &str, image_refs: Vec<String>) -> MessageContent {
+        if image_refs.is_empty() {
+            return MessageContent::Text(text.to_string());
+        }
 
         let mut parts = Vec::with_capacity(image_refs.len() + 1);
-        let trimmed_text = cleaned_text.trim();
+        let trimmed_text = text.trim();
         if !trimmed_text.is_empty() {
             parts.push(MessagePart::Text {
                 text: trimmed_text.to_string(),
@@ -3848,10 +3863,25 @@ impl OpenAiCompatibleModelProvider {
 
     fn message_content_for_role(
         &self,
-        role: &str,
-        content: &str,
+        message: &ChatMessage,
         allow_user_image_parts: bool,
     ) -> MessageContent {
+        if message.tool_result.is_some() {
+            return self.tool_carrier_content(
+                &message.content,
+                &message.attachments,
+                allow_user_image_parts,
+            );
+        }
+        if message.role == "user" && !message.attachments.is_empty() {
+            if !allow_user_image_parts {
+                return MessageContent::Text(message.content.clone());
+            }
+            let (text, refs) = multimodal::parse_user_message(message);
+            return Self::content_with_image_references(&text, refs);
+        }
+        let role = message.role.as_str();
+        let content = message.content.as_str();
         if role == "tool"
             && let Some(parts) = classify(role, content)
         {
@@ -4016,11 +4046,7 @@ impl OpenAiCompatibleModelProvider {
                             self.tool_carrier_content(body, &attachments, allow_user_image_parts)
                         })
                         .or_else(|| {
-                            Some(self.message_content_for_role(
-                                "tool",
-                                &message.content,
-                                allow_user_image_parts,
-                            ))
+                            Some(self.message_content_for_role(message, allow_user_image_parts))
                         });
 
                     // Groq native tool calling requires the tool `name` on
@@ -4099,11 +4125,7 @@ impl OpenAiCompatibleModelProvider {
                 }).flatten();
                 NativeMessage {
                     role: message.role.clone(),
-                    content: Some(self.message_content_for_role(
-                        &message.role,
-                        &message.content,
-                        allow_user_image_parts,
-                    )),
+                    content: Some(self.message_content_for_role(message, allow_user_image_parts)),
                     tool_call_id: recovered_tool_call_id,
                     tool_calls: None,
                     reasoning_content: None,
@@ -4320,6 +4342,7 @@ impl OpenAiCompatibleModelProvider {
                         last.content.push_str("\n\n");
                     }
                     last.content.push_str(&msg.content);
+                    last.attachments.extend(msg.attachments);
                 }
                 _ => coalesced.push(msg),
             }
@@ -5286,8 +5309,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     .map(|message| Message {
                         role: message.role.clone(),
                         content: provider.message_content_for_role(
-                            &message.role,
-                            &message.content,
+                            message,
                             !merge,
                             // Streamed requests are thinking-off under
                             // passthrough (see streaming_thinking_params):
@@ -5674,7 +5696,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 .iter()
                 .map(|m| Message {
                     role: m.role.clone(),
-                    content: provider.message_content_for_role(&m.role, &m.content, !merge),
+                    content: provider.message_content_for_role(m, !merge),
                     thinking_blocks: None,
                 })
                 .collect();
@@ -13982,6 +14004,35 @@ mod tests {
         assert!(caps.native_tool_calling);
         assert!(caps.vision);
         assert_eq!(p.user_agent.as_deref(), Some("zeroclaw-test/vision"));
+    }
+
+    #[test]
+    fn typed_user_media_preserves_literal_body_and_survives_non_native_coalescing() {
+        let provider = make_model_provider("test", "https://example.com", None);
+        let body = "literal [IMAGE:/tmp/not-owned.png]";
+        let attachment = AttachmentReference {
+            kind: AttachmentKind::Image,
+            target: "data:image/png;base64,Zml4dHVyZQ==".into(),
+        };
+        let message = ChatMessage::user(body).with_attachments(vec![attachment.clone()]);
+        let converted = provider.convert_messages_for_native(std::slice::from_ref(&message), true);
+        let wire = serde_json::to_value(&converted).unwrap();
+        assert_eq!(wire[0]["role"], "user");
+        assert_eq!(wire[0]["content"][0]["text"], body);
+        assert_eq!(wire[0]["content"][1]["image_url"]["url"], attachment.target);
+        assert_eq!(wire[0]["content"].as_array().unwrap().len(), 2);
+        let no_images =
+            serde_json::to_value(provider.message_content_for_role(&message, false)).unwrap();
+        assert_eq!(no_images, body);
+
+        let provider = OpenAiCompatibleModelProvider::builder("test")
+            .base_url("https://example.com")
+            .merge_system_into_user()
+            .build();
+        let messages = provider.strip_native_tool_messages(&[ChatMessage::user("before"), message]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].attachments, vec![attachment]);
+        assert_eq!(messages[0].content, format!("before\n\n{body}"));
     }
 
     #[test]
