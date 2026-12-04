@@ -2466,7 +2466,7 @@ mod client {
 // ─── inbound ───────────────────────────────────────────────────────────────
 mod inbound {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -2873,6 +2873,9 @@ mod inbound {
                     })),
                 "matrix: failed to accept room invite"
             ),
+        }
+    }
+
     /// Minimum interval between owner notices for the same (sender, room)
     /// pair. Matrix has no transport-level flood gate (unlike Telegram's Bot
     /// API), so the channel throttles its own notices — without this a
@@ -5368,7 +5371,9 @@ impl MatrixChannel {
             initial_sync_done: Arc::new(AtomicBool::new(false)),
             undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
             owner_notice_room: Arc::new(TokioMutex::new(None)),
-            owner_notice_throttle: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            owner_notice_throttle: Arc::new(
+                std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
             ack_reactions,
         })
     }
@@ -8006,7 +8011,9 @@ mod tests {
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
                 client: None,
                 owner_notice_room: Arc::new(TokioMutex::new(None)),
-                owner_notice_throttle: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
@@ -8954,7 +8961,9 @@ mod tests {
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
                 client: None,
                 owner_notice_room: Arc::new(TokioMutex::new(None)),
-                owner_notice_throttle: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             };
             let (approved_tx, approved_rx) = oneshot::channel();
             let (wrong_tx, _wrong_rx) = oneshot::channel();
@@ -9167,6 +9176,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
@@ -14491,7 +14505,9 @@ mod tests {
                 transcription: None,
                 workspace_dir: None,
                 tx,
-                pending_approvals: Arc::new(TokioMutex::new(HashMap::new())),
+                pending_approvals: Arc::new(TokioMutex::new(
+                    crate::matrix::approval::State::default(),
+                )),
                 threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
                 bot_user_id: user_id!("@bot:localhost").to_owned(),
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
@@ -14499,7 +14515,9 @@ mod tests {
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
                 client: None,
                 owner_notice_room: Arc::new(TokioMutex::new(None)),
-                owner_notice_throttle: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
