@@ -178,6 +178,15 @@ impl ModelProvider for KiloCliModelProvider {
         self.invoke_cli(&full_message, model).await
     }
 
+    async fn chat_with_history(
+        &self,
+        messages: &[crate::ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        crate::tool_protocol::chat_with_last_user(self, messages, model, temperature).await
+    }
+
     async fn chat(
         &self,
         request: ChatRequest<'_>,
