@@ -1290,12 +1290,18 @@ impl SessionBackend for SqliteSessionBackend {
     }
 
     fn cleanup_stale(&self, ttl_hours: u32) -> std::io::Result<usize> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
         let cutoff = (Utc::now() - Duration::hours(i64::from(ttl_hours))).to_rfc3339();
+        // A session and its inbox are one fact: the whole batch commits or
+        // none of it does, so a failed delete cannot strand messages whose
+        // recipient row is gone.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
 
         // Find stale sessions
         let stale_keys: Vec<String> = {
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare("SELECT session_key FROM session_metadata WHERE last_activity < ?1")
                 .map_err(std::io::Error::other)?;
             let rows = stmt
@@ -1306,19 +1312,20 @@ impl SessionBackend for SqliteSessionBackend {
 
         let count = stale_keys.len();
         for key in &stale_keys {
-            conn.execute("DELETE FROM sessions WHERE session_key = ?1", params![key])
+            tx.execute("DELETE FROM sessions WHERE session_key = ?1", params![key])
                 .map_err(std::io::Error::other)?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM session_metadata WHERE session_key = ?1",
                 params![key],
             )
             .map_err(std::io::Error::other)?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM session_messages WHERE target_session_key = ?1",
                 params![key],
             )
             .map_err(std::io::Error::other)?;
         }
+        tx.commit().map_err(std::io::Error::other)?;
 
         Ok(count)
     }
@@ -1348,10 +1355,14 @@ impl SessionBackend for SqliteSessionBackend {
     }
 
     fn delete_session(&self, session_key: &str) -> std::io::Result<bool> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        // Transcript, metadata and inbox go together or not at all.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
 
         // Check if session exists
-        let exists: bool = conn
+        let exists: bool = tx
             .query_row(
                 "SELECT COUNT(*) > 0 FROM session_metadata WHERE session_key = ?1",
                 params![session_key],
@@ -1364,25 +1375,26 @@ impl SessionBackend for SqliteSessionBackend {
         }
 
         // Delete messages (FTS5 trigger handles sessions_fts cleanup)
-        conn.execute(
+        tx.execute(
             "DELETE FROM sessions WHERE session_key = ?1",
             params![session_key],
         )
         .map_err(std::io::Error::other)?;
 
         // Delete metadata
-        conn.execute(
+        tx.execute(
             "DELETE FROM session_metadata WHERE session_key = ?1",
             params![session_key],
         )
         .map_err(std::io::Error::other)?;
 
         // A deleted session keeps none of its messages, received or pending.
-        conn.execute(
+        tx.execute(
             "DELETE FROM session_messages WHERE target_session_key = ?1",
             params![session_key],
         )
         .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
 
         Ok(true)
     }
@@ -1483,10 +1495,14 @@ impl SessionBackend for SqliteSessionBackend {
         session_key: &str,
         owner_principal_id: &str,
     ) -> std::io::Result<bool> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        // Transcript, metadata and inbox go together or not at all.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
         // The predicated metadata delete IS the ownership check: zero rows
         // means not-owned (or missing) and nothing else is touched.
-        let owned_rows = conn
+        let owned_rows = tx
             .execute(
                 "DELETE FROM session_metadata WHERE session_key = ?1 AND principal_id = ?2",
                 params![session_key, owner_principal_id],
@@ -1497,16 +1513,17 @@ impl SessionBackend for SqliteSessionBackend {
         }
         // Ownership proven and consumed; clean up the message rows (the
         // FTS5 trigger handles sessions_fts).
-        conn.execute(
+        tx.execute(
             "DELETE FROM sessions WHERE session_key = ?1",
             params![session_key],
         )
         .map_err(std::io::Error::other)?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM session_messages WHERE target_session_key = ?1",
             params![session_key],
         )
         .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
         Ok(true)
     }
 
@@ -2354,6 +2371,84 @@ mod tests {
             backend.cleanup_stale(48).is_err(),
             "a delete that fails is reported, not counted as cleaned"
         );
+    }
+
+    /// Make every inbox delete on this connection fail, after the transcript
+    /// and metadata deletes have already run.
+    fn fail_inbox_deletes(backend: &SqliteSessionBackend) {
+        backend
+            .conn
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_inbox_delete BEFORE DELETE ON session_messages \
+                 BEGIN SELECT RAISE(ABORT, 'injected inbox delete failure'); END;",
+            )
+            .unwrap();
+    }
+
+    /// The recipient's transcript, metadata and both inbox rows are all still
+    /// present, so a failed removal rolled back as one unit.
+    fn assert_target_session_intact(backend: &SqliteSessionBackend) {
+        let conn = backend.conn.lock();
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM session_metadata WHERE session_key = 'target'"),
+            1,
+            "the metadata delete rolled back"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sessions WHERE session_key = 'target'"),
+            1,
+            "the transcript delete rolled back"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM session_messages WHERE target_session_key = 'target'"),
+            2,
+            "no inbox row was removed"
+        );
+    }
+
+    #[test]
+    fn a_failed_inbox_delete_rolls_back_delete_session() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        session_with_received_and_pending_messages(&backend);
+        fail_inbox_deletes(&backend);
+        assert!(backend.delete_session("target").is_err());
+        assert_target_session_intact(&backend);
+    }
+
+    #[test]
+    fn a_failed_inbox_delete_rolls_back_owned_delete() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        session_with_received_and_pending_messages(&backend);
+        fail_inbox_deletes(&backend);
+        assert!(
+            backend
+                .delete_session_owned("target", "user:alice")
+                .is_err()
+        );
+        assert_target_session_intact(&backend);
+    }
+
+    #[test]
+    fn a_failed_inbox_delete_rolls_back_stale_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        session_with_received_and_pending_messages(&backend);
+        {
+            let conn = backend.conn.lock();
+            let old_time = (Utc::now() - Duration::hours(100)).to_rfc3339();
+            conn.execute(
+                "UPDATE session_metadata SET last_activity = ?1 WHERE session_key = 'target'",
+                params![old_time],
+            )
+            .unwrap();
+        }
+        fail_inbox_deletes(&backend);
+        assert!(backend.cleanup_stale(48).is_err());
+        assert_target_session_intact(&backend);
     }
 
     #[test]
