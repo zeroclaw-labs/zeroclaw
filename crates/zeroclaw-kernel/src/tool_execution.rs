@@ -45,7 +45,7 @@ where
             let detail = PayloadRecord::json(
                 "session.error-detail/v1",
                 &serde_json::json!({"error_key":"tool_execution_error","detail":format!("{error:#}")}),
-            ).map_err(|error| capture::capture_stopped(anyhow::anyhow!("{error}")))?;
+            ).map_err(|error| capture::capture_stopped(anyhow::Error::msg(format!("{error}"))))?;
             observe_unknown(
                 port.as_ref(),
                 "tool_external_outcome_unverified",
@@ -61,7 +61,7 @@ where
                     "session.tool-result/v1",
                     &serde_json::json!({"output":result.output.as_str(),"data":result.output.data(),
                         "attachments":result.output.attachments(),"success":result.success,"error":result.error}),
-                ).map_err(|error| capture::capture_stopped(anyhow::anyhow!("{error}")))?;
+                ).map_err(|error| capture::capture_stopped(anyhow::Error::msg(format!("{error}"))))?;
                 let result_ref = StoredPayloadRef::from(&raw);
                 let (data, payloads) = if result.success {
                     (
@@ -76,7 +76,7 @@ where
                 } else {
                     let error = PayloadRecord::json("session.error-detail/v1",
                         &serde_json::json!({"error_key":"tool_reported_failure","detail":result.error}),
-                    ).map_err(|error| capture::capture_stopped(anyhow::anyhow!("{error}")))?;
+                    ).map_err(|error| capture::capture_stopped(anyhow::Error::msg(format!("{error}"))))?;
                     (
                         EventData::ToolEffectFailed {
                             error_ref: StoredPayloadRef::from(&error),
