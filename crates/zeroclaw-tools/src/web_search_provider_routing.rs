@@ -11,6 +11,7 @@ pub enum WebSearchProviderRoute {
     Keenable,
     Parallel,
     Firecrawl,
+    Perplexity,
 }
 
 /// Provider HTTP-failure status surfaced to the agent via the error message's
@@ -53,6 +54,7 @@ const ANYSEARCH_PROVIDER: &str = "anysearch";
 const SERPLY_PROVIDER: &str = "serply";
 const KEENABLE_PROVIDER: &str = "keenable";
 const FIRECRAWL_PROVIDER: &str = "firecrawl";
+const PERPLEXITY_PROVIDER: &str = "perplexity";
 
 pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProviderResolution {
     let normalized = raw_model_provider.trim().to_ascii_lowercase();
@@ -116,6 +118,11 @@ pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProvide
         "firecrawl" | "firecrawl-search" | "firecrawl_search" => WebSearchProviderResolution {
             route: WebSearchProviderRoute::Firecrawl,
             canonical_provider: FIRECRAWL_PROVIDER,
+            used_fallback: false,
+        },
+        "perplexity" | "perplexity-search" | "perplexity_search" => WebSearchProviderResolution {
+            route: WebSearchProviderRoute::Perplexity,
+            canonical_provider: PERPLEXITY_PROVIDER,
             used_fallback: false,
         },
         // Warns for unknown model_providers, falls back to default.
@@ -258,6 +265,17 @@ mod tests {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::Firecrawl);
             assert_eq!(resolved.canonical_provider, FIRECRAWL_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_perplexity() {
+        let perplexity_aliases = ["perplexity", "perplexity-search", "perplexity_search"];
+        for alias in perplexity_aliases {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Perplexity);
+            assert_eq!(resolved.canonical_provider, "perplexity");
             assert!(!resolved.used_fallback);
         }
     }
