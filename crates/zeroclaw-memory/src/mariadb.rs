@@ -103,12 +103,12 @@ fn parse_timestamp_bound(value: &str, field: &str) -> Result<NaiveDateTime> {
 }
 
 /// Escape LIKE metacharacters so a query is matched literally. The pattern is
-/// bound as a parameter and the SQL supplies `ESCAPE '\\'`.
+/// bound as a parameter and the SQL supplies `ESCAPE '!'`.
 fn escape_like(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            escaped.push('\\');
+        if matches!(ch, '!' | '%' | '_') {
+            escaped.push('!');
         }
         escaped.push(ch);
     }
@@ -347,7 +347,7 @@ impl MariadbMemory {
         conn.query_drop(format!(
             "
             CREATE TABLE IF NOT EXISTS {qualified_agents} (
-                id VARCHAR(64) NOT NULL PRIMARY KEY,
+                id VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL PRIMARY KEY,
                 alias VARCHAR(255) COLLATE utf8mb4_0900_bin NOT NULL,
                 created_at DATETIME(6) NOT NULL,
                 UNIQUE KEY uq_agents_alias (alias)
@@ -490,7 +490,7 @@ impl MariadbMemory {
             .into_iter()
             .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
             .collect();
-        check_binary_column_collations(&collations, &["alias"], qualified_agents)?;
+        check_binary_column_collations(&collations, &["id", "alias"], qualified_agents)?;
         check_datetime_columns(&data_types, &["created_at"], qualified_agents)
     }
 
@@ -597,7 +597,7 @@ impl MariadbMemory {
 
         tokio::task::spawn_blocking(move || -> Result<Vec<MemoryEntry>> {
             let mut conn = pool.get_conn()?;
-            let like_escape = r"ESCAPE '\\'";
+            let like_escape = "ESCAPE '!'";
             let score_expr = format!(
                 "CAST(
                   CASE WHEN :query = '' THEN 0.0 ELSE
@@ -1040,15 +1040,21 @@ impl Memory for MariadbMemory {
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut conn = pool.get_conn()?;
             let now = Utc::now().naive_utc();
+            let agent_id = match agent_id {
+                Some(agent_id) => agent_id,
+                None => conn
+                    .query_first::<String, _>(format!(
+                        "SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1"
+                    ))?
+                    .context("default agent row is missing; unscoped memory cannot be stored")?,
+            };
             let sql = format!(
                 "INSERT INTO {qualified_table} \
                     (id, `key`, content, category, created_at, updated_at, session_id, \
                      agent_id, namespace, importance) \
                  VALUES \
                     (:id, :key, :content, :category, :created_at, :updated_at, :session_id, \
-                     COALESCE(:agent_id, \
-                              (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)), \
-                     COALESCE(:namespace, 'default'), :importance) \
+                     :agent_id, COALESCE(:namespace, 'default'), :importance) \
                  ON DUPLICATE KEY UPDATE \
                     content = VALUES(content), \
                     category = VALUES(category), \
@@ -1285,9 +1291,10 @@ mod tests {
 
     #[test]
     fn escape_like_treats_wildcards_literally() {
-        assert_eq!(escape_like("100%"), "100\\%");
-        assert_eq!(escape_like("a_b"), "a\\_b");
-        assert_eq!(escape_like(r"a\b"), r"a\\b");
+        assert_eq!(escape_like("100%"), "100!%");
+        assert_eq!(escape_like("a_b"), "a!_b");
+        assert_eq!(escape_like("bang!"), "bang!!");
+        assert_eq!(escape_like(r"a\b"), r"a\b");
         assert_eq!(escape_like("plain"), "plain");
     }
 
@@ -1898,6 +1905,10 @@ mod tests {
                 .store("slash_key", r"back\slash", MemoryCategory::Core, None)
                 .await
                 .unwrap();
+            memory
+                .store("bang_key", "wow! token", MemoryCategory::Core, None)
+                .await
+                .unwrap();
 
             let percent = memory.recall("100%", 20, None, None, None).await.unwrap();
             assert!(percent.iter().any(|entry| entry.key == "percent_key"));
@@ -1913,6 +1924,59 @@ mod tests {
 
             let slash = memory.recall(r"\", 20, None, None, None).await.unwrap();
             assert!(slash.iter().any(|entry| entry.key == "slash_key"));
+
+            let bang = memory.recall("!", 20, None, None, None).await.unwrap();
+            assert!(bang.iter().any(|entry| entry.key == "bang_key"));
+            assert!(!bang.iter().any(|entry| entry.key == "plain_key"));
+        });
+
+        drop(runtime);
+
+        if let Ok(opts) = Opts::from_url(&db_url) {
+            let builder = OptsBuilder::from_opts(opts);
+            let pool = match Pool::new(builder) {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
+            if let Ok(mut conn) = pool.get_conn() {
+                let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_unscoped_store_requires_default_agent() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let schema = format!("zc_mem_default_{}", Uuid::new_v4().simple());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+                .expect("should initialize MariaDB memory backend");
+            let mut conn = memory.pool.get_conn().expect("connect");
+            conn.query_drop(format!(
+                "DELETE FROM {} WHERE alias = 'default'",
+                memory.qualified_agents
+            ))
+            .expect("delete default agent");
+            drop(conn);
+
+            let error = memory
+                .store("no_default", "value", MemoryCategory::Core, None)
+                .await
+                .expect_err("store without a default agent must fail");
+            assert!(
+                error.to_string().contains("default agent"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(memory.count().await.unwrap(), 0);
         });
 
         drop(runtime);

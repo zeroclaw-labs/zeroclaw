@@ -59,7 +59,6 @@ pub use backend::{
 };
 pub use lucid::LucidMemory;
 #[cfg(feature = "memory-mariadb")]
-#[allow(unused_imports)]
 pub use mariadb::MariadbMemory;
 pub use markdown::MarkdownMemory;
 pub use none::NoneMemory;

@@ -13286,6 +13286,8 @@ impl Default for PostgresStorageConfig {
 /// embeddings: CRUD plus case-insensitive substring recall. `[memory]
 /// embedding_*`, `search_mode`, and vector settings have no effect while this
 /// backend is active. Native MariaDB `VECTOR` support is not implemented.
+/// Requires MariaDB 11.4.5+ (CI tests 11.8) or MySQL 8.0 for the NO PAD
+/// collation used by exact keys and scope identifiers.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "storage_mariadb"]
