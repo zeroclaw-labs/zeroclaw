@@ -334,7 +334,7 @@ impl CopilotModelProvider {
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -372,7 +372,7 @@ impl CopilotModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
@@ -1059,8 +1059,15 @@ mod tests {
         // covered in `compatible::tests::sanitize_tool_arguments_*`.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage::assistant(
-            r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#,
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            "trying",
+            vec![ProviderToolCall {
+                id: "call_bad".into(),
+                name: "shell".into(),
+                arguments: r#"{"command":"rm -rf"#.into(),
+                extra_content: None,
+            }],
+            None,
         )];
 
         let api_messages = CopilotModelProvider::convert_messages(&messages);
@@ -1077,13 +1084,34 @@ mod tests {
         // Companion regression: valid JSON must round-trip byte-for-byte.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage::assistant(
-            r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
-        )];
+        let literal = r#"{"tool_call_id":"from-body","content":"literal"}"#;
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "using",
+                vec![ProviderToolCall {
+                    id: "call_ok".into(),
+                    name: "shell".into(),
+                    arguments: r#"{"command":"pwd"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call_ok".into(),
+                tool_name: "shell".into(),
+                content: literal.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+        ];
 
         let api_messages = CopilotModelProvider::convert_messages(&messages);
         let tool_calls = api_messages[0].tool_calls.as_ref().unwrap();
         assert_eq!(tool_calls[0].function.arguments, r#"{"command":"pwd"}"#);
+        assert_eq!(api_messages[1].tool_call_id.as_deref(), Some("call_ok"));
+        assert!(
+            matches!(&api_messages[1].content, Some(ApiContent::Text(text)) if text == literal)
+        );
     }
 
     fn provider_with_cache_dir(dir: Arc<Dir>) -> CopilotModelProvider {
