@@ -637,6 +637,7 @@ cli-sop-valid = ✅ {$name} — valid
 cli-sop-deleted = Deleted SOP: {$name}
 cli-sop-renamed = Renamed SOP {$from} to {$to}
 cli-sop-warnings = ⚠️  {$name} — {$count} warning(s):
+cli-sop-unknown-step-bullet = Step {$step}: unknown step bullet '{$key}'
 cli-sop-all-passed = All SOPs passed validation.
 cli-sop-load-failed = ❌ {$name} — failed to load: {$error}
 cli-sop-load-failed-summary = {$count} SOP(s) failed to load.
