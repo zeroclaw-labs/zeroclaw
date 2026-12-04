@@ -112,6 +112,7 @@ mod tests {
             mention_only: false,
             trusted_groups: vec![],
             unauthorized_message: None,
+            owner_chat_id: None,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
