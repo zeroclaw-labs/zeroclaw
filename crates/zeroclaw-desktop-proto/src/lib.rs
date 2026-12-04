@@ -4,7 +4,7 @@
 //! # Security boundary
 //!
 //! - **ZeroClaw owns** capability admission, application allowlists, trusted
-//!   confirmation (RFC #7155 [`ActionFingerprint`] / [`TrustedConfirmation`]),
+//!   confirmation (RFC #7155 `ActionFingerprint` / `TrustedConfirmation`),
 //!   non-interactive session arming, observation privacy/retention, and sidecar
 //!   process lifecycle.
 //! - **The sidecar owns** OS display, accessibility (AX / AT-SPI / UIA),
