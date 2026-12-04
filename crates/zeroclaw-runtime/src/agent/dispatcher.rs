@@ -15,45 +15,6 @@ pub trait ToolDispatcher: Send + Sync {
     fn should_send_tool_specs(&self) -> bool;
 }
 
-/// Render the typed runtime transcript for a provider that only accepts
-/// prompt-mode tool protocol. The runtime keeps the original `ChatMessage`
-/// values untouched; this projection is created for one outbound request.
-pub fn render_xml_provider_messages(history: &[ChatMessage]) -> Vec<ChatMessage> {
-    let mut rendered = Vec::with_capacity(history.len());
-    let mut index = 0;
-    while index < history.len() {
-        let message = &history[index];
-        if message.role == "assistant" && !message.tool_calls.is_empty() {
-            rendered.push(ChatMessage::assistant(message.content.clone()));
-            index += 1;
-            continue;
-        }
-        if message.role == "tool" && message.tool_result.is_some() {
-            let Some(metadata) = message.tool_result.as_ref() else {
-                rendered.push(message.clone());
-                index += 1;
-                continue;
-            };
-            let mut content = String::new();
-            let _ = writeln!(
-                content,
-                "<tool_result id=\"{}\">\n{}\n</tool_result>",
-                metadata.tool_call_id, message.content
-            );
-            index += 1;
-            let attachments: Vec<AttachmentReference> = Vec::new();
-            rendered.push(ChatMessage::user(render_prompt_tool_carrier(
-                &content,
-                &attachments,
-            )));
-            continue;
-        }
-        rendered.push(message.clone());
-        index += 1;
-    }
-    rendered
-}
-
 #[derive(Default)]
 pub struct XmlToolDispatcher;
 

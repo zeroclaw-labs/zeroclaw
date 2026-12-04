@@ -28776,9 +28776,10 @@ runtime_profile = "hinted"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            let has_tool_results = messages
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"));
+            let has_tool_results = messages.iter().any(|msg| {
+                msg.tool_result.is_some()
+                    || (msg.role == "user" && msg.content.contains("[Tool results]"))
+            });
             if has_tool_results {
                 Ok("BTC is currently around $65,000 based on latest tool output.".to_string())
             } else {
@@ -29082,10 +29083,10 @@ runtime_profile = "hinted"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            if let Some(tool_results) = messages
-                .iter()
-                .find(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
-            {
+            if let Some(tool_results) = messages.iter().find(|msg| {
+                msg.tool_result.is_some()
+                    || (msg.role == "user" && msg.content.contains("[Tool results]"))
+            }) {
                 if tool_results
                     .content
                     .contains("Current session: test-channel_chat-42_alice")
@@ -29135,9 +29136,10 @@ runtime_profile = "hinted"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            let has_tool_results = messages
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"));
+            let has_tool_results = messages.iter().any(|msg| {
+                msg.tool_result.is_some()
+                    || (msg.role == "user" && msg.content.contains("[Tool results]"))
+            });
             if has_tool_results {
                 Ok("BTC alias-tag flow resolved to final text output.".to_string())
             } else {
@@ -29205,7 +29207,10 @@ BTC is currently around $65,000 based on latest tool output."#
         fn completed_tool_iterations(messages: &[ChatMessage]) -> usize {
             messages
                 .iter()
-                .filter(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
+                .filter(|msg| {
+                    msg.tool_result.is_some()
+                        || (msg.role == "user" && msg.content.contains("[Tool results]"))
+                })
                 .count()
         }
     }
@@ -38444,10 +38449,9 @@ api_key = "other-key"
                 model: &str,
                 temperature: Option<f64>,
             ) -> anyhow::Result<String> {
-                if messages
-                    .iter()
-                    .any(|message| message.content.contains("[Tool results]"))
-                {
+                if messages.iter().any(|message| {
+                    message.tool_result.is_some() || message.content.contains("[Tool results]")
+                }) {
                     Ok("done".into())
                 } else {
                     self.chat_with_system(None, "", model, temperature).await
@@ -44836,10 +44840,10 @@ api_key = "other-key"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            if messages
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
-            {
+            if messages.iter().any(|msg| {
+                msg.tool_result.is_some()
+                    || (msg.role == "user" && msg.content.contains("[Tool results]"))
+            }) {
                 Ok("the reply".to_string())
             } else {
                 Ok(send_via_text_tool_call())

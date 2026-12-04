@@ -2459,10 +2459,6 @@ async fn run_tool_call_loop_impl<'a>(
         iteration_tool_specs.refresh_native_tool_mode(active_model_provider, protocol_model);
         let tool_specs = iteration_tool_specs.request_tool_specs();
         let use_native_tools = iteration_tool_specs.use_native_tools;
-        if !use_native_tools {
-            provider_request_messages =
-                crate::agent::dispatcher::render_xml_provider_messages(&provider_request_messages);
-        }
         let builtin_prompt_section = activated_tools.and_then(|state| {
             let state = state.lock().unwrap_or_else(|error| error.into_inner());
             state.has_deferred_builtin_schemas().then(|| {
