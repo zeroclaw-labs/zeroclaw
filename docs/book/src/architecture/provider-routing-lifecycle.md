@@ -230,6 +230,16 @@ protocol signals each adapter accepts as completion.
 
 ## Construction and selection
 
+Providers using prompt-guided tools project explicit assistant calls and tool
+results through a shared request-only text renderer. Adjacent results form one
+user-role protocol message with their declared attachments and outcomes; normal
+user messages remain separate. Kilo, Grok and Antigravity's one-shot CLI bridges
+select the final user message after this projection, so the complete result
+round reaches the subprocess. Native adapters keep their own protocol builders;
+Hailo keeps its dedicated tool-result classification. History remains typed and
+literal. Active flat producer handling and media-marker conversion remain
+transitional until the coordinated runtime and media cutover.
+
 The runtime starts with an active provider reference and model from the selected agent, a session override, or an in-turn `model_switch`. Provider construction then composes two wrappers:
 
 1. The factory builds a `ReliableModelProvider` for the active provider profile. An effective primary model comes from an explicit construction override or the profile's configured `model`. When one exists, it and the profile's `fallback_models` become pinned entries. Without one, the profile contributes one unpinned entry and its `fallback_models` are not materialized. Recursively referenced `fallback` profiles are still walked. Each referenced profile keeps its own credentials, endpoint, headers, model, and capability overrides.

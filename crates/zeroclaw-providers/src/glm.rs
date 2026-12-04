@@ -222,6 +222,7 @@ impl ModelProvider for GlmModelProvider {
     ) -> anyhow::Result<String> {
         let token = self.generate_token()?;
 
+        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
         let api_messages: Vec<Message> = messages
             .iter()
             .map(|m| Message {

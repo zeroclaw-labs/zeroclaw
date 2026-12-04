@@ -3717,7 +3717,11 @@ impl OpenAiCompatibleModelProvider {
             multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
         )
         .await?;
-        Ok(prepared.messages)
+        if self.native_tool_calling {
+            Ok(prepared.messages)
+        } else {
+            Ok(crate::tool_protocol::render_text_tool_protocol(&prepared.messages).into_owned())
+        }
     }
 
     fn to_message_content(
