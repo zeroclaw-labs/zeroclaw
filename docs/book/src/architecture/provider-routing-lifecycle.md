@@ -82,6 +82,12 @@ blocks from explicit reasoning metadata, preserving their string contents and
 placing them before tool-use blocks. The remaining typed media and runtime
 producer cutover remains dependent work.
 
+Anthropic tool results derive the native `is_error` flag from explicit execution
+outcomes. Missing outcome metadata remains unspecified. Duplicate results for
+one call retain all their content within a single tool-result block; a known
+failure survives folding in either order. No result body is parsed to infer its
+outcome.
+
 Gemini decodes a single complete response for structured and text-returning
 entrypoints. Capture observes its ordered parts before text projection, including
 thought signatures, opaque future parts, media, served model and finish reason.

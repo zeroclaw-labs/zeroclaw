@@ -502,6 +502,8 @@ enum NativeContentOut {
         tool_use_id: String,
         content: ToolResultContent,
         #[serde(skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
     /// Thinking block for round-tripping extended thinking in conversation
@@ -1646,6 +1648,7 @@ impl AnthropicModelProvider {
                             result.tool_call_id.clone(),
                             &msg.content,
                             Some(&msg.attachments),
+                            result.success.map(|success| !success),
                         );
                         if let Some(last) = native_messages
                             .last_mut()
@@ -1681,7 +1684,7 @@ impl AnthropicModelProvider {
                         .and_then(|parsed| parsed.tool_use_id.clone())
                     {
                         run.mark_answered(&tool_use_id);
-                        Self::tool_result_message(tool_use_id, carrier, attachments)
+                        Self::tool_result_message(tool_use_id, carrier, attachments, None)
                     } else if carrier.trim().is_empty() {
                         // No payload and no usable id: there is nothing to
                         // deliver, so the call is left to the backfill below.
@@ -1696,7 +1699,7 @@ impl AnthropicModelProvider {
                         // `backfill_orphaned_tool_uses` from putting a "tool
                         // result missing" stub next to the real result.
                         run.mark_answered(&tool_use_id);
-                        Self::tool_result_message(tool_use_id, carrier, attachments)
+                        Self::tool_result_message(tool_use_id, carrier, attachments, None)
                     } else {
                         // Zero candidates, or two or more: nothing proves which
                         // call this answers. A `tool_result` structurally requires
@@ -1939,17 +1942,20 @@ impl AnthropicModelProvider {
     /// A user-role message carrying one `tool_result` for `tool_use_id`, which is
     /// how Anthropic represents a tool's answer. `attachments` is `None` for a
     /// legacy carrier (no declaration at the fixed position), `Some` for a
-    /// declared one (including an empty declaration).
+    /// declared one (including an empty declaration). An absent error flag
+    /// leaves the execution outcome unspecified.
     fn tool_result_message(
         tool_use_id: String,
         carrier: &str,
         attachments: Option<&[zeroclaw_api::media::AttachmentReference]>,
+        is_error: Option<bool>,
     ) -> NativeMessage {
         NativeMessage {
             role: "user".to_string(),
             content: vec![NativeContentOut::ToolResult {
                 tool_use_id,
                 content: Self::tool_result_content(carrier, attachments),
+                is_error,
                 cache_control: None,
             }],
         }
@@ -1965,7 +1971,8 @@ impl AnthropicModelProvider {
     /// merges into the same user message. A history restored with the same
     /// envelope twice reaches it too.
     ///
-    /// The first block wins, because it is the one adjacent to its `tool_use`.
+    /// The first block retains its position beside its `tool_use`. A known
+    /// failure in either result is retained in the wire error flag.
     /// The later one is neither thrown away nor turned into top-level content:
     /// its text and images are appended inside the surviving `tool_result`,
     /// behind a label naming the call. Tool output is untrusted, and a top-level
@@ -2012,14 +2019,31 @@ impl AnthropicModelProvider {
                 NativeContentOut::ToolResult {
                     tool_use_id,
                     content,
+                    is_error,
                     cache_control,
                 } => {
-                    if Self::answers_tool_use(&kept, &tool_use_id) {
-                        Self::absorb_into_answering_tool_result(&mut kept, &tool_use_id, content);
+                    let retained = kept.iter_mut().find_map(|block| match block {
+                        NativeContentOut::ToolResult {
+                            tool_use_id: id,
+                            content,
+                            is_error,
+                            ..
+                        } if id.as_str() == tool_use_id.as_str() => Some((content, is_error)),
+                        _ => None,
+                    });
+                    if let Some((retained, retained_error)) = retained {
+                        Self::absorb_duplicate_tool_result(retained, content, &tool_use_id);
+                        // Preserve known failures regardless of duplicate order;
+                        // absent status is not evidence of a successful execution.
+                        *retained_error = match (*retained_error, is_error) {
+                            (Some(first), Some(second)) => Some(first || second),
+                            (first, second) => first.or(second),
+                        };
                     } else {
                         kept.push(NativeContentOut::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
                             cache_control,
                         });
                     }
@@ -2028,34 +2052,6 @@ impl AnthropicModelProvider {
             }
         }
         message.content = kept;
-    }
-
-    /// Whether any of `blocks` is a `tool_result` for `tool_use_id`.
-    fn answers_tool_use(blocks: &[NativeContentOut], tool_use_id: &str) -> bool {
-        blocks.iter().any(|block| {
-            matches!(block, NativeContentOut::ToolResult { tool_use_id: id, .. } if id.as_str() == tool_use_id)
-        })
-    }
-
-    /// Folds `duplicate` into whichever of `blocks` already answers
-    /// `tool_use_id`. A no-op when none does, which the caller rules out by
-    /// scanning with [`Self::answers_tool_use`] first.
-    fn absorb_into_answering_tool_result(
-        blocks: &mut [NativeContentOut],
-        tool_use_id: &str,
-        duplicate: ToolResultContent,
-    ) {
-        let retained = blocks.iter_mut().find_map(|block| match block {
-            NativeContentOut::ToolResult {
-                tool_use_id: id,
-                content,
-                ..
-            } if id.as_str() == tool_use_id => Some(content),
-            _ => None,
-        });
-        if let Some(retained) = retained {
-            Self::absorb_duplicate_tool_result(retained, duplicate, tool_use_id);
-        }
     }
 
     /// Merges a duplicate `tool_result`'s payload into the content of the block
@@ -2334,6 +2330,7 @@ impl AnthropicModelProvider {
         NativeContentOut::ToolResult {
             tool_use_id,
             content: ToolResultContent::Text(text.to_string()),
+            is_error: None,
             cache_control: None,
         }
     }
@@ -5647,6 +5644,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let content = NativeContentOut::ToolResult {
             tool_use_id: "tool_123".to_string(),
             content: ToolResultContent::Text("Result data".to_string()),
+            is_error: None,
             cache_control: Some(CacheControl::ephemeral()),
         };
         let json = serde_json::to_string(&content).unwrap();
@@ -5752,6 +5750,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             content: vec![NativeContentOut::ToolResult {
                 tool_use_id: "tool_123".to_string(),
                 content: ToolResultContent::Text("Result".to_string()),
+                is_error: None,
                 cache_control: None,
             }],
         }];
@@ -6332,13 +6331,67 @@ data: {\"type\":\"message_stop\"}\n\n";
                 NativeContentOut::ToolResult {
                     tool_use_id,
                     content: ToolResultContent::Text(text),
+                    is_error,
                     ..
-                } => Some((tool_use_id, text)),
+                } => Some((tool_use_id, text, is_error)),
                 _ => None,
             })
             .expect("structured tool result");
         assert_eq!(tool.0, "call-structured");
         assert_eq!(tool.1, literal);
+        assert_eq!(*tool.2, Some(true));
+    }
+
+    #[test]
+    fn duplicate_structured_tool_results_preserve_known_failure_in_either_order() {
+        let result = |success, content: &str| {
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "fixture".into(),
+                content: content.into(),
+                success,
+                attachments: Vec::new(),
+            })
+        };
+        for (first, second, expected_error) in [
+            (Some(true), Some(false), Some(true)),
+            (Some(false), Some(true), Some(true)),
+            (Some(true), Some(true), Some(false)),
+            (Some(false), Some(false), Some(true)),
+            (Some(true), None, Some(false)),
+            (Some(false), None, Some(true)),
+            (None, Some(false), Some(true)),
+            (None, Some(true), Some(false)),
+            (None, None, None),
+        ] {
+            let messages = vec![
+                ChatMessage::user("fixture"),
+                ChatMessage::assistant_tool_calls(
+                    "working",
+                    vec![ProviderToolCall {
+                        id: "call-1".into(),
+                        name: "fixture".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }],
+                    None,
+                ),
+                result(first, "first result"),
+                result(second, "second result"),
+            ];
+            let (_, native) =
+                AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+            let results = tool_results_on_the_wire(&native);
+            assert_eq!(results.len(), 1, "a tool use has one wire result");
+            assert_eq!(
+                results[0]
+                    .get("is_error")
+                    .and_then(serde_json::Value::as_bool),
+                expected_error
+            );
+            let text = tool_result_text(&results[0]);
+            assert!(text.contains("first result") && text.contains("second result"));
+        }
     }
 
     #[test]

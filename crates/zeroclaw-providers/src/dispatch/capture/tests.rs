@@ -3853,7 +3853,7 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
                     tool_call_id: "incoming-call".into(),
                     tool_name: "fixture".into(),
                     content: "done".into(),
-                    success: Some(true),
+                    success: Some(false),
                     attachments: Vec::new(),
                 }),
             ];
@@ -4079,6 +4079,7 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
                     {"type":"tool_use", "id":"incoming-call", "name":"fixture", "input":{}}
                 ])
             );
+            assert_eq!(requests[0]["messages"][2]["content"][0]["is_error"], true);
             server.abort();
         }
     }
