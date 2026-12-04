@@ -26244,6 +26244,7 @@ api_key = "anthropic-key"
         /// When true, `finalize_draft` fails with a Telegram flood-gate error
         /// (budget exhausted), modeling the real Telegram adapter's terminal
         /// flood stop so the orchestrator's no-resend branch can be exercised.
+        #[cfg(feature = "channel-telegram")]
         finalize_flood_limited: bool,
         final_send_calls: AtomicUsize,
         sent_messages: tokio::sync::Mutex<Vec<String>>,
@@ -26300,6 +26301,7 @@ api_key = "anthropic-key"
                 supports_multi_message_streaming: false,
                 finalize_should_fail,
                 fallback_send_should_fail,
+                #[cfg(feature = "channel-telegram")]
                 finalize_flood_limited: false,
                 final_send_calls: AtomicUsize::new(0),
                 sent_messages: tokio::sync::Mutex::new(Vec::new()),
@@ -26905,6 +26907,7 @@ api_key = "anthropic-key"
             text: &str,
             _suppress_voice: bool,
         ) -> anyhow::Result<()> {
+            #[cfg(feature = "channel-telegram")]
             if self.finalize_flood_limited {
                 return Err(
                     crate::telegram_rate_limit::TelegramGateError::BudgetExhausted {
