@@ -1655,7 +1655,13 @@ fn count_message_images(message: &ChatMessage) -> usize {
 /// A structured tool result is a first-class media carrier. The serialized
 /// carrier check remains only for old histories and migration fixtures.
 fn is_tool_result_message(message: &ChatMessage) -> bool {
-    message.tool_result.is_some() || is_tool_result_carrier(&message.role, &message.content)
+    if message.tool_result.is_some() {
+        return true;
+    }
+    if !message.attachments.is_empty() {
+        return message.role == "tool";
+    }
+    is_tool_result_carrier(&message.role, &message.content)
 }
 
 /// Return the image references owned by a message without interpreting its
@@ -2644,7 +2650,9 @@ fn trim_old_images(messages: &[ChatMessage], max_images: usize) -> Vec<ChatMessa
 /// a grown `images_evicted` marks the request whose new image moved the
 /// eviction frontier, while an unchanged pair means no new rewrite.
 fn trimmed_span(before: &[ChatMessage], after: &[ChatMessage]) -> Option<(usize, usize)> {
-    let differs = |(a, b): (&ChatMessage, &ChatMessage)| a.role != b.role || a.content != b.content;
+    let differs = |(a, b): (&ChatMessage, &ChatMessage)| {
+        a.role != b.role || a.content != b.content || a.attachments != b.attachments
+    };
     before
         .iter()
         .zip(after.iter())
