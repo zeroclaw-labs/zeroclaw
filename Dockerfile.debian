@@ -161,10 +161,17 @@ COPY locales.toml .
 COPY *.rs .
 COPY --from=web-builder /app/web/dist web/dist
 RUN touch src/main.rs src/lib.rs apps/zerocode/src/main.rs
+# Cargo 1.100 stores intermediate units under build/<package>/<unit-id>.
+# Keep invalidation scoped to the packages covered by the legacy paths.
 RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target,target=/app/target,sharing=locked \
-    rm -rf target/release/.fingerprint/zeroclaw-* \
+    rm -rf target/release/build/zeroclaw \
+           target/release/build/zeroclaw-* \
+           target/release/build/xtask \
+           target/release/build/fill-translations \
+           target/release/build/zerocode \
+           target/release/.fingerprint/zeroclaw-* \
            target/release/deps/zeroclaw-* \
            target/release/incremental/zeroclaw-* \
            target/release/deps/zeroclaw_* \

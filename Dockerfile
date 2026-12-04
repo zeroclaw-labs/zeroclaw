@@ -189,6 +189,8 @@ RUN touch src/main.rs apps/zerocode/src/main.rs
 # --target, build scripts compile in the host tree, so its real build.rs (which
 # generates theme_presets.rs into OUT_DIR) must replace the no-op stub compiled
 # during the dependency pre-fetch, otherwise the include! finds no file.
+# Cargo 1.100 stores these units under build/<package>/<unit-id>; invalidate
+# the same package set there while retaining the legacy-layout cleanup below.
 RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target,target=/app/target,sharing=locked \
@@ -202,7 +204,13 @@ RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/regist
     else \
       export RUST_TARGET=x86_64-unknown-linux-gnu STRIP=strip; \
     fi && \
-    rm -rf target/"$RUST_TARGET"/release/.fingerprint/zeroclaw-* \
+    rm -rf target/"$RUST_TARGET"/release/build/zeroclaw \
+           target/"$RUST_TARGET"/release/build/zeroclaw-* \
+           target/"$RUST_TARGET"/release/build/xtask \
+           target/"$RUST_TARGET"/release/build/fill-translations \
+           target/"$RUST_TARGET"/release/build/zerocode \
+           target/release/build/zerocode \
+           target/"$RUST_TARGET"/release/.fingerprint/zeroclaw-* \
            target/"$RUST_TARGET"/release/deps/zeroclaw-* \
            target/"$RUST_TARGET"/release/incremental/zeroclaw-* \
            target/"$RUST_TARGET"/release/deps/zeroclaw_* \

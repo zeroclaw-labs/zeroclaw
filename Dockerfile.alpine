@@ -126,6 +126,8 @@ COPY web/src/ web/src/
 COPY locales.toml .
 COPY *.rs .
 RUN touch src/main.rs apps/zerocode/src/main.rs
+# Cargo 1.100 stores intermediate units under build/<package>/<unit-id>.
+# Keep invalidation scoped to the packages covered by the legacy paths.
 RUN --mount=type=cache,id=zeroclaw-cargo-registry-alpine-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git-alpine-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target-alpine-${TARGETARCH},target=/app/target,sharing=locked \
@@ -134,7 +136,13 @@ RUN --mount=type=cache,id=zeroclaw-cargo-registry-alpine-${TARGETARCH},target=/u
       amd64) RUST_TARGET=x86_64-unknown-linux-musl ;; \
       *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
-    && rm -rf target/"$RUST_TARGET"/release/.fingerprint/zeroclaw-* \
+    && rm -rf target/"$RUST_TARGET"/release/build/zeroclaw \
+           target/"$RUST_TARGET"/release/build/zeroclaw-* \
+           target/"$RUST_TARGET"/release/build/xtask \
+           target/"$RUST_TARGET"/release/build/fill-translations \
+           target/"$RUST_TARGET"/release/build/zerocode \
+           target/release/build/zerocode \
+           target/"$RUST_TARGET"/release/.fingerprint/zeroclaw-* \
            target/"$RUST_TARGET"/release/deps/zeroclaw-* \
            target/"$RUST_TARGET"/release/incremental/zeroclaw-* \
            target/"$RUST_TARGET"/release/deps/zeroclaw_* \
