@@ -13601,7 +13601,9 @@ mod tests {
         assert_eq!(no_images, body);
 
         let provider = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("fixture")
             .base_url("https://example.com")
+            .auth_style(AuthStyle::Bearer)
             .merge_system_into_user()
             .build();
         let messages = provider.strip_native_tool_messages(&[ChatMessage::user("before"), message]);
