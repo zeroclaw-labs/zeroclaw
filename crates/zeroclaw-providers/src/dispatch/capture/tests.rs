@@ -1389,6 +1389,39 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                 );
                 assert!(captured_image);
                 assert!(future_field);
+                let mut coordinates = Vec::new();
+                for event in &events {
+                    if let EventData::ProviderResponseProgressObserved { observation_ref } =
+                        &event.body.data
+                    {
+                        let observation: ProviderObservationPayload = h.payload(observation_ref);
+                        for operation in observation.operations {
+                            if let ProviderObservation::ProtocolSegmentObserved {
+                                position,
+                                component,
+                                segment_ref,
+                                ..
+                            } = operation
+                                && matches!(
+                                    (position.content_index, component.as_str()),
+                                    (Some(2), "reasoning") | (Some(3), "media")
+                                )
+                            {
+                                assert_eq!(position.output_index, 0);
+                                let segment: ResponseBlock = h.payload(&segment_ref);
+                                assert!(matches!(
+                                    segment,
+                                    ResponseBlock::Reasoning { .. } | ResponseBlock::Media { .. }
+                                ));
+                                coordinates.push((position.content_index, component));
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    coordinates,
+                    [(Some(2), "reasoning".into()), (Some(3), "media".into())]
+                );
                 assert_eq!(
                     raw_fragments, "null",
                     "interruption retains received tool arguments"
