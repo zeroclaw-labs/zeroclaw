@@ -293,6 +293,7 @@ tool-a2a-cancel-desc-agent = Optional agent alias or tenant that created the tas
 
 # Task-owned SSH transport lifecycle
 tool-ssh-task-start-failed = Cannot start the task SSH owner
+tool-ssh-task-stderr-pipe = Task SSH owner has no diagnostic pipe
 tool-ssh-task-readiness-pipe = Task SSH owner has no readiness pipe
 tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
 tool-ssh-task-readiness-invalid = Invalid task SSH readiness
