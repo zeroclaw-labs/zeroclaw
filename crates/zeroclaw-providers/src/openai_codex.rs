@@ -497,8 +497,7 @@ pub(crate) fn build_responses_input(
         match msg.role.as_str() {
             "system" => system_parts.push(&msg.content),
             "user" => {
-                let (cleaned_text, image_refs) =
-                    multimodal::parse_user_message_image_refs(&msg.content);
+                let (cleaned_text, image_refs) = multimodal::parse_user_message(msg);
 
                 let mut content_items = Vec::new();
 

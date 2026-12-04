@@ -1038,13 +1038,10 @@ impl BedrockModelProvider {
                     // `parse_user_message_image_refs` seam every other
                     // adapter uses. Ordinary user messages keep the marker
                     // behavior unchanged.
-                    let content_blocks = if zeroclaw_api::tool_carrier::classify(
-                        &msg.role,
-                        &msg.content,
-                    )
-                    .is_some()
+                    let content_blocks = if !msg.attachments.is_empty()
+                        || zeroclaw_api::tool_carrier::classify(&msg.role, &msg.content).is_some()
                     {
-                        Self::parse_prompt_carrier_content_blocks(&msg.content)
+                        Self::parse_prompt_carrier_content_blocks(msg)
                     } else {
                         Self::parse_user_content_blocks(&msg.content)
                     };
@@ -1249,8 +1246,8 @@ impl BedrockModelProvider {
     /// other adapter routes user-role carriers through, so a carrier body
     /// quoting marker syntax stays text instead of smuggling an image into
     /// the request.
-    fn parse_prompt_carrier_content_blocks(content: &str) -> Vec<ContentBlock> {
-        let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(content);
+    fn parse_prompt_carrier_content_blocks(message: &ChatMessage) -> Vec<ContentBlock> {
+        let (text, image_refs) = crate::multimodal::parse_user_message(message);
         let mut blocks = Vec::new();
 
         for image_ref in &image_refs {

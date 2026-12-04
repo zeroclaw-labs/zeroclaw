@@ -134,6 +134,10 @@ struct InlineData {
 /// text becomes a text part. Falls back to a single text part if no markers.
 fn build_parts(content: &str) -> Vec<Part> {
     let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(content);
+    build_parts_from_parts(content, &text, &image_refs)
+}
+
+fn build_parts_from_parts(original: &str, text: &str, image_refs: &[String]) -> Vec<Part> {
     let mut parts = Vec::new();
     let trimmed = text.trim();
     if !trimmed.is_empty() {
@@ -155,7 +159,7 @@ fn build_parts(content: &str) -> Vec<Part> {
         }
     }
     if parts.is_empty() {
-        parts.push(Part::text(content));
+        parts.push(Part::text(original));
     }
     parts
 }
@@ -1096,7 +1100,10 @@ impl GeminiModelProvider {
                 "system" => system_parts.push(&msg.content),
                 "user" => contents.push(Content {
                     role: Some("user".to_string()),
-                    parts: build_parts(&msg.content),
+                    parts: {
+                        let (text, image_refs) = crate::multimodal::parse_user_message(msg);
+                        build_parts_from_parts(&msg.content, &text, &image_refs)
+                    },
                 }),
                 "assistant" => contents.push(Content {
                     role: Some("model".to_string()),
