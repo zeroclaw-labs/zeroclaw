@@ -35,14 +35,12 @@ windows = { version = "0.61", features = ["Win32_System_Console", "Win32_Globali
 
 [features]
 schema-export = ["dep:schemars"]
+# Old-schema writers used only to construct migration fixtures.
+test-util = []
 
 [dev-dependencies]
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
-
-[features]
-# Old-schema writers used only to construct migration fixtures.
-test-util = []
 
 [lints.clippy]
 allow_attributes = "deny"
