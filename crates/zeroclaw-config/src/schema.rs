@@ -5900,6 +5900,24 @@ where
     Ok(T::deserialize(raw).unwrap_or_default())
 }
 
+/// `runtime.kind` refuses a value it doesn't know instead of falling back to
+/// `native`: a mistyped `docker` would otherwise run every command on the host
+/// with no container around it. An empty value still means the default.
+fn deserialize_runtime_kind<'de, D>(deserializer: D) -> std::result::Result<RuntimeKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.as_str() {
+        "" => Ok(RuntimeKind::default()),
+        "cloudflare" => Err(de::Error::custom(
+            "runtime.kind = \"cloudflare\" was never implemented and has been removed; \
+             use \"native\" or \"docker\"",
+        )),
+        other => RuntimeKind::deserialize(de::value::StrDeserializer::<D::Error>::new(other)),
+    }
+}
+
 /// Deserialize an `Option<String>` that maps an empty literal `""` to
 /// `None`. Used by `JiraConfig::email` so a config that round-tripped
 /// `email = ""` to disk (the legacy `email: String` had no
@@ -16077,7 +16095,6 @@ pub enum RuntimeKind {
     #[default]
     Native,
     Docker,
-    Cloudflare,
 }
 
 impl RuntimeKind {
@@ -16086,7 +16103,6 @@ impl RuntimeKind {
         match self {
             Self::Native => "native",
             Self::Docker => "docker",
-            Self::Cloudflare => "cloudflare",
         }
     }
 }
@@ -16096,8 +16112,8 @@ impl RuntimeKind {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "runtime"]
 pub struct RuntimeConfig {
-    /// Runtime kind: native | docker | cloudflare.
-    #[serde(default, deserialize_with = "deserialize_enum_lenient")]
+    /// Runtime kind: native | docker.
+    #[serde(default, deserialize_with = "deserialize_runtime_kind")]
     pub kind: RuntimeKind,
 
     /// Docker runtime settings (used when `kind = "docker"`).
@@ -35628,16 +35644,38 @@ log_tool_io = "off"
     }
 
     #[test]
-    async fn runtime_kind_unknown_falls_back_to_default() {
+    async fn runtime_kind_rejects_unknown_values() {
         let docker: RuntimeConfig = toml::from_str("kind = \"docker\"").unwrap();
         assert_eq!(docker.kind, RuntimeKind::Docker);
-        let cf: RuntimeConfig = toml::from_str("kind = \"cloudflare\"").unwrap();
-        assert_eq!(cf.kind, RuntimeKind::Cloudflare);
-        let bogus: RuntimeConfig = toml::from_str("kind = \"bogus\"").unwrap();
-        assert_eq!(bogus.kind, RuntimeKind::Native);
         let empty: RuntimeConfig = toml::from_str("kind = \"\"").unwrap();
         assert_eq!(empty.kind, RuntimeKind::Native);
         assert_eq!(RuntimeKind::default(), RuntimeKind::Native);
+
+        let cloudflare = toml::from_str::<RuntimeConfig>("kind = \"cloudflare\"")
+            .expect_err("the retired cloudflare kind must not load");
+        assert!(
+            cloudflare.to_string().contains("never implemented"),
+            "{cloudflare}"
+        );
+        for typo in ["dokcer", "Docker", "bogus"] {
+            let err = toml::from_str::<RuntimeConfig>(&format!("kind = \"{typo}\""))
+                .expect_err("an unknown runtime kind must not load as native");
+            assert!(err.to_string().contains("unknown variant"), "{err}");
+        }
+    }
+
+    #[test]
+    async fn runtime_kind_set_prop_rejects_unknown_values() {
+        let mut config = Config::default();
+        config.set_prop("runtime.kind", "docker").unwrap();
+        assert_eq!(config.runtime.kind, RuntimeKind::Docker);
+        for rejected in ["dokcer", "cloudflare"] {
+            assert!(
+                config.set_prop("runtime.kind", rejected).is_err(),
+                "runtime.kind = {rejected:?} must be refused"
+            );
+            assert_eq!(config.runtime.kind, RuntimeKind::Docker);
+        }
     }
 
     #[test]

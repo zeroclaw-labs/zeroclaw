@@ -216,15 +216,6 @@ fn sandbox_backend_compatible_with_runtime(
         && matches!(runtime_kind, RuntimeKind::Docker))
 }
 
-fn auto_backend_compatible_with_runtime(
-    selected: SelectedSandboxBackend,
-    runtime_kind: RuntimeKind,
-) -> bool {
-    sandbox_backend_compatible_with_runtime(selected, runtime_kind)
-        && !(matches!(selected, SelectedSandboxBackend::Docker)
-            && matches!(runtime_kind, RuntimeKind::Native))
-}
-
 fn detect_best_backend(
     runtime_kind: RuntimeKind,
     workspace_dir: Option<&Path>,
@@ -235,8 +226,15 @@ fn detect_best_backend(
     })
 }
 
+/// Auto-detection never selects the Docker sandbox backend: on the native
+/// runtime it is opt-in, and on the Docker runtime the container is already
+/// the boundary. Naming `docker` explicitly still selects it on native.
 fn detect_best_backend_with(
     runtime_kind: RuntimeKind,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unused_mut, unused_variables)
+    )]
     mut is_available: impl FnMut(SelectedSandboxBackend) -> bool,
 ) -> SelectedSandboxBackend {
     #[cfg(target_os = "linux")]
@@ -265,12 +263,6 @@ fn detect_best_backend_with(
         if is_available(SelectedSandboxBackend::SandboxExec) {
             return SelectedSandboxBackend::SandboxExec;
         }
-    }
-
-    if auto_backend_compatible_with_runtime(SelectedSandboxBackend::Docker, runtime_kind)
-        && is_available(SelectedSandboxBackend::Docker)
-    {
-        return SelectedSandboxBackend::Docker;
     }
 
     runtime_fallback_backend(runtime_kind)
@@ -1010,7 +1002,7 @@ mod tests {
     #[test]
     fn detect_best_sandbox_returns_something() {
         let sandbox = detect_best_sandbox(
-            RuntimeKind::Cloudflare,
+            RuntimeKind::Native,
             None,
             &SandboxExtraRoots::default(),
             DEFAULT_SANDBOX_IMAGE,
@@ -1030,7 +1022,7 @@ mod tests {
         };
         let sandbox = create_sandbox(
             &sandbox_cfg,
-            RuntimeKind::Cloudflare,
+            RuntimeKind::Native,
             None,
             &SandboxExtraRoots::default(),
         );
@@ -1047,7 +1039,7 @@ mod tests {
         };
         let posture = sandbox_posture(
             &sandbox_cfg,
-            RuntimeKind::Cloudflare,
+            RuntimeKind::Native,
             None,
             &SandboxExtraRoots::default(),
         );
@@ -1066,7 +1058,7 @@ mod tests {
         };
         let sandbox = create_sandbox(
             &sandbox_cfg,
-            RuntimeKind::Cloudflare,
+            RuntimeKind::Native,
             None,
             &SandboxExtraRoots::default(),
         );
@@ -1180,15 +1172,6 @@ mod tests {
         });
 
         assert_eq!(selected, SelectedSandboxBackend::None);
-    }
-
-    #[test]
-    fn non_docker_runtime_auto_selection_can_use_available_docker_backend() {
-        let selected = detect_best_backend_with(RuntimeKind::Cloudflare, |backend| {
-            matches!(backend, SelectedSandboxBackend::Docker)
-        });
-
-        assert_eq!(selected, SelectedSandboxBackend::Docker);
     }
 
     #[cfg(target_os = "linux")]

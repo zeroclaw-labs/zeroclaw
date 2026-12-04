@@ -180,8 +180,7 @@ impl ShellProfile {
 pub trait RuntimeAdapter: Send + Sync {
     /// Return the human-readable name of this runtime environment.
     ///
-    /// Used in logs and diagnostics (e.g., `"native"`, `"docker"`,
-    /// `"cloudflare-workers"`).
+    /// Used in logs and diagnostics (e.g., `"native"`, `"docker"`).
     fn name(&self) -> &str;
 
     /// Report whether this runtime supports shell command execution.
