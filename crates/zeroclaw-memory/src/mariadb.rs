@@ -1235,38 +1235,32 @@ mod tests {
             "mysql://user:secret@db.example:3306/zeroclaw?prefer_socket=true",
             "mysql://user:secret@db.example:3306/zeroclaw?sslmode=DISABLED",
             "mysql://user:secret@db.example:3306/zeroclaw?ssl-mode=disabled",
+            "mysql://user:secret@db.example:3306/zeroclaw?%73ocket=/tmp/mysql.sock",
         ] {
-            let error = reject_tls_url_options(url).unwrap_err();
+            let error = MariadbMemory::new("test", url, "", "memories", Some(1), true)
+                .err()
+                .unwrap_or_else(|| panic!("{url} must be rejected before connecting"));
             assert!(!error.to_string().contains("secret"), "{error}");
         }
-
-        let url = "mysql://user:secret@db.example:3306/zeroclaw?prefer_socket=false";
-        let opts = Opts::from_url(url).unwrap();
-        assert!(reject_tls_url_options(url).is_ok());
-        assert!(reject_tls_parsed_options(&opts).is_ok());
     }
 
     #[test]
-    #[ignore = "requires ZEROCLAW_TEST_MARIADB_PLAINTEXT_URL"]
-    fn mariadb_tls_rejects_plaintext_server() {
-        let Ok(db_url) = std::env::var("ZEROCLAW_TEST_MARIADB_PLAINTEXT_URL") else {
-            return;
-        };
-        let password = Opts::from_url(&db_url)
-            .ok()
-            .and_then(|opts| opts.get_pass().map(str::to_owned));
-        let schema = format!("zc_mem_tls_{}", Uuid::new_v4().simple());
+    fn tls_rejects_plaintext_endpoint() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
 
-        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), true)
+        let url = format!("mysql://user:secret-marker@127.0.0.1:{port}/zeroclaw");
+        let error = MariadbMemory::new("test", &url, "", "memories", Some(2), true)
             .err()
-            .expect("TLS against a plaintext server must fail");
+            .expect("TLS against a plaintext endpoint must fail");
+        accept.join().unwrap();
         let message = format!("{error:#}");
-        if let Some(password) = password.as_deref().filter(|value| !value.is_empty()) {
-            assert!(
-                !message.contains(password),
-                "error leaked password: {message}"
-            );
-        }
+        assert!(!message.contains("secret-marker"), "{message}");
     }
 
     #[test]
@@ -2092,6 +2086,56 @@ mod tests {
                 let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
+    fn mariadb_text_timestamp_schema_is_rejected() {
+        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
+            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let schema = format!("zc_mem_text_time_{}", Uuid::new_v4().simple());
+
+        let opts = Opts::from_url(&db_url).expect("test URL should parse");
+        let pool = Pool::new(OptsBuilder::from_opts(opts)).expect("create pool");
+        let mut conn = pool.get_conn().expect("connect to test MariaDB");
+        conn.query_drop(format!("CREATE DATABASE `{schema}`"))
+            .expect("create isolated database");
+        conn.query_drop(format!(
+            "CREATE TABLE `{schema}`.`memories` (
+                id VARCHAR(64) NOT NULL PRIMARY KEY,
+                `key` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
+                content LONGTEXT NOT NULL,
+                category VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+                created_at VARCHAR(40) NOT NULL,
+                updated_at VARCHAR(40) NOT NULL,
+                session_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
+                agent_id VARCHAR(64) COLLATE utf8mb4_bin NULL,
+                namespace VARCHAR(255) COLLATE utf8mb4_bin NOT NULL DEFAULT 'default',
+                importance DOUBLE NULL,
+                superseded_by VARCHAR(64) NULL,
+                pinned TINYINT(1) NOT NULL DEFAULT 0,
+                tenant_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
+                kind VARCHAR(32) NULL,
+                principal_id VARCHAR(255) COLLATE utf8mb4_bin NULL,
+                UNIQUE KEY uq_memories_agent_key (agent_id, `key`),
+                KEY idx_memories_key (`key`),
+                KEY idx_memories_category (category),
+                KEY idx_memories_session_id (session_id),
+                KEY idx_memories_created_at (created_at),
+                KEY idx_memories_updated_at (updated_at),
+                KEY idx_memories_namespace (namespace)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        ))
+        .expect("create text-timestamp table");
+
+        let error = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
+            .err()
+            .expect("text timestamps must be rejected");
+        let message = format!("{error:#}");
+        assert!(message.contains("DATETIME"), "{message}");
+        assert!(message.contains("created_at"), "{message}");
+
+        let _ = conn.query_drop(format!("DROP DATABASE IF EXISTS `{schema}`"));
     }
 
     fn information_schema_columns(
