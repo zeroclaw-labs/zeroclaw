@@ -183,9 +183,23 @@ async fn scope_with_helper_and_agent<T>(
     drop(lease.input.take());
     match tokio::time::timeout(std::time::Duration::from_secs(10), lease.child.wait()).await {
         Ok(Ok(status)) if status.success() => {}
-        Ok(Ok(status)) => tracing::warn!(%status, "ssh_task_cleanup_status"),
-        Ok(Err(error)) => tracing::warn!(%error, "ssh_task_cleanup_failed"),
-        Err(_) => tracing::warn!("ssh_task_cleanup_timeout"),
+        Ok(Ok(status)) => zeroclaw_log::record!(
+            WARN,
+            zeroclaw_log::Event::new("ssh_task_cleanup_status", zeroclaw_log::Action::Note)
+                .with_attrs(serde_json::json!({"status": status.to_string()})),
+            "Task SSH cleanup helper exited unsuccessfully"
+        ),
+        Ok(Err(error)) => zeroclaw_log::record!(
+            WARN,
+            zeroclaw_log::Event::new("ssh_task_cleanup_failed", zeroclaw_log::Action::Note)
+                .with_attrs(serde_json::json!({"error": error.to_string()})),
+            "Task SSH cleanup wait failed"
+        ),
+        Err(_) => zeroclaw_log::record!(
+            WARN,
+            zeroclaw_log::Event::new("ssh_task_cleanup_timeout", zeroclaw_log::Action::Note),
+            "Task SSH cleanup timed out"
+        ),
     }
     result
 }
