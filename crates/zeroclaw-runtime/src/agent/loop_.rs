@@ -1610,6 +1610,14 @@ pub async fn run_with_capabilities(
     .await
 }
 
+/// Reuse the identity admitted by the native session engine when this loop is
+/// nested under one. Standalone compatibility callers retain the historical
+/// UUID allocation until their entrance moves onto native admission.
+fn admitted_turn_id() -> String {
+    zeroclaw_api::session_events::capture::current_engine_turn_id()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_inner(
     mut config: Config,
@@ -1710,7 +1718,7 @@ async fn run_inner(
             capabilities: capabilities.clone(),
             principal: principal.clone(),
         };
-        let turn_id = uuid::Uuid::new_v4().to_string();
+        let turn_id = admitted_turn_id();
         // This frame owns the turn id and the model-switch retries below, so
         // it backstops the turn's elicitation hint record: a handoff that
         // never re-enters the loop must not leak it.
@@ -4293,7 +4301,7 @@ async fn process_message_inner(
         // agent_turn bracket share one correlation id. The RAG span stays a
         // root span (it runs before AgentStart) but carries the matching
         // zeroclaw.turn_id attribute; nesting it is a tracked follow-up.
-        let turn_id = uuid::Uuid::new_v4().to_string();
+        let turn_id = admitted_turn_id();
         let rag_limit = if eff_compact_context { 2 } else { 5 };
         let hw_context = hardware_rag
             .as_ref()
