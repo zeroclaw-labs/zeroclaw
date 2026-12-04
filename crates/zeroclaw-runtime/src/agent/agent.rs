@@ -1880,20 +1880,24 @@ impl Agent {
         self.history_trim_generation
     }
 
-    fn encode_response_cache_transcript(messages: &[ChatMessage]) -> String {
-        let mut transcript = String::new();
-        for message in messages {
-            transcript.push_str("role=");
-            transcript.push_str(&message.role.len().to_string());
-            transcript.push(':');
-            transcript.push_str(&message.role);
-            transcript.push_str(";content=");
-            transcript.push_str(&message.content.len().to_string());
-            transcript.push(':');
-            transcript.push_str(&message.content);
-            transcript.push('\n');
-        }
-        transcript
+    fn encode_response_cache_transcript(messages: &[ChatMessage]) -> serde_json::Result<String> {
+        // Borrow the semantic fields from canonical messages. Deliberately
+        // exclude timestamps: replaying the same request at another time must
+        // remain cacheable. New request-affecting fields belong in this view.
+        let transcript: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                (
+                    &message.role,
+                    &message.content,
+                    &message.attachments,
+                    &message.tool_calls,
+                    &message.tool_result,
+                    &message.reasoning_content,
+                )
+            })
+            .collect();
+        serde_json::to_string(&transcript)
     }
 
     fn memory_injection_active(&self) -> bool {
@@ -1940,15 +1944,15 @@ impl Agent {
             return None;
         }
 
-        if messages
-            .iter()
-            .filter(|message| message.role != "system")
-            .any(|message| message.content.contains("[IMAGE:"))
-        {
+        if messages.iter().any(|message| {
+            !message.attachments.is_empty()
+                || (message.role != "system" && message.content.contains("[IMAGE:"))
+        }) {
             return None;
         }
 
-        let transcript = Self::encode_response_cache_transcript(messages);
+        // An unavailable cache key bypasses caching, never the model request.
+        let transcript = Self::encode_response_cache_transcript(messages).ok()?;
         let provider_model_identity = format!(
             "provider={}:{};alias={}:{};model={}:{}",
             provider_name.len(),
@@ -17973,7 +17977,7 @@ mod tests {
     }
 
     #[test]
-    fn response_cache_key_skips_multimodal_image_markers() {
+    fn response_cache_key_preserves_semantics_and_bypasses_unsafe_requests() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let cache = Arc::new(
             zeroclaw_memory::response_cache::ResponseCache::new(tmp.path(), 60, 100)
@@ -18028,6 +18032,90 @@ mod tests {
             agent.response_cache_key_for_messages(&structurally_distinct_b, "test-model", None),
             "structurally distinct provider requests must not share a cache key"
         );
+
+        let structured = vec![
+            ChatMessage::user("fixture"),
+            ChatMessage::assistant_tool_calls(
+                "working",
+                vec![zeroclaw_providers::ToolCall {
+                    id: "call-1".into(),
+                    name: "fixture".into(),
+                    arguments: r#"{"query":"first"}"#.into(),
+                    extra_content: Some(serde_json::json!({"provider_token":"fixture"})),
+                }],
+                Some("signed reasoning".into()),
+            ),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "fixture".into(),
+                content: r#"{"tool_call_id":"literal body"}"#.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+        ];
+        let structured_key = agent
+            .response_cache_key_for_messages(&structured, "test-model", None)
+            .expect("restored tool history is cacheable with tools disabled");
+        for (pointer, replacement) in [
+            (
+                "/1/tool_calls/0/arguments",
+                serde_json::json!(r#"{"query":"second"}"#),
+            ),
+            ("/1/tool_calls/0/id", serde_json::json!("other-call")),
+            ("/1/tool_calls/0/name", serde_json::json!("other-tool")),
+            (
+                "/1/tool_calls/0/extra_content",
+                serde_json::json!({"provider_token":"other"}),
+            ),
+            (
+                "/1/reasoning_content",
+                serde_json::json!("other signed reasoning"),
+            ),
+            (
+                "/2/tool_result/tool_call_id",
+                serde_json::json!("other-call"),
+            ),
+            ("/2/tool_result/tool_name", serde_json::json!("other-tool")),
+            ("/2/tool_result/success", serde_json::json!(false)),
+            ("/2/tool_result/success", serde_json::Value::Null),
+        ] {
+            let mut changed = serde_json::to_value(&structured).expect("fixture");
+            *changed.pointer_mut(pointer).expect("semantic field") = replacement;
+            let changed =
+                serde_json::from_value::<Vec<ChatMessage>>(changed).expect("typed history");
+            assert_ne!(
+                agent
+                    .response_cache_key_for_messages(&changed, "test-model", None)
+                    .expect("cache key"),
+                structured_key,
+                "changing {pointer} must not reuse a response for another request"
+            );
+        }
+        let dated: Vec<_> = structured
+            .iter()
+            .cloned()
+            .map(|message| message.with_timestamp(1_800_000_000_000))
+            .collect();
+        assert_eq!(
+            agent.response_cache_key_for_messages(&dated, "test-model", None),
+            Some(structured_key),
+            "timestamps alone must preserve cache hits"
+        );
+        for index in 0..structured.len() {
+            let mut with_attachment = structured.clone();
+            with_attachment[index]
+                .attachments
+                .push(zeroclaw_api::media::AttachmentReference {
+                    target: "fixture.png".into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                });
+            assert!(
+                agent
+                    .response_cache_key_for_messages(&with_attachment, "test-model", None)
+                    .is_none(),
+                "explicit attachments bypass caching in every message role"
+            );
+        }
 
         let mut activated = crate::tools::ActivatedToolSet::new();
         activated.activate("echo".into(), Arc::new(MockTool));

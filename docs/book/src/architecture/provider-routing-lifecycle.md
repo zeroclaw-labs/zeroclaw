@@ -285,6 +285,13 @@ Invalid fallback declarations have two different boundaries. Dangling references
 
 ## Streaming and replay boundary
 
+The runtime's optional response cache keys the literal message roles and bodies,
+explicit tool calls and results, reasoning metadata, and attachment references.
+Message timestamps are deliberately excluded so otherwise identical requests
+can reuse a cached response. Explicit attachments bypass caching because their
+contents can change behind a reference. Existing image-marker bypass remains
+until the active marker producers are replaced in the typed media cutover.
+
 Streaming deliberately has a narrower retry contract than non-streaming calls:
 
 1. `ReliableModelProvider` chooses the first ordered entry that supports the requested stream capabilities and is not cooling down.
