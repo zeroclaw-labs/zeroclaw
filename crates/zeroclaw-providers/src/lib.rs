@@ -1002,125 +1002,7 @@ pub fn options_for_provider_ref(
     }
 }
 
-fn is_secret_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
-}
-
-fn token_end(input: &str, from: usize) -> usize {
-    let mut end = from;
-    for (i, c) in input[from..].char_indices() {
-        if is_secret_char(c) {
-            end = from + i + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    end
-}
-
-/// Remove credentials from HTTP(S) URLs embedded in error text.
-///
-/// Query and fragment punctuation cannot safely identify where a credential
-/// ends: commas, apostrophes, and parentheses are all legal data. Treat the
-/// URL's entire non-whitespace query or fragment tail as sensitive instead.
-/// This also covers credential parameter names that the sanitizer does not know
-/// about. URL userinfo is likewise always sensitive and is replaced as one unit
-/// while retaining the host and path needed for an actionable endpoint
-/// diagnostic.
-fn scrub_url_credentials(input: &str) -> String {
-    let lowercase = input.to_ascii_lowercase();
-    let mut scrubbed = String::with_capacity(input.len());
-    let mut cursor = 0;
-
-    while cursor < input.len() {
-        let remaining = &input[cursor..];
-        let remaining_lowercase = &lowercase[cursor..];
-        let next_http = remaining_lowercase.find("http://");
-        let next_https = remaining_lowercase.find("https://");
-        let Some(relative_url_start) = (match (next_http, next_https) {
-            (Some(http), Some(https)) => Some(http.min(https)),
-            (Some(http), None) => Some(http),
-            (None, Some(https)) => Some(https),
-            (None, None) => None,
-        }) else {
-            scrubbed.push_str(remaining);
-            break;
-        };
-        let url_start = cursor + relative_url_start;
-        scrubbed.push_str(&input[cursor..url_start]);
-
-        let url_tail = &input[url_start..];
-        let url_end = url_start + url_tail.find(char::is_whitespace).unwrap_or(url_tail.len());
-        let url_token = &input[url_start..url_end];
-        let sensitive_suffix_start = [url_token.find('?'), url_token.find('#')]
-            .into_iter()
-            .flatten()
-            .min();
-        let without_query_or_fragment =
-            sensitive_suffix_start.map_or(url_token, |suffix_start| &url_token[..suffix_start]);
-        let scheme_end = without_query_or_fragment
-            .find("://")
-            .map_or(0, |separator| separator + 3);
-        let authority_end = without_query_or_fragment[scheme_end..]
-            .find('/')
-            .map_or(without_query_or_fragment.len(), |end| scheme_end + end);
-        let authority = &without_query_or_fragment[scheme_end..authority_end];
-        if let Some(userinfo_end) = authority.rfind('@') {
-            scrubbed.push_str(&without_query_or_fragment[..scheme_end]);
-            scrubbed.push_str("[REDACTED]@");
-            scrubbed.push_str(&without_query_or_fragment[scheme_end + userinfo_end + 1..]);
-        } else {
-            scrubbed.push_str(without_query_or_fragment);
-        }
-        cursor = url_end;
-    }
-
-    scrubbed
-}
-
-/// Scrub known secret-like token prefixes from model_provider error strings.
-/// Provider API-key prefixes come from the same canonical table used for
-/// credential-family validation; non-provider prefixes cover Slack, GitHub,
-/// and Google/Gemini credentials. Complete query strings and fragments are
-/// removed from embedded HTTP(S) URLs because either suffix may carry
-/// credentials under provider-specific names.
-pub fn scrub_secret_patterns(input: &str) -> String {
-    const NON_PROVIDER_SECRET_PREFIXES: &[&str] = &[
-        "xoxb-",
-        "xoxp-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "github_pat_",
-        "AIza",
-    ];
-
-    let mut scrubbed = scrub_url_credentials(input);
-
-    for prefix in KEY_PREFIX_MODEL_PROVIDERS
-        .iter()
-        .map(|(prefix, _)| *prefix)
-        .chain(NON_PROVIDER_SECRET_PREFIXES.iter().copied())
-    {
-        let mut search_from = 0;
-        while let Some(rel) = scrubbed[search_from..].find(prefix) {
-            let start = search_from + rel;
-            let content_start = start + prefix.len();
-            let end = token_end(&scrubbed, content_start);
-
-            // Bare prefixes like "sk-" should not stop future scans.
-            if end == content_start {
-                search_from = content_start;
-                continue;
-            }
-
-            scrubbed.replace_range(start..end, "[REDACTED]");
-            search_from = start + "[REDACTED]".len();
-        }
-    }
-
-    scrubbed
-}
+pub use zeroclaw_infra::redact::scrub_secret_patterns;
 
 pub(crate) fn truncate_api_error(input: &str) -> String {
     if input.chars().count() <= MAX_API_ERROR_CHARS {
@@ -1465,21 +1347,7 @@ fn resolve_model_provider_credential(
         .map(ToString::to_string)
 }
 
-/// Single source of truth for `(key_prefix, canonical_model_provider_family)`
-/// pairs used by `check_api_key_prefix`. Order matters: longer prefixes
-/// must come before shorter ones that share a head (`sk-ant-` and `sk-or-`
-/// must precede `sk-`).
-const KEY_PREFIX_MODEL_PROVIDERS: &[(&str, &str)] = &[
-    ("sk-ant-", "anthropic"),
-    ("sk-or-", "openrouter"),
-    ("sk-", "openai"),
-    ("gsk_", "groq"),
-    ("pplx-", "perplexity"),
-    ("xai-", "xai"),
-    ("nvapi-", "nvidia"),
-    ("KEY-", "telnyx"),
-    ("zcr_", "zerorouter"),
-];
+use zeroclaw_infra::redact::KEY_PREFIX_MODEL_PROVIDERS;
 
 fn check_api_key_prefix(model_provider_name: &str, key: &str) -> Option<&'static str> {
     let likely_model_provider = KEY_PREFIX_MODEL_PROVIDERS
