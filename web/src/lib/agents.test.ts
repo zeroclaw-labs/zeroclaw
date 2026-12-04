@@ -147,3 +147,54 @@ test('memory backend label mirrors the daemon fallback for an unknown install-wi
     label: 'markdown (inherited)',
   });
 });
+
+test('memory backend label treats every inert selector as inherited', () => {
+  for (const selector of ['postgres', 'qdrant', 'lucid']) {
+    assert.deepEqual(memoryBackendDisplay(selector, 'postgres.default', 'inherited'), {
+      state: 'inert',
+      selector,
+      owns: false,
+      effective: 'postgres',
+      label: 'postgres (inherited)',
+    });
+  }
+});
+
+test('memory backend label treats unset and sqlite selectors as inherited', () => {
+  for (const selector of ['', 'sqlite']) {
+    assert.deepEqual(memoryBackendDisplay(selector, 'postgres.default', 'inherited'), {
+      state: 'inherit',
+      selector: selector || null,
+      owns: false,
+      effective: 'postgres',
+      label: 'postgres (inherited)',
+    });
+  }
+});
+
+test('memory backend label prefers unknown over an inert selector', () => {
+  assert.deepEqual(memoryBackendDisplay('qdrant', '', 'inherited'), {
+    state: 'unknown',
+    selector: 'qdrant',
+    owns: false,
+    effective: null,
+    label: 'inherited',
+  });
+});
+
+test('memory backend label keeps overrides without an install-wide backend', () => {
+  assert.deepEqual(memoryBackendDisplay('markdown', '', 'inherited'), {
+    state: 'override',
+    selector: 'markdown',
+    owns: true,
+    effective: 'markdown',
+    label: 'markdown',
+  });
+  assert.deepEqual(memoryBackendDisplay('none', 'custom.default', 'inherited'), {
+    state: 'override',
+    selector: 'none',
+    owns: true,
+    effective: 'none',
+    label: 'none',
+  });
+});
