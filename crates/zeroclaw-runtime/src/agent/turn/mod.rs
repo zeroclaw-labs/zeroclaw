@@ -174,6 +174,13 @@ pub(crate) fn retained_context_snapshot_with_memory(
         retained_messages: durable_context_snapshot(history, breadcrumb, injected)
             .messages
             .into_iter()
+            .filter(|message| {
+                !matches!(
+                    message,
+                    zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
+                        if chat.role == "system"
+                )
+            })
             .map(|message| match message {
                 zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
                     text,
@@ -207,12 +214,17 @@ pub(crate) fn durable_context_snapshot(
                 },
             )
             .into_iter()
-            .filter(|message| {
-                !matches!(
-                    message,
+            .enumerate()
+            // The engine owns the first system row as its live prompt. Later
+            // system rows may be committed context summaries and must survive
+            // a repair; their provenance is positional, never text-matched.
+            .filter_map(|(index, message)| {
+                (!(index == 0 && matches!(
+                    &message,
                     zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
                         if chat.role == "system"
-                )
+                )))
+                .then_some(message)
             })
             .collect(),
         history_has_trim_breadcrumb: Some(breadcrumb),
