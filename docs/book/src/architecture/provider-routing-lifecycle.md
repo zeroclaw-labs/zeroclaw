@@ -230,7 +230,7 @@ protocol signals each adapter accepts as completion.
 
 ## Construction and selection
 
-GLM, Telnyx and the Kilo CLI bridge project explicit assistant calls and
+Telnyx and the Kilo CLI bridge project explicit assistant calls and
 tool results through a shared request-only text renderer. Adjacent results form one
 user-role protocol message with their declared attachments and outcomes; normal
 user messages remain separate. The Kilo bridge selects the final user message
