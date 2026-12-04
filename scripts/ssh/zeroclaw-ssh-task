@@ -4,6 +4,7 @@ import hashlib
 import gettext
 import concurrent.futures
 import json
+import logging
 import os
 import pathlib
 import re
@@ -201,8 +202,14 @@ class Pool:
                     pass
                 # The master can exit before its ProxyCommand or ProxyJump.
                 signal_group(signal.SIGKILL)
-                process.wait(timeout=3)
-                entry['group_stopped'] = True
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    # A stuck supervisor must not prevent cleanup of other
+                    # task-owned transports. Leave it eligible for a retry.
+                    logging.getLogger(__name__).warning('ssh_task_supervisor_exit_timeout')
+                else:
+                    entry['group_stopped'] = True
             entry['log'].close()
             pathlib.Path(entry['path']).unlink(missing_ok=True)
 
@@ -250,6 +257,9 @@ def read_message(peer):
 
 
 def serve(directory):
+    idle = int(os.environ.get('ZEROCLAW_SSH_IDLE_TIMEOUT_SECS', str(IDLE_SECONDS)))
+    if not 1 <= idle <= 86400:
+        raise ValueError(translate('SSH idle timeout must be between 1 and 86400 seconds'))
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, exist_ok=True)
     info = ROOT.lstat()
@@ -259,9 +269,6 @@ def serve(directory):
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(str(directory / 'broker'))
     listener.listen(32)
-    idle = int(os.environ.get('ZEROCLAW_SSH_IDLE_TIMEOUT_SECS', str(IDLE_SECONDS)))
-    if not 1 <= idle <= 86400:
-        raise ValueError(translate('SSH idle timeout must be between 1 and 86400 seconds'))
     pool = Pool(directory, idle=idle)
     selector = selectors.DefaultSelector()
     selector.register(listener, selectors.EVENT_READ)
