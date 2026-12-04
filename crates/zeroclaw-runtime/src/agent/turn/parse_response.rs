@@ -644,7 +644,7 @@ mod argument_preservation_tests {
             ChatResponse {
                 text: None,
                 tool_calls: vec![ToolCall {
-                    id: "call-test".into(),
+                    id: String::new(),
                     name,
                     arguments: arguments.to_string(),
                     extra_content: None,
@@ -680,7 +680,7 @@ mod argument_preservation_tests {
     }
 
     #[tokio::test]
-    async fn idless_text_call_reuses_admitted_identity_for_events_and_native_history() {
+    async fn missing_call_identity_is_shared_by_parsing_events_and_history() {
         let spec = || ToolSpec::new("test_tool", "test", json!({"type":"object"}));
         let interpreted = interpret(spec(), json!({}), false, true).await;
         let next = interpret(spec(), json!({}), false, true).await;
@@ -717,6 +717,13 @@ mod argument_preservation_tests {
                 other => panic!("unexpected event: {other:?}"),
             }
         }
+
+        let native = interpret(spec(), json!({}), true, true).await;
+        let id = &native.native_tool_calls[0].id;
+        assert!(!id.is_empty());
+        assert_eq!(native.tool_calls[0].tool_call_id.as_ref(), Some(id));
+        let history: Value = serde_json::from_str(&native.assistant_history_content).unwrap();
+        assert_eq!(history["tool_calls"][0]["id"], *id);
     }
 
     #[tokio::test]
