@@ -471,7 +471,12 @@ pub(crate) async fn prepare_tool_calls(
         } else {
             None
         };
-        let gate = gate_tool_approval(ctx, &tool_name, &tool_args, iteration, position);
+        // The kernel gate owns channel/CLI futures and capture callbacks. Keep
+        // that state off the turn worker stack just like the physical tool
+        // future is kept off the executor stack.
+        let gate = Box::pin(gate_tool_approval(
+            ctx, &tool_name, &tool_args, iteration, position,
+        ));
         let gate_result = match native_prepared.as_ref() {
             Some(prepared) => {
                 zeroclaw_api::session_events::capture::scope_tool_preparation(
