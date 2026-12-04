@@ -8,7 +8,7 @@ use super::context::TurnCtx;
 use super::events::StreamDelta;
 use super::redact::scrub_credentials;
 use crate::agent::tool_execution::ToolExecutionOutcome;
-use crate::approval::{ApprovalRequest, ApprovalResponse};
+use crate::approval::ApprovalRequest;
 use std::io;
 use tokio::sync::mpsc::Sender;
 use zeroclaw_api::channel::Channel;
