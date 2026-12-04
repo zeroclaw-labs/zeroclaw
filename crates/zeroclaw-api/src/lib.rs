@@ -34,7 +34,6 @@ pub mod tool;
 pub mod tool_carrier;
 pub mod tts;
 pub mod turn_stop;
-pub mod vad;
 pub mod webhook;
 
 tokio::task_local! {

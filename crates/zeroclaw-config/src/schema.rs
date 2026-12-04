@@ -17171,10 +17171,6 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub voice_wake: HashMap<String, VoiceWakeConfig>,
-    /// Voice duplex instances (`[channels.voice_duplex.<alias>]`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[nested]
-    pub voice_duplex: HashMap<String, VoiceDuplexConfig>,
     /// MQTT channel instances (`[channels.mqtt.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17538,7 +17534,6 @@ impl ChannelsConfig {
             || self.bluesky.values().any(|c| c.enabled)
             || self.voice_call.values().any(|c| c.enabled)
             || self.voice_wake.values().any(|c| c.enabled)
-            || self.voice_duplex.values().any(|c| c.enabled)
             || self.mqtt.values().any(|c| c.enabled)
             || self.amqp.values().any(|c| c.enabled)
             || self.filesystem.values().any(|c| c.enabled)
@@ -17553,7 +17548,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 33] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -17584,7 +17579,6 @@ impl ChannelsConfig {
             ("git", !self.git.is_empty(), true),
             ("voice_call", !self.voice_call.is_empty(), true),
             ("voice_wake", !self.voice_wake.is_empty(), false),
-            ("voice_duplex", !self.voice_duplex.is_empty(), false),
             ("mqtt", !self.mqtt.is_empty(), false),
             ("amqp", !self.amqp.is_empty(), false),
             ("filesystem", !self.filesystem.is_empty(), false),
@@ -17681,7 +17675,6 @@ impl Default for ChannelsConfig {
             git: HashMap::new(),
             voice_call: HashMap::new(),
             voice_wake: HashMap::new(),
-            voice_duplex: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
             filesystem: HashMap::new(),
@@ -21864,25 +21857,6 @@ pub struct GitEventRoute {
     /// Route the event to the named SOP through channel-sourced SOP ingress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sop: Option<String>,
-}
-
-/// Voice duplex configuration (`[channels.voice_duplex]`).
-///
-/// Enables full-duplex voice event handling over WebSocket.
-/// When disabled (default), voice events are rejected as unknown types.
-#[derive(Debug, Clone, Serialize, Deserialize, Configurable, Default)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-pub struct VoiceDuplexConfig {
-    /// Whether this channel is active. The runtime only loads channels whose
-    /// `enabled = true`. Default: `false` so an operator who pastes a partial
-    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
-    /// live before the rest of its config is filled in.
-    #[serde(default)]
-    pub enabled: bool,
-    /// Tools excluded from this channel's tool spec. When set, these tools
-    /// are not exposed to the model when responding via this channel.
-    #[serde(default)]
-    pub excluded_tools: Vec<String>,
 }
 
 /// Voice wake word detection channel configuration.
@@ -36494,7 +36468,6 @@ auto_save = true
                 bluesky: HashMap::new(),
                 git: HashMap::new(),
                 voice_call: HashMap::new(),
-                voice_duplex: HashMap::new(),
                 voice_wake: HashMap::new(),
                 mqtt: HashMap::new(),
                 amqp: HashMap::new(),
@@ -39033,7 +39006,6 @@ access_token = "tok"
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
-            voice_duplex: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -39652,7 +39624,6 @@ allowed_numbers = ["+1", "+2"]
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
-            voice_duplex: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -56999,7 +56970,7 @@ model_provider = \"ollama.default\"
         undeliverable.sort_unstable();
         assert_eq!(
             undeliverable,
-            ["amqp", "filesystem", "mqtt", "voice_duplex", "voice_wake"],
+            ["amqp", "filesystem", "mqtt", "voice_wake"],
             "only input-only transports may be non-deliverable; update channel_presence and is_channel_deliverable together"
         );
     }

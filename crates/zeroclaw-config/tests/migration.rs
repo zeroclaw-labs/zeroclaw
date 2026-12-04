@@ -1856,22 +1856,6 @@ allowed_rooms = ["!ops:matrix.org"]
 }
 
 #[test]
-fn v2_channels_voice_duplex_block_alias_wraps() {
-    let raw = r#"
-default_provider = "openai"
-default_model = "gpt-4o-mini"
-
-[channels_config.voice_duplex]
-enabled = false
-"#;
-    let cfg = migrate_to_current(raw)
-        .expect("voice_duplex flat V2 block must alias-wrap, not deserialize as flat struct");
-    // enabled = false drops the block entirely (T7 enabled-keep filter),
-    // so we just assert the migration succeeded.
-    assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
-}
-
-#[test]
 fn v2_channels_voice_wake_block_alias_wraps() {
     let raw = r#"
 default_provider = "openai"
