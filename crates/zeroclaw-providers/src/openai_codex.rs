@@ -4291,6 +4291,22 @@ data: [DONE]
     }
 
     #[test]
+    fn responses_input_uses_declared_image_without_scanning_literal_marker_text() {
+        let text = "literal [IMAGE:data:image/png;base64,not-the-attachment]";
+        let image = "data:image/png;base64,cHJvdmlkZXItZml4dHVyZQ==";
+        let message = ChatMessage::user(text).with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: image.into(),
+            },
+        ]);
+        let (_, input) = build_responses_input(&[message], "gpt-5");
+        assert_eq!(input[0]["content"][0]["text"], text);
+        assert_eq!(input[0]["content"][1]["image_url"], image);
+        assert_eq!(input[0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn build_responses_input_preserves_text_only_messages() {
         let messages = vec![ChatMessage::user("Hello without images")];
         let (_, input) = build_responses_input(&messages, "gpt-5");

@@ -1739,7 +1739,7 @@ pub fn parse_user_message_image_refs(content: &str) -> (String, Vec<String>) {
 /// message already carries explicit attachments; the string helper above is
 /// retained for legacy serialized histories only.
 pub fn parse_user_message(message: &ChatMessage) -> (String, Vec<String>) {
-    if !message.attachments.is_empty() {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
         return (
             message.content.clone(),
             message
@@ -2673,6 +2673,26 @@ fn trim_image_markers(text: &str, drop_here: usize) -> String {
 /// mirroring [`strip_tool_result_image_markers`] and
 /// [`normalize_carrier_attachments`].
 fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
+    if !message.attachments.is_empty() {
+        let mut dropped = 0;
+        let attachments = message
+            .attachments
+            .iter()
+            .filter(|attachment| {
+                if attachment.kind == AttachmentKind::Image && dropped < drop_here {
+                    dropped += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        return ChatMessage {
+            attachments,
+            ..message.clone()
+        };
+    }
     // A declared carrier drops its oldest image attachments at the fixed
     // position; the body is never touched. Non-image attachments always
     // survive the image cap.
