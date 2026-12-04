@@ -282,7 +282,8 @@ impl Harness {
         tools
             .prepare(ToolPreparationIntent {
                 proposed_name: "shell".into(),
-                provider_call_id: (!text_protocol).then(|| "call-1".into()),
+                tool_call_id: "call-1".into(),
+                proposal_index: 0,
                 name: "shell".into(),
                 arguments: execution_arguments,
                 approval_requirement: "prompt".into(),
@@ -373,7 +374,8 @@ async fn proposal_still_requires_current_provider_call_identity() {
             tools
                 .prepare(ToolPreparationIntent {
                     proposed_name: "shell".into(),
-                    provider_call_id: Some("call-1".into()),
+                    tool_call_id: "call-1".into(),
+                    proposal_index: 0,
                     name: "shell".into(),
                     arguments: serde_json::json!({"command":"true"}),
                     approval_requirement: "prompt".into(),
@@ -386,7 +388,8 @@ async fn proposal_still_requires_current_provider_call_identity() {
                     tools
                         .prepare(ToolPreparationIntent {
                             proposed_name: name.into(),
-                            provider_call_id: Some(id.into()),
+                            tool_call_id: id.into(),
+                            proposal_index: 0,
                             name: "shell".into(),
                             arguments: serde_json::json!({"command":"true"}),
                             approval_requirement: "prompt".into(),
@@ -396,6 +399,161 @@ async fn proposal_still_requires_current_provider_call_identity() {
                         .is_err()
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn idless_native_calls_keep_distinct_origins_and_resolved_execution_ids() {
+    for backend in ["sqlite", "jsonl"] {
+        for provider_id in [None, Some(""), Some(" \t")] {
+            let h = Harness::new(backend);
+            let observer = h
+                .owner
+                .provider_capture(
+                    h.stream,
+                    h.branch.clone(),
+                    h.turn.clone(),
+                    h.context.clone(),
+                    h.authority.clone(),
+                )
+                .admit(ProviderDispatchIntent {
+                    requested_route: None,
+                    previous_attempt_event_id: None,
+                    tool_round_policy: zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                    thinking: None,
+                    provider_ref: "fixture".into(),
+                    model: "model".into(),
+                    messages: vec![],
+                    tools: None,
+                    temperature: None,
+                })
+                .await
+                .unwrap();
+            let text = PayloadRecord::new(
+                PayloadId::new(),
+                "session.text/v1".into(),
+                b"interleaved text".to_vec(),
+            )
+            .unwrap();
+            let mut payloads = vec![text.clone()];
+            let mut blocks = Vec::new();
+            for index in 0..2 {
+                let args = PayloadRecord::json(
+                    "session.tool-arguments/v1",
+                    &serde_json::json!({"command":format!("raw-{index}")}),
+                )
+                .unwrap();
+                let call = PayloadRecord::json(
+                    "session.tool-call/v1",
+                    &serde_json::json!({
+                        "name":"shell", "provider_call_id":provider_id,
+                        "arguments_ref":StoredPayloadRef::from(&args),
+                    }),
+                )
+                .unwrap();
+                blocks.push(ResponseBlock::Text {
+                    text_ref: StoredPayloadRef::from(&text),
+                });
+                blocks.push(ResponseBlock::ToolCall {
+                    tool_call_ref: StoredPayloadRef::from(&call),
+                });
+                payloads.extend([args, call]);
+            }
+            let response = PayloadRecord::json(
+                "session.response/v1",
+                &ProviderResponsePayload {
+                    blocks,
+                    completion: ContentCompletion::Complete,
+                    finish_evidence_ref: None,
+                    usage_ref: None,
+                    reasoning_absence: Some("not_returned".into()),
+                },
+            )
+            .unwrap();
+            let response_ref = StoredPayloadRef::from(&response);
+            payloads.push(response);
+            observer
+                .observe(
+                    EventData::ProviderAttemptCompleted {
+                        response_ref,
+                        served_attribution_ref: None,
+                        last_progress_event_id: None,
+                    },
+                    payloads,
+                )
+                .await
+                .unwrap();
+            let admission = h.owner.tool_capture(
+                h.stream,
+                h.branch.clone(),
+                h.turn.clone(),
+                h.authority.clone(),
+            );
+            for proposal_index in 0..2 {
+                admission.prepare(ToolPreparationIntent {
+                    proposed_name:"shell".into(), tool_call_id:format!("host-{proposal_index}"), proposal_index,
+                    name:"shell".into(), arguments:serde_json::json!({"command":format!("recovered-{proposal_index}")}),
+                    approval_requirement:"not_required".into(), trusted_route:serde_json::json!({}),
+                }).await.expect("generated ID associates by native call ordinal");
+            }
+            let head = h.store.head(&h.stream).unwrap();
+            assert!(
+                admission
+                    .prepare(ToolPreparationIntent {
+                        proposed_name: "shell".into(),
+                        tool_call_id: "host-outside".into(),
+                        proposal_index: 2,
+                        name: "shell".into(),
+                        arguments: serde_json::json!({}),
+                        approval_requirement: "not_required".into(),
+                        trusted_route: serde_json::json!({}),
+                    })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(h.store.head(&h.stream).unwrap(), head);
+            let events = h.events();
+            let origins: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event.body.data {
+                    EventData::ToolCallProposed { block_index, .. } => Some(block_index),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                origins,
+                [1, 3],
+                "a batch ordinal is not an output block index"
+            );
+            let ids: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.body.data {
+                    EventData::PolicyDecisionRecorded {
+                        final_action_ref, ..
+                    } => {
+                        let PayloadRead::Present(payload) =
+                            h.store.read_payload(&final_action_ref.payload_id).unwrap()
+                        else {
+                            panic!("committed action missing");
+                        };
+                        Some(
+                                serde_json::from_slice::<serde_json::Value>(&payload.body).unwrap()
+                                    ["tool_call_id"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned(),
+                            )
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, ["host-0", "host-1"]);
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| event.body.kind() == EventKind::ToolEffectStarted)
+            );
         }
     }
 }
@@ -1234,7 +1392,8 @@ async fn approval_resolution_rejects_another_invocations_delivered_reply() {
             )
             .prepare(ToolPreparationIntent {
                 proposed_name: "shell".into(),
-                provider_call_id: Some("call-1".into()),
+                tool_call_id: "call-1".into(),
+                proposal_index: 0,
                 name: "shell".into(),
                 arguments: serde_json::json!({"command":"true"}),
                 approval_requirement: "prompt".into(),

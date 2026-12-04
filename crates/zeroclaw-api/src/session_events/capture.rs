@@ -352,7 +352,13 @@ pub fn current_provider_admission() -> Option<Arc<dyn ProviderAdmissionPort>> {
 #[derive(Clone, Debug)]
 pub struct ToolPreparationIntent {
     pub proposed_name: String,
-    pub provider_call_id: Option<String>,
+    /// The runtime's resolved execution identity. This equals the provider ID
+    /// when one was supplied; otherwise the runtime creates it once.
+    pub tool_call_id: String,
+    /// Position in the interpreted call batch. Native responses use this
+    /// ordinal to distinguish same-name calls without provider IDs. Text
+    /// proposals remain anchored to their original text block.
+    pub proposal_index: usize,
     pub name: String,
     pub arguments: Value,
     pub approval_requirement: String,

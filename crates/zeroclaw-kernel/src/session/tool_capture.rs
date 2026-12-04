@@ -105,15 +105,22 @@ impl ToolScope {
                 serde_json::from_slice(&self.payload(response_ref)?)?;
             let mut text = String::new();
             let mut text_index = None;
+            let mut native_calls = 0;
             for (index, block) in response.blocks.iter().enumerate() {
                 match block {
                     ResponseBlock::ToolCall { tool_call_ref } => {
+                        let ordinal = native_calls;
+                        native_calls += 1;
+                        if ordinal != intent.proposal_index {
+                            continue;
+                        }
                         let call: serde_json::Value =
                             serde_json::from_slice(&self.payload(tool_call_ref)?)?;
                         if call["name"].as_str() == Some(&intent.proposed_name)
-                            && intent.provider_call_id.as_ref().is_none_or(|id| {
-                                call["provider_call_id"].as_str() == Some(id.as_str())
-                            })
+                            && call["provider_call_id"]
+                                .as_str()
+                                .filter(|id| !id.trim().is_empty())
+                                .is_none_or(|id| id == intent.tool_call_id)
                         {
                             return Ok((event.event_id.clone(), index));
                         }
@@ -126,20 +133,17 @@ impl ToolScope {
                     _ => {}
                 }
             }
-            if let Some(index) = text_index {
+            if native_calls == 0
+                && let Some(index) = text_index
+            {
                 let (_, calls) = zeroclaw_tool_call_parser::parse_tool_calls(&text);
                 if calls.iter().any(|call| {
                     call.name == intent.proposed_name
-                        // Text protocols may omit an ID; runtime creates one
-                        // for typed history. Only compare IDs when both the
-                        // provider response and preparation carry one. An
-                        // explicit provider ID must still match exactly.
-                        && call.tool_call_id.as_ref().is_none_or(|provider_id| {
-                            intent
-                                .provider_call_id
-                                .as_ref()
-                                .is_none_or(|id| id == provider_id)
-                        })
+                        // Runtime may filter unknown text-protocol tools, so
+                        // its batch ordinal is not an index into this parser.
+                        && call.tool_call_id.as_deref()
+                            .filter(|id| !id.trim().is_empty())
+                            .is_none_or(|id| id == intent.tool_call_id)
                 }) {
                     return Ok((event.event_id.clone(), index));
                 }
@@ -156,6 +160,10 @@ impl ToolAdmissionPort for ToolScope {
         &self,
         intent: ToolPreparationIntent,
     ) -> anyhow::Result<Arc<dyn PreparedToolPort>> {
+        anyhow::ensure!(
+            !intent.tool_call_id.trim().is_empty(),
+            "tool_preparation_identity_missing"
+        );
         let scope = Arc::new(ToolScope {
             owner: Arc::clone(&self.owner),
             stream: self.stream,
@@ -172,7 +180,7 @@ impl ToolAdmissionPort for ToolScope {
                 let invocation = InvocationId::new();
                 let proposal = work_scope.event(&invocation,EventData::ToolCallProposed {provider_result_event_id,block_index})?;
                 let arguments = PayloadRecord::json("session.tool-arguments/v1",&intent.arguments)?;
-                let action = PayloadRecord::json("session.tool-call/v1",&serde_json::json!({"name":intent.name,"arguments_ref":StoredPayloadRef::from(&arguments)}))?;
+                let action = PayloadRecord::json("session.tool-call/v1",&serde_json::json!({"name":intent.name,"tool_call_id":intent.tool_call_id,"arguments_ref":StoredPayloadRef::from(&arguments)}))?;
                 let current=work_scope.resolver.tool_authority_evidence(&work_scope.stream,&intent.name)?;
                 let authority = PayloadRecord::json("session.authority/v1",&serde_json::json!({"approval_observation":{"requirement":intent.approval_requirement,"source":"current_approval_manager"},"admission":current}))?;
                 let route = PayloadRecord::json("session.route/v1",&intent.trusted_route)?;

@@ -188,12 +188,16 @@ impl TurnExecutorPort for ContextExecutor {
             .await?;
         let tools = zeroclaw_api::session_events::capture::current_tool_admission()
             .expect("admitted tools");
-        for (id, approved) in [("pending-call", false), ("approved-call", true)] {
+        for (proposal_index, (id, approved)) in [("pending-call", false), ("approved-call", true)]
+            .into_iter()
+            .enumerate()
+        {
             let prepared = tools
                 .prepare(
                     zeroclaw_api::session_events::capture::ToolPreparationIntent {
                         proposed_name: "shell".into(),
-                        provider_call_id: Some(id.into()),
+                        tool_call_id: id.into(),
+                        proposal_index,
                         name: "shell".into(),
                         arguments: serde_json::json!({"command":"true"}),
                         approval_requirement: "prompt".into(),

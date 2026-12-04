@@ -218,25 +218,14 @@ pub(crate) async fn invalidate_prepared_tools(
 }
 
 async fn prepare_native_tool(
-    ctx: &TurnCtx<'_>,
-    proposed: &ParsedToolCall,
-    name: &str,
-    arguments: &serde_json::Value,
-    requirement: &str,
+    intent: impl FnOnce() -> zeroclaw_api::session_events::capture::ToolPreparationIntent,
 ) -> anyhow::Result<Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>> {
     use zeroclaw_api::session_events::capture;
     let Some(admission) = capture::current_tool_admission() else {
         return Ok(None);
     };
     admission
-        .prepare(capture::ToolPreparationIntent {
-            proposed_name: proposed.name.clone(),
-            provider_call_id: proposed.tool_call_id.clone(),
-            name: name.into(),
-            arguments: arguments.clone(),
-            approval_requirement: requirement.into(),
-            trusted_route: serde_json::json!({"provider_ref":ctx.provider_name,"model":ctx.model}),
-        })
+        .prepare(intent())
         .await
         .map(Some)
         .map_err(capture::capture_stopped)
@@ -279,6 +268,17 @@ pub(crate) async fn prepare_tool_calls(
             let mut tool_name = call.name.clone();
             let mut tool_args = call.arguments.clone();
             let call_id = super::events::resolve_tool_call_id(call);
+            let intent_for = |name: &str, arguments: &serde_json::Value, requirement: &str| {
+                zeroclaw_api::session_events::capture::ToolPreparationIntent {
+                    proposed_name: call.name.clone(),
+                    tool_call_id: call_id.clone(),
+                    proposal_index: idx,
+                    name: name.into(),
+                    arguments: arguments.clone(),
+                    approval_requirement: requirement.into(),
+                    trusted_route: serde_json::json!({"provider_ref":ctx.provider_name,"model":ctx.model}),
+                }
+            };
             let hook_context = crate::hooks::tool_call_hook_context(ctx.turn_id, iteration, idx);
             current_hook_context = Some((hook_context.clone(), tool_name.clone()));
             if let Some(hooks) = ctx.hooks {
@@ -291,7 +291,7 @@ pub(crate) async fn prepare_tool_calls(
                     .await
                 {
                     crate::hooks::HookResult::Cancel(reason) => {
-                        prepare_native_tool(ctx, call, &tool_name, &tool_args, "hook_cancelled").await?;
+                        prepare_native_tool(|| intent_for(&tool_name, &tool_args, "hook_cancelled")).await?;
                         // The before phase ran, so this context's only terminal
                         // lifecycle operation is abandonment.
                         abandon_prepared_context(ctx, &hook_context, &tool_name).await;
@@ -374,7 +374,7 @@ pub(crate) async fn prepare_tool_calls(
                     anyhow::Error::msg(crate::i18n::get_required_cli_string("turn-tool-capture-duplicate-call")),
                 ));
             }
-            let mut native_prepared = prepare_native_tool(ctx, call, &tool_name, &tool_args, requirement).await?;
+            let mut native_prepared = prepare_native_tool(|| intent_for(&tool_name, &tool_args, requirement)).await?;
             if let Some(prepared) = native_prepared.as_ref() {
                 prepared_tools.push((call_id.clone(), Arc::clone(prepared)));
             }
@@ -1999,7 +1999,14 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["approved", "prompt", "hook_cancelled"]
             );
-            assert_eq!(intents[0].provider_call_id.as_deref(), Some("call-normal"));
+            assert_eq!(intents[0].tool_call_id, "call-normal");
+            assert_eq!(
+                intents
+                    .iter()
+                    .map(|intent| intent.proposal_index)
+                    .collect::<Vec<_>>(),
+                [0, 1, 2]
+            );
             assert_eq!(
                 intents[0].trusted_route,
                 serde_json::json!({"provider_ref":"test","model":"test-model"})
