@@ -171,21 +171,9 @@ pub(crate) fn retained_context_snapshot_with_memory(
         // Reuse the Agent's canonical replay path so native tool calls/results
         // stay typed and the owner-tracked memory provenance is honored by the
         // caller that has it. This is deliberately not a role-only projection.
-        retained_messages: injected
-            .map_or_else(
-                || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |(preamble, index)| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
-                },
-            )
+        retained_messages: durable_context_snapshot(history, breadcrumb, injected)
+            .messages
             .into_iter()
-            .filter(|message| {
-                !matches!(
-                    message,
-                    zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
-                        if chat.role == "system"
-                )
-            })
             .map(|message| match message {
                 zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
                     text,
@@ -200,6 +188,34 @@ pub(crate) fn retained_context_snapshot_with_memory(
             })
             .collect(),
         breadcrumb,
+    }
+}
+
+/// Canonical working context, including provider replay reasoning. Transport
+/// snapshots derive their display projection from this value.
+pub(crate) fn durable_context_snapshot(
+    history: &[ChatMessage],
+    breadcrumb: bool,
+    injected: Option<(&str, usize)>,
+) -> zeroclaw_api::session_events::capture::ContextSnapshot {
+    zeroclaw_api::session_events::capture::ContextSnapshot {
+        messages: injected
+            .map_or_else(
+                || crate::agent::Agent::replay_loop_messages_for_retention(history),
+                |(preamble, index)| {
+                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
+                },
+            )
+            .into_iter()
+            .filter(|message| {
+                !matches!(
+                    message,
+                    zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
+                        if chat.role == "system"
+                )
+            })
+            .collect(),
+        history_has_trim_breadcrumb: Some(breadcrumb),
     }
 }
 
@@ -3102,6 +3118,12 @@ async fn run_tool_call_loop_impl<'a>(
                 // turn fails) — project them now so the gateway ledger stays
                 // complete.
                 emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
+                // A durable capture failure is authoritative: keep the original
+                // error and stop before model-failure recording or any retry /
+                // context-recovery classifier can reinterpret its cause.
+                if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                    return Err(e);
+                }
                 record_llm_failure(&ctx, provider_request_model, llm_started_at, iteration, &e);
                 let recovered = try_recover_context_overflow(
                     injected_memory_preamble,
@@ -3116,7 +3138,7 @@ async fn run_tool_call_loop_impl<'a>(
                     turn_id,
                     &mut turn_state.crumb_present,
                 )
-                .await;
+                .await?;
                 if recovered.recovered() {
                     continue;
                 }

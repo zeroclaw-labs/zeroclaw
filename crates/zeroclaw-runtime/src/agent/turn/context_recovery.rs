@@ -89,8 +89,25 @@ pub(crate) async fn try_recover_context_overflow(
     // `history_trim::insert_breadcrumb_deduped`); set when this recovery
     // inserts a fresh crumb so classification never depends on text.
     crumb_present: &mut bool,
-) -> ContextRecovery {
-    if zeroclaw_providers::reliable::is_context_window_exceeded(e) {
+) -> anyhow::Result<ContextRecovery> {
+    use zeroclaw_api::session_events::capture::{
+        ContextTransformIntent, capture_stopped, current_provider_admission, is_capture_stopped,
+    };
+    if is_capture_stopped(e) || !zeroclaw_providers::reliable::is_context_window_exceeded(e) {
+        return Ok(ContextRecovery::NotOverflow);
+    }
+    let capture = match current_provider_admission() {
+        Some(admission) => admission
+            .begin_context_transform(ContextTransformIntent {
+                reason_key: "context_overflow_repair".into(),
+                algorithm_version: "whole-turn-recovery/v1".into(),
+                budget: (estimate_history_tokens(history).saturating_mul(2) / 3) as u64,
+            })
+            .await
+            .map_err(capture_stopped)?,
+        None => None,
+    };
+    let outcome = async {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
@@ -237,9 +254,30 @@ pub(crate) async fn try_recover_context_overflow(
                 "Context overflow unrecoverable: only one turn left, cannot trim further"
             );
         }
-        return ContextRecovery::Unrecoverable;
+        ContextRecovery::Unrecoverable
     }
-    ContextRecovery::NotOverflow
+    .await;
+    if let Some(capture) = capture {
+        if outcome.recovered() {
+            let snapshot = super::durable_context_snapshot(
+                history,
+                *crumb_present,
+                injected_memory_preamble
+                    .as_ref()
+                    .map(|memory| (memory.preamble.as_str(), memory.index)),
+            );
+            capture
+                .complete_snapshot(snapshot)
+                .await
+                .map_err(capture_stopped)?;
+        } else {
+            capture
+                .failed(format!("context_retention_floor_prevents_recovery: {e:#}"))
+                .await
+                .map_err(capture_stopped)?;
+        }
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -290,7 +328,8 @@ mod tests {
                 "test",
                 &mut crumb,
             )
-            .await,
+            .await
+            .expect("context recovery capture"),
             ContextRecovery::Recovered
         );
         let first = rx.try_recv().unwrap();
@@ -345,7 +384,8 @@ mod tests {
                 "test",
                 &mut crumb,
             )
-            .await,
+            .await
+            .expect("context recovery capture"),
             ContextRecovery::Recovered
         );
         let second = rx.try_recv().unwrap();
@@ -389,6 +429,217 @@ mod tests {
             crumb_present,
         )
         .await
+        .expect("context recovery capture")
+    }
+
+    enum RecoveryObservation {
+        Started(zeroclaw_api::session_events::capture::ContextTransformIntent),
+        Completed(zeroclaw_api::session_events::capture::ContextSnapshot),
+        Failed(String),
+    }
+
+    struct RecoveryCapture {
+        observations: std::sync::Mutex<Vec<RecoveryObservation>>,
+        fail_at: &'static str,
+    }
+
+    struct RecoveryAdmission(std::sync::Arc<RecoveryCapture>);
+
+    #[async_trait::async_trait]
+    impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for RecoveryAdmission {
+        async fn admit(
+            &self,
+            _: zeroclaw_api::session_events::capture::ProviderDispatchIntent,
+        ) -> anyhow::Result<
+            std::sync::Arc<dyn zeroclaw_api::session_events::capture::ProviderObservationPort>,
+        > {
+            unreachable!("local overflow repair dispatches no provider request")
+        }
+        async fn begin_context_transform(
+            &self,
+            intent: zeroclaw_api::session_events::capture::ContextTransformIntent,
+        ) -> anyhow::Result<
+            Option<std::sync::Arc<dyn zeroclaw_api::session_events::capture::ContextTransformPort>>,
+        > {
+            self.0
+                .observations
+                .lock()
+                .unwrap()
+                .push(RecoveryObservation::Started(intent));
+            if self.0.fail_at == "start" {
+                anyhow::bail!("fixture_context_start_failed");
+            }
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_api::session_events::capture::ContextTransformPort for RecoveryCapture {
+        async fn complete(&self, _: Vec<ChatMessage>) -> anyhow::Result<()> {
+            unreachable!("durable repair must retain the structured conversation")
+        }
+        async fn complete_snapshot(
+            &self,
+            context: zeroclaw_api::session_events::capture::ContextSnapshot,
+        ) -> anyhow::Result<()> {
+            self.observations
+                .lock()
+                .unwrap()
+                .push(RecoveryObservation::Completed(context));
+            if self.fail_at == "complete" {
+                anyhow::bail!("fixture_context_commit_failed");
+            }
+            Ok(())
+        }
+        async fn failed(&self, diagnostic: String) -> anyhow::Result<()> {
+            self.observations
+                .lock()
+                .unwrap()
+                .push(RecoveryObservation::Failed(diagnostic));
+            if self.fail_at == "failure" {
+                anyhow::bail!("fixture_context_failure_record_failed");
+            }
+            Ok(())
+        }
+        async fn cancelled(&self, _: String) -> anyhow::Result<()> {
+            unreachable!("synchronous local trimming has no cancellation await")
+        }
+        fn provider_capture(
+            &self,
+            _: zeroclaw_api::session_events::ProviderPurpose,
+        ) -> anyhow::Result<
+            std::sync::Arc<dyn zeroclaw_api::session_events::capture::ProviderAdmissionPort>,
+        > {
+            unreachable!("local trimming does not summarize with a provider")
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_repair_records_structured_context_and_propagates_capture_failures() {
+        use zeroclaw_api::model_provider::{ConversationMessage, ToolResultMessage};
+        use zeroclaw_api::session_events::capture::{is_capture_stopped, scope_provider_capture};
+        for case in [
+            "success",
+            "floor",
+            "not_overflow",
+            "start",
+            "complete",
+            "failure",
+        ] {
+            let preamble = "private injected memory\n";
+            let call = zeroclaw_providers::ToolCall {
+                id: "call-repair".into(),
+                name: "shell".into(),
+                arguments: "{}".into(),
+                extra_content: Some(serde_json::json!({"signature":"opaque-replay"})),
+            };
+            let mut history = vec![
+                ChatMessage::system("private system"),
+                ChatMessage::user("old ".repeat(4000)),
+                ChatMessage::assistant("old reply"),
+                ChatMessage::user(format!("{preamble}current request")),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![call],
+                    Some("provider replay reasoning".into()),
+                ),
+                ChatMessage::tool_result(ToolResultMessage {
+                    tool_call_id: "call-repair".into(),
+                    tool_name: "shell".into(),
+                    content: "original tool output".into(),
+                    success: Some(false),
+                    attachments: Vec::new(),
+                }),
+            ];
+            let floor = matches!(case, "floor" | "failure");
+            if floor {
+                history.drain(1..3);
+            }
+            let before = serde_json::to_value(&history).unwrap();
+            let mut injected = Some(super::super::MemoryPreamble {
+                preamble: preamble.into(),
+                index: if floor { 1 } else { 3 },
+            });
+            let capture = std::sync::Arc::new(RecoveryCapture {
+                observations: std::sync::Mutex::new(Vec::new()),
+                fail_at: case,
+            });
+            let error = anyhow::Error::msg(if case == "not_overflow" {
+                "ordinary provider failure"
+            } else {
+                "maximum context length exceeded"
+            });
+            let mut crumb = false;
+            let result = scope_provider_capture(
+                std::sync::Arc::new(RecoveryAdmission(capture.clone())),
+                super::try_recover_context_overflow(
+                    &mut injected,
+                    &mut history,
+                    &error,
+                    0,
+                    None,
+                    None,
+                    &NoopObserver,
+                    limits(32_000),
+                    None,
+                    "repair-test",
+                    &mut crumb,
+                ),
+            )
+            .await;
+            let observations = capture.observations.lock().unwrap();
+            if case == "not_overflow" {
+                assert_eq!(result.unwrap(), ContextRecovery::NotOverflow);
+                assert!(observations.is_empty());
+                assert_eq!(serde_json::to_value(&history).unwrap(), before);
+                continue;
+            }
+            let RecoveryObservation::Started(intent) = &observations[0] else {
+                panic!("capture must precede mutation")
+            };
+            assert_eq!(intent.reason_key, "context_overflow_repair");
+            assert_eq!(intent.algorithm_version, "whole-turn-recovery/v1");
+            assert!(intent.budget > 0);
+            if matches!(case, "start" | "complete" | "failure") {
+                assert!(is_capture_stopped(&result.unwrap_err()));
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    if floor {
+                        ContextRecovery::Unrecoverable
+                    } else {
+                        ContextRecovery::Recovered
+                    }
+                );
+            }
+            if case == "start" {
+                assert_eq!(observations.len(), 1);
+                assert_eq!(serde_json::to_value(&history).unwrap(), before);
+                continue;
+            }
+            assert_eq!(observations.len(), 2);
+            match &observations[1] {
+                RecoveryObservation::Completed(snapshot) => {
+                    assert!(!floor);
+                    assert_eq!(snapshot.history_has_trim_breadcrumb, Some(true));
+                    let json = serde_json::to_string(&snapshot.messages).unwrap();
+                    assert!(!json.contains("private injected memory"));
+                    assert!(!json.contains("private system"));
+                    assert!(snapshot.messages.iter().any(|message| matches!(message,
+                        ConversationMessage::AssistantToolCalls { reasoning_content: Some(reasoning), tool_calls, .. }
+                            if reasoning == "provider replay reasoning" && tool_calls[0].extra_content.as_ref().unwrap()["signature"] == "opaque-replay")));
+                    assert!(snapshot.messages.iter().any(|message| matches!(message,
+                        ConversationMessage::ToolResults(results)
+                            if results[0].tool_call_id == "call-repair" && results[0].success == Some(false) && results[0].content == "original tool output")));
+                }
+                RecoveryObservation::Failed(diagnostic) => {
+                    assert!(floor);
+                    assert!(diagnostic.contains("context_retention_floor_prevents_recovery"));
+                    assert!(diagnostic.contains("maximum context length exceeded"));
+                }
+                RecoveryObservation::Started(_) => panic!("a repair has only one start"),
+            }
+        }
     }
 
     #[derive(Default)]
@@ -439,7 +690,8 @@ mod tests {
             "turn-1",
             &mut false,
         )
-        .await;
+        .await
+        .expect("context recovery capture");
         assert_eq!(recovered, ContextRecovery::Recovered);
         let events = observer.0.lock().expect("trim events lock");
         assert!(events.iter().any(|event| matches!(

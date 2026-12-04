@@ -37,7 +37,8 @@ pub(crate) struct ProviderCallOutcome {
 }
 
 fn is_image_recovery_candidate_error(error: &anyhow::Error) -> bool {
-    !zeroclaw_providers::reliable::is_context_window_exceeded(error)
+    !zeroclaw_api::session_events::capture::is_capture_stopped(error)
+        && !zeroclaw_providers::reliable::is_context_window_exceeded(error)
         && error.chain().any(|cause| {
             cause
                 .downcast_ref::<zeroclaw_providers::reliable::ProviderHttpError>()
