@@ -1089,10 +1089,9 @@ impl GeminiModelProvider {
         messages: &[ChatMessage],
         tool_instructions: Option<&str>,
     ) -> anyhow::Result<(Vec<Content>, Option<Content>)> {
-        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
         let mut system_parts: Vec<&str> = Vec::new();
         let mut contents: Vec<Content> = Vec::new();
-        for msg in messages.iter() {
+        for msg in messages {
             match msg.role.as_str() {
                 "system" => system_parts.push(&msg.content),
                 "user" => contents.push(Content {
@@ -2863,40 +2862,6 @@ mod tests {
                     .any(|p| matches!(p, Part::Text { text } if text == "[continue]"))
             }),
             "no [continue] placeholder may appear"
-        );
-    }
-
-    #[test]
-    fn chat_contents_project_typed_tool_results_into_the_prompt_protocol() {
-        let messages = vec![
-            ChatMessage::user("fixture"),
-            ChatMessage::assistant_tool_calls(
-                "working",
-                vec![crate::ToolCall {
-                    id: "call-1".into(),
-                    name: "fixture".into(),
-                    arguments: "{}".into(),
-                    extra_content: None,
-                }],
-                None,
-            ),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "call-1".into(),
-                tool_name: "fixture".into(),
-                content: "literal result".into(),
-                success: Some(false),
-                attachments: Vec::new(),
-            }),
-        ];
-        let (contents, _) = GeminiModelProvider::build_chat_contents(&messages, None).unwrap();
-        assert_eq!(contents.len(), 3);
-        assert_eq!(contents[1].role.as_deref(), Some("model"));
-        assert!(
-            matches!(&contents[1].parts[0], Part::Text { text } if text.contains("<tool_call>"))
-        );
-        assert_eq!(contents[2].role.as_deref(), Some("user"));
-        assert!(
-            matches!(&contents[2].parts[0], Part::Text { text } if text.contains("literal result") && text.contains("status=\"error\""))
         );
     }
 

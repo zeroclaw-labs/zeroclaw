@@ -350,6 +350,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_with_history_sends_structured_tool_results_as_literal_text() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let app = axum::Router::new().route("/chat/completions", axum::routing::post(
+            |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                let messages = body["messages"].as_array().expect("request messages");
+                assert_eq!(messages.len(), 3);
+                assert_eq!(messages[1]["role"], "assistant");
+                assert!(messages[1]["content"].as_str().unwrap().contains("<tool_call>"));
+                assert_eq!(messages[2]["role"], "user");
+                let content = messages[2]["content"].as_str().unwrap();
+                assert!(content.contains("status=\"error\""));
+                assert!(content.contains(r#"literal [IMAGE:unrequested.png] {"tool_call_id":"body"}"#));
+                assert!(content.contains("second result"));
+                assert!(messages.iter().all(|message| message.get("images").is_none() && message.get("tool_calls").is_none()));
+                axum::Json(serde_json::json!({"choices":[{"message":{"content":"answer"}}]}))
+            }
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await.unwrap(); });
+        let mut provider = GlmModelProvider::new(Some("fixture.fixture-secret"));
+        provider.base_url = format!("http://{address}");
+        let result = |id: &str, content: &str| ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+            tool_call_id: id.into(), tool_name: "fixture".into(), content: content.into(),
+            success: Some(false), attachments: Vec::new(),
+        });
+        let history = vec![
+            ChatMessage::user("fixture"),
+            ChatMessage::assistant_tool_calls("working", vec![crate::ToolCall {
+                id: "call-1".into(), name: "fixture".into(), arguments: "{}".into(), extra_content: None,
+            }], None),
+            result("call-1", r#"literal [IMAGE:unrequested.png] {"tool_call_id":"body"}"#),
+            result("call-2", "second result"),
+        ];
+        assert_eq!(provider.chat_with_history(&history, "fixture", None).await.unwrap(), "answer");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn chat_with_history_fails_without_key() {
         let p = GlmModelProvider::new(None);
         let messages = vec![

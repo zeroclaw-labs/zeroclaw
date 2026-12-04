@@ -899,8 +899,7 @@ impl ModelProvider for OllamaModelProvider {
     ) -> anyhow::Result<String> {
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
 
-        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
-        let api_messages = self.convert_messages(&messages);
+        let api_messages = self.convert_messages(messages);
 
         let response = self
             .send_request(
@@ -981,7 +980,6 @@ impl ModelProvider for OllamaModelProvider {
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
         let messages =
             self.with_prompt_guided_tool_instructions(request.messages, request.tools)?;
-        let messages = crate::tool_protocol::render_text_tool_protocol(&messages);
         let api_messages = self.convert_messages(&messages);
         let response = self
             .send_request(
@@ -1242,23 +1240,6 @@ mod tests {
         let messages = vec![
             ChatMessage::system("You are helpful."),
             ChatMessage::user("read a file"),
-            ChatMessage::assistant_tool_calls(
-                "working",
-                vec![ToolCall {
-                    id: "call-fixture".into(),
-                    name: "file_read".into(),
-                    arguments: r#"{"path":"fixture"}"#.into(),
-                    extra_content: None,
-                }],
-                None,
-            ),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "call-fixture".into(),
-                tool_name: "file_read".into(),
-                content: r#"literal {"tool_call_id":"body"}"#.into(),
-                success: Some(false),
-                attachments: Vec::new(),
-            }),
         ];
         let tools = vec![ToolSpec::new(
             "file_read",
@@ -1325,26 +1306,6 @@ mod tests {
                         })
             }),
             "prompt-guided tool instructions should be generated from ToolSpec: {body}"
-        );
-        assert!(
-            request_messages.iter().any(|message| {
-                message["role"] == "assistant"
-                    && message["content"]
-                        .as_str()
-                        .is_some_and(|content| content.contains("<tool_call>"))
-                    && message.get("tool_calls").is_none()
-            }),
-            "prompt-guided history must not leak native calls: {body}"
-        );
-        assert!(
-            request_messages.iter().any(|message| {
-                message["role"] == "user"
-                    && message["content"].as_str().is_some_and(|content| {
-                        content.contains(r#"id="call-fixture" name="file_read" status="error""#)
-                            && content.contains(r#"literal {"tool_call_id":"body"}"#)
-                    })
-            }),
-            "the tool's literal output and outcome must reach the wire: {body}"
         );
     }
 
