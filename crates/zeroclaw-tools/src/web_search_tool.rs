@@ -2981,6 +2981,28 @@ impl Tool for WebSearchTool {
 mod tests {
     use super::*;
 
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn codex_search_failure_log_omits_query() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        const QUERY: &str = "synthetic-search-trace-marker";
+        // The absent model rejects locally; no credential or network access.
+        let tool = WebSearchTool::new("codex".into(), None, None, 1, 1);
+        assert!(tool.execute(json!({"query": QUERY})).await.is_err());
+        let mut saw_failure = false;
+        while let Ok(event) = events.try_recv() {
+            assert!(!event.to_string().contains(QUERY));
+            if event["message"] == "web_search: Codex lookup failed" {
+                assert_eq!(event["attributes"]["search_provider"], "codex");
+                saw_failure = true;
+            }
+        }
+        assert!(saw_failure, "expected a provider failure record");
+    }
+
     #[tokio::test]
     async fn codex_backend_requires_explicit_model_and_auth_store_without_fallback() {
         let tool = WebSearchTool::new(" CODEX ".to_owned(), None, None, 3, 10);

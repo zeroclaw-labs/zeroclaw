@@ -6,13 +6,6 @@
 #[macro_export]
 macro_rules! record {
     ($level:ident, $event:expr, $msg:expr $(,)?) => {{
-        $crate::record!(@emit $level, $event, $msg);
-    }};
-    ($level:ident, $event:expr, $msg:expr, tool_io = $payload:expr $(,)?) => {{
-        let __zc_payload: $crate::writer::ToolLogPayload = $payload;
-        $crate::record!(@emit $level, $event, $msg, zc_tool_io = &__zc_payload as &(dyn ::std::error::Error + 'static));
-    }};
-    (@emit $level:ident, $event:expr, $msg:expr $(, $field:ident = $value:expr)?) => {{
         let __zc_event: $crate::Event = $event;
         $crate::__private::tracing::event!(
             target: "zeroclaw_log_event",
@@ -27,7 +20,6 @@ macro_rules! record {
             zc_duration_ms = %__zc_event.duration_ms_or_zero(),
             zc_file = %file!(),
             zc_line = %line!(),
-            $($field = $value,)?
             message = %$msg,
         );
     }};
