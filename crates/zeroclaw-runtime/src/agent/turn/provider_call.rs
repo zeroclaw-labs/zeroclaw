@@ -443,9 +443,11 @@ pub(crate) async fn call_provider(
                                 scope.mark_stream_recovery_semantic_empty();
                             }
                             scope.record_stream_recovery_failure(&stream_err);
-                            let terminal_stream_error = stream_err
-                                .downcast_ref::<StreamProviderFailure>()
-                                .is_some_and(StreamProviderFailure::is_terminal);
+                            let terminal_stream_error =
+                                zeroclaw_api::session_events::capture::is_capture_stopped(&stream_err)
+                                || stream_err
+                                    .downcast_ref::<StreamProviderFailure>()
+                                    .is_some_and(StreamProviderFailure::is_terminal);
                             if terminal_stream_error {
                                 ::zeroclaw_log::record!(
                                     WARN,
@@ -3256,9 +3258,32 @@ mod streaming_fallback_tests {
     }
 
     #[tokio::test]
-    async fn context_overflow_bad_request_does_not_omit_images_in_either_transport() {
+    async fn overflow_and_capture_stop_do_not_omit_images_or_retry_stopped_capture() {
         struct OverflowProvider {
             requests: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+            capture_stopped: bool,
+        }
+
+        impl OverflowProvider {
+            fn failure(&self) -> StreamError {
+                let error = StreamError::HttpStatus {
+                    status: 400,
+                    message: if self.capture_stopped {
+                        "invalid image request"
+                    } else {
+                        "prompt is too long"
+                    }
+                    .into(),
+                };
+                if self.capture_stopped {
+                    StreamError::ProtocolFailure(
+                        zeroclaw_api::session_events::capture::capture_stopped(error.into())
+                            .reallocate_into_boxed_dyn_error_without_backtrace(),
+                    )
+                } else {
+                    error
+                }
+            }
         }
 
         impl Attributable for OverflowProvider {
@@ -3305,11 +3330,7 @@ mod streaming_fallback_tests {
                     .lock()
                     .expect("request lock")
                     .push(request.messages.to_vec());
-                Err(zeroclaw_api::model_provider::StreamError::HttpStatus {
-                    status: 400,
-                    message: "prompt is too long".into(),
-                }
-                .into())
+                Err(self.failure().into())
             }
 
             fn stream_chat(
@@ -3323,18 +3344,16 @@ mod streaming_fallback_tests {
                     .lock()
                     .expect("request lock")
                     .push(request.messages.to_vec());
-                Box::pin(futures_util::stream::iter(vec![Err(
-                    zeroclaw_api::model_provider::StreamError::HttpStatus {
-                        status: 400,
-                        message: "prompt is too long".into(),
-                    },
-                )]))
+                Box::pin(futures_util::stream::iter(vec![Err(self.failure())]))
             }
         }
 
-        for streaming in [false, true] {
+        for (streaming, capture_stopped) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let provider = OverflowProvider {
                 requests: std::sync::Mutex::new(Vec::new()),
+                capture_stopped,
             };
             let observer = NoopObserver;
             let pacing = PacingConfig::default();
@@ -3368,12 +3387,21 @@ mod streaming_fallback_tests {
             let error = outcome
                 .chat_result
                 .expect_err("context recovery must receive the overflow");
-            assert!(zeroclaw_providers::reliable::is_context_window_exceeded(
-                &error
-            ));
+            if capture_stopped {
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &error
+                ));
+            } else {
+                assert!(zeroclaw_providers::reliable::is_context_window_exceeded(
+                    &error
+                ));
+            }
             assert!(!outcome.image_recovery_succeeded);
             let requests = provider.requests.lock().expect("request lock");
-            assert_eq!(requests.len(), if streaming { 2 } else { 1 });
+            assert_eq!(
+                requests.len(),
+                if streaming && !capture_stopped { 2 } else { 1 }
+            );
             for messages in requests.iter() {
                 assert_eq!(messages.len(), original.len());
                 assert_eq!(messages[0].role, original[0].role);
