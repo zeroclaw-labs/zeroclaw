@@ -20,7 +20,7 @@ Docs: [Autonomy levels](./autonomy.md).
 
 ## Workspace boundary and path rules
 
-The agent operates within a configured workspace directory. `file_read`, `file_write`, and `shell` (for commands that touch the filesystem) refuse paths outside it unless `workspace_only = false`.
+The agent operates within a configured workspace directory. `file_read`, `file_write`, `shell` (for commands that touch the filesystem), and MCP tool/resource/prompt calls (`McpToolWrapper`, `mcp_resources`, `mcp_prompts`) refuse paths outside it unless `workspace_only = false`, as well as `forbidden_paths` entries regardless of `workspace_only`. For `stdio` MCP servers, relative path arguments are resolved against the server's configured `working_dir` (or ZeroClaw's process working directory when `working_dir` is unset, typically the user's home directory under a Linux systemd service, `/` or the Homebrew var directory under macOS launchd, and `/zeroclaw-data` in Docker), not blindly assumed to be relative to `workspace_dir`. Under `[[mcp.servers]]`, set `working_dir` (absolute path) to the agent workspace for filesystem servers so relative reads land in the workspace, and set `enforce_path_policy = false` for non-filesystem servers or stdio servers whose `path` arguments are not local paths (such as REST, browser, database, remote-shell, or GitHub API integrations).
 
 **Per-session sandbox roots (ACP and gateway WebSocket):** When a session is opened via ACP (`session/new` with a `cwd` parameter) or via the gateway WebSocket (connect-time `cwd` parameter), that path becomes the `SecurityPolicy` workspace boundary for all file and shell tools for the lifetime of the session. The daemon's global `workspace_dir` remains the data directory for memory, identity, cron, and other persistent state. The model is: `session cwd` = project boundary the agent can touch; `workspace_dir` = where ZeroClaw stores its own files. Note: the agent's system prompt currently reflects the daemon's `workspace_dir` rather than the session `cwd`; enforcement is correct but the model's self-reported location may differ.
 
@@ -72,7 +72,7 @@ Docs: [Tool receipts](./tool-receipts.md).
 Beyond the six layers:
 
 - **OTP gating**: `[security.otp] gated_actions = ["shell", "browser", "file_write"]` requires a one-time code before each listed action. Useful for remote-access scenarios.
-- **Emergency stop**: `zeroclaw estop` halts all in-flight tool calls. With `[security.estop] enabled = true`, resuming requires an OTP.
+- **Emergency stop (not enforced)**: `zeroclaw estop` is not a safety control today. No running agent, daemon, or tool reads the state file it used to write, so it cannot halt in-flight tool calls or block new ones. Every form of the command (including `status`, `resume`, and `--otp`) now refuses to run with a not-enforced error and leaves that file untouched, rather than report a stop that did not happen. To halt the agent now, stop the ZeroClaw process itself.
 - **Prompt injection guard**: scans model output for known injection patterns before tool calls are validated.
 - **Leak detector**: scans outbound channel responses for credentials and redacts matches before delivery. It covers deterministic credential patterns and can also run a standalone high-entropy-token heuristic.
 - **Pairing guard**: device pairing for channel auth; prevents stolen credentials from working on a new device.

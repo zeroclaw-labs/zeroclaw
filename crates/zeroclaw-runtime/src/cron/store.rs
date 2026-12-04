@@ -12,6 +12,19 @@ use uuid::Uuid;
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
 const MAX_CRON_OUTPUT_BYTES: usize = 16 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static PATCH_WRITER_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only the worker thread's next patch transaction installs this notifier.
+/// Its first SQLite busy callback proves an actual writer wait, not arrival
+/// somewhere before the database acquisition.
+#[cfg(test)]
+pub(crate) fn notify_patch_writer_wait_for_test(sender: std::sync::mpsc::Sender<()>) {
+    PATCH_WRITER_WAIT.set(Some(sender));
+}
 const TRUNCATED_OUTPUT_MARKER: &str = "\n...[truncated]";
 
 static CRON_PROCESS_LOCK_OWNER: OnceLock<String> = OnceLock::new();
@@ -144,10 +157,11 @@ pub fn add_shell_job(
         command,
         delivery,
         CronShellOutputFormat::default(),
+        || Ok(()),
     )
 }
 
-pub fn add_shell_job_with_format(
+pub(super) fn add_shell_job_with_format<G>(
     config: &Config,
     agent_alias: &str,
     name: Option<String>,
@@ -155,10 +169,11 @@ pub fn add_shell_job_with_format(
     command: &str,
     delivery: Option<DeliveryConfig>,
     shell_output_format: CronShellOutputFormat,
+    authorize: impl FnOnce() -> Result<G>,
 ) -> Result<CronJob> {
     let now = Utc::now();
-    validate_schedule(&schedule, now)?;
     validate_delivery_config(delivery.as_ref())?;
+    validate_schedule(&schedule, now)?;
     let next_run = next_run_for_schedule(&schedule, now)?;
     let id = Uuid::new_v4().to_string();
     let expression = schedule_cron_expression(&schedule).unwrap_or_default();
@@ -177,7 +192,9 @@ pub fn add_shell_job_with_format(
     };
 
     with_initialized_connection(config, |conn| {
-        conn.execute(
+        let tx = begin_immediate(conn, "shell job insert")?;
+        let _authority = authorize()?;
+        tx.execute(
             "INSERT INTO cron_jobs (
                 id, expression, command, schedule, job_type, prompt, name, session_target, model,
                 enabled, delivery, delete_after_run, agent_alias, created_at, next_run, shell_output_format
@@ -197,7 +214,7 @@ pub fn add_shell_job_with_format(
             ],
         )
         .context("Failed to insert cron shell job")?;
-        Ok(())
+        tx.commit().context("Failed to commit cron shell job")
     })?;
 
     get_job(config, &id)
@@ -342,25 +359,24 @@ pub fn get_job_for_agent(config: &Config, job_id: &str, agent_alias: &str) -> Re
 /// re-persist a config-resolved snapshot into a column declarative jobs
 /// don't own; every other caller should use [`get_job`] instead.
 fn get_job_raw(config: &Config, job_id: &str) -> Result<CronJob> {
-    let Some(job) = with_read_connection(config, |conn| {
-        let mut stmt = conn.prepare(
+    with_read_connection(config, |conn| get_job_raw_on(conn, job_id))?
+        .ok_or_else(|| job_not_found(job_id))
+}
+
+fn get_job_raw_on(conn: &Connection, job_id: &str) -> Result<CronJob> {
+    let mut stmt = conn.prepare(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
                      allowed_tools, source, uses_memory, agent_alias, shell_output_format
              FROM cron_jobs WHERE id = ?1",
         )?;
 
-        let mut rows = stmt.query(params![job_id])?;
-        if let Some(row) = rows.next()? {
-            map_cron_job_row(row).map_err(Into::into)
-        } else {
-            Err(job_not_found(job_id))
-        }
-    })?
-    else {
-        return Err(job_not_found(job_id));
-    };
-    Ok(job)
+    let mut rows = stmt.query(params![job_id])?;
+    if let Some(row) = rows.next()? {
+        map_cron_job_row(row).map_err(Into::into)
+    } else {
+        Err(job_not_found(job_id))
+    }
 }
 
 pub fn resolve_job_id_or_name(
@@ -764,100 +780,178 @@ fn update_job_inner(
     owner: Option<&str>,
     patch: CronJobPatch,
 ) -> Result<CronJob> {
+    update_job_authorized(config, job_id, owner, patch, |_| Ok(()))
+}
+
+pub(crate) fn update_job_authorized<G>(
+    config: &Config,
+    job_id: &str,
+    owner: Option<&str>,
+    patch: CronJobPatch,
+    authorize: impl FnOnce(&CronJob) -> Result<G>,
+) -> Result<CronJob> {
+    update_job_authorized_with_owner(config, job_id, owner, patch, None, authorize)
+}
+
+/// Operator-only: apply `patch` and make `new_owner` the job's owning agent.
+///
+/// Ownership is deliberately not a `CronJobPatch` field: that struct is
+/// deserialized straight from model-supplied `cron_update` arguments, and an
+/// agent must not be able to move its job into another agent's execution
+/// context. Only operator entry points (the CLI) reach this function.
+///
+/// Requesting the job's current owner is a no-op for ownership, so same-owner
+/// edits of declarative jobs keep working; an actual transfer of a
+/// declarative job is rejected because `[agents.<alias>].cron_jobs` owns it.
+pub fn update_job_reassigning_owner(
+    config: &Config,
+    job_id: &str,
+    patch: CronJobPatch,
+    new_owner: &str,
+) -> Result<CronJob> {
+    update_job_authorized_with_owner(config, job_id, None, patch, Some(new_owner), |_| Ok(()))
+}
+
+fn update_job_authorized_with_owner<G>(
+    config: &Config,
+    job_id: &str,
+    owner: Option<&str>,
+    patch: CronJobPatch,
+    new_owner: Option<&str>,
+    authorize: impl FnOnce(&CronJob) -> Result<G>,
+) -> Result<CronJob> {
     // Start from the raw DB row, not the config-resolved `get_job()` view:
     // for a declarative job, `shell_output_format` isn't DB-owned, so an
     // unrelated patch (e.g. toggling `enabled`) must not re-persist the
     // resolved config value into the column and recreate a second owner.
-    let mut job = get_job_raw(config, job_id)?;
-    let mut schedule_changed = false;
+    with_initialized_connection(config, |connection| {
+        let tx = begin_immediate(connection, "job patch")?;
+        let conn = &tx;
+        let mut job = get_job_raw_on(conn, job_id)?;
+        if owner.is_some_and(|owner| owner != job.agent_alias) {
+            return Err(job_not_found(job_id));
+        }
+        // Resolve current authority only after SQLite grants the writer, and hold
+        // it through the UPDATE, its commit, and the returned row projection.
+        let _authority = authorize(&job)?;
+        let mut schedule_changed = false;
 
-    if let Some(schedule) = patch.schedule {
-        validate_schedule(&schedule, Utc::now())?;
-        job.schedule = schedule;
-        job.expression = schedule_cron_expression(&job.schedule).unwrap_or_default();
-        schedule_changed = true;
-    }
-    if let Some(command) = patch.command {
-        job.command = command;
-    }
-    if let Some(prompt) = patch.prompt {
-        job.prompt = Some(prompt);
-    }
-    if let Some(name) = patch.name {
-        job.name = Some(name);
-    }
-    if let Some(enabled) = patch.enabled {
-        job.enabled = enabled;
-    }
-    if let Some(delivery) = patch.delivery {
-        // A declarative job's delivery is owned by `[cron.<id>].delivery` in
-        // config.toml. Writing it here would appear to succeed and then be
-        // silently reverted by `sync_declarative_jobs` on the next daemon
-        // start, which rewrites every declarative column from the config.
-        // Reject at this boundary rather than persist a value the next sync
-        // discards, matching how `shell_output_format` is handled below.
-        //
-        // Ownership is checked before shape: a declarative job rejects any
-        // delivery patch, so reporting a missing recipient first would imply
-        // that correcting it would let the write through.
-        if job.source == "declarative" {
-            anyhow::bail!(
-                "Cron job '{job_id}': delivery is owned by [cron.{job_id}].delivery in \
+        if let Some(schedule) = patch.schedule {
+            validate_schedule(&schedule, Utc::now())?;
+            job.schedule = schedule;
+            job.expression = schedule_cron_expression(&job.schedule).unwrap_or_default();
+            schedule_changed = true;
+        }
+        if let Some(command) = patch.command {
+            job.command = command;
+        }
+        if let Some(prompt) = patch.prompt {
+            job.prompt = Some(prompt);
+        }
+        if let Some(name) = patch.name {
+            job.name = Some(name);
+        }
+        if let Some(enabled) = patch.enabled {
+            job.enabled = enabled;
+        }
+        if let Some(delivery) = patch.delivery {
+            // A declarative job's delivery is owned by `[cron.<id>].delivery` in
+            // config.toml. Writing it here would appear to succeed and then be
+            // silently reverted by `sync_declarative_jobs` on the next daemon
+            // start, which rewrites every declarative column from the config.
+            // Reject at this boundary rather than persist a value the next sync
+            // discards, matching how `shell_output_format` is handled below.
+            //
+            // Ownership is checked before shape: a declarative job rejects any
+            // delivery patch, so reporting a missing recipient first would imply
+            // that correcting it would let the write through.
+            if job.source == "declarative" {
+                anyhow::bail!(
+                    "Cron job '{job_id}': delivery is owned by [cron.{job_id}].delivery in \
                  config.toml for a declarative job, not the database. Edit the config \
                  and restart the daemon."
-            );
+                );
+            }
+            // Match add_*_job: announce delivery must include channel + to.
+            validate_delivery_config(Some(&delivery))?;
+            job.delivery = delivery;
         }
-        // Match add_*_job: announce delivery must include channel + to.
-        validate_delivery_config(Some(&delivery))?;
-        job.delivery = delivery;
-    }
-    if let Some(model) = patch.model {
-        job.model = Some(model);
-    }
-    if let Some(target) = patch.session_target {
-        job.session_target = target;
-    }
-    if let Some(delete_after_run) = patch.delete_after_run {
-        job.delete_after_run = delete_after_run;
-    }
-    if let Some(allowed_tools) = patch.allowed_tools {
-        // Empty list means "clear the allowlist" (all tools available),
-        // not "allow zero tools".
-        if allowed_tools.is_empty() {
-            job.allowed_tools = None;
-        } else {
-            job.allowed_tools = Some(allowed_tools);
+        if let Some(model) = patch.model {
+            job.model = Some(model);
         }
-    }
-    if let Some(uses_memory) = patch.uses_memory {
-        job.uses_memory = uses_memory;
-    }
-    if let Some(shell_output_format) = patch.shell_output_format {
-        // Config-owned (declarative) and non-shell (agent) jobs never store
-        // this field: the gateway API already rejects both cases, but this
-        // is the core boundary every caller of `update_job` goes through,
-        // so it must reject them too rather than silently ignoring or
-        // persisting a value execution never consumes.
-        if job.source == "declarative" {
-            anyhow::bail!(
-                "Cron job '{job_id}': shell_output_format is owned by config.toml for a \
+        if let Some(target) = patch.session_target {
+            job.session_target = target;
+        }
+        if let Some(delete_after_run) = patch.delete_after_run {
+            job.delete_after_run = delete_after_run;
+        }
+        if let Some(allowed_tools) = patch.allowed_tools {
+            // Empty list means "clear the allowlist" (all tools available),
+            // not "allow zero tools".
+            if allowed_tools.is_empty() {
+                job.allowed_tools = None;
+            } else {
+                job.allowed_tools = Some(allowed_tools);
+            }
+        }
+        if let Some(uses_memory) = patch.uses_memory {
+            job.uses_memory = uses_memory;
+        }
+        if let Some(shell_output_format) = patch.shell_output_format {
+            // Config-owned (declarative) and non-shell (agent) jobs never store
+            // this field: the gateway API already rejects both cases, but this
+            // is the core boundary every caller of `update_job` goes through,
+            // so it must reject them too rather than silently ignoring or
+            // persisting a value execution never consumes.
+            if job.source == "declarative" {
+                anyhow::bail!(
+                    "Cron job '{job_id}': shell_output_format is owned by config.toml for a \
                  declarative job, not the database"
-            );
+                );
+            }
+            if job.job_type != JobType::Shell {
+                let job_type: &str = job.job_type.into();
+                anyhow::bail!(
+                    "Cron job '{job_id}': shell_output_format is shell-only and cannot be set on a '{job_type}' job"
+                );
+            }
+            job.shell_output_format = shell_output_format;
         }
-        if job.job_type != JobType::Shell {
-            let job_type: &str = job.job_type.into();
-            anyhow::bail!(
-                "Cron job '{job_id}': shell_output_format is shell-only and cannot be set on a '{job_type}' job"
-            );
+
+        // Only an explicit, different owner is written. The read above and the
+        // UPDATE below share one IMMEDIATE transaction, and an unrelated patch
+        // binds NULL here so `COALESCE` keeps whatever owner the row has.
+        let mut reassigned_owner: Option<String> = None;
+        if let Some(requested) = new_owner {
+            let requested = requested.trim();
+            if requested.is_empty() {
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::get_required_cli_string_with_args(
+                        "cli-cron-owner-empty",
+                        &[("id", job_id)]
+                    )
+                );
+            }
+            if requested != job.agent_alias {
+                if job.source == "declarative" {
+                    anyhow::bail!(
+                        "{}",
+                        crate::i18n::get_required_cli_string_with_args(
+                            "cli-cron-owner-declarative",
+                            &[("id", job_id)]
+                        )
+                    );
+                }
+                job.agent_alias = requested.to_string();
+                reassigned_owner = Some(job.agent_alias.clone());
+            }
         }
-        job.shell_output_format = shell_output_format;
-    }
 
-    if schedule_changed {
-        job.next_run = next_run_for_schedule(&job.schedule, Utc::now())?;
-    }
+        if schedule_changed {
+            job.next_run = next_run_for_schedule(&job.schedule, Utc::now())?;
+        }
 
-    with_initialized_connection(config, |conn| {
         // Declarative jobs don't own `shell_output_format` — the config is the
         // canonical source, and `resolve_declarative_shell_output_format()` overlays
         // it on every read. Writing the synthesized (Wrapped) value back into the
@@ -870,13 +964,14 @@ fn update_job_inner(
                 "UPDATE cron_jobs
                  SET expression = ?1, command = ?2, schedule = ?3, job_type = ?4, prompt = ?5, name = ?6,
                      session_target = ?7, model = ?8, enabled = ?9, delivery = ?10, delete_after_run = ?11,
-                     allowed_tools = ?12, next_run = ?13, uses_memory = ?14
-                 WHERE id = ?15 AND (?16 IS NULL OR agent_alias = ?16)",
+                     allowed_tools = ?12, next_run = ?13, uses_memory = ?14,
+                     agent_alias = COALESCE(?15, agent_alias)
+                 WHERE id = ?16 AND (?17 IS NULL OR agent_alias = ?17)",
                 params![
                     job.expression,
                     job.command,
                     serde_json::to_string(&job.schedule)?,
-                    <JobType as Into<&str>>::into(job.job_type).to_string(),
+                    <JobType as Into<&str>>::into(job.job_type.clone()).to_string(),
                     job.prompt,
                     job.name,
                     job.session_target.as_str(),
@@ -887,6 +982,7 @@ fn update_job_inner(
                     encode_allowed_tools(job.allowed_tools.as_ref())?,
                     job.next_run.to_rfc3339(),
                     if job.uses_memory { 1 } else { 0 },
+                    reassigned_owner,
                     job.id,
                     owner,
                 ],
@@ -896,13 +992,14 @@ fn update_job_inner(
                 "UPDATE cron_jobs
                  SET expression = ?1, command = ?2, schedule = ?3, job_type = ?4, prompt = ?5, name = ?6,
                      session_target = ?7, model = ?8, enabled = ?9, delivery = ?10, delete_after_run = ?11,
-                     allowed_tools = ?12, next_run = ?13, uses_memory = ?14, shell_output_format = ?15
-                 WHERE id = ?16 AND (?17 IS NULL OR agent_alias = ?17)",
+                     allowed_tools = ?12, next_run = ?13, uses_memory = ?14, shell_output_format = ?15,
+                     agent_alias = COALESCE(?16, agent_alias)
+                 WHERE id = ?17 AND (?18 IS NULL OR agent_alias = ?18)",
                 params![
                     job.expression,
                     job.command,
                     serde_json::to_string(&job.schedule)?,
-                    <JobType as Into<&str>>::into(job.job_type).to_string(),
+                    <JobType as Into<&str>>::into(job.job_type.clone()).to_string(),
                     job.prompt,
                     job.name,
                     job.session_target.as_str(),
@@ -917,6 +1014,7 @@ fn update_job_inner(
                         CronShellOutputFormat::Wrapped => "wrapped",
                         CronShellOutputFormat::Raw => "raw",
                     },
+                    reassigned_owner,
                     job.id,
                     owner,
                 ],
@@ -929,10 +1027,10 @@ fn update_job_inner(
         if changed == 0 {
             anyhow::bail!("Cron job '{job_id}' not found");
         }
-        Ok(())
-    })?;
-
-    get_job(config, job_id)
+        tx.commit()?;
+        resolve_declarative_shell_output_format(config, &mut job);
+        Ok(job)
+    })
 }
 
 pub fn record_last_run(
@@ -2397,7 +2495,7 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     // In-flight execution lock: RFC3339 timestamp of when a run claimed this job,
     // or NULL when idle. `due_jobs`/`all_overdue_jobs` skip locked rows so a job that
     // runs longer than the poll interval cannot be launched again while still in
-    // flight (see `claim_job`/`release_job` and
+    // flight (see `claim_job`/`release_job`).
     add_column_if_missing(conn, "cron_jobs", "locked_at", "TEXT")?;
     // Agent-triggered claims also carry an opaque per-execution token. Startup
     // recovery preserves only tokens whose manual-run guards are still live in
@@ -2463,6 +2561,18 @@ const MIGRATION_CONTENTION_CONTEXT: &str = concat!(
 /// it — unlike a deferred transaction's read-to-write upgrade, which SQLite
 /// fails immediately without consulting the busy handler.
 fn begin_immediate<'c>(conn: &'c Connection, phase: &str) -> Result<Transaction<'c>> {
+    #[cfg(test)]
+    if phase == "job patch" && PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
+        conn.busy_handler(Some(|attempt| {
+            PATCH_WRITER_WAIT.with(|sender| {
+                if let Some(sender) = sender.borrow_mut().take() {
+                    let _ = sender.send(());
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            attempt < 500
+        }))?;
+    }
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .with_context(|| format!("Failed to begin cron {phase} transaction"))
 }
@@ -5738,6 +5848,170 @@ mod tests {
         assert_eq!(
             get_job(&config, &job.id).unwrap().allowed_tools,
             Some(vec!["shell".into()])
+        );
+    }
+
+    #[test]
+    fn update_job_reassigning_owner_persists_new_owner() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        let job = add_agent_job(
+            &config,
+            "test-agent",
+            Some("weekly".into()),
+            Schedule::Every { every_ms: 60_000 },
+            "do the weekly thing",
+            SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(job.agent_alias, "test-agent");
+
+        let updated = update_job_reassigning_owner(
+            &config,
+            &job.id,
+            CronJobPatch {
+                name: Some("weekly-moved".into()),
+                ..CronJobPatch::default()
+            },
+            "secretary",
+        )
+        .unwrap();
+
+        assert_eq!(updated.agent_alias, "secretary");
+        let stored = get_job(&config, &job.id).unwrap();
+        assert_eq!(stored.agent_alias, "secretary");
+        assert_eq!(stored.name.as_deref(), Some("weekly-moved"));
+    }
+
+    #[test]
+    fn update_job_reassigning_owner_rejects_empty_alias() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_job(&config, "test-agent", "*/15 * * * *", "echo run").unwrap();
+
+        let err = update_job_reassigning_owner(&config, &job.id, CronJobPatch::default(), "  ")
+            .expect_err("empty owner must be rejected");
+        assert!(err.to_string().contains(&job.id), "{err}");
+        assert_eq!(get_job(&config, &job.id).unwrap().agent_alias, "test-agent");
+    }
+
+    /// An unrelated patch must never write an owner. It binds NULL for the
+    /// owner column, so a row whose owner changed after the caller loaded
+    /// its own copy keeps the newer owner. Driven deterministically by
+    /// renaming the owner directly in the database between the caller's
+    /// read (`get_job`) and its patch.
+    #[test]
+    fn unrelated_patch_keeps_current_owner() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_job(&config, "test-agent", "*/15 * * * *", "echo run").unwrap();
+        let stale = get_job(&config, &job.id).unwrap();
+        assert_eq!(stale.agent_alias, "test-agent");
+
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET agent_alias = 'renamed-agent' WHERE id = ?1",
+                params![job.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let updated = update_job(
+            &config,
+            &stale.id,
+            CronJobPatch {
+                enabled: Some(false),
+                ..CronJobPatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.agent_alias, "renamed-agent");
+        let stored = get_job(&config, &job.id).unwrap();
+        assert_eq!(stored.agent_alias, "renamed-agent");
+        assert!(!stored.enabled);
+    }
+
+    fn seed_declarative_agent_job(config: &Config, id: &str) {
+        let now = Utc::now();
+        with_initialized_connection(config, |conn| {
+            conn.execute(
+                "INSERT INTO cron_jobs (
+                    id, expression, command, schedule, job_type, prompt, name,
+                    session_target, model, enabled, delivery, delete_after_run,
+                    allowed_tools, source, uses_memory, agent_alias, created_at, next_run
+                 ) VALUES (?1, ?2, '', ?3, 'agent', 'prompt', 'decl', 'isolated', NULL, 1, ?4, 0, NULL,
+                           'declarative', 1, 'test-agent', ?5, ?6)",
+                params![
+                    id,
+                    "0 6 * * 1",
+                    serde_json::to_string(&Schedule::Cron {
+                        expr: "0 6 * * 1".into(),
+                        tz: None,
+                    })?,
+                    serde_json::to_string(&DeliveryConfig::default())?,
+                    now.to_rfc3339(),
+                    (now + ChronoDuration::days(1)).to_rfc3339(),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn update_job_reassigning_owner_rejects_declarative_transfer() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        seed_declarative_agent_job(&config, "decl-job");
+
+        let err = update_job_reassigning_owner(
+            &config,
+            "decl-job",
+            CronJobPatch {
+                name: Some("renamed".into()),
+                ..CronJobPatch::default()
+            },
+            "secretary",
+        )
+        .expect_err("declarative owner must stay config-owned");
+        // Config keys and the id are untranslated in every locale.
+        let msg = err.to_string();
+        assert!(
+            msg.contains("decl-job") && msg.contains("cron_jobs"),
+            "unexpected error: {msg}"
+        );
+        let stored = get_job(&config, "decl-job").unwrap();
+        assert_eq!(stored.agent_alias, "test-agent");
+        assert_eq!(stored.name.as_deref(), Some("decl"));
+    }
+
+    #[test]
+    fn update_job_reassigning_owner_allows_same_owner_declarative_edit() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        seed_declarative_agent_job(&config, "decl-job");
+
+        let updated = update_job_reassigning_owner(
+            &config,
+            "decl-job",
+            CronJobPatch {
+                name: Some("renamed".into()),
+                ..CronJobPatch::default()
+            },
+            "test-agent",
+        )
+        .unwrap();
+        assert_eq!(updated.agent_alias, "test-agent");
+        assert_eq!(
+            get_job(&config, "decl-job").unwrap().name.as_deref(),
+            Some("renamed")
         );
     }
 

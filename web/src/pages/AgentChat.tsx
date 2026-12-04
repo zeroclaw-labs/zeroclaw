@@ -1,27 +1,33 @@
-import { memo, useState, useEffect, useRef, useCallback } from 'react';
+import { displayMessageText } from '@/lib/chatMessageText';
+import BrowserVoiceControls from '@/components/BrowserVoiceControls';
+import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
-import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
+import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
 import { ApiError, uploadChatImage } from '@/lib/api';
 import { useDraft } from '@/hooks/useDraft';
+import { useAvailableAgents, useNavAccess } from '@/hooks/useNavAccess';
 import { t } from '@/lib/i18n';
 import {
-  COMMANDS,
+  commandsFor,
   helpText,
   isSlashCommand,
   matchCommands,
   parseCommand,
   type CommandSpec,
 } from '@/lib/slashCommands';
-import { Button } from '@/components/ui';
+import { Button, Card } from '@/components/ui';
+import { NotAvailable } from '@/components/auth/NotAvailable';
 import ChatWorkspace from '@/pages/ChatWorkspace';
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
-import { resolveContextBarState } from '@/lib/contextBar';
+import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
+import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
+import { isNearBottom } from './agentChatScroll';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -37,15 +43,22 @@ const markdownComponents: Components = {
 };
 
 /** Format token count with commas (e.g., 12345 -> "12,345"). */
+/** Grow the message box to fit its text, up to the height at which it scrolls. */
+function fitComposerHeight(field: HTMLTextAreaElement): void {
+  field.style.height = 'auto';
+  field.style.height = `${Math.min(field.scrollHeight, 200)}px`;
+}
+
 function fmtTokens(n: number): string {
   return n.toLocaleString();
 }
 
 /** Context bar component showing context window usage. */
-function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens }: {
+function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens, contextInputTokensSource }: {
   contextMaxTokens: number | null;
   contextModelWindow: number | null;
   contextInputTokens: number | null;
+  contextInputTokensSource: string | null;
 }) {
   const state = resolveContextBarState(
     contextMaxTokens,
@@ -54,12 +67,38 @@ function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens }
   );
   if (!state) return null;
 
-  const label = `${t('agent.context_usage')}: ${fmtTokens(state.used).padStart(7)} / ${fmtTokens(state.denominator).padStart(7)}  [${state.cells}]  ${state.percent.toFixed(0)}%`;
+  // Keep the approx marker in a fixed slot so measured and derived labels have
+  // equal width.
+  const approx = contextInputTokensSource === 'estimate' || contextInputTokensSource === 'calibrated' ? '~' : ' ';
+  const counts = `${t('agent.context_usage')}:${approx}${fmtTokens(state.used).padStart(7)} / ${fmtTokens(state.denominator).padStart(7)}`;
 
   return (
     <div className="px-4 py-1.5 border-b text-[11px] font-mono flex items-center gap-2" style={{ borderColor: 'var(--pc-border)', background: 'var(--pc-bg-surface)' }}>
       <BarChart2 className="h-3 w-3 shrink-0" style={{ color: 'var(--pc-text-muted)' }} />
-      <span style={{ color: 'var(--pc-text-secondary)' }}>{label}</span>
+      <span style={{ color: 'var(--pc-text-secondary)' }}>
+        {counts}  [
+        {/* Draw the meter with CSS cells: the █/░ glyphs are missing from the
+            bundled web font, so Chrome falls back per glyph and the filled and
+            empty blocks can end up different heights. */}
+        <span
+          aria-hidden="true"
+          data-context-bar-trim={state.trimMarkerIndex ?? undefined}
+          className="inline-flex align-middle mx-[0.15em]"
+          style={{ height: '0.8em', gap: '1px' }}
+        >
+          {Array.from({ length: CONTEXT_BAR_WIDTH }, (_, index) => (
+            <span
+              key={index}
+              style={{
+                width: '0.5em',
+                background: index < state.filled ? 'var(--pc-text-secondary)' : 'var(--pc-hover-strong)',
+                borderLeft: index === state.trimMarkerIndex ? '1px solid var(--pc-text-primary)' : undefined,
+              }}
+            />
+          ))}
+        </span>
+        ] {approx}{state.percent.toFixed(0)}%
+      </span>
     </div>
   );
 }
@@ -74,10 +113,68 @@ function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens }
  */
 export default function AgentChat() {
   const { alias } = useParams<{ alias: string }>();
+  const access = useNavAccess();
   if (!alias) {
     return <Navigate to="/agents" replace />;
   }
+  if (!access.operatorPages) {
+    return <ScopedChatWorkspace alias={alias} />;
+  }
   return <ChatWorkspace initialAlias={alias} />;
+}
+
+/**
+ * A signed-in account without the operator dashboard chats only with the
+ * agents `/api/agents/available` lists. The gateway refuses any other agent
+ * before the socket opens, which the browser would otherwise retry forever,
+ * so an unlisted alias shows "not available" and stale tabs for other agents
+ * are dropped. A list that failed to load says nothing about the account's
+ * access, so it offers another try instead.
+ */
+function ScopedChatWorkspace({ alias }: { alias: string }) {
+  const { loading, agents, error, retry } = useAvailableAgents(true);
+  const allowed = useMemo(
+    () => new Set(agents.filter((a) => a.enabled).map((a) => a.alias)),
+    [agents],
+  );
+  if (loading) {
+    return (
+      <div className="min-h-[60vh] flex items-center justify-center">
+        <div className="h-8 w-8 border-2 rounded-full animate-spin border-pc-border border-t-pc-accent" />
+      </div>
+    );
+  }
+  if (error !== null) {
+    return <AvailabilityLoadError error={error} onRetry={retry} />;
+  }
+  if (!allowed.has(alias)) {
+    return <NotAvailable access="not-available" />;
+  }
+  return <ChatWorkspace initialAlias={alias} allowedAliases={allowed} />;
+}
+
+/** The agents list failed to load: the error and a Retry, not a refusal. */
+function AvailabilityLoadError({ error, onRetry }: { error: string; onRetry: () => void }) {
+  return (
+    <div className="p-6">
+      <Card padded={false} className="p-6 w-full max-w-lg" data-agents-load-error="">
+        <div className="flex items-center gap-2 mb-2">
+          <AlertCircle className="h-5 w-5 shrink-0 text-status-error" />
+          <h2 className="text-lg font-semibold" style={{ color: 'var(--pc-text-primary)' }}>
+            {t('agent.availability_load_failed')}
+          </h2>
+        </div>
+        {error && (
+          <p className="text-sm mb-4 break-words" style={{ color: 'var(--pc-text-muted)' }}>
+            {error}
+          </p>
+        )}
+        <Button size="sm" onClick={onRetry} data-agents-retry="">
+          {t('common.retry')}
+        </Button>
+      </Card>
+    </div>
+  );
 }
 
 /** Status snapshot a chat pane pushes up to the workspace tab bar. */
@@ -95,18 +192,29 @@ export interface AgentChatStatus {
  * `onStatus` lets the host (the workspace) observe live typing / message-count
  * changes per pane without itself subscribing to the agent context — used to
  * drive the streaming and unread indicators in the tab bar.
+ *
+ * `takeUrlPrompt` is given to the one pane a `?q=` link opened. It returns the
+ * link's prompt the first time it is called and null after that.
  */
 export function AgentChatInner({
   agentAlias,
   onStatus,
+  takeUrlPrompt,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
+  takeUrlPrompt?: () => string | null;
 }) {
   const {
     messages,
     sendMessage,
     connected,
+    conversationLimited,
+    retryConnection,
+    conversationPerSocket,
+    startsConversationOnSend,
+    unsentMessage,
+    takeUnsentMessage,
     error,
     typing,
     streamingContent,
@@ -127,7 +235,19 @@ export function AgentChatInner({
     contextMaxTokens,
     contextModelWindow,
     contextInputTokens,
+    contextInputTokensSource,
   } = useAgent();
+  // A signed-in account without the operator dashboard can't switch the
+  // agent's model (that rewrites its config for everyone), upload, or open the
+  // agent's workspace.
+  const operator = useNavAccess().operatorPages;
+  const commands = useMemo(() => commandsFor(operator), [operator]);
+  // With one conversation per socket, no socket is open between
+  // conversations, and a message is what opens the next one.
+  const canSend = connected || startsConversationOnSend;
+  // Nothing can be typed while the conversation is connecting, still loading,
+  // or mid-turn.
+  const composerDisabled = !canSend || typing || !hydrated;
 
   // Keyed by conversation, not just alias: with the same agent open in two
   // panes an alias-only key would make both share one draft, so typing in one
@@ -171,7 +291,7 @@ export function AgentChatInner({
     saveDraftRef.current(value);
   }, [writeInput]);
   const [showModelDropdown, setShowModelDropdown] = useState(false);
-  // Slash-command autocomplete popover (#7137). Shown while the input begins
+  // Slash-command autocomplete popover. Shown while the input begins
   // with a single '/' and the token still matches at least one command.
   const [showCommandHint, setShowCommandHint] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -187,10 +307,25 @@ export function AgentChatInner({
   const [showToolActivity, setShowToolActivity] = useState(() => {
     try { return localStorage.getItem('zeroclaw_show_tool_activity') === '1'; } catch { return false; }
   });
+  // When set, the live Thinking box starts collapsed and is left to the user
+  // to open; by default it is open until the answer starts.
+  const [keepThinkingCollapsed, setKeepThinkingCollapsed] = useState(() => {
+    try { return localStorage.getItem('zeroclaw_keep_thinking_collapsed') === '1'; } catch { return false; }
+  });
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  // Follow the live tail until the reader deliberately moves away from it.
+  // The decision is based on the pane's current distance from the bottom, not
+  // on the input gesture that produced it, so wheel, touch, keyboard, and
+  // native scrollbar drags all behave the same — and the component's own
+  // scroll-to-bottom cannot be mistaken for a manual scroll-up.
+  const followTailRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
+  const modelButtonRef = useRef<HTMLButtonElement>(null);
+  const modelMenuId = useId();
+  // The menu renders only when there are models to pick from.
+  const modelMenuOpen = showModelDropdown && availableModels.length > 0;
 
   // AgentChatInner stays mounted while the selected conversation changes.
   // Load that conversation's draft explicitly; useState's initializer only ran
@@ -198,6 +333,44 @@ export function AgentChatInner({
   useEffect(() => {
     writeInput(draft);
   }, [draftKey, draft, writeInput]);
+
+  // Text that reaches the composer from outside it goes ahead of anything
+  // typed since, and is kept as the conversation's draft like a keystroke.
+  const prependToComposer = useCallback((text: string) => {
+    applyInput((typed) => (typed ? `${text}\n${typed}` : text));
+  }, [applyInput]);
+
+  // A message that never reached a conversation comes back to the composer.
+  useEffect(() => {
+    if (unsentMessage === null) return;
+    prependToComposer(unsentMessage);
+    takeUnsentMessage();
+  }, [unsentMessage, prependToComposer, takeUnsentMessage]);
+
+  // A prompt the page URL carried (`?q=`) is put in the composer and left
+  // there: a link can fill the box, and only the operator's Enter sends it.
+  const [focusComposerWhenReady, setFocusComposerWhenReady] = useState(false);
+  useEffect(() => {
+    const prompt = takeUrlPrompt?.();
+    if (!prompt) return;
+    prependToComposer(prompt);
+    setFocusComposerWhenReady(true);
+  }, [takeUrlPrompt, prependToComposer]);
+
+  // A disabled field cannot take focus, so the caret goes to the end of the
+  // prompt once the conversation has loaded and the composer can be typed in.
+  // The box grows to the prompt as it does for typed text, so a prompt of
+  // several lines is in view before it can be sent.
+  useEffect(() => {
+    if (!focusComposerWhenReady || composerDisabled) return;
+    const field = inputRef.current;
+    if (field) {
+      fitComposerHeight(field);
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+    }
+    setFocusComposerWhenReady(false);
+  }, [focusComposerWhenReady, composerDisabled]);
 
   // Report live status (typing + message count) up to the host workspace so it
   // can render streaming / unread indicators in the tab bar. Fires on every
@@ -207,13 +380,68 @@ export function AgentChatInner({
     onStatus?.({ typing, messageCount: messages.length });
   }, [typing, messages.length, onStatus]);
 
-  // Scroll to bottom on new messages / streaming.
+  // The message box is disabled for the whole turn, which drops the focus
+  // handleSend gave it. Give it back when the turn ends, unless this pane is
+  // hidden or the user focused something else meanwhile.
+  const refocusArmedRef = useRef(false);
+  const composerActionRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const el = inputRef.current;
+    const action = nextChatInputRefocus({
+      armed: refocusArmedRef.current,
+      typing,
+      // Same readiness as the textarea's `disabled` prop: with one conversation
+      // per socket, a close mid-turn leaves the box usable while disconnected.
+      inputEnabled: canSend && hydrated,
+      inputVisible: el !== null && el.getClientRects().length > 0,
+      focusOwner: chatInputFocusOwner(
+        document.activeElement,
+        document.body,
+        el,
+        composerActionRef.current?.querySelector('button') ?? null,
+      ),
+    });
+    if (action === 'arm') refocusArmedRef.current = true;
+    if (action === 'focus' || action === 'skip') refocusArmedRef.current = false;
+    if (action === 'focus') el?.focus();
+  }, [typing, canSend, hydrated]);
+
+  const scrollToTail = useCallback(() => {
+    const pane = messagesContainerRef.current;
+    if (!pane) return;
+    // Assign scrollTop instead of scrollIntoView({ behavior: 'smooth' }): an
+    // animated follow lags a fast stream and emits intermediate scroll events,
+    // while this lands at the tail in one step.
+    pane.scrollTop = pane.scrollHeight;
+  }, []);
+
+  const handleMessagesScroll = useCallback(() => {
+    const pane = messagesContainerRef.current;
+    if (!pane) return;
+    followTailRef.current = isNearBottom({
+      scrollHeight: pane.scrollHeight,
+      scrollTop: pane.scrollTop,
+      clientHeight: pane.clientHeight,
+    });
+  }, []);
+
+  // Scroll to the tail on new messages / streaming, but only while the reader
+  // is following. Reading the position instead of tracking gestures is what
+  // lets a manual scroll-up survive the stream.
   // Note: WebSocket lifecycle, hydration, and tool_call/tool_result handling
-  // moved to AgentContext (PR #6101). Tool activity is filtered at render
+  // moved to AgentContext. Tool activity is filtered at render
   // time below using `showToolActivity`, not at the message-handler layer.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, typing, streamingContent]);
+    if (!followTailRef.current) return;
+    scrollToTail();
+  }, [messages, typing, streamingContent, scrollToTail]);
+
+  // A conversation switch is a fresh transcript; follow its tail again even
+  // if the reader had scrolled up in the previous one.
+  useEffect(() => {
+    followTailRef.current = true;
+    scrollToTail();
+  }, [sessionId, scrollToTail]);
 
   // Close model dropdown when clicking outside
   useEffect(() => {
@@ -226,8 +454,28 @@ export function AgentChatInner({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // Escape closes the model menu, as it does the conversation picker's, so
+  // keyboard users can dismiss it. An Escape that a React handler or an
+  // earlier `document` listener already took (`preventDefault`), or one that
+  // ends an IME composition, is left alone; dialogs listen on `window`, which
+  // runs after this. Focus goes back to the button only if it was in the
+  // picker (or nowhere), so Escape in the composer doesn't pull focus away.
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    function handleEscape(e: KeyboardEvent) {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      setShowModelDropdown(false);
+      const active = document.activeElement;
+      if (!active || active === document.body || modelDropdownRef.current?.contains(active)) {
+        modelButtonRef.current?.focus();
+      }
+    }
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
+  }, [modelMenuOpen]);
+
   /**
-   * Slash-command dispatcher (#7137). Returns true when `trimmed` was handled
+   * Slash-command dispatcher. Returns true when `trimmed` was handled
    * as a command (and therefore must NOT be sent to the model as a prompt).
    * Commands drive existing session primitives — clear/reset and model switch —
    * and surface their feedback as local info messages, never to the gateway.
@@ -238,7 +486,7 @@ export function AgentChatInner({
     const { command, args } = parseCommand(trimmed);
     switch (command) {
       case 'help':
-        addLocalMessage(helpText());
+        addLocalMessage(helpText(commands));
         return true;
 
       case 'clear':
@@ -248,7 +496,7 @@ export function AgentChatInner({
 
       // Was an alias for /clear, which deleted the conversation. Now that an
       // agent can hold several, "new" means what it says: start another one and
-      // leave this one on the gateway (issue #7543).
+      // leave this one on the gateway.
       case 'new':
         if (!startNewSession()) {
           addLocalMessage(t('agent.sessions_unavailable'));
@@ -256,6 +504,10 @@ export function AgentChatInner({
         return true;
 
       case 'upload':
+        if (!operator) {
+          addLocalMessage(t('auth.not_available'));
+          return true;
+        }
         // Same picker as the attach button — the input click is allowed here
         // because runCommand fires from the user's Enter keypress, keeping
         // the browser's user-activation requirement satisfied.
@@ -263,6 +515,10 @@ export function AgentChatInner({
         return true;
 
       case 'model': {
+        if (!operator) {
+          addLocalMessage(t('auth.not_available'));
+          return true;
+        }
         const name = args.trim();
         if (!name) {
           const current = currentModel
@@ -287,7 +543,7 @@ export function AgentChatInner({
           return true;
         }
         // switchModel silently no-ops while another switch is in flight, which
-        // looks like the command was ignored. Surface that state explicitly. #7137
+        // looks like the command was ignored. Surface that state explicitly.
         if (modelLoading) {
           addLocalMessage(t('agent.cmd_model_busy'));
           return true;
@@ -306,21 +562,29 @@ export function AgentChatInner({
         addLocalMessage(t('agent.cmd_unknown').replace('{cmd}', `/${command}`));
         return true;
     }
-  }, [addLocalMessage, clearAllMessages, startNewSession, currentModel, availableModels, switchModel, modelLoading]);
+  }, [addLocalMessage, clearAllMessages, startNewSession, currentModel, availableModels, switchModel, modelLoading, operator, commands]);
 
+  const [voiceSubmitRequested, setVoiceSubmitRequested] = useState<string | null>(null);
+  const cancelVoiceCapture = useRef<(() => void) | null>(null);
   const handleSend = () => {
     const trimmed = input.trim();
     if (!trimmed) return;
+    const command = isSlashCommand(trimmed);
+    if (!command && !canSend) return;
+    cancelVoiceCapture.current?.();
+
+    // Sending is an explicit return to the live end of the conversation.
+    followTailRef.current = true;
 
     // Slash commands are dispatched BEFORE the connectivity check so purely
     // local commands like /help still work during transient disconnects.
     // Network-dependent commands (/clear, /model) self-recover via their own
-    // reconnect paths inside the context. #7137
-    if (isSlashCommand(trimmed)) {
+    // reconnect paths inside the context.
+    if (command) {
       runCommand(trimmed);
     } else {
-      if (!connected) return;
-      // `//` is the documented escape for a literal leading slash (#7223);
+      if (!canSend) return;
+      // `//` is the documented escape for a literal leading slash;
       // strip one `/` so `//foo` is sent to the agent as `/foo`.
       sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed);
     }
@@ -333,10 +597,19 @@ export function AgentChatInner({
     }
   };
 
+  useEffect(() => {
+    if (!voiceSubmitRequested) return;
+    setVoiceSubmitRequested(null);
+    // A voice timeout submits a normal ready draft, never a local slash command.
+    if (voiceSubmitRequested === draftKey && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
+  });
+
   const isComposingRef = useRef(false);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape' && showCommandHint) {
+      // Taken here, so the same Escape doesn't also close the model menu.
+      e.preventDefault();
       setShowCommandHint(false);
       return;
     }
@@ -391,6 +664,7 @@ export function AgentChatInner({
   const handleDragEnter = (e: React.DragEvent) => {
     if (!dragHasFiles(e)) return;
     e.preventDefault();
+    if (!operator) return;
     dragDepthRef.current += 1;
     setDragActive(true);
   };
@@ -398,15 +672,18 @@ export function AgentChatInner({
     if (dragHasFiles(e)) e.preventDefault();
   };
   const handleDragLeave = (e: React.DragEvent) => {
-    if (!dragHasFiles(e)) return;
+    if (!dragHasFiles(e) || !operator) return;
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) setDragActive(false);
   };
   const handleDrop = (e: React.DragEvent) => {
     if (!dragHasFiles(e)) return;
+    // Without upload the drop is still swallowed, so the browser doesn't
+    // navigate away to the file.
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
+    if (!operator) return;
     void uploadImages(e.dataTransfer.files);
   };
 
@@ -416,10 +693,9 @@ export function AgentChatInner({
     // Show the command popover while typing the command token (a single
     // leading '/' with no space yet). Hide once the user moves to arguments or
     // the token no longer matches any command.
-    const showHint = /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1)).length > 0;
+    const showHint = /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0;
     setShowCommandHint(showHint);
-    e.target.style.height = 'auto';
-    e.target.style.height = `${Math.min(e.target.scrollHeight, 200)}px`;
+    fitComposerHeight(e.target);
   };
 
   // Apply a command from the autocomplete popover: fill the input with the
@@ -434,8 +710,8 @@ export function AgentChatInner({
   }, [applyInput]);
 
   const matchedCommands: CommandSpec[] = /^\/[^/\s]*$/.test(input)
-    ? matchCommands(input.slice(1))
-    : COMMANDS.slice();
+    ? matchCommands(input.slice(1), commands)
+    : commands.slice();
 
   const handleCopy = useCallback((msgId: string, content: string) => {
     const onSuccess = () => {
@@ -489,6 +765,14 @@ export function AgentChatInner({
     });
   }, []);
 
+  const toggleKeepThinkingCollapsed = useCallback(() => {
+    setKeepThinkingCollapsed((prev) => {
+      const next = !prev;
+      try { localStorage.setItem('zeroclaw_keep_thinking_collapsed', next ? '1' : '0'); } catch { /* noop */ }
+      return next;
+    });
+  }, []);
+
   /**
    * Fallback copy using a temporary textarea for HTTP contexts
    * where navigator.clipboard is unavailable.
@@ -521,7 +805,7 @@ export function AgentChatInner({
   };
 
   return (
-    /* translate="no" / notranslate (#7057): browser auto-translation (e.g.
+    /* translate="no" / notranslate: browser auto-translation (e.g.
        Chrome → Google Translate) rewrites text nodes into <font> wrappers.
        React reconciliation then trips "Failed to execute 'removeChild' on
        'Node'" and unmounts the view. The crash repro surface spans every
@@ -556,75 +840,110 @@ export function AgentChatInner({
           </span>
         </div>
       )}
-      {/* Header with model selector */}
-      <div className="flex items-center justify-between px-4 py-2 border-b border-pc-border bg-pc-surface">
-        <div className="flex items-center gap-2">
-          <Bot className="h-4 w-4 text-pc-accent" />
-          <span className="text-sm font-medium text-pc-text">{agentAlias}</span>
-          <Link
-            to={`/agent/${encodeURIComponent(agentAlias)}/workspace`}
-            className="inline-flex items-center gap-1 px-2 h-6 rounded-[var(--radius-md)] text-xs font-medium text-pc-text-secondary transition-colors hover:text-pc-text hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
-            title={t('agentchat.open_workspace')}
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            {t('agentchat.files')}
-          </Link>
+      {/* Header. A container query rather than a viewport breakpoint, so a
+          narrow split pane counts too: below 36rem of header content width
+          (@xl) the pickers take their own full-width line, and SessionPicker
+          anchors its panel to match. Named so the pickers' `@xl/chat-header`
+          variants can't bind to a nearer container. `relative z-10`: older
+          engines in our browserslist treat `container-type` as layout
+          containment (a stacking context), so later messages would otherwise
+          paint over the `z-50` menus. While a picker is open the header rises
+          to `z-20`, so in a stacked split view its menu stays above the next
+          pane's header. */}
+      <div className="@container/chat-header relative z-10 has-[[aria-expanded=true]]:z-20 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
+        <div className="flex items-center gap-2 min-w-0">
+          <Bot className="h-4 w-4 shrink-0 text-pc-accent" />
+          <span className="text-sm font-medium text-pc-text truncate">{agentAlias}</span>
+          {operator && (
+            <Link
+              to={`/agent/${encodeURIComponent(agentAlias)}/workspace`}
+              className="inline-flex items-center gap-1 px-2 h-6 rounded-[var(--radius-md)] text-xs font-medium text-pc-text-secondary transition-colors hover:text-pc-text hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+              title={t('agentchat.open_workspace')}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              {t('agentchat.files')}
+            </Link>
+          )}
         </div>
 
-        <div className="flex items-center gap-2">
-          <SessionPicker agentAlias={agentAlias} />
+        <div className="flex items-center justify-between gap-2 min-w-0 w-full @xl/chat-header:w-auto ms-auto">
+          {/* Nothing to list or reopen when each socket is its own conversation. */}
+          {!conversationPerSocket && <SessionPicker agentAlias={agentAlias} />}
 
-          <div className="relative" ref={modelDropdownRef}>
-            <button
-              type="button"
-              onClick={() => setShowModelDropdown((v) => !v)}
-              disabled={modelLoading || typing || (availableModels.length === 0 && currentModel === null)}
-              className="flex items-center gap-2 px-3 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+          {operator ? (
+            <div className="relative min-w-0" ref={modelDropdownRef}>
+              <button
+                ref={modelButtonRef}
+                type="button"
+                onClick={() => setShowModelDropdown((v) => !v)}
+                aria-expanded={modelMenuOpen}
+                aria-controls={modelMenuOpen ? modelMenuId : undefined}
+                disabled={modelLoading || typing || (availableModels.length === 0 && currentModel === null)}
+                className="flex items-center gap-2 px-3 h-7 max-w-full rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+              >
+                <span className="max-w-[180px] truncate">
+                  {modelLoading
+                    ? t('agent.model_switching')
+                    : (currentModel ?? (availableModels.length === 0 ? t('agent.model_loading') : t('agent.select_model')))}
+                </span>
+                <ChevronDown className="h-3 w-3 shrink-0" />
+              </button>
+
+              {modelMenuOpen && (
+                <div id={modelMenuId} className="absolute end-0 mt-1.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 min-w-[200px] max-h-60 overflow-y-auto">
+                  {availableModels.map((model) => {
+                    const isActive = model === currentModel;
+                    return (
+                      <button
+                        key={model}
+                        type="button"
+                        onClick={() => handleModelSwitch(model)}
+                        className={`w-full text-left px-3 py-2 text-xs transition-colors ${
+                          isActive
+                            ? 'text-pc-accent bg-pc-accent/10'
+                            : 'text-pc-text hover:bg-[var(--pc-hover)]'
+                        }`}
+                      >
+                        {model}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+            // Read-only: switching rewrites the agent's config for everyone.
+            <span
+              data-model-readonly=""
+              className="flex items-center px-3 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary"
             >
-              <span className="max-w-[180px] truncate">
-                {modelLoading
-                  ? t('agent.model_switching')
-                  : (currentModel ?? (availableModels.length === 0 ? t('agent.model_loading') : t('agent.select_model')))}
-              </span>
-              <ChevronDown className="h-3 w-3" />
-            </button>
-
-            {showModelDropdown && availableModels.length > 0 && (
-              <div className="absolute right-0 mt-1.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 min-w-[200px] max-h-60 overflow-y-auto">
-                {availableModels.map((model) => {
-                  const isActive = model === currentModel;
-                  return (
-                    <button
-                      key={model}
-                      type="button"
-                      onClick={() => handleModelSwitch(model)}
-                      className={`w-full text-left px-3 py-2 text-xs transition-colors ${
-                        isActive
-                          ? 'text-pc-accent bg-pc-accent/10'
-                          : 'text-pc-text hover:bg-[var(--pc-hover)]'
-                      }`}
-                    >
-                      {model}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+              <span className="max-w-[180px] truncate">{currentModel ?? t('agent.model_loading')}</span>
+            </span>
+          )}
         </div>
       </div>
 
-      {/* Connection status bar */}
       {error && (
         <div className="px-4 py-2 border-b border-status-error/20 bg-status-error/10 text-status-error flex items-center gap-2 text-sm animate-fade-in">
           <AlertCircle className="h-4 w-4 shrink-0" />
           {error}
         </div>
       )}
+      {conversationLimited && (
+        <div
+          data-conversation-limit=""
+          className="px-4 py-2 border-b border-pc-border bg-pc-surface text-pc-text-secondary flex items-center gap-2 text-sm animate-fade-in"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span className="flex-1">{t('agent.conversation_limit')}</span>
+          <Button size="sm" variant="ghost" onClick={retryConnection}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      )}
 
-      {/* Chat toolbar */}
       {messages.length > 0 && (
-        <div className="flex items-center justify-end gap-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
+        <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
           <Button
             variant="ghost"
             size="sm"
@@ -645,6 +964,19 @@ export function AgentChatInner({
             {showToolActivity ? t('agent.tool_activity_hide') : t('agent.tool_activity_show')}
           </Button>
           <Button
+            variant="ghost"
+            size="sm"
+            onClick={toggleKeepThinkingCollapsed}
+            aria-pressed={keepThinkingCollapsed}
+            className="aria-pressed:border-pc-accent aria-pressed:bg-pc-accent/10"
+          >
+            {/* A check while on, so the pressed state doesn't rely on the
+                accent colour alone. */}
+            {keepThinkingCollapsed && <Check className="h-3 w-3" />}
+            <Brain className="h-3 w-3" />
+            {t('agent.thinking_keep_collapsed')}
+          </Button>
+          <Button
             variant="danger"
             size="sm"
             onClick={handleClearAll}
@@ -656,8 +988,12 @@ export function AgentChatInner({
         </div>
       )}
 
-      {/* Messages area. */}
+      {/* Messages area. The onScroll handler only records whether the pane is
+          still near the tail; it never treats scroll events as a gesture, so
+          the component's own scroll-to-bottom keeps following intact. */}
       <div
+        ref={messagesContainerRef}
+        onScroll={handleMessagesScroll}
         className={`flex-1 overflow-y-auto p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
@@ -673,6 +1009,11 @@ export function AgentChatInner({
               <>
                 <p className="text-base font-semibold mb-1 text-pc-text">{t('agentchat.empty_title')}</p>
                 <p className="text-sm text-pc-text-muted">{t('agent.start_conversation')}</p>
+                {conversationPerSocket && (
+                  <p data-conversation-scope-note="" className="text-xs mt-2 text-pc-text-faint">
+                    {t('agent.conversation_ends_with_page')}
+                  </p>
+                )}
               </>
             ) : (
               <p className="text-sm text-pc-text-muted">{t('agent.session_loading')}</p>
@@ -702,7 +1043,7 @@ export function AgentChatInner({
             {streamingContent || streamingThinking ? (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated text-pc-text max-w-[75%]">
                 {streamingThinking && (
-                  <details className="mb-2" open={!streamingContent}>
+                  <details className="mb-2" open={keepThinkingCollapsed ? undefined : !streamingContent}>
                     <summary className="text-xs cursor-pointer select-none text-pc-text-muted">{t('agentchat.thinking')}{!streamingContent && '...'}</summary>
                     <pre className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed overflow-auto max-h-60 p-2 rounded-[var(--radius-sm)] text-pc-text-muted bg-pc-code">{streamingThinking}</pre>
                   </details>
@@ -718,18 +1059,15 @@ export function AgentChatInner({
             )}
           </div>
         )}
-
-        <div ref={messagesEndRef} />
       </div>
 
-      {/* Tool approval banner — supervised-mode consent prompt (#6522). */}
+      {/* Tool approval banner — supervised-mode consent prompt. */}
       {pendingApproval && (
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
       )}
 
-      {/* Input area */}
       <div className="border-t border-pc-border bg-pc-surface p-4">
-        {/* Slash-command autocomplete popover (#7137) */}
+        {/* Slash-command autocomplete popover */}
         {showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">
             <div
@@ -760,31 +1098,36 @@ export function AgentChatInner({
           </div>
         )}
         <div className="flex items-end gap-3 max-w-4xl mx-auto">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files) void uploadImages(e.target.files);
-              // Reset so picking the same file again re-fires onChange.
-              e.target.value = '';
-            }}
-          />
-          <Button
-            variant="ghost"
-            size="md"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploading}
-            className="flex-shrink-0 w-10 px-0"
-            aria-label={t('agent.attach_image')}
-            title={t('agent.attach_image')}
-          >
-            {uploading
-              ? <Loader2 className="h-4 w-4 animate-spin" />
-              : <ImagePlus className="h-4 w-4" />}
-          </Button>
+          <BrowserVoiceControls key={draftKey} captureRef={cancelVoiceCapture} onSilence={() => setVoiceSubmitRequested(draftKey)} messages={messages} hydrated={hydrated} typing={typing} onTranscript={text => applyInput(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${text}`)} />
+          {operator && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files) void uploadImages(e.target.files);
+                  // Reset so picking the same file again re-fires onChange.
+                  e.target.value = '';
+                }}
+              />
+              <Button
+                variant="ghost"
+                size="md"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploading}
+                className="flex-shrink-0 w-10 px-0"
+                aria-label={t('agent.attach_image')}
+                title={t('agent.attach_image')}
+              >
+                {uploading
+                  ? <Loader2 className="h-4 w-4 animate-spin" />
+                  : <ImagePlus className="h-4 w-4" />}
+              </Button>
+            </>
+          )}
           <textarea
             ref={inputRef}
             rows={1}
@@ -793,17 +1136,20 @@ export function AgentChatInner({
             onKeyDown={handleKeyDown}
             onCompositionStart={() => { isComposingRef.current = true; }}
             onCompositionEnd={() => { isComposingRef.current = false; }}
-            placeholder={!connected
+            placeholder={!canSend
               ? t('agent.connecting')
               : !hydrated
                 ? t('agent.session_loading')
                 : typing
                   ? t('agent.running')
                   : t('agent.type_message')}
-            disabled={!connected || typing || !hydrated}
+            disabled={composerDisabled}
             className="flex-1 px-4 text-sm resize-none rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-muted transition-colors focus:outline-none focus:border-pc-accent focus:ring-2 focus:ring-pc-accent/30 disabled:opacity-40"
             style={{ minHeight: '40px', maxHeight: '200px', paddingTop: '9px', paddingBottom: '9px' }}
           />
+          {/* Stop and Send render as the same <button>; the refocus effect
+              reads it here so pressing Stop still returns focus to the box. */}
+          <span ref={composerActionRef} className="contents">
           {typing ? (
             <Button
               variant="danger"
@@ -820,13 +1166,14 @@ export function AgentChatInner({
               variant="primary"
               size="md"
               onClick={handleSend}
-              disabled={!connected || !hydrated || !input.trim()}
+              disabled={!canSend || !hydrated || !input.trim()}
               className="flex-shrink-0 w-10 px-0"
               aria-label={t('agent.send')}
             >
               <Send className="h-4 w-4" />
             </Button>
           )}
+          </span>
         </div>
         <div className="flex items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
           <div className="flex items-center gap-2">
@@ -836,7 +1183,9 @@ export function AgentChatInner({
                 ? { background: 'var(--pc-accent)', boxShadow: '0 0 6px var(--pc-accent)' }
                 : connected
                   ? { background: 'var(--color-status-success)', boxShadow: '0 0 6px var(--color-status-success)' }
-                  : { background: 'var(--color-status-error)', boxShadow: '0 0 6px var(--color-status-error)' }
+                  : startsConversationOnSend
+                    ? { background: 'var(--pc-text-faint)' }
+                    : { background: 'var(--color-status-error)', boxShadow: '0 0 6px var(--color-status-error)' }
               }
             />
             <span className="text-[10px]" style={{ color: 'var(--pc-text-faint)' }}>
@@ -844,33 +1193,23 @@ export function AgentChatInner({
                 ? t('agent.running')
                 : connected
                   ? t('agent.connected_status')
-                  : t('agent.disconnected_status')}
+                  : startsConversationOnSend
+                    ? t('agent.ready_status')
+                    : t('agent.disconnected_status')}
             </span>
           </div>
-          <ContextBar contextMaxTokens={contextMaxTokens} contextModelWindow={contextModelWindow} contextInputTokens={contextInputTokens} />
+          <ContextBar contextMaxTokens={contextMaxTokens} contextModelWindow={contextModelWindow} contextInputTokens={contextInputTokens} contextInputTokensSource={contextInputTokensSource} />
         </div>
       </div>
     </div>
   );
 }
 
-// Channel-user (and some agent) messages arrive with a leading
-// `[YYYY-MM-DD HH:MM:SS TZ] ` prefix the gateway prepends. The zone is a chrono
-// `%Z` abbreviation (e.g. CEST) that JS `Date` can't reliably parse, so we
-// don't try — we just strip the prefix for display and copy; the bubble shows
-// its own wall-clock caption separately. Anchored to the start so a bracketed
-// datetime appearing mid-message (a log line, an error report) is left intact.
-const SERVER_TIMESTAMP_RE = /^\s*\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [^\]]+\]\s*/;
-
-function stripServerTimestamp(content: string): string {
-  return content.replace(SERVER_TIMESTAMP_RE, '');
-}
-
 // Each chat message is rendered through this memoized component so that
 // typing into the input does not re-render every existing message (and
 // re-run ReactMarkdown on each one). Keep the prop surface small and pass
 // `isCopied` rather than the parent's full copiedId so only the affected
-// row re-renders when the copy indicator flips. See #5125.
+// row re-renders when the copy indicator flips.
 interface MessageItemProps {
   msg: ChatMessage;
   idx: number;
@@ -892,7 +1231,7 @@ const MessageItem = memo(function MessageItem({
   // verbatim and never carry the gateway's `[timestamp]` prefix, so don't strip
   // them (that would clip a message starting with a bracketed datetime). Only
   // server-sourced messages can be prefixed.
-  const cleanContent = msg.local || msg.ephemeral ? msg.content : stripServerTimestamp(msg.content);
+  const cleanContent = displayMessageText(msg);
 
   return (
     <div
