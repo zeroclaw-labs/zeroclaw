@@ -2007,6 +2007,7 @@ impl WhatsAppWebChannel {
     ) {
         if let Err(e) = tx
             .send(ChannelMessage {
+                edited: false,
                 id: uuid::Uuid::new_v4().to_string(),
                 channel: "whatsapp".to_string(),
                 channel_alias: Some(alias.to_string()),
@@ -5110,6 +5111,8 @@ fn vote_message(
         references: Vec::new(),
         // A vote is not spoken input.
         voice_origin: false,
+        // A poll vote is a fresh synthetic message, not an edit.
+        edited: false,
     }
 }
 
