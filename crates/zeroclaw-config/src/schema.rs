@@ -13791,10 +13791,13 @@ fn validate_memory_rerank_config(memory: &MemoryConfig, nat64_prefixes: &[String
         }
     }
 
-    if memory
-        .rerank_strategy
-        .trim()
-        .eq_ignore_ascii_case("external")
+    // Same condition the runtime uses to build the endpoint client: with the
+    // stage off, the section is never read, so it must not block loading.
+    if memory.rerank_enabled
+        && memory
+            .rerank_strategy
+            .trim()
+            .eq_ignore_ascii_case("external")
     {
         validate_external_rerank_config(&memory.external_rerank, nat64_prefixes)?;
     }
@@ -13813,7 +13816,8 @@ fn validate_external_rerank_config(
     let endpoint = external.endpoint.trim();
     if endpoint.is_empty() {
         anyhow::bail!(
-            "memory.external_rerank.endpoint is required when memory.rerank_strategy = \"external\""
+            "memory.external_rerank.endpoint is required when memory.rerank_enabled = true \
+             and memory.rerank_strategy = \"external\""
         );
     }
     let parsed = url::Url::parse(endpoint).map_err(|error| {
@@ -31537,6 +31541,30 @@ allow_private_endpoint = true
         // this check leaves it to the paths that do.
         with_prefixes("none", &["not-a-prefix"])
             .expect("the list is not checked here when the external rerank is off");
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_skips_the_external_rerank_section_while_the_stage_is_off() {
+        // The runtime builds the endpoint client only with the stage on, so
+        // an unused section must not stop the config from loading.
+        let mut config = super::Config::default();
+        config.memory.rerank_enabled = false;
+        config.memory.rerank_strategy = "external".into();
+        config.memory.external_rerank.endpoint = String::new();
+        config.security.nat64_prefixes = vec!["not-a-prefix".to_string()];
+        config
+            .validate()
+            .expect("an unused external rerank section is not validated");
+
+        config.memory.rerank_enabled = true;
+        let err = config
+            .validate()
+            .expect_err("the same section fails once the stage is on");
+        assert!(
+            err.to_string()
+                .contains("memory.external_rerank.endpoint is required"),
+            "{err}"
+        );
     }
 
     #[::core::prelude::v1::test]
