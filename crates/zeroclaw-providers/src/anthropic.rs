@@ -1103,6 +1103,19 @@ impl AnthropicModelProvider {
 
     fn parse_assistant_tool_call_message(content: &str) -> Option<Vec<NativeContentOut>> {
         let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
+        Self::parse_assistant_tool_call_value(&value)
+    }
+
+    fn parse_assistant_tool_call_chat_message(
+        message: &ChatMessage,
+    ) -> Option<Vec<NativeContentOut>> {
+        let value = crate::request_payload::tool_message_value(message)?;
+        Self::parse_assistant_tool_call_value(&value)
+    }
+
+    fn parse_assistant_tool_call_value(
+        value: &serde_json::Value,
+    ) -> Option<Vec<NativeContentOut>> {
         let tool_calls = value
             .get("tool_calls")
             .and_then(|v| serde_json::from_value::<Vec<ProviderToolCall>>(v.clone()).ok())?;
@@ -1600,7 +1613,9 @@ impl AnthropicModelProvider {
                     }
                 }
                 "assistant" => {
-                    if let Some(blocks) = Self::parse_assistant_tool_call_message(&msg.content) {
+                    if let Some(blocks) = Self::parse_assistant_tool_call_chat_message(msg)
+                        .or_else(|| Self::parse_assistant_tool_call_message(&msg.content))
+                    {
                         run.begin(
                             blocks
                                 .iter()
@@ -1627,6 +1642,23 @@ impl AnthropicModelProvider {
                     }
                 }
                 "tool" => {
+                    if let Some(result) = &msg.tool_result {
+                        run.mark_answered(&result.tool_call_id);
+                        let tool_msg = Self::tool_result_message(
+                            result.tool_call_id.clone(),
+                            &msg.content,
+                            Some(&msg.attachments),
+                        );
+                        if let Some(last) = native_messages
+                            .last_mut()
+                            .filter(|message| message.role == tool_msg.role)
+                        {
+                            last.content.extend(tool_msg.content);
+                        } else {
+                            native_messages.push(tool_msg);
+                        }
+                        continue;
+                    }
                     let envelope = Self::parse_tool_result_envelope(&msg.content);
                     // The tool's own output: the envelope's `content` when this
                     // is an envelope at all, the raw message otherwise. A
@@ -6264,6 +6296,45 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(native_msgs[0].role, "user");
         assert_eq!(native_msgs[1].role, "assistant");
         assert_eq!(native_msgs[2].role, "user");
+    }
+
+    #[test]
+    fn convert_messages_uses_structured_tool_identity_and_literal_output() {
+        let literal = r#"{"tool_call_id":"from-body","content":"literal"}"#;
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "working",
+                vec![ProviderToolCall {
+                    id: "call-structured".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-structured".into(),
+                tool_name: "shell".into(),
+                content: literal.into(),
+                success: Some(false),
+                attachments: Vec::new(),
+            }),
+        ];
+        let (_, native) = AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
+        let tool = native
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                NativeContentOut::ToolResult {
+                    tool_use_id,
+                    content: ToolResultContent::Text(text),
+                    ..
+                } => Some((tool_use_id, text)),
+                _ => None,
+            })
+            .expect("structured tool result");
+        assert_eq!(tool.0, "call-structured");
+        assert_eq!(tool.1, literal);
     }
 
     #[test]
