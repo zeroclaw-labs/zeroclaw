@@ -522,6 +522,7 @@ mod tests {
             "success",
             "floor",
             "not_overflow",
+            "capture_stopped",
             "start",
             "complete",
             "failure",
@@ -569,6 +570,11 @@ mod tests {
             } else {
                 "maximum context length exceeded"
             });
+            let error = if case == "capture_stopped" {
+                zeroclaw_api::session_events::capture::capture_stopped(error)
+            } else {
+                error
+            };
             let mut crumb = false;
             let result = scope_provider_capture(
                 std::sync::Arc::new(RecoveryAdmission(capture.clone())),
@@ -588,7 +594,7 @@ mod tests {
             )
             .await;
             let observations = capture.observations.lock().unwrap();
-            if case == "not_overflow" {
+            if matches!(case, "not_overflow" | "capture_stopped") {
                 assert_eq!(result.unwrap(), ContextRecovery::NotOverflow);
                 assert!(observations.is_empty());
                 assert_eq!(serde_json::to_value(&history).unwrap(), before);
