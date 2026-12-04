@@ -892,7 +892,7 @@ pub fn image_marker_summary(content: &str) -> ImageMarkerSummary {
 /// Every other message falls back to the text-level [`image_marker_summary`]
 /// scan of its content.
 pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
-    if !message.attachments.is_empty() {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
         return ImageMarkerSummary {
             text_bytes: message.content.len(),
             image_refs: message_image_count(message),
@@ -1172,7 +1172,7 @@ pub const MEDIA_PLACEHOLDER: &str = "(media attachment omitted)";
 /// its media markers replaced with the placeholder as before, through the
 /// model-visible rewrite so signed envelope fields replay byte-for-byte.
 pub fn strip_message_media(message: &ChatMessage) -> ChatMessage {
-    if !message.attachments.is_empty() {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
         return ChatMessage {
             attachments: Vec::new(),
             ..message.clone()
@@ -1356,7 +1356,7 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
     // whose attachment list names an audio kind. A legacy carrier is cloned
     // unchanged, so it never fires the pass.
     if !messages.iter().any(|m| {
-        if !m.attachments.is_empty() {
+        if !m.attachments.is_empty() || m.tool_result.is_some() {
             return m
                 .attachments
                 .iter()
@@ -1380,7 +1380,7 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
     let rebuilt: Vec<ChatMessage> = messages
         .iter()
         .map(|m| {
-            if !m.attachments.is_empty() {
+            if !m.attachments.is_empty() || m.tool_result.is_some() {
                 let retained: Vec<AttachmentReference> = m
                     .attachments
                     .iter()
@@ -1525,9 +1525,14 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
     // ordinary message carrying marker syntax, or a declared carrier whose
     // attachment list names an image this seam cannot deliver. A legacy
     // carrier is cloned unchanged, so it never fires the pass.
-    if !messages
-        .iter()
-        .any(|m| match classify(&m.role, &m.content) {
+    if !messages.iter().any(|m| {
+        if !m.attachments.is_empty() || m.tool_result.is_some() {
+            return m.attachments.iter().any(|attachment| {
+                attachment.kind == AttachmentKind::Image
+                    && is_undeliverable_image_reference(&attachment.target)
+            });
+        }
+        match classify(&m.role, &m.content) {
             Some(parts) => {
                 parts.declared
                     && parts.attachments.iter().any(|marker| {
@@ -1538,8 +1543,8 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                     })
             }
             None => IMAGE_MARKER_RE.is_match(&m.content),
-        })
-    {
+        }
+    }) {
         return Cow::Borrowed(messages);
     }
 
@@ -1547,6 +1552,22 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
     let rebuilt: Vec<ChatMessage> = messages
         .iter()
         .map(|m| {
+            if !m.attachments.is_empty() || m.tool_result.is_some() {
+                let attachments: Vec<_> = m
+                    .attachments
+                    .iter()
+                    .filter(|attachment| {
+                        attachment.kind != AttachmentKind::Image
+                            || !is_undeliverable_image_reference(&attachment.target)
+                    })
+                    .cloned()
+                    .collect();
+                stripped += m.attachments.len() - attachments.len();
+                return ChatMessage {
+                    attachments,
+                    ..m.clone()
+                };
+            }
             // A declared carrier handles images as metadata, mirroring
             // `sanitize_audio_markers`: its marker lines are the declaration
             // the strict parser counts, so sweeping the body with the regex
@@ -1641,7 +1662,7 @@ fn is_tool_result_message(message: &ChatMessage) -> bool {
 /// visible body. Explicit attachments are authoritative; carrier parsing is
 /// the compatibility path for pre-typed histories.
 fn message_image_references(message: &ChatMessage) -> Vec<String> {
-    if !message.attachments.is_empty() {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
         return message
             .attachments
             .iter()
@@ -1666,7 +1687,7 @@ fn message_image_references(message: &ChatMessage) -> Vec<String> {
 }
 
 fn message_image_count(message: &ChatMessage) -> usize {
-    if !message.attachments.is_empty() {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
         return message
             .attachments
             .iter()
@@ -1689,7 +1710,7 @@ fn message_image_count(message: &ChatMessage) -> usize {
 /// markers included (`ParseMode::Scan` owns no candidate bodies); every
 /// other message counts zero.
 fn message_image_marker_counts(message: &ChatMessage) -> (usize, usize) {
-    if !message.attachments.is_empty() {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
         return (message_image_count(message), 0);
     }
     if let Some(parts) = classify(&message.role, &message.content) {
@@ -1891,7 +1912,7 @@ fn replay_message_without_stale_tool_images(
     current_turn_tool_result_indices: &HashSet<usize>,
 ) -> ChatMessage {
     if is_tool_result_message(message) && !current_turn_tool_result_indices.contains(&index) {
-        if !message.attachments.is_empty() {
+        if !message.attachments.is_empty() || message.tool_result.is_some() {
             return ChatMessage {
                 attachments: message
                     .attachments
@@ -1925,6 +1946,9 @@ async fn normalize_carrier_attachments(
     cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
 ) -> Option<(ChatMessage, bool)> {
+    if message.tool_result.is_some() {
+        return None;
+    }
     let parts = classify(&message.role, &message.content)?;
     if !parts.declared {
         return None;
@@ -14344,5 +14368,64 @@ mod tests {
             prepared.messages[0].content,
             "tool body [IMAGE:/tmp/literal]"
         );
+    }
+
+    #[tokio::test]
+    async fn typed_image_cap_keeps_newest_attachment_without_scanning_tool_body() {
+        let temp = tempfile::tempdir().unwrap();
+        let image = temp.path().join("newest.png");
+        std::fs::write(&image, valid_png()).unwrap();
+        let message = ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+            tool_call_id: "tc1".into(),
+            tool_name: "inspect".into(),
+            success: Some(true),
+            content: "literal [IMAGE:/tmp/not-owned]".into(),
+            attachments: vec![
+                image_marker("/tmp/absent-old-attachment.png"),
+                image_marker(image.display().to_string()),
+            ],
+        });
+        let config = MultimodalConfig {
+            max_images: 1,
+            ..MultimodalConfig::default()
+        };
+        let prepared = prepare_messages_for_provider(&[message], &config)
+            .await
+            .unwrap();
+        assert!(prepared.contains_images);
+        assert_eq!(
+            prepared.messages[0].content,
+            "literal [IMAGE:/tmp/not-owned]"
+        );
+        assert_eq!(prepared.messages[0].attachments.len(), 1);
+        assert!(
+            prepared.messages[0].attachments[0]
+                .target
+                .starts_with("data:image/png;base64,")
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_empty_tool_attachments_do_not_parse_a_json_looking_body() {
+        let body = serde_json::json!({
+            "content": "quoted text",
+            "attachments": [{ "kind": "image", "target": "/tmp/not-owned.png" }],
+        })
+        .to_string();
+        let message = ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+            tool_call_id: "tc1".into(),
+            tool_name: "inspect".into(),
+            success: Some(true),
+            content: body.clone(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(count_image_markers(std::slice::from_ref(&message)), 0);
+        assert_eq!(strip_message_media(&message).content, body);
+        let prepared = prepare_messages_for_provider(&[message], &MultimodalConfig::default())
+            .await
+            .unwrap();
+        assert!(!prepared.contains_images);
+        assert_eq!(prepared.messages[0].content, body);
+        assert!(prepared.messages[0].attachments.is_empty());
     }
 }
