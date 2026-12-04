@@ -24,7 +24,10 @@ pub(crate) fn render_text_tool_protocol(messages: &[ChatMessage]) -> Cow<'_, [Ch
     let mut previous_result = false;
     for mut message in messages.iter().cloned() {
         let result = if message.role == "tool" {
-            message.tool_result.take()
+            // Retain provenance until the final wire builder has split text
+            // and declared media. Even a result with no attachments must not
+            // have literal marker-looking body text interpreted as a file.
+            message.tool_result.as_ref()
         } else {
             None
         };
@@ -161,7 +164,7 @@ mod tests {
         );
         let result = &projected[3];
         assert_eq!(result.role, "user");
-        assert!(result.tool_result.is_none());
+        assert_eq!(result.tool_result.as_ref().unwrap().tool_call_id, "one");
         for (id, status) in [("one", "ok"), ("two", "error"), ("three", "unknown")] {
             assert!(result.content.contains(&format!(
                 "id=\"{id}\" name=\"fixture&quot;&lt;&amp;\" status=\"{status}\""
@@ -179,6 +182,10 @@ mod tests {
             vec!["one.png", "two.png", "three.png"]
         );
         assert_eq!(serde_json::to_value(&history).unwrap(), original);
+        assert!(matches!(
+            render_text_tool_protocol(&projected),
+            Cow::Borrowed(_)
+        ));
 
         let mut separated = history.clone();
         separated.insert(4, ChatMessage::user("a real user message"));

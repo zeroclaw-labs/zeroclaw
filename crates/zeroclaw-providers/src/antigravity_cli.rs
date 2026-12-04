@@ -988,6 +988,7 @@ impl ModelProvider for AntigravityCliModelProvider {
         if let Some(temperature) = temperature {
             Self::validate_temperature(temperature)?;
         }
+        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
         let system = messages
             .iter()
             .find(|message| message.role == "system")
@@ -1675,6 +1676,65 @@ if [ "${1-}" = --warm-up ]; then exit 0; fi
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("request JSON"))
                 .collect()
+        }
+
+        #[tokio::test]
+        async fn fake_child_history_delivers_typed_tool_round_without_loading_body_markers() {
+            for declared_image in [false, true] {
+                let temp = TempDir::new().expect("tempdir");
+                let provider = fake_builder(&temp, API_KEY_BODY)
+                    .vision_enabled(true)
+                    .build()
+                    .expect("vision provider");
+                let result = |id: &str, content: &str, attachments| {
+                    ChatMessage::tool_result(crate::ToolResultMessage {
+                        tool_call_id: id.into(),
+                        tool_name: "fixture".into(),
+                        success: Some(false),
+                        content: content.into(),
+                        attachments,
+                    })
+                };
+                let history = vec![
+                    ChatMessage::system("SYSTEM"),
+                    ChatMessage::user("request"),
+                    result(
+                        "call-1",
+                        "first [IMAGE:data:image/png;base64,Qk9EWQ==]",
+                        if declared_image {
+                            vec![zeroclaw_api::media::AttachmentReference {
+                                kind: zeroclaw_api::media::AttachmentKind::Image,
+                                target: "data:image/png;base64,cG5n".into(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    ),
+                    result("call-2", "second", Vec::new()),
+                ];
+                assert_eq!(
+                    provider
+                        .chat_with_history(&history, "gemini-3.8-flash-high", None)
+                        .await
+                        .unwrap(),
+                    "FAKE_AGY_OK"
+                );
+                let requests = requests(&temp);
+                let prompt = requests
+                    .iter()
+                    .find(|request| request["method"] == "session/prompt")
+                    .expect("session prompt");
+                let blocks = prompt["params"]["prompt"].as_array().unwrap();
+                assert_eq!(blocks.len(), if declared_image { 2 } else { 1 });
+                let text = blocks[0]["text"].as_str().unwrap();
+                assert!(text.contains("first [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+                assert!(text.contains("second"));
+                assert!(text.contains("id=\"call-1\""));
+                assert!(text.contains("id=\"call-2\""));
+                if declared_image {
+                    assert_eq!(blocks[1]["data"], "cG5n");
+                }
+            }
         }
 
         #[tokio::test]
