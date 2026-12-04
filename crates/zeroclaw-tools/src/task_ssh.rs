@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 tokio::task_local! {
@@ -32,6 +32,7 @@ pub async fn scope_inherited<T>(task: Option<SshTask>, future: impl Future<Outpu
 struct Lease {
     input: Option<ChildStdin>,
     child: Child,
+    stderr_reader: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Lease {
@@ -39,6 +40,8 @@ impl Drop for Lease {
         // Closing this pipe is the authoritative end signal, including when
         // the enclosing future is dropped. Do not kill the cleanup broker.
         drop(self.input.take());
+        // Detach the bounded stderr drain until EOF so cancellation does not
+        // close its read end while the broker is still reporting cleanup.
     }
 }
 
@@ -83,45 +86,91 @@ async fn scope_with_helper_and_agent<T>(
         .arg(&task)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context(crate::i18n::get_required_tool_string(
             "tool-ssh-task-start-failed",
         ))?;
+    // Keep only the final 4 KiB, while draining continuously so a noisy helper
+    // cannot block readiness or transport cleanup on a full stderr pipe.
+    let tail = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::new()));
+    let captured = tail.clone();
+    let mut stderr = child
+        .stderr
+        .take()
+        .context(crate::i18n::get_required_tool_string(
+            "tool-ssh-task-stderr-pipe",
+        ))?;
+    let stderr_reader = zeroclaw_spawn::spawn!(async move {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stderr.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let mut tail = captured.lock().await;
+                    tail.extend(&chunk[..count]);
+                    while tail.len() > 4096 {
+                        tail.pop_front();
+                    }
+                }
+            }
+        }
+    });
     let mut lease = Lease {
         input: child.stdin.take(),
         child,
+        stderr_reader,
     };
-    let output = lease
-        .child
-        .stdout
-        .take()
+    let readiness: Result<String> = async {
+        let output = lease
+            .child
+            .stdout
+            .take()
+            .context(crate::i18n::get_required_tool_string(
+                "tool-ssh-task-readiness-pipe",
+            ))?;
+        let mut reader = BufReader::new(output);
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_line(&mut line),
+        )
+        .await
         .context(crate::i18n::get_required_tool_string(
-            "tool-ssh-task-readiness-pipe",
-        ))?;
-    let mut reader = BufReader::new(output);
-    let mut line = String::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        reader.read_line(&mut line),
-    )
-    .await
-    .context(crate::i18n::get_required_tool_string(
-        "tool-ssh-task-readiness-timeout",
-    ))??;
-    let ready: serde_json::Value = serde_json::from_str(&line).context(
-        crate::i18n::get_required_tool_string("tool-ssh-task-readiness-invalid"),
-    )?;
-    anyhow::ensure!(
-        ready["ready"].as_bool() == Some(true),
-        crate::i18n::get_required_tool_string("tool-ssh-task-readiness-failed")
-    );
-    let state_dir = ready["state_dir"]
-        .as_str()
-        .context(crate::i18n::get_required_tool_string(
-            "tool-ssh-task-state-directory",
-        ))?
-        .to_string();
+            "tool-ssh-task-readiness-timeout",
+        ))??;
+        let ready: serde_json::Value = serde_json::from_str(&line).context(
+            crate::i18n::get_required_tool_string("tool-ssh-task-readiness-invalid"),
+        )?;
+        anyhow::ensure!(
+            ready["ready"].as_bool() == Some(true),
+            crate::i18n::get_required_tool_string("tool-ssh-task-readiness-failed")
+        );
+        let state_dir = ready["state_dir"]
+            .as_str()
+            .context(crate::i18n::get_required_tool_string(
+                "tool-ssh-task-state-directory",
+            ))?
+            .to_string();
+        Ok(state_dir)
+    }
+    .await;
+    let state_dir = match readiness {
+        Ok(state_dir) => state_dir,
+        Err(error) => {
+            drop(lease.input.take());
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                &mut lease.stderr_reader,
+            )
+            .await;
+            let bytes: Vec<u8> = tail.lock().await.iter().copied().collect();
+            if bytes.is_empty() {
+                return Err(error);
+            }
+            return Err(error.context(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    };
     let result = SSH_TASK
         .scope(
             SshTask {
@@ -132,19 +181,12 @@ async fn scope_with_helper_and_agent<T>(
         )
         .await;
     drop(lease.input.take());
-    let status = tokio::time::timeout(std::time::Duration::from_secs(10), lease.child.wait())
-        .await
-        .context(crate::i18n::get_required_tool_string(
-            "tool-ssh-task-cleanup-timeout",
-        ))?
-        .context(crate::i18n::get_required_tool_string(
-            "tool-ssh-task-cleanup-failed",
-        ))?;
-    anyhow::ensure!(
-        status.success(),
-        "{} ({status})",
-        crate::i18n::get_required_tool_string("tool-ssh-task-cleanup-status")
-    );
+    match tokio::time::timeout(std::time::Duration::from_secs(10), lease.child.wait()).await {
+        Ok(Ok(status)) if status.success() => {}
+        Ok(Ok(status)) => tracing::warn!(%status, "ssh_task_cleanup_status"),
+        Ok(Err(error)) => tracing::warn!(%error, "ssh_task_cleanup_failed"),
+        Err(_) => tracing::warn!("ssh_task_cleanup_timeout"),
+    }
     result
 }
 
@@ -248,6 +290,68 @@ mod tests {
             assert!(directory.path().join("closed").exists());
             assert!(current().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_failure_preserves_the_turn_result() {
+        for fail in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let command = helper(directory.path());
+            let source = std::fs::read_to_string(&command).unwrap();
+            std::fs::write(&command, format!("{source}\nexit 7\n")).unwrap();
+            let result = scope_with_helper(
+                Some(command.into_os_string()),
+                Box::pin(async move {
+                    if fail {
+                        anyhow::bail!("original turn failure");
+                    }
+                    Ok(42)
+                }),
+            )
+            .await;
+            if fail {
+                assert_eq!(result.unwrap_err().to_string(), "original turn failure");
+            } else {
+                assert_eq!(result.unwrap(), 42);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_timeout_preserves_a_successful_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let command = helper(directory.path());
+        let source = std::fs::read_to_string(&command).unwrap();
+        std::fs::write(
+            &command,
+            source.replace("cat >/dev/null", "cat >/dev/null\nsleep 11"),
+        )
+        .unwrap();
+        let result = scope_with_helper(Some(command.into_os_string()), Box::pin(async { Ok(42) }))
+            .await
+            .unwrap();
+        assert_eq!(result, 42);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !directory.path().join("closed").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn readiness_failure_reports_only_a_bounded_stderr_tail() {
+        let directory = tempfile::tempdir().unwrap();
+        let command = helper(directory.path());
+        std::fs::write(&command, "#!/bin/sh\nprintf 'discarded-prefix' >&2\ni=0\nwhile [ $i -lt 5000 ]; do printf x >&2; i=$((i + 1)); done\nprintf 'diagnostic-tail' >&2\nexit 1\n").unwrap();
+        let error = scope_with_helper(Some(command.into_os_string()), Box::pin(async { Ok(()) }))
+            .await
+            .unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("diagnostic-tail"));
+        assert!(!diagnostic.contains("discarded-prefix"));
+        assert!(diagnostic.len() < 4600);
     }
 
     #[tokio::test]

@@ -60,6 +60,15 @@ class TaskTransportTests(unittest.TestCase):
         self.mock.stop()
         self.temp.cleanup()
 
+    def test_invalid_idle_timeout_creates_no_task_directory(self):
+        for value in ['invalid', '0', '86401']:
+            directory = pathlib.Path(self.temp.name) / 'unused-root' / 'task'
+            with patch.dict(os.environ, ZEROCLAW_SSH_IDLE_TIMEOUT_SECS=value):
+                with patch.object(module, 'ROOT', directory.parent):
+                    with self.assertRaises(ValueError):
+                        module.serve(directory)
+            self.assertFalse(directory.parent.exists())
+
     def test_argument_errors_use_the_standalone_translation_path(self):
         for args in [['-X', 'example', 'true'], ['-o', 'IdentityFile=x', 'example', 'true'], [], ['example']]:
             with patch.object(module, 'translate', return_value='localized argument error') as translate:
