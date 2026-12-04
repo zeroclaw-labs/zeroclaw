@@ -187,7 +187,7 @@ zeroclaw channel doctor      # Check channel health
 
 ## Security & Emergency Stop
 
-**Emergency stop is owned by the running daemon.** `zeroclaw estop` (`--level kill-all`, `--level tool-freeze --tool <name>`, `status`, `resume [--tool <name>] [--otp -]`) goes to the daemon over the local RPC socket and fails without changing anything when no daemon is reachable. It refuses new tool calls; it does not interrupt a call already running, does not enforce `network-kill` or `domain-block`, and `zeroclaw agent`, `acp`, `gateway start`, `gateway restart`, `channel start` and `eval run` refuse to start while estop is enabled because they run tools outside the daemon. `resume` needs a one-time OTP when `require_otp_to_resume` is set. To halt a running call now, stop the ZeroClaw process itself.
+**Emergency stop is owned by the running daemon.** `zeroclaw estop` (`--level kill-all`, `--level tool-freeze --tool <name>`, `status`, `resume [--tool <name>] [--otp -]`) goes to the daemon over the local RPC socket and fails without changing anything when no daemon is reachable. It refuses new tool calls; it does not interrupt a call already running, does not enforce `network-kill` or `domain-block`, and `zeroclaw agent`, `acp`, `gateway start`, `gateway restart`, `channel start`, `eval run` and `skills test` refuse to start while estop is enabled because they run tools outside the daemon. `resume` needs a one-time OTP when `require_otp_to_resume` is set. To halt a running call now, stop the ZeroClaw process itself.
 
 `--level network-kill` and `--level domain-block` are accepted by the parser but the daemon refuses to engage them; `resume --network` and `resume --domain` only clear legacy entries from an old state file.
 
