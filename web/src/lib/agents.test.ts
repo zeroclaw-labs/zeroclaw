@@ -4,7 +4,7 @@ import test, { type TestContext } from 'node:test';
 process.env.TZ = 'America/Los_Angeles';
 Object.assign(globalThis, { window: {} });
 
-const { loadAgentSummaries } = await import('./agents.ts');
+const { loadAgentSummaries, memoryBackendDisplay } = await import('./agents.ts');
 const { formatUsd } = await import('./format.ts');
 
 function mockDashboard(t: TestContext, {
@@ -89,4 +89,49 @@ test('an unavailable cost response does not show zero spend', async (t) => {
 test('agent spend keeps recorded amounts when the tracking configuration is unavailable', async (t) => {
   mockDashboard(t, { configUnavailable: true });
   assert.deepEqual((await loadAgentSummaries()).map((agent) => agent.monthCostUsd), [2, null]);
+});
+
+test('memory backend label marks an inherited backend', () => {
+  assert.deepEqual(memoryBackendDisplay('sqlite', 'postgres.default', 'inherited'), {
+    owns: false,
+    effective: 'postgres',
+    label: 'postgres (inherited)',
+  });
+  assert.deepEqual(memoryBackendDisplay(' qdrant ', 'postgres.work', 'inherited'), {
+    owns: false,
+    effective: 'postgres',
+    label: 'postgres (inherited)',
+  });
+});
+
+test('memory backend label keeps the markdown and none overrides', () => {
+  for (const selector of ['markdown', 'none', ' Markdown ']) {
+    const normalized = selector.trim().toLowerCase();
+    assert.deepEqual(memoryBackendDisplay(selector, 'postgres.default', 'inherited'), {
+      owns: true,
+      effective: normalized,
+      label: normalized,
+    });
+  }
+});
+
+test('memory backend label shows only the inherited marker when the value is unknown', () => {
+  assert.deepEqual(memoryBackendDisplay('', '', 'inherited'), {
+    owns: false,
+    effective: null,
+    label: 'inherited',
+  });
+  assert.deepEqual(memoryBackendDisplay('sqlite', '', 'inherited'), {
+    owns: false,
+    effective: null,
+    label: 'inherited',
+  });
+});
+
+test('memory backend label mirrors the daemon fallback for an unknown install-wide kind', () => {
+  assert.deepEqual(memoryBackendDisplay('sqlite', 'custom.default', 'inherited'), {
+    owns: false,
+    effective: 'markdown',
+    label: 'markdown (inherited)',
+  });
 });

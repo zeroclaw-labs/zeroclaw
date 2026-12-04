@@ -107,7 +107,10 @@ pub fn mark_component_starting(component: &str) {
     });
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public API accepts owned and borrowed Display values ergonomically via impl ToString"
+)]
 pub fn mark_component_error(component: &str, error: impl ToString) {
     let err = error.to_string();
     upsert_component(component, move |entry| {
