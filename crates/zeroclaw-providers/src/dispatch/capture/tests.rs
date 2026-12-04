@@ -510,6 +510,7 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
 
 #[tokio::test]
 async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
+    use crate::traits::StreamError;
     let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
     let app = axum::Router::new().route("/{mode}/api/chat", axum::routing::post(
         |axum::extract::Path(mode): axum::extract::Path<String>| async move {
