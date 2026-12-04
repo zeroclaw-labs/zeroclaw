@@ -169,6 +169,12 @@ pub(crate) async fn consume_provider_streaming_response(
         draft_reasoning,
         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
         guard_tools,
+        // Test-only raw path: this wrapper exists so the protocol-buffering
+        // tests can assert the unnormalized bytes. It is re-exported only
+        // under `#[cfg(test)]`, and no production turn-loop path reaches it.
+        // Callers of the turn loop must use `_with_policy`, because the loop's
+        // segment separator assumes the normalized copy: raw `"\n\n"` plus
+        // that separator would render as a blank line.
         false,
     )
     .await
