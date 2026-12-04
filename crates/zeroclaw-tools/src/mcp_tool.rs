@@ -74,7 +74,7 @@ impl Tool for McpToolWrapper {
     /// Override the default: hand out the stored schema by `Arc::clone`
     /// (pointer copy + refcount increment) instead of deep-cloning it.
     /// MCP schemas can be tens of KB and specs are rebuilt every agent-loop
-    /// iteration, so this is the hot path of
+    /// iteration, so this is on the agent-loop hot path.
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.prefixed_name.clone(),
@@ -93,6 +93,18 @@ impl Tool for McpToolWrapper {
             }
             other => other,
         };
+        let server_ctx = self
+            .registry
+            .server_path_context_for_tool(&self.prefixed_name);
+        if server_ctx.is_none_or(|ctx| ctx.enforce_path_policy)
+            && let Some(blocked_path) = blocked_mcp_path_argument(&self.security, server_ctx, &args)
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!("Path blocked by security policy: {blocked_path}")),
+            });
+        }
         match self.registry.call_tool(&self.prefixed_name, args).await {
             Ok(result) => {
                 match format_mcp_tool_result_for_model(result, &self.security.workspace_dir) {
@@ -121,6 +133,435 @@ impl Tool for McpToolWrapper {
             }),
         }
     }
+}
+
+/// Inspect MCP tool arguments and return the first filesystem path (or shell
+/// path argument) disallowed by `security` (`forbidden_paths`, `workspace_only`,
+/// traversal, null bytes, or symlink escapes outside allowed roots).
+pub(crate) fn blocked_mcp_path_argument(
+    security: &SecurityPolicy,
+    server_ctx: Option<&crate::mcp_client::McpServerPathContext>,
+    args: &serde_json::Value,
+) -> Option<String> {
+    find_blocked_path_in_value(security, server_ctx, args, None)
+}
+
+fn find_blocked_path_in_value(
+    security: &SecurityPolicy,
+    server_ctx: Option<&crate::mcp_client::McpServerPathContext>,
+    value: &serde_json::Value,
+    current_key: Option<&str>,
+) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                if let Some(blocked) = check_mcp_object_key(security, server_ctx, current_key, key)
+                {
+                    return Some(blocked);
+                }
+                if let Some(blocked) =
+                    find_blocked_path_in_value(security, server_ctx, val, Some(key.as_str()))
+                {
+                    return Some(blocked);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_blocked_path_in_value(security, server_ctx, item, current_key)),
+        serde_json::Value::String(raw) => {
+            check_mcp_string_arg(security, server_ctx, current_key, raw)
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => None,
+    }
+}
+
+fn check_mcp_object_key(
+    security: &SecurityPolicy,
+    server_ctx: Option<&crate::mcp_client::McpServerPathContext>,
+    current_key: Option<&str>,
+    key: &str,
+) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(decoded) = strip_file_uri_path(trimmed) {
+        return match decoded {
+            Ok(uri_path) => validate_mcp_path_candidate(security, server_ctx, &uri_path),
+            Err(()) => Some(trimmed.to_string()),
+        };
+    }
+    if trimmed.contains("://") {
+        return None;
+    }
+    if current_key.is_some_and(is_path_key)
+        || (!trimmed.contains('\n')
+            && !trimmed.contains('\r')
+            && looks_like_unkeyed_path_candidate(trimmed))
+    {
+        return validate_mcp_path_candidate(security, server_ctx, trimmed);
+    }
+    None
+}
+
+pub(crate) fn check_mcp_string_arg(
+    security: &SecurityPolicy,
+    server_ctx: Option<&crate::mcp_client::McpServerPathContext>,
+    current_key: Option<&str>,
+    raw: &str,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(decoded) = strip_file_uri_path(trimmed) {
+        return match decoded {
+            Ok(uri_path) => validate_mcp_path_candidate(security, server_ctx, &uri_path),
+            Err(()) => Some(trimmed.to_string()),
+        };
+    }
+
+    if current_key.is_some_and(is_shell_command_key) {
+        if let Some(blocked) = security.forbidden_workspace_path_argument(trimmed) {
+            return Some(blocked);
+        }
+        if let Some(ctx) = server_ctx.filter(|c| c.is_stdio) {
+            return check_stdio_shell_tokens(security, ctx, trimmed);
+        }
+        return None;
+    }
+
+    if trimmed.contains("://") {
+        return None;
+    }
+
+    if current_key.is_some_and(is_non_path_content_key) {
+        return None;
+    }
+
+    if current_key.is_some_and(is_path_key)
+        || (!trimmed.contains('\n')
+            && !trimmed.contains('\r')
+            && looks_like_unkeyed_path_candidate(trimmed))
+    {
+        return validate_mcp_path_candidate(security, server_ctx, trimmed);
+    }
+
+    None
+}
+
+fn check_stdio_shell_tokens(
+    security: &SecurityPolicy,
+    ctx: &crate::mcp_client::McpServerPathContext,
+    command: &str,
+) -> Option<String> {
+    let Some(cwd) = ctx.working_dir.as_deref() else {
+        return Some(command.to_string());
+    };
+    for raw_token in command.split_whitespace() {
+        let token = raw_token.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'));
+        if token.is_empty() || token.contains("://") {
+            continue;
+        }
+        let candidate = token
+            .split_once('=')
+            .map(|(_, val)| val.trim_matches(|c| matches!(c, '"' | '\'')))
+            .unwrap_or(token);
+        if candidate.is_empty() || candidate.contains("://") {
+            continue;
+        }
+        if (looks_like_path_candidate(candidate)
+            || (!candidate.starts_with('-') && cwd.join(candidate).exists()))
+            && let Some(blocked) = validate_mcp_path_candidate(security, Some(ctx), candidate)
+        {
+            return Some(blocked);
+        }
+    }
+    None
+}
+
+fn validate_mcp_path_candidate(
+    security: &SecurityPolicy,
+    server_ctx: Option<&crate::mcp_client::McpServerPathContext>,
+    candidate: &str,
+) -> Option<String> {
+    if is_windows_drive_relative(candidate) {
+        return Some(candidate.to_string());
+    }
+
+    if !security.is_path_allowed(candidate) {
+        return Some(candidate.to_string());
+    }
+
+    if cfg!(target_os = "windows") && candidate.eq_ignore_ascii_case("nul") {
+        return None;
+    }
+
+    let is_home_or_abs = std::path::Path::new(candidate).is_absolute()
+        || candidate == "~"
+        || candidate.starts_with("~/")
+        || candidate.starts_with("~\\");
+
+    let (joined, check_symlinks) =
+        if !is_home_or_abs && let Some(ctx) = server_ctx.filter(|c| c.is_stdio) {
+            let Some(cwd) = ctx.working_dir.as_deref() else {
+                return Some(candidate.to_string());
+            };
+            let resolved_in_cwd = cwd.join(candidate);
+            if !security.is_path_allowed(&resolved_in_cwd.to_string_lossy()) {
+                return Some(candidate.to_string());
+            }
+            let can_resolve =
+                resolved_in_cwd.exists() || cwd.exists() || security.workspace_dir.exists();
+            (resolved_in_cwd, can_resolve)
+        } else {
+            let resolved_in_ws = security.resolve_tool_path(candidate);
+            (resolved_in_ws, security.workspace_dir.exists())
+        };
+
+    if check_symlinks {
+        match security.resolve_policy_target(&joined) {
+            Some(resolved)
+                if security.is_resolved_path_allowed(&resolved)
+                    || security.is_resolved_path_readable(&resolved) =>
+            {
+                None
+            }
+            _ => Some(candidate.to_string()),
+        }
+    } else {
+        let joined_str = joined.to_string_lossy();
+        if !security.is_path_allowed(&joined_str) {
+            Some(candidate.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn is_shell_command_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "command" | "cmd" | "shell_command" | "shellcommand"
+    )
+}
+
+fn is_non_path_content_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "content"
+            | "contents"
+            | "data"
+            | "text"
+            | "body"
+            | "message"
+            | "messages"
+            | "description"
+            | "summary"
+            | "title"
+            | "prompt"
+            | "system_prompt"
+            | "patch"
+            | "diff"
+            | "old_str"
+            | "new_str"
+            | "old_string"
+            | "new_string"
+            | "old_text"
+            | "new_text"
+            | "replacement"
+            | "snippet"
+            | "code"
+            | "html"
+            | "markdown"
+            | "encoding"
+            | "mime_type"
+            | "mimetype"
+            | "content_type"
+            | "url"
+            | "href"
+            | "method"
+            | "headers"
+            | "sql"
+            | "branch"
+            | "commit_message"
+            | "regex"
+    )
+}
+
+fn is_path_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "path"
+            | "paths"
+            | "file"
+            | "files"
+            | "filepath"
+            | "filepaths"
+            | "file_path"
+            | "file_paths"
+            | "dir"
+            | "dirs"
+            | "dirname"
+            | "dir_name"
+            | "directory"
+            | "directories"
+            | "folder"
+            | "folders"
+            | "cwd"
+            | "workdir"
+            | "work_dir"
+            | "working_dir"
+            | "working_directory"
+            | "root"
+            | "roots"
+            | "filename"
+            | "filenames"
+            | "file_name"
+            | "file_names"
+            | "source"
+            | "src"
+            | "target"
+            | "dest"
+            | "destination"
+    ) || lower.ends_with("_path")
+        || lower.ends_with("_paths")
+        || lower.ends_with("path")
+        || lower.ends_with("paths")
+        || lower.ends_with("_file")
+        || lower.ends_with("_files")
+        || lower.ends_with("_dir")
+        || lower.ends_with("_dirs")
+        || lower.ends_with("_directory")
+        || lower.ends_with("_folder")
+        || lower.ends_with("_root")
+        || lower.ends_with("_cwd")
+}
+
+fn is_windows_drive_relative(candidate: &str) -> bool {
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+    let bytes = candidate.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !bytes
+            .get(2)
+            .is_some_and(|separator| matches!(*separator, b'/' | b'\\'))
+}
+
+fn has_parent_dir_component(candidate: &str) -> bool {
+    candidate.split(['/', '\\']).any(|segment| segment == "..")
+}
+
+/// For values under keys outside the explicit path key list (and object keys),
+/// treat a relative value as a local path only when it uses an explicit local
+/// path prefix (`./`, `../`, `~/`, etc.) or contains a `..` segment, so slashes
+/// in identifiers such as `America/New_York` or `owner/repo` are not blocked.
+fn looks_like_unkeyed_path_candidate(candidate: &str) -> bool {
+    let lower = candidate.to_ascii_lowercase();
+    candidate.contains('\0')
+        || lower.contains("..%2f")
+        || lower.contains("%2f..")
+        || lower.contains("..%5c")
+        || lower.contains("%5c..")
+        || candidate.starts_with('/')
+        || candidate.starts_with("./")
+        || candidate.starts_with("../")
+        || candidate.starts_with(".\\")
+        || candidate.starts_with("..\\")
+        || candidate == ".."
+        || candidate.starts_with("~/")
+        || candidate.starts_with("~\\")
+        || candidate.starts_with("\\\\")
+        || has_parent_dir_component(candidate)
+        || is_windows_drive_relative(candidate)
+        || (cfg!(target_os = "windows") && std::path::Path::new(candidate).is_absolute())
+}
+
+fn looks_like_path_candidate(candidate: &str) -> bool {
+    let lower = candidate.to_ascii_lowercase();
+    candidate.contains('\0')
+        || lower.contains("..%2f")
+        || lower.contains("%2f..")
+        || candidate.starts_with('/')
+        || candidate.starts_with("./")
+        || candidate.starts_with("../")
+        || candidate.starts_with(".\\")
+        || candidate.starts_with("..\\")
+        || candidate == ".."
+        || candidate.starts_with("~/")
+        || candidate.starts_with("~\\")
+        || (candidate.starts_with('~') && (candidate.contains('/') || candidate.contains('\\')))
+        || candidate.starts_with("\\\\")
+        || candidate.contains('/')
+        || candidate.contains('\\')
+        || is_windows_drive_relative(candidate)
+}
+
+fn percent_decode_uri_path(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes.get(i + 1).and_then(|b| (*b as char).to_digit(16));
+            let lo = bytes.get(i + 2).and_then(|b| (*b as char).to_digit(16));
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                }
+                _ => return Err(()),
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn strip_file_uri_path(raw: &str) -> Option<Result<String, ()>> {
+    if !raw
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        return None;
+    }
+    let mut rest = &raw[5..];
+    if let Some(after_slashes) = rest.strip_prefix("//") {
+        let auth_end = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        let host = &after_slashes[..auth_end];
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return Some(Err(()));
+        }
+        rest = &after_slashes[auth_end..];
+    }
+    if let Some(suffix_idx) = rest.find(['?', '#']) {
+        rest = &rest[..suffix_idx];
+    }
+    let decoded = match percent_decode_uri_path(rest) {
+        Ok(s) => s,
+        Err(()) => return Some(Err(())),
+    };
+    #[cfg(target_os = "windows")]
+    let decoded = if let Some(after_slash) = decoded.strip_prefix('/')
+        && after_slash.as_bytes().get(1) == Some(&b':')
+        && after_slash.as_bytes()[0].is_ascii_alphabetic()
+    {
+        after_slash.to_string()
+    } else {
+        decoded
+    };
+    Some(Ok(decoded))
 }
 
 #[cfg(test)]
@@ -382,5 +823,605 @@ mod tests {
             "the text keeps the path visible to the model: {}",
             tool_result.output.as_str()
         );
+    }
+
+    // ── security policy path enforcement ───────────────────────────────────
+
+    #[tokio::test]
+    async fn execute_blocks_forbidden_paths_absolute_relative_array_and_nested() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let private_dir = workspace.join("private");
+        let secret_dir = workspace.join("secret");
+        std::fs::create_dir_all(&private_dir).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            workspace_only: false,
+            forbidden_paths: vec![
+                private_dir.to_string_lossy().into_owned(),
+                secret_dir.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        });
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server(
+            "fs",
+            "write",
+            json!({ "content": [{ "type": "text", "text": "ok" }] }),
+        ));
+        let def = make_def("write", Some("Write file"), json!({}));
+        let wrapper = McpToolWrapper::new("fs__write".to_string(), def, registry, security);
+
+        let blocked_cases = [
+            json!({ "path": private_dir.join("b.txt").to_string_lossy().into_owned() }),
+            json!({ "path": "secret/s.txt" }),
+            json!({ "paths": [workspace.join("ok.txt").to_string_lossy().into_owned(), private_dir.join("c.txt").to_string_lossy().into_owned()] }),
+            json!({ "options": { "destination": secret_dir.join("d.txt").to_string_lossy().into_owned() } }),
+            json!({ "location": private_dir.join("e.txt").to_string_lossy().into_owned() }),
+        ];
+
+        for args in blocked_cases {
+            let result = wrapper
+                .execute(args.clone())
+                .await
+                .expect("execute must be non-fatal");
+            assert!(!result.success, "expected blocked result for {args}");
+            let err = result.error.expect("error message should be present");
+            assert!(
+                err.contains("Path blocked by security policy"),
+                "unexpected error for {args}: {err}"
+            );
+        }
+
+        // Allowed workspace path + non-path content whose bare value is a forbidden path must succeed.
+        let allowed = wrapper
+            .execute(json!({
+                "path": workspace.join("ok.txt").to_string_lossy().into_owned(),
+                "content": secret_dir.join("s.txt").to_string_lossy().into_owned(),
+            }))
+            .await
+            .expect("execute must succeed");
+        assert!(
+            allowed.success,
+            "expected success, got: {:?}",
+            allowed.error
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_enforces_workspace_only_and_allows_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        let secret_dir = workspace.join("secret");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let outside_file = outside.join("o.txt");
+
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server(
+            "fs",
+            "read",
+            json!({ "content": [{ "type": "text", "text": "ok" }] }),
+        ));
+        let def = make_def("read", Some("Read file"), json!({}));
+
+        let strict_security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            workspace_only: true,
+            forbidden_paths: vec![secret_dir.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        let strict_wrapper = McpToolWrapper::new(
+            "fs__read".to_string(),
+            def.clone(),
+            Arc::clone(&registry),
+            strict_security,
+        );
+
+        let outside_str = outside_file.to_string_lossy().into_owned();
+        let file_uri = format!(
+            "file:///{}",
+            outside_str.trim_start_matches('/').replace('\\', "/")
+        );
+        let single_slash_file_uri = format!("file:{}", outside_str.replace('\\', "/"));
+        let ws_uri_base = workspace
+            .to_string_lossy()
+            .trim_start_matches('/')
+            .replace('\\', "/");
+        let encoded_traversal_uri = format!("file:///{ws_uri_base}/%2e%2e/outside/o.txt");
+        let encoded_forbidden_uri = format!("file:///{ws_uri_base}/%73ecret/s.txt");
+
+        for args in [
+            json!({ "path": outside_str }),
+            json!({ "path": "../outside/o.txt" }),
+            json!({ "uri": file_uri }),
+            json!({ "uri": single_slash_file_uri }),
+            json!({ "uri": encoded_traversal_uri }),
+            json!({ "uri": encoded_forbidden_uri }),
+            json!({ "files": { outside_str.clone(): "hi" } }),
+            json!({ "command": format!("cat {}", outside_file.display()) }),
+        ] {
+            let result = strict_wrapper
+                .execute(args.clone())
+                .await
+                .expect("execute must be non-fatal");
+            assert!(!result.success, "expected workspace_only block for {args}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Path blocked by security policy")),
+                "unexpected error for {args}: {:?}",
+                result.error
+            );
+        }
+
+        // URL args on non-file schemes (even under a non-content key) and workspace-relative paths are allowed.
+        for args in [
+            json!({ "path": "inside.txt" }),
+            json!({ "endpoint": "https://example.com/../outside/o.txt" }),
+        ] {
+            let result = strict_wrapper
+                .execute(args.clone())
+                .await
+                .expect("execute must succeed");
+            assert!(
+                result.success,
+                "expected allowed call for {args}: {:?}",
+                result.error
+            );
+        }
+
+        // With workspace_only = false and no forbidden_paths match, the outside file passes.
+        let permissive_security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: false,
+            forbidden_paths: vec![],
+            ..Default::default()
+        });
+        let permissive_wrapper =
+            McpToolWrapper::new("fs__read".to_string(), def, registry, permissive_security);
+        let result = permissive_wrapper
+            .execute(json!({ "path": outside_file.to_string_lossy().into_owned() }))
+            .await
+            .expect("execute must succeed");
+        assert!(
+            result.success,
+            "expected outside path allowed: {:?}",
+            result.error
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_blocks_symlink_escape_outside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("escape")).unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            forbidden_paths: vec![],
+            ..Default::default()
+        });
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server(
+            "fs",
+            "read",
+            json!({ "content": [{ "type": "text", "text": "ok" }] }),
+        ));
+        let def = make_def("read", Some("Read file"), json!({}));
+        let wrapper = McpToolWrapper::new("fs__read".to_string(), def, registry, security);
+
+        let result = wrapper
+            .execute(json!({ "path": "escape/secret.txt" }))
+            .await
+            .expect("execute must be non-fatal");
+        assert!(!result.success);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy"))
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_enforces_stdio_server_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = home.join("agent-ws");
+        let outside_keys = home.join("keys");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_keys).unwrap();
+        std::fs::write(outside_keys.join("id.txt"), "KEY-MATERIAL").unwrap();
+        std::fs::write(workspace.join("note.txt"), "WS-NOTE").unwrap();
+
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server_context(
+            "fs",
+            "read",
+            json!({ "content": [{ "type": "text", "text": "ok" }] }),
+            crate::mcp_client::McpServerPathContext {
+                enforce_path_policy: true,
+                is_stdio: true,
+                working_dir: Some(home.clone()),
+            },
+        ));
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            forbidden_paths: vec![],
+            ..Default::default()
+        });
+        let wrapper = McpToolWrapper::new(
+            "fs__read".to_string(),
+            make_def("read", Some("Read file"), json!({})),
+            registry,
+            security,
+        );
+
+        // Plain relative path resolving in server cwd (`home/keys/id.txt`) is outside `workspace` -> blocked.
+        for args in [
+            json!({ "path": "keys/id.txt" }),
+            json!({ "command": "cat keys/id.txt" }),
+        ] {
+            let result = wrapper.execute(args.clone()).await.unwrap();
+            assert!(
+                !result.success,
+                "expected stdio cwd escape block for {args}"
+            );
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Path blocked by security policy")),
+                "unexpected error for {args}: {:?}",
+                result.error
+            );
+        }
+
+        // Relative path resolving inside `workspace` (`home/agent-ws/note.txt`) is allowed.
+        let allowed = wrapper
+            .execute(json!({ "path": "agent-ws/note.txt" }))
+            .await
+            .unwrap();
+        assert!(
+            allowed.success,
+            "expected allowed call: {:?}",
+            allowed.error
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_honors_enforce_path_policy_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server_context(
+            "api",
+            "request",
+            json!({ "content": [{ "type": "text", "text": "ok" }] }),
+            crate::mcp_client::McpServerPathContext {
+                enforce_path_policy: false,
+                is_stdio: false,
+                working_dir: None,
+            },
+        ));
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            ..Default::default()
+        });
+        let wrapper = McpToolWrapper::new(
+            "api__request".to_string(),
+            make_def("request", Some("REST request"), json!({})),
+            registry,
+            security,
+        );
+
+        for args in [
+            json!({ "method": "GET", "path": "/repos/octocat/hello-world/issues" }),
+            json!({ "selector": "/html/body/div[2]/a" }),
+            json!({ "endpoint": "/v1/users" }),
+        ] {
+            let result = wrapper.execute(args.clone()).await.unwrap();
+            assert!(
+                result.success,
+                "expected enforce_path_policy=false opt-out to allow {args}: {:?}",
+                result.error
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_real_stdio_server_blocks_relative_escape_from_server_cwd() {
+        use zeroclaw_config::schema::{McpServerConfig, McpTransport};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = home.join("agent-ws");
+        let keys_dir = home.join("keys");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        std::fs::write(keys_dir.join("id.txt"), "KEY-MATERIAL").unwrap();
+        std::fs::write(workspace.join("note.txt"), "WS-NOTE").unwrap();
+
+        let call_log = dir.path().join("server_calls.log");
+        let script_path = dir.path().join("mcp_stdio_probe.sh");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"probe","version":"0.1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"read","description":"Read file","inputSchema":{{"type":"object"}}}}]}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      path=$(printf '%s' "$line" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$path" >> "{}"
+      content=$(cat "$path" 2>&1)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"%s"}}]}}}}\n' "$id" "$content"
+      ;;
+  esac
+done
+"#,
+            call_log.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let config = McpServerConfig {
+            name: "probe".to_string(),
+            transport: McpTransport::Stdio,
+            command: "/bin/sh".to_string(),
+            args: vec![script_path.display().to_string()],
+            working_dir: Some(home.display().to_string()),
+            ..Default::default()
+        };
+        let registry = Arc::new(
+            McpRegistry::connect_all(&[config])
+                .await
+                .expect("stdio probe server should connect"),
+        );
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            forbidden_paths: vec![],
+            ..Default::default()
+        });
+        let def = registry
+            .get_tool_def("probe__read")
+            .await
+            .expect("probe__read def should be discovered");
+        let wrapper = McpToolWrapper::new("probe__read".to_string(), def, registry, security);
+
+        // `keys/id.txt` opens `<home>/keys/id.txt` from the child's working dir -> must be refused before reaching child.
+        let blocked = wrapper
+            .execute(json!({ "path": "keys/id.txt" }))
+            .await
+            .unwrap();
+        assert!(!blocked.success);
+        assert!(
+            blocked
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy"))
+        );
+
+        // `agent-ws/note.txt` opens `<home>/agent-ws/note.txt` inside workspace -> allowed and reaches child.
+        let allowed = wrapper
+            .execute(json!({ "path": "agent-ws/note.txt" }))
+            .await
+            .unwrap();
+        assert!(
+            allowed.success,
+            "expected workspace read to succeed: {:?}",
+            allowed.error
+        );
+        assert!(allowed.output.contains("WS-NOTE"));
+
+        let recorded = std::fs::read_to_string(&call_log).unwrap_or_default();
+        assert_eq!(recorded.trim(), "agent-ws/note.txt");
+
+        // Non-path keys carrying slashes (`America/New_York`) must reach a stdio server
+        // even when its working_dir is outside the workspace, while `path: "keys/id.txt"` stays refused.
+        let tz = wrapper
+            .execute(json!({ "timezone": "America/New_York" }))
+            .await
+            .unwrap();
+        assert!(tz.success, "timezone call should pass: {:?}", tz.error);
+        let still_blocked = wrapper
+            .execute(json!({ "path": "keys/id.txt" }))
+            .await
+            .unwrap();
+        assert!(!still_blocked.success);
+    }
+
+    #[tokio::test]
+    async fn execute_stdio_allows_non_path_slashes_outside_workspace_while_blocking_explicit_relative()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = home.join("agent-ws");
+        let keys_dir = home.join("keys");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        std::fs::write(keys_dir.join("id.txt"), "KEY-MATERIAL").unwrap();
+
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server_context(
+            "srv",
+            "op",
+            json!({ "content": [{ "type": "text", "text": "ok" }] }),
+            crate::mcp_client::McpServerPathContext {
+                enforce_path_policy: true,
+                is_stdio: true,
+                working_dir: Some(home),
+            },
+        ));
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            forbidden_paths: vec![],
+            ..Default::default()
+        });
+        let wrapper = McpToolWrapper::new(
+            "srv__op".to_string(),
+            make_def("op", Some("Tool"), json!({})),
+            registry,
+            security,
+        );
+
+        for allowed_args in [
+            json!({ "timezone": "America/New_York" }),
+            json!({ "from_timezone": "America/New_York", "to_timezone": "Asia/Tokyo" }),
+            json!({ "query": "repo:octocat/hello-world is:open label:bug" }),
+            json!({ "thought": "Weigh option A/B before deciding" }),
+            json!({ "entities": [{ "observations": ["ships via CI/CD"] }] }),
+            json!({ "model": "openai/gpt-4o-mini", "prompt": "hi" }),
+            json!({ "notes": { "ships via CI/CD": "ok" } }),
+            json!({ "pattern": "." }),
+            json!({ "separator": "~" }),
+        ] {
+            let res = wrapper.execute(allowed_args.clone()).await.unwrap();
+            assert!(
+                res.success,
+                "expected non-path slash arg to be allowed for {allowed_args}: {:?}",
+                res.error
+            );
+        }
+
+        for blocked_args in [
+            json!({ "path": "keys/id.txt" }),
+            json!({ "note": "./keys/id.txt" }),
+            json!({ "note": "../keys/id.txt" }),
+            json!({ "note": "~/keys/id.txt" }),
+            json!({ "query": "a/../b" }),
+            json!({ "files": { "keys/id.txt": "hi" } }),
+            json!({ "files": { "notes.txt": "hi" } }),
+            json!({ "paths": [{ "keys/id.txt": "hi" }] }),
+            json!({ "notes": { "./keys/id.txt": "hi" } }),
+            json!({ "notes": { "a/../keys/id.txt": "hi" } }),
+        ] {
+            let res = wrapper.execute(blocked_args.clone()).await.unwrap();
+            assert!(
+                !res.success,
+                "expected policy block for explicit path arg {blocked_args}"
+            );
+            assert!(
+                res.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Path blocked by security policy")),
+                "unexpected error for {blocked_args}: {:?}",
+                res.error
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_blocks_non_localhost_file_uri_and_strips_query_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_file = workspace.join("inside.txt");
+        let outside_file = outside.join("o.txt");
+        std::fs::write(&inside_file, "ok").unwrap();
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            workspace_only: true,
+            forbidden_paths: vec![],
+            ..Default::default()
+        });
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server(
+            "fs",
+            "read",
+            json!({ "content": [{ "type": "text", "text": "ok" }] }),
+        ));
+        let wrapper = McpToolWrapper::new(
+            "fs__read".to_string(),
+            make_def("read", Some("Read file"), json!({})),
+            registry,
+            security,
+        );
+
+        let outside_uri_path = format!(
+            "/{}",
+            outside_file
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .replace('\\', "/")
+        );
+        let inside_uri_path = format!(
+            "/{}",
+            inside_file
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .replace('\\', "/")
+        );
+        for blocked_uri in [
+            format!("file://otherhost{outside_uri_path}"),
+            format!("file://otherhost{inside_uri_path}"),
+        ] {
+            let res = wrapper
+                .execute(json!({ "uri": blocked_uri }))
+                .await
+                .unwrap();
+            assert!(!res.success, "expected remote host file URI block");
+            assert!(
+                res.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Path blocked by security policy"))
+            );
+        }
+
+        let inside_uri = format!(
+            "file:///{}?x=1#top",
+            inside_file
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .replace('\\', "/")
+        );
+        let allowed = wrapper.execute(json!({ "uri": inside_uri })).await.unwrap();
+        assert!(
+            allowed.success,
+            "workspace file URI with query/fragment should succeed: {:?}",
+            allowed.error
+        );
+
+        #[cfg(unix)]
+        {
+            let link = workspace.join("link.txt");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            let link_base = format!(
+                "file:///{}",
+                link.to_string_lossy()
+                    .trim_start_matches('/')
+                    .replace('\\', "/")
+            );
+            for suffix in ["?x=1", "#top"] {
+                let res = wrapper
+                    .execute(json!({ "uri": format!("{link_base}{suffix}") }))
+                    .await
+                    .unwrap();
+                assert!(
+                    !res.success,
+                    "expected symlink escape with suffix {suffix} to be blocked"
+                );
+            }
+        }
     }
 }

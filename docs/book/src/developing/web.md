@@ -157,3 +157,33 @@ invalidation-only BroadcastChannel notification and fetch their own record.
 No browser preference store
 or cross-tab copy becomes an additional source of truth. Device-registry schema
 and I/O failures are returned to gateway startup with context instead of panicking.
+
+## Prompt in the chat URL
+
+A link to an agent's chat can carry a prompt in a `q` parameter:
+
+```text
+http://127.0.0.1:42617/agent/<alias>?q=<text>
+```
+
+Opening it puts the text in the message box, with the caret after it. Nothing is
+sent until you press Enter or click Send, so a link can fill the box but cannot
+make the agent act. Once the text is in the box, `q` is removed from the address
+bar, and a reload does not add it again.
+
+The text goes into the conversation the link opens, which is the one that agent
+last showed in this browser. `q` is read when the page loads. On the dashboard's
+home page, `q` stays the search filter.
+
+This is what a browser needs to ask an agent from the address bar. Add the
+dashboard as a custom search engine, with `%s` where the browser puts the query:
+
+```text
+http://127.0.0.1:42617/agent/<alias>?q=%s
+```
+
+Give it a keyword such as `zc`. Typing `zc` and a question in the address bar
+then opens the chat with the question ready to send.
+
+The prompt is part of the URL the browser requests. It can stay in the browser's
+history, and a reverse proxy in front of the gateway can log it.

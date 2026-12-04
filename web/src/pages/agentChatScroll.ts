@@ -1,5 +1,5 @@
 /**
- * Follow-the-tail policy for the WebChat transcript (#9562).
+ * Follow-the-tail policy for the WebChat transcript.
  *
  * The pane follows new output only while the reader is near the bottom. The
  * decision is made from the pane's current scroll position, not from the input
