@@ -36,6 +36,14 @@ test('closing during browser startup closes the late browser too', async () => {
   assert.equal(closed, 1);
 });
 
+test('insecure open is refused before launching a browser', async () => {
+  let launches = 0;
+  const worker = new ManagedBrowser(() => { launches++; throw new Error('launched'); });
+  await assert.rejects(worker.command({ op: 'open', url: 'http://login.example.test' }));
+  assert.equal(launches, 0);
+  await worker.close();
+});
+
 test('stdin EOF interrupts an in-flight operation and errors also await cleanup', async () => {
   for (const cancel of [false, true]) {
     const input = new PassThrough(), output = new PassThrough();
@@ -58,7 +66,7 @@ test('stdin EOF interrupts an in-flight operation and errors also await cleanup'
 });
 
 test('real Chromium: independent contexts, pre-hook refusal, secret echo suppression and cleanup', { skip: !executable, timeout: 20_000 }, async () => {
-  const contexts = [], browsers = [], posts = [];
+  const contexts = [], browsers = [], posts = [], blocked = [];
   let enteredNavigation;
   const navigationPending = new Promise(resolve => { enteredNavigation = resolve; });
   const launch = async options => {
@@ -77,8 +85,20 @@ test('real Chromium: independent contexts, pre-hook refusal, secret echo suppres
         const actualPage = context.newPage.bind(context);
         context.newPage = async () => {
           const page = await actualPage();
+          page.on('requestfailed', request => {
+            if (new URL(request.url()).origin !== origin) blocked.push(request.failure()?.errorText);
+          });
           await page.route('**/*', async route => {
             const request = route.request();
+            // Only this deliberate navigation bypasses the helper's network
+            // guard to exercise its independent page-origin checks.
+            if (request.url() === 'https://elsewhere.example.test/drift') {
+              return route.fulfill({ contentType: 'text/html', body: '<form method="post"><input name="password" type="password"></form>' });
+            }
+            if (new URL(request.url()).origin !== origin) return route.fallback();
+            if (new URL(request.url()).pathname === '/resource') {
+              return route.fulfill({ contentType: 'text/html', body: '<img src="https://elsewhere.example.test/probe.png">' });
+            }
             if (new URL(request.url()).pathname === '/stall') {
               enteredNavigation();
               return new Promise(() => {});
@@ -119,6 +139,15 @@ test('real Chromium: independent contexts, pre-hook refusal, secret echo suppres
     await otp.command({ op: 'open', url: origin + '/otp-only', executable });
     assert.deepEqual(await otp.command({ op: 'submit', payload: { origin, stage: 'otp', values: { otp: '123456' } } }), { ok: true });
     assert.equal(posts.length, 2);
+    const privatePage = contexts[0].pages()[0];
+    await privatePage.goto(origin + '/resource', { waitUntil: 'networkidle' });
+    assert.deepEqual(blocked, ['net::ERR_FAILED'], 'the helper must abort the cross-origin subresource');
+    await privatePage.goto('https://elsewhere.example.test/drift');
+    await assert.rejects(first.command({ op: 'origin' }));
+    let evaluated = false;
+    privatePage.evaluate = async () => { evaluated = true; return false; };
+    await assert.rejects(first.command({ op: 'submit', payload: { origin, stage: 'password', values: { password: 'synthetic-password' } } }));
+    assert.equal(evaluated, false, 'origin drift must refuse before evaluating or filling the form');
     const opening = pending.command({ op: 'open', url: origin + '/stall', executable });
     const refused = assert.rejects(opening);
     await navigationPending;

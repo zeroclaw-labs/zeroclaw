@@ -1640,14 +1640,6 @@ impl Tool for BrowserTool {
                     "type": "string", "enum": ["auto", "login", "username", "password", "otp"],
                     "description": "Credential form stage. Use username or password when the site requests them separately."
                 },
-                "credential_field": {
-                    "type": "string",
-                    "description": "Optional CSS selector for the observed field or an OTP group of one-character inputs"
-                },
-                "credential_frame": {
-                    "type": "string",
-                    "description": "Optional CSS selector for a single visible, same-origin iframe containing the form"
-                },
                 "credential": {
                     "type": "string",
                     "description": "Catalog alias for submit_credential on the active HTTPS login page"
@@ -4020,7 +4012,13 @@ mod tests {
                 let result = tool.execute(json!({"action":action, "url":"https://login.example.test", "script":"synthetic-secret", "session":"another-task"})).await?;
                 assert!(!result.success, "{action}");
                 assert!(result.output.is_empty());
-                assert!(!result.error.unwrap().contains("synthetic-secret"));
+                assert_eq!(
+                    result.error.as_deref(),
+                    Some(crate::i18n::get_required_tool_string(
+                        "tool-browser-credential-submission-failed",
+                    ).as_str()),
+                    "{action} must fail at the private reservation, before backend selection",
+                );
             }
             Ok(())
         }).await.unwrap();

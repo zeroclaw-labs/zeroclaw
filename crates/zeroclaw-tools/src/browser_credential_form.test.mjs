@@ -32,7 +32,9 @@ function fixture({ action = origin + "/submit", method = "post", top = true, inv
   fields.forEach((field, index) => { field.matches = () => index === 2; });
   if (segmentedOtp) segments.forEach(field => { field.matches = () => true; });
   if (otpType) fields[2].type = otpType;
-  if (splitForms) fields[0].form = new Form();
+  if (splitForms) fields[0].form = Object.assign(new Form(), {
+    action, method, target, elements: [button],
+  });
   const window = { location: { origin: windowOrigin } };
   window.top = top ? window : {};
   const document = {
