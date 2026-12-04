@@ -59,9 +59,8 @@ pub struct SopEngine {
     /// claim standing in for a park that still is not durable. Cleared (and the
     /// claim released) once a later retry persists successfully.
     claims_pending_persist: std::collections::HashSet<String>,
-    /// Approval broker (EPIC G): membership + quorum authorization wrapping the
-    /// `resolve_gate` chokepoint. Defaults to a pass-through (no policies) so
-    /// behavior is unchanged until a `[sop.approval]` policy is configured.
+    /// Approval broker: membership + quorum authorization wrapping the
+    /// `resolve_gate` chokepoint.
     approval_broker: Arc<super::approval::ApprovalBroker>,
     /// A2: per-message dispatch idempotency for at-least-once transports. Maps a
     /// redelivery-stable `(sop_name, delivery key)` to the run that already started for
@@ -125,7 +124,7 @@ pub struct SopEngine {
     pending_orphan_settlements: OrphanedRunSettlementQueue,
     /// Decision models by alias, consulted by dispatch for SOPs with a
     /// `[decision]` table. An SOP whose alias is absent resolves fail-closed.
-    decision_models: HashMap<String, Arc<dyn super::decision::DecisionModel>>,
+    decision_models: HashMap<String, Arc<dyn zeroclaw_api::decision::DecisionModel>>,
     /// Store revision of the last record of each held run that this engine
     /// read or wrote. Every write is stamped one past it, so the store's
     /// revision guard refuses a write from a copy another writer (a second
@@ -150,7 +149,7 @@ fn dispatch_dedup_composite(sop_name: &str, dedup_key: &str) -> String {
     format!("{sop_name}\u{0}{dedup_key}")
 }
 
-/// Outcome of one [`SopEngine::run_maintenance_tick`] pass (EPIC A1), for
+/// Outcome of one [`SopEngine::run_maintenance_tick`] pass, for
 /// observability. All counts are 0 on a quiet tick.
 #[derive(Debug, Default, Clone)]
 pub struct MaintenanceSummary {
@@ -169,9 +168,7 @@ pub struct MaintenanceSummary {
     /// whose driver a reload aborted) terminalized on a retry after the first
     /// terminal write failed.
     pub settled_orphaned_runs: usize,
-    /// Timeout actions produced. Mostly self-applied (`Escalate` re-stamps,
-    /// `Cancel` finalizes); an opt-in `AutoApprove` yields a resumed `ExecuteStep`
-    /// the caller logs until EPIC A2's live executor exists.
+    /// Actions returned by approval-timeout handling.
     pub timeout_actions: Vec<SopRunAction>,
 }
 
@@ -511,14 +508,17 @@ impl SopEngine {
     /// Register decision models by alias (see [`super::decision`]).
     pub fn with_decision_models(
         mut self,
-        models: HashMap<String, Arc<dyn super::decision::DecisionModel>>,
+        models: HashMap<String, Arc<dyn zeroclaw_api::decision::DecisionModel>>,
     ) -> Self {
         self.decision_models.extend(models);
         self
     }
 
     /// The decision model an SOP selected by `alias`, if configured.
-    pub fn decision_model(&self, alias: &str) -> Option<Arc<dyn super::decision::DecisionModel>> {
+    pub fn decision_model(
+        &self,
+        alias: &str,
+    ) -> Option<Arc<dyn zeroclaw_api::decision::DecisionModel>> {
         self.decision_models.get(alias).cloned()
     }
 
@@ -582,8 +582,8 @@ impl SopEngine {
         self.execution_capability.is_some()
     }
 
-    /// Inject the approval broker (built from `[sop.approval]` config). Defaults to
-    /// a pass-through; `build_sop_engine` replaces it with the configured broker.
+    /// Inject the approval broker;
+    /// `build_sop_engine` replaces the default with the configured broker.
     pub fn with_approval_broker(mut self, broker: Arc<super::approval::ApprovalBroker>) -> Self {
         self.approval_broker = broker;
         self
@@ -1993,7 +1993,7 @@ impl SopEngine {
 
     /// Live *executing* run counts `(for_sop, total)`. The store's CAS claims are
     /// the authoritative concurrency source (shared across engine holders); parked
-    /// runs release their claim (A1), so they are excluded. Falls back to the
+    /// runs release their claim, so they are excluded. Falls back to the
     /// in-memory view (also parked-excluded) only if the store call errors.
     pub(crate) fn exec_counts(&self, sop_name: &str) -> (usize, usize) {
         match self.store.claim_counts(sop_name) {
@@ -5087,7 +5087,7 @@ impl SopEngine {
     }
 
     /// Save a procedural-memory proposal into the shared SOP store. This is the
-    /// production-facing engine surface EPIC F consumes for approval/write-back.
+    /// production-facing engine surface for proposal approval/write-back.
     pub fn save_proposal(&self, proposal: &ProposalRecord) -> Result<(), StoreError> {
         self.store.save_proposal(proposal)
     }
@@ -6654,7 +6654,7 @@ impl SopEngine {
         Ok(action)
     }
 
-    // ── EPIC C: out-of-band approval plane ──────────────────────────
+    // ── Out-of-band approval plane ──────────────────────────
 
     /// Read-only config access for the approval resolver.
     pub fn config(&self) -> &SopConfig {
@@ -6750,7 +6750,7 @@ impl SopEngine {
         self.store.list_events(run_id)
     }
 
-    /// EPIC G (broker quorum): record an approver's vote on a still-waiting gate as
+    /// Broker quorum: record an approver's vote on a still-waiting gate as
     /// an append-only ledger row (kind `gate_vote`, actor = the principal). Quorum is
     /// counted from these rows so votes are durable and survive a restart. Distinct
     /// from `gate_resolved`, which is appended only once the gate actually clears.
@@ -6875,7 +6875,7 @@ impl SopEngine {
         self.store.append_event(&ev).map(|_| ())
     }
 
-    /// EPIC G (broker quorum): the recorded approval votes on `run_id` AT `step`, read
+    /// Broker quorum: the recorded approval votes on `run_id` AT `step`, read
     /// from the append-only `gate_vote` ledger rows. Each row carries the canonical
     /// `voter_key` (source-qualified, `Http`/`Ws` collapsed - see
     /// [`super::approval::ApprovalPrincipal::voter_key`]) plus the `policy` in effect
@@ -6994,7 +6994,7 @@ pub(crate) struct GateVote {
     pub decision_identity: Option<String>,
 }
 
-/// Classification of a run's approval-gate state (EPIC C `resolve_gate`).
+/// Classification of a run's approval-gate state, for `resolve_gate`.
 pub(crate) enum GateState {
     /// Waiting on approval at this step number (resolvable).
     Waiting { step: u32 },
@@ -13370,7 +13370,7 @@ mod tests {
 
     #[test]
     fn maintenance_tick_fires_fail_closed_timeout() {
-        // EPIC A1: the daemon tick drives check_approval_timeouts. An overdue gate
+        // The daemon maintenance tick drives check_approval_timeouts. An overdue gate
         // under the default fail-closed Escalate stays WaitingApproval (no
         // self-approve) and the escalation is recorded; the summary counts it.
         let mut engine = SopEngine::new(SopConfig {
@@ -14125,7 +14125,7 @@ mod tests {
 
     #[test]
     fn restore_fails_closed_when_retention_inspection_errors() {
-        // Finding 3: if inspecting the terminal-rollback retention marker ERRORS during
+        // If inspecting the terminal-rollback retention marker ERRORS during
         // restore, we must fail CLOSED and KEEP the claim - a transient read failure must
         // not discard a claim the marker exists to preserve. (The prior code mapped the
         // error to `retained = false`, routing a legitimate marker into the release branch.)
