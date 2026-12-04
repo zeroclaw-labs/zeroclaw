@@ -450,6 +450,7 @@ impl ContextTransformPort for Transform {
         use zeroclaw_api::model_provider::ConversationMessage;
         let result: anyhow::Result<()> = async {
         anyhow::ensure!(!summary.trim().is_empty(), "empty_context_summary");
+        let history_has_trim_breadcrumb = snapshot.history_has_trim_breadcrumb;
         let owner = self.owner.clone();
         let stream = self.stream;
         let branch = self.branch.clone();
@@ -516,7 +517,7 @@ impl ContextTransformPort for Transform {
             "context",
             "session.context/v1",
             &serde_json::json!({
-                "message_refs":plan.refs, "history_has_trim_breadcrumb":true,
+                "message_refs":plan.refs, "history_has_trim_breadcrumb":history_has_trim_breadcrumb,
             }),
         )?;
         let mut payloads = plan.payloads;
