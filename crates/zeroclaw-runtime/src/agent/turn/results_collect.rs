@@ -5,39 +5,19 @@
 use crate::agent::history::{append_or_merge_system_message, truncate_tool_result_with_metadata};
 use crate::agent::loop_detector::LoopDetector;
 use crate::agent::tool_execution::ToolExecutionOutcome;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
-use std::fmt::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use zeroclaw_api::media::AttachmentReference;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::PacingConfig;
-use zeroclaw_providers::ChatMessage;
+use zeroclaw_providers::{ChatMessage, ToolResultMessage};
 use zeroclaw_tool_call_parser::ParsedToolCall;
-
-/// One tool result of a round as it reaches history: the call id, the
-/// verbatim model-facing text, and the attachments the tool declared for it.
-/// Nothing is inferred from the text: a bare image path a tool printed is
-/// text, not an attachment — the attachment-identity boundary, nothing in
-/// tool text promoted unless the tool declared it.
-#[derive(Debug, Clone)]
-pub(crate) struct ToolRoundResult {
-    pub(crate) tool_call_id: Option<String>,
-    pub(crate) tool_name: String,
-    pub(crate) output: String,
-    pub(crate) success: bool,
-    pub(crate) attachments: Vec<AttachmentReference>,
-}
 
 /// One round's collected tool results.
 pub(crate) struct CollectedResults {
-    /// Per-call results so native-mode history can emit one `role=tool`
-    /// message per call with the correct ID, and prompt-mode history can
-    /// aggregate the round's attachments into one count header.
-    pub(crate) individual_results: Vec<ToolRoundResult>,
-    /// XML `<tool_result>` blocks for prompt-mode history.
-    pub(crate) tool_results: String,
+    /// Canonical per-call results, independent of the provider protocol.
+    pub(crate) results: Vec<ToolResultMessage>,
     /// Concatenated non-ignored outputs feeding the identical-output hash.
     pub(crate) detection_relevant_output: String,
 }
@@ -45,8 +25,7 @@ pub(crate) struct CollectedResults {
 /// Collect this round's tool results (upstream loop body, results-collection
 /// section): feed the loop detector (Warning/Block append system messages;
 /// Break bails), resolve each result's attachments (the tool's declarations
-/// alone), truncate, append receipts, and build the per-call and XML result
-/// forms.
+/// alone), truncate, append receipts, and build canonical per-call results.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tool_results(
     ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
@@ -60,8 +39,7 @@ pub(crate) fn collect_tool_results(
     iteration: usize,
     turn_id: &str,
 ) -> Result<CollectedResults> {
-    let mut tool_results = String::new();
-    let mut individual_results: Vec<ToolRoundResult> = Vec::new();
+    let mut results = Vec::new();
     let mut detection_relevant_output = String::new();
     // Use enumerate *before* filter_map so result_index stays aligned with
     // tool_calls even when some ordered_results entries are None.
@@ -178,23 +156,22 @@ pub(crate) fn collect_tool_results(
                 v.push(format!("{tool_name}: {receipt}"));
             }
         }
-        individual_results.push(ToolRoundResult {
+        let tool_call_id = tool_call_id
+            .or_else(|| tool_calls.get(result_index)?.tool_call_id.clone())
+            .with_context(|| {
+                crate::i18n::get_required_cli_string("turn-tool-result-missing-call-identity")
+            })?;
+        results.push(ToolResultMessage {
             tool_call_id,
-            tool_name: tool_name.clone(),
-            output: result_output.clone(),
-            success: outcome.success,
+            tool_name,
+            content: result_output,
+            success: Some(outcome.success),
             attachments,
         });
-        let _ = writeln!(
-            tool_results,
-            "<tool_result name=\"{}\">\n{}\n</tool_result>",
-            tool_name, result_output
-        );
     }
 
     Ok(CollectedResults {
-        individual_results,
-        tool_results,
+        results,
         detection_relevant_output,
     })
 }
@@ -303,7 +280,7 @@ mod tests {
             tool_calls.push(ParsedToolCall {
                 name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": format!("file_{i}.rs") }),
-                tool_call_id: None,
+                tool_call_id: Some(format!("call-{i}")),
             });
             ordered.push(Some((
                 "file_read".to_string(),
@@ -328,6 +305,46 @@ mod tests {
 
     fn run(n: usize, output: &str, success: bool) -> Result<(CollectedResults, Vec<ChatMessage>)> {
         run_with_limit(n, output, success, 10_000)
+    }
+
+    #[test]
+    fn sparse_results_retain_admitted_identity_body_and_declared_attachments() {
+        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+
+        let calls = ["skipped", "completed"].map(|id| ParsedToolCall {
+            name: "file_read".into(),
+            arguments: serde_json::json!({}),
+            tool_call_id: Some(id.into()),
+        });
+        let attachment = AttachmentReference {
+            kind: AttachmentKind::Image,
+            target: "declared.png".into(),
+        };
+        let body = r#"{"tool_call_id":"body-only","content":"[IMAGE:literal.png]"}"#;
+        let mut failed = outcome(body, false);
+        failed.attachments.push(attachment.clone());
+        let collected = collect_tool_results(
+            vec![None, Some(("file_read".into(), None, failed))],
+            &calls,
+            &mut Vec::new(),
+            &mut LoopDetector::new(LoopDetectorConfig::default()),
+            &HashSet::new(),
+            0,
+            None,
+            "test-model",
+            0,
+            "turn-test",
+        )
+        .unwrap();
+        assert_eq!(collected.results.len(), 1);
+        let message = ChatMessage::tool_result(collected.results.into_iter().next().unwrap());
+        assert_eq!(message.role, "tool");
+        assert_eq!(message.content, body);
+        assert_eq!(message.attachments, vec![attachment]);
+        let metadata = message.tool_result.unwrap();
+        assert_eq!(metadata.tool_call_id, "completed");
+        assert_eq!(metadata.tool_name, "file_read");
+        assert_eq!(metadata.success, Some(false));
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -427,7 +444,7 @@ mod tests {
             let tool_calls = vec![ParsedToolCall {
                 name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": format!("file_{iteration}.rs") }),
-                tool_call_id: None,
+                tool_call_id: Some("call-test".into()),
             }];
             let ordered = vec![Some((
                 "file_read".to_string(),
@@ -482,7 +499,7 @@ mod tests {
         let tool_calls = vec![ParsedToolCall {
             name: "shell".to_string(),
             arguments: serde_json::json!({ "command": "cat source.txt" }),
-            tool_call_id: None,
+            tool_call_id: Some("call-test".into()),
         }];
         let ordered = vec![Some(("shell".to_string(), None, outcome(&output, true)))];
         let collected = collect_tool_results(
@@ -499,19 +516,14 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(collected.individual_results.len(), 1);
-        let result = &collected.individual_results[0];
+        assert_eq!(collected.results.len(), 1);
+        let result = &collected.results[0];
         assert!(
             result.attachments.is_empty(),
             "a bare image path in tool text must not become an attachment"
         );
-        assert_eq!(result.output, output, "the tool text stays verbatim");
-        assert!(
-            collected
-                .tool_results
-                .contains(&image.display().to_string()),
-            "the path stays visible to the model as text"
-        );
+        assert_eq!(result.content, output, "the tool text stays verbatim");
+        assert!(result.content.contains(&image.display().to_string()));
     }
 
     #[test]
@@ -527,7 +539,7 @@ mod tests {
             tool_calls.push(ParsedToolCall {
                 name: "shell".to_string(),
                 arguments: serde_json::json!({ "command": "ls" }),
-                tool_call_id: None,
+                tool_call_id: Some("call-test".into()),
             });
             ordered.push(Some(("shell".to_string(), None, outcome("same", true))));
         }

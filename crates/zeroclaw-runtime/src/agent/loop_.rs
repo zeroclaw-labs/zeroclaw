@@ -6548,8 +6548,16 @@ mod tests {
         }
     }
 
-    /// Drive one denied tool call through the gate and return the
-    /// `[Tool results]` text the MODEL would see.
+    fn tool_result_text(history: &[ChatMessage]) -> String {
+        history
+            .iter()
+            .filter(|message| message.tool_result.is_some())
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Drive one denied tool call through the gate and return its body.
     async fn tool_results_for_denying_channel(
         source: ::zeroclaw_api::channel::ApprovalSource,
     ) -> String {
@@ -6639,12 +6647,7 @@ mod tests {
             "a denied tool must not execute"
         );
 
-        history
-            .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
-            .expect("tool results message should be present")
-            .content
-            .clone()
+        tool_result_text(&history)
     }
 
     /// The gate-level half of the contract: an OPERATOR's deny still reads as a
@@ -8665,21 +8668,15 @@ mod tests {
             "tools should execute successfully"
         );
 
-        let tool_results_message = history
+        let tool_names = history
             .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
-            .expect("tool results message should be present");
-        let idx_a = tool_results_message
-            .content
-            .find("name=\"delay_a\"")
-            .expect("delay_a result should be present");
-        let idx_b = tool_results_message
-            .content
-            .find("name=\"delay_b\"")
-            .expect("delay_b result should be present");
-        assert!(
-            idx_a < idx_b,
-            "tool results should preserve input order for tool call mapping"
+            .filter_map(|message| message.tool_result.as_ref())
+            .map(|metadata| metadata.tool_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tool_names,
+            ["delay_a", "delay_b"],
+            "tool results should preserve input order"
         );
     }
 
@@ -9740,7 +9737,12 @@ mod tests {
         for (id, value) in [("call_a", "A"), ("call_b", "B"), ("call_c", "C")] {
             let msg = tool_messages
                 .iter()
-                .find(|m| m.content.contains(id))
+                .find(|message| {
+                    message
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id == id)
+                })
                 .unwrap_or_else(|| panic!("missing tool message for {id}: {tool_messages:?}"));
             assert!(
                 msg.content.contains(&format!("ok:{value}")),
@@ -10440,12 +10442,9 @@ mod tests {
             "duplicate tool call with same args should not execute twice"
         );
 
-        let tool_results = history
-            .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
-            .expect("prompt-mode tool result payload should be present");
-        assert!(tool_results.content.contains("counted:A"));
-        assert!(tool_results.content.contains("Skipped duplicate tool call"));
+        let tool_results = tool_result_text(&history);
+        assert!(tool_results.contains("counted:A"));
+        assert!(tool_results.contains("Skipped duplicate tool call"));
     }
 
     #[tokio::test]
@@ -10546,12 +10545,9 @@ mod tests {
             "result should end with 'done', got: {result}"
         );
 
-        let tool_results = history
-            .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
-            .expect("tool results message should be present");
-        assert!(tool_results.content.contains("hello"));
-        assert!(!tool_results.content.contains("Denied by user."));
+        let tool_results = tool_result_text(&history);
+        assert!(tool_results.contains("hello"));
+        assert!(!tool_results.contains("Denied by user."));
     }
 
     /// An auto-denial in a non-interactive run must not claim a user denied it.
@@ -10641,22 +10637,17 @@ mod tests {
         })
         .await;
 
-        let tool_results = history
-            .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
-            .expect("tool results message should be present");
+        let tool_results = tool_result_text(&history);
         assert!(
-            !tool_results.content.contains("Denied by user."),
+            !tool_results.contains("Denied by user."),
             "an unanswerable approval must not be attributed to a user: {}",
-            tool_results.content
+            tool_results
         );
         assert!(
-            tool_results.content.contains("requires approval")
-                && tool_results
-                    .content
-                    .contains("no operator decision was available"),
+            tool_results.contains("requires approval")
+                && tool_results.contains("no operator decision was available"),
             "the denial should state the outcome and that no operator decided: {}",
-            tool_results.content
+            tool_results
         );
         // The model must not be told how to switch its own approval policy off.
         // `auto_approve` bypasses operator approval for the named tool and
@@ -10667,9 +10658,9 @@ mod tests {
         // WARN record's `operator_hint` instead.
         for leak in ["auto_approve", "level = \"full\"", "risk profile"] {
             assert!(
-                !tool_results.content.contains(leak),
+                !tool_results.contains(leak),
                 "model-visible denial must not prescribe a policy bypass ({leak}): {}",
-                tool_results.content
+                tool_results
             );
         }
         assert_eq!(
@@ -10990,12 +10981,9 @@ mod tests {
             "same-round duplicate should not execute a second time"
         );
 
-        let tool_results = history
-            .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
-            .expect("prompt-mode tool result payload should be present");
-        assert!(tool_results.content.contains("counted:"));
-        assert!(tool_results.content.contains("Skipped duplicate tool call"));
+        let tool_results = tool_result_text(&history);
+        assert!(tool_results.contains("counted:"));
+        assert!(tool_results.contains("Skipped duplicate tool call"));
     }
 
     #[tokio::test]
@@ -11205,12 +11193,9 @@ mod tests {
             "exempt tool should execute both duplicate calls"
         );
 
-        let tool_results = history
-            .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
-            .expect("prompt-mode tool result payload should be present");
+        let tool_results = tool_result_text(&history);
         assert!(
-            !tool_results.content.contains("Skipped duplicate tool call"),
+            !tool_results.contains("Skipped duplicate tool call"),
             "exempt tool calls should not be suppressed"
         );
     }
@@ -11642,7 +11627,9 @@ mod tests {
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
         assert!(
             history.iter().any(|msg| {
-                msg.role == "tool" && msg.content.contains("\"tool_call_id\":\"call_abc\"")
+                msg.tool_result
+                    .as_ref()
+                    .is_some_and(|result| result.tool_call_id == "call_abc")
             }),
             "tool result should preserve parsed fallback tool_call_id in native mode"
         );
@@ -13830,8 +13817,8 @@ This is an example, not an invocation."#;
                     tool_calls: vec![ToolCall {
                         id: "call_wait".into(),
                         name: "count_tool".into(),
-                        arguments: r#"{"value":"A"}"#.into(),
-                        extra_content: None,
+                        arguments: r#"{ "value" : "A" }"#.into(),
+                        extra_content: Some(serde_json::json!({"signature":"provider-signature"})),
                     }],
                     usage: None,
                     reasoning_content: Some("provider reasoning".into()),
@@ -13841,7 +13828,7 @@ This is an example, not an invocation."#;
                     text: Some("Final answer".into()),
                     tool_calls: Vec::new(),
                     usage: None,
-                    reasoning_content: None,
+                    reasoning_content: Some("terminal reasoning".into()),
                     output_blocks: Vec::new(),
                 },
             ]))),
@@ -13964,17 +13951,35 @@ This is an example, not an invocation."#;
         );
         let assistant_tool_history = history
             .iter()
-            .find(|message| message.content.contains("\"tool_calls\""))
+            .find(|message| !message.tool_calls.is_empty())
             .expect("native tool-call turn should persist assistant history");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&assistant_tool_history.content).unwrap();
         assert_eq!(
-            parsed["content"].as_str(),
-            Some("Task started. Waiting 30 seconds before checking status.")
+            assistant_tool_history.content,
+            "Task started. Waiting 30 seconds before checking status."
         );
         assert_eq!(
-            parsed["reasoning_content"].as_str(),
+            assistant_tool_history.reasoning_content.as_deref(),
             Some("provider reasoning")
+        );
+        assert_eq!(assistant_tool_history.tool_calls[0].id, "call_wait");
+        assert_eq!(
+            assistant_tool_history.tool_calls[0].arguments,
+            r#"{ "value" : "A" }"#
+        );
+        assert_eq!(
+            assistant_tool_history.tool_calls[0].extra_content,
+            Some(serde_json::json!({"signature":"provider-signature"}))
+        );
+        let result = history
+            .iter()
+            .find_map(|message| message.tool_result.as_ref())
+            .unwrap();
+        assert_eq!(result.tool_call_id, "call_wait");
+        assert_eq!(result.tool_name, "count_tool");
+        assert_eq!(result.success, Some(true));
+        assert_eq!(
+            history.last().unwrap().reasoning_content.as_deref(),
+            Some("terminal reasoning")
         );
         assert!(
             !assistant_tool_history

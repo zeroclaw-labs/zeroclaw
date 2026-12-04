@@ -1286,10 +1286,8 @@ cli-auth-removed = Removed auth profile {$provider}:{$profile}
 cli-auth-not-found = Auth profile not found: {$provider}:{$profile}
 cli-auth-xai-imported = Imported xAI auth profile from {$path}
 cli-auth-gemini-personal-account-warning =
-    ================================================================================
-    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH THIS LOGIN
-    ================================================================================
-    Google stopped serving Gemini Code Assist to Google AI free, Pro, and Ultra
+    =========================================================================    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH THIS LOGIN
+    =========================================================================    Google stopped serving Gemini Code Assist to Google AI free, Pro, and Ultra
     accounts on June 18, 2026, and suspends accounts that use a consumer Google
     login from third-party tools such as ZeroClaw. Do not sign in with a personal
     Google account here.
@@ -1301,8 +1299,7 @@ cli-auth-gemini-personal-account-warning =
       - providers.models.gemini.<alias> with an API key
       - providers.models.antigravity_cli.<alias> with a Gemini API key, Agent
         Platform, or Gemini Enterprise
-    ================================================================================
-cli-auth-xai-device-code-started = xAI device-code login started.
+    =========================================================================cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}
 cli-auth-oauth-code = Code:  {$code}
 cli-auth-oauth-fast-link = Fast link: {$uri}
@@ -1414,6 +1411,7 @@ turn-tool-capture-missing-call = Tool execution cannot continue without its admi
 turn-tool-capture-duplicate-call = Tool execution cannot continue because the provider repeated a call identity in the same batch.
 turn-tool-capture-missing-preparation = Tool execution cannot continue without its prepared action.
 turn-tool-capture-panicked = Tool execution panicked before reporting a verified outcome.
+turn-tool-result-missing-call-identity = A tool result could not be recorded because its execution identity is missing.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.
 channel-runtime-malformed-tool-output = I generated an internal tool-call format error and could not complete this request. Please try again.

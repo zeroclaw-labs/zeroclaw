@@ -1,12 +1,14 @@
 use crate::tools::{Tool, ToolSpec};
-use std::fmt::Write;
-use zeroclaw_api::media::AttachmentReference;
-use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
 use zeroclaw_providers::{ChatMessage, ConversationMessage};
 
 pub trait ToolDispatcher: Send + Sync {
     fn prompt_instructions(&self, tools: &[Box<dyn Tool>]) -> String;
-    fn to_provider_messages(&self, history: &[ConversationMessage]) -> Vec<ChatMessage>;
+    fn to_provider_messages(&self, history: &[ConversationMessage]) -> Vec<ChatMessage> {
+        history
+            .iter()
+            .flat_map(ConversationMessage::chat_messages)
+            .collect()
+    }
     fn should_send_tool_specs(&self) -> bool;
 }
 
@@ -37,37 +39,6 @@ impl ToolDispatcher for XmlToolDispatcher {
         super::tool_call_format::TOOL_CALL_PROTOCOL_INSTRUCTIONS.to_string()
     }
 
-    fn to_provider_messages(&self, history: &[ConversationMessage]) -> Vec<ChatMessage> {
-        history
-            .iter()
-            .flat_map(|msg| match msg {
-                ConversationMessage::Chat(chat) => vec![chat.clone()],
-                ConversationMessage::AssistantToolCalls { text, .. } => {
-                    vec![ChatMessage::assistant(text.clone().unwrap_or_default())]
-                }
-                ConversationMessage::ToolResults(results) => {
-                    let mut content = String::new();
-                    // Typed replay carries no declarations; a bare image path
-                    // in stored tool text stays text under the
-                    // attachment-identity boundary: nothing in tool text is
-                    // promoted unless the tool declared it.
-                    let attachments: Vec<AttachmentReference> = Vec::new();
-                    for result in results {
-                        let _ = writeln!(
-                            content,
-                            "<tool_result id=\"{}\">\n{}\n</tool_result>",
-                            result.tool_call_id, result.content
-                        );
-                    }
-                    vec![ChatMessage::user(render_prompt_tool_carrier(
-                        &content,
-                        &attachments,
-                    ))]
-                }
-            })
-            .collect()
-    }
-
     fn should_send_tool_specs(&self) -> bool {
         false
     }
@@ -78,13 +49,6 @@ pub struct NativeToolDispatcher;
 impl ToolDispatcher for NativeToolDispatcher {
     fn prompt_instructions(&self, _tools: &[Box<dyn Tool>]) -> String {
         String::new()
-    }
-
-    fn to_provider_messages(&self, history: &[ConversationMessage]) -> Vec<ChatMessage> {
-        history
-            .iter()
-            .flat_map(ConversationMessage::chat_messages)
-            .collect()
     }
 
     fn should_send_tool_specs(&self) -> bool {
@@ -148,7 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn xml_to_provider_messages_ignores_reasoning_content() {
+    fn xml_dispatcher_preserves_canonical_calls_and_reasoning_for_edge_rendering() {
         let dispatcher = XmlToolDispatcher;
         let history = vec![ConversationMessage::AssistantToolCalls {
             text: Some("answer".into()),
@@ -158,14 +122,17 @@ mod tests {
                 arguments: "{}".into(),
                 extra_content: None,
             }],
-            reasoning_content: Some("should be ignored".into()),
+            reasoning_content: Some("opaque continuation".into()),
         }];
 
         let messages = dispatcher.to_provider_messages(&history);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "assistant");
-        // XmlToolDispatcher returns text only, not JSON payload
         assert_eq!(messages[0].content, "answer");
-        assert!(!messages[0].content.contains("reasoning_content"));
+        assert_eq!(messages[0].tool_calls[0].id, "tc_1");
+        assert_eq!(
+            messages[0].reasoning_content.as_deref(),
+            Some("opaque continuation")
+        );
     }
 }
