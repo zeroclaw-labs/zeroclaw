@@ -51104,22 +51104,50 @@ exit 65
                 }
                 _ => bin_dir.display().to_string(),
             };
-            let output = std::process::Command::new(
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            // The child writes its output to files rather than pipes: with a
+            // pipe a wedged child would fill the buffer and never be collected.
+            let stdout_path = dir.path().join("child.stdout");
+            let stderr_path = dir.path().join("child.stderr");
+            let mut child = std::process::Command::new(
                 std::env::current_exe().expect("test executable must be available"),
             )
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env(CHILD_ENV, "1")
             .env("PATH", path)
             .env("ZEROCLAW_CONFIG_DIR", dir.path())
+            .env("HOME", &home)
+            .env_remove("ZEROCLAW_DATA_DIR")
             .env_remove("ZEROCLAW_WORKSPACE")
-            .output()
+            .stdout(std::fs::File::create(&stdout_path).unwrap())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn()
             .expect("spawn responsiveness test subprocess");
-            let stdout = String::from_utf8_lossy(&output.stdout);
+
+            // Bound the wait: this test holds `env_override_lock` while the
+            // child runs, so a hung child must not wedge the whole suite.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("poll responsiveness subprocess") {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
             assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "responsiveness test subprocess failed with status {}:\n{stdout}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
+                status.is_some_and(|status| status.success()) && stdout.contains("1 passed"),
+                "responsiveness test subprocess {}:\n{stdout}\n{stderr}",
+                match status {
+                    Some(status) => format!("failed with status {status}"),
+                    None => "did not finish within 120s".to_string(),
+                }
             );
             return;
         }
