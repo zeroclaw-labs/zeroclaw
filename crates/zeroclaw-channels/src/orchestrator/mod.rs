@@ -10665,6 +10665,7 @@ async fn process_channel_message_body(
                             &ctx.prompt_config.memory,
                             ctx.prompt_config
                                 .effective_memory_recall_limit(&ctx.agent_alias),
+                            &ctx.prompt_config.security.nat64_prefixes,
                         )
                     },
                 }),
