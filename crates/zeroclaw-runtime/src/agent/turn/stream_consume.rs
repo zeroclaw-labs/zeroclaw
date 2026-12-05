@@ -337,7 +337,11 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
             // Pre-executed tool events are for observability only: they are
             // relayed as TurnEvents but do not affect the agent's tool
             // dispatch loop.
-            StreamEvent::PreExecutedToolCall { name, args, .. } => {
+            StreamEvent::PreExecutedToolCall {
+                provider_call_id,
+                name,
+                args,
+            } => {
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = provider_call_id.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -356,7 +360,11 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
                         .await;
                 }
             }
-            StreamEvent::PreExecutedToolResult { name, output, .. } => {
+            StreamEvent::PreExecutedToolResult {
+                provider_call_id,
+                name,
+                output,
+            } => {
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = if let Some(id) = provider_call_id {

@@ -1601,7 +1601,12 @@ impl RpcHistoryAuthority {
             if let Some(grants) = grants.as_ref() {
                 self.admission
                     .dispatcher
-                    .selector_session_agent_with_grants(Method::SessionPrompt, grants, target)
+                    .selector_session_agent_with_grants(
+                        Method::SessionPrompt,
+                        grants,
+                        &self.admission.dispatcher.ctx.config.read(),
+                        target,
+                    )
                     .map_err(|error| {
                         zeroclaw_kernel::session::SessionError::PermissionDenied(error.message)
                     })?;
@@ -1998,7 +2003,12 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryReader {
             })?;
         if let Some(grants) = grants.as_ref() {
             self.dispatcher
-                .selector_session_agent_with_grants(self.method, grants, &self.agent_alias)
+                .selector_session_agent_with_grants(
+                    self.method,
+                    grants,
+                    &self.dispatcher.ctx.config.read(),
+                    &self.agent_alias,
+                )
                 .map_err(|error| {
                     zeroclaw_kernel::session::SessionError::PermissionDenied(error.message)
                 })?;
@@ -10085,10 +10095,23 @@ impl RpcDispatcher {
                     break;
                 };
                 // Re-resolve after backpressure, immediately before enqueue.
-                let sent = tokio::select! {biased;_ = cancellation.cancelled()=>false,result=dispatcher.rpc.send_raw_if(json,||subscription.authorize_current().is_ok() && dispatcher.recheck_authority_after_admission(method).is_ok())=>result};
-                if !sent {
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => None,
+                    permit = dispatcher.rpc.reserve_frame() => permit,
+                };
+                let Some(permit) = permit else {
+                    break;
+                };
+                if cancellation.is_cancelled()
+                    || subscription.authorize_current().is_err()
+                    || dispatcher
+                        .recheck_authority_after_admission(method)
+                        .is_err()
+                {
                     break;
                 }
+                permit.send(json);
                 if let Some(cursor) = cursor {
                     if subscription.acknowledge(cursor).is_err() {
                         break;

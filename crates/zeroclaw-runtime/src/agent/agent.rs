@@ -4030,8 +4030,7 @@ impl Agent {
         }
     }
 
-    async fn turn_observed(&mut self, input: ChatMessage) -> Result<String> {
-        let mut input = input.into();
+    async fn turn_observed(&mut self, mut input: ChatMessage) -> Result<String> {
         let user_message = input.content.as_str();
         self.sync_config_generation();
         let thinking = self.native_thinking_for_turn(user_message).await?;
@@ -4642,12 +4641,11 @@ impl Agent {
 
     async fn turn_streamed_observed(
         &mut self,
-        input: ChatMessage,
+        mut input: ChatMessage,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
-        let mut input = input.into();
         let user_message = input.content.as_str();
         let mut steering = CloseSteeringOnExit(steering_rx);
         // Resolve both thinking and routing from the same turn generation.

@@ -459,11 +459,11 @@ impl Tool for SpawnSubagentTool {
         let run_result = match child {
             Ok(Some(child)) => {
                 child
-                    .execute(run_with_subagent_timeout(
+                    .execute(Box::pin(run_with_subagent_timeout(
                         engine,
                         &self.parent_alias,
                         timeout_secs,
-                    ))
+                    )))
                     .await
             }
             Ok(None) => run_with_subagent_timeout(engine, &self.parent_alias, timeout_secs).await,

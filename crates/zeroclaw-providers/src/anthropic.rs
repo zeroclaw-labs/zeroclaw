@@ -51,12 +51,6 @@ const INTERRUPTED_TOOL_RESULT_STUB: &str =
 /// prose does not restore the structural boundary. See
 /// [`AnthropicModelProvider::absorb_duplicate_tool_result`].
 const DUPLICATE_TOOL_RESULT_PREFIX: &str = "[duplicate result for tool call";
-/// Narrowest line width the residual sweep will read as line-wrapped base64. No
-/// encoder wraps this narrow — MIME uses 76, PEM and `base64` use 64, Ruby uses
-/// 60 — so below it a column of equal-length short tokens is far likelier than a
-/// wrapped payload. See [`AnthropicModelProvider::residual_payload_end`].
-const WRAPPED_BASE64_WIDTH_MIN: usize = 16;
-
 #[cfg(test)]
 use crate::stream_guard::AbortOnDrop;
 
@@ -5817,7 +5811,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let marker = format!("[{}:{}]", "IMAGE", "/tmp/shot.png");
         let thinking_text = format!("look at {marker} first");
         let reasoning = format!(r#"{{"thinking":"{thinking_text}","signature":"sig_abc"}}"#);
-        let messages = vec![
+        let messages = [
             ChatMessage::user("describe the screenshot"),
             ChatMessage::assistant_tool_calls(
                 format!("saved {marker}"),

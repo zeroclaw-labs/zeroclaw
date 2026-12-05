@@ -595,87 +595,13 @@ pub fn extract_tool_calls_from_history(
         if message.role != "assistant" {
             continue;
         }
-
-        // The runtime keeps tool calls as typed fields.  Read those fields
-        // first; the content parsers below are retained only for legacy and
-        // provider-edge projections.
-        if !msg.tool_calls.is_empty() {
-            records.extend(msg.tool_calls.iter().filter_map(|call| {
-                let name = (!call.name.is_empty()).then_some(call.name.clone())?;
-                Some(ToolCallRecord {
-                    name,
-                    args: serde_json::from_str(&call.arguments).unwrap_or_default(),
-                })
-            }));
-            continue;
-        }
-
-        // Try parsing as JSON (native tool_calls format).
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&msg.content)
-            && let Some(tool_calls) = value.get("tool_calls").and_then(|v| v.as_array())
-        {
-            for call in tool_calls {
-                let function = call.get("function").unwrap_or(call);
-                let Some(name) = function
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .filter(|n| !n.is_empty())
-                else {
-                    continue;
-                };
-                let arguments = function
-                    .get("arguments")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("{}");
+        for call in &message.tool_calls {
+            let args = serde_json::from_str(&call.arguments).unwrap_or_default();
+            if !call.name.is_empty() {
                 records.push(ToolCallRecord {
-                    name: name.to_owned(),
-                    args: serde_json::from_str(arguments).unwrap_or_default(),
+                    name: call.name.clone(),
+                    args,
                 });
-            }
-            continue;
-        }
-
-        // Also try XML tool call format: <tool_name>...</tool_name>
-        // Simple extraction for `<shell>{"command":"..."}</shell>` style tags.
-        let content = &msg.content;
-        let mut pos = 0;
-        while pos < content.len() {
-            if let Some(start) = content[pos..].find('<') {
-                let abs_start = pos + start;
-                if let Some(end) = content[abs_start..].find('>') {
-                    let tag = &content[abs_start + 1..abs_start + end];
-                    // Skip closing tags and meta tags.
-                    if tag.starts_with('/') || tag.starts_with('!') || tag.starts_with('?') {
-                        pos = abs_start + end + 1;
-                        continue;
-                    }
-                    let tag_name = tag.split_whitespace().next().unwrap_or(tag);
-                    let close_tag = format!("</{tag_name}>");
-                    if let Some(close_pos) = content[abs_start + end + 1..].find(&close_tag) {
-                        let inner = &content[abs_start + end + 1..abs_start + end + 1 + close_pos];
-                        let args: serde_json::Value =
-                            serde_json::from_str(inner.trim()).unwrap_or_default();
-                        // Only add if it looks like a tool call (not HTML/formatting tags).
-                        if tag_name != "tool_result"
-                            && tag_name != "tool_results"
-                            && !tag_name.contains(':')
-                            && args.is_object()
-                            && !args.as_object().is_none_or(|o| o.is_empty())
-                        {
-                            records.push(ToolCallRecord {
-                                name: tag_name.to_string(),
-                                args,
-                            });
-                        }
-                        pos = abs_start + end + 1 + close_pos + close_tag.len();
-                    } else {
-                        pos = abs_start + end + 1;
-                    }
-                } else {
-                    break;
-                }
-            } else {
-                break;
             }
         }
     }

@@ -771,7 +771,7 @@ pub fn native_tool_specs_present_for_turn(
     Ok(activated.tool_names().iter().any(|name| !is_excluded(name)))
 }
 
-pub(crate) use zeroclaw_infra::redact::{IMAGE_DATA_URI_REGEX, scrub_for_export};
+pub(crate) use zeroclaw_infra::redact::scrub_for_export;
 
 pub(crate) fn capture_llm_messages(
     messages: &[ChatMessage],

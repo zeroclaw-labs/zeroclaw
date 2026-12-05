@@ -80,8 +80,13 @@ impl NativeTurnBinding {
     }
 
     async fn restore_projection(&self, agent: &mut super::Agent) -> anyhow::Result<()> {
-        agent.restore_session_model_selection(self.session.restore_model_override().await?)?;
-        agent.restore_session_context(self.session.restore_context().await?)
+        if let Some(selection) = self.session.restore_model_override().await? {
+            agent.restore_session_model_selection(selection)?;
+        }
+        if let Some(context) = self.session.restore_context().await? {
+            agent.restore_session_context(context)?;
+        }
+        Ok(())
     }
 
     /// Capture a pending host command, before its execution task is spawned.

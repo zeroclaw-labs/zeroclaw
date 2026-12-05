@@ -3713,13 +3713,12 @@ async fn run_tool_call_loop_inner<'a>(
                             repetition::call_signature(&name, &call.arguments) == warned_call
                         });
                 if recovery && recovery_admitted {
-                    let _ = call_prep::abandon_unexecuted_prepared_contexts(
+                    call_prep::abandon_unexecuted_prepared_contexts(
                         &ctx,
                         iteration,
                         &[call_idx],
                         std::slice::from_ref(&call),
                         &[],
-                        &capture_handles,
                     )
                     .await;
                     if let Some((_, prepared)) = prepared_tools
@@ -3846,10 +3845,6 @@ async fn run_tool_call_loop_inner<'a>(
             knobs.provider_attempt_allowlist.clone(),
             execution,
         );
-        let execution = zeroclaw_api::session_events::capture::scope_tool_batch(
-            capture_handles.clone(),
-            execution,
-        );
         let execution_result = if cancelled_in_preparation {
             Ok(Vec::new())
         } else {
@@ -3873,7 +3868,6 @@ async fn run_tool_call_loop_inner<'a>(
                     &executable_indices,
                     &executable_calls,
                     &[],
-                    &capture_handles,
                 )
                 .await;
                 call_prep::invalidate_prepared_tools(prepared_tools, "execution_aborted").await?;
@@ -3963,7 +3957,6 @@ async fn run_tool_call_loop_inner<'a>(
                 &executable_indices,
                 &executable_calls,
                 &executed_completed_indices,
-                &capture_handles,
             )
             .await;
             call_prep::invalidate_prepared_tools(prepared_tools, "execution_cancelled").await?;
