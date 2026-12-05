@@ -62,6 +62,17 @@ fn legacy_routing_metadata_is_imported_to_the_native_catalog() {
             assert_eq!(record.creation_source.as_deref(), Some("gateway"));
             assert_eq!(record.first_user_preview.as_deref(), Some("retained input"));
             assert_eq!(
+                record
+                    .owner_principal_id
+                    .as_ref()
+                    .map(|owner| owner.as_str()),
+                routing_columns.then_some("fixture-owner")
+            );
+            assert!(
+                !record.metadata.contains_key("principal_id"),
+                "ownership has one canonical field"
+            );
+            assert_eq!(
                 record.owning_agent.as_deref(),
                 Some(if routing_columns {
                     "fixture"
@@ -73,7 +84,6 @@ fn legacy_routing_metadata_is_imported_to_the_native_catalog() {
                 assert_eq!(record.metadata["channel_id"], "discord.fixture");
                 assert_eq!(record.metadata["room_id"], "fixture-room");
                 assert_eq!(record.metadata["sender_id"], "fixture-sender");
-                assert_eq!(record.metadata["principal_id"], "fixture-owner");
             }
         }
     }
