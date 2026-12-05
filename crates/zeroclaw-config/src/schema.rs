@@ -5706,6 +5706,12 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Postgres)
                 .unwrap_or(ActiveStorage::None),
+            "mariadb" | "mysql" => self
+                .storage
+                .mariadb
+                .get(alias)
+                .map(ActiveStorage::Mariadb)
+                .unwrap_or(ActiveStorage::None),
             "qdrant" => self
                 .storage
                 .qdrant
@@ -5741,6 +5747,8 @@ pub enum ActiveStorage<'a> {
     Sqlite(&'a SqliteStorageConfig),
     /// PostgreSQL storage instance.
     Postgres(&'a PostgresStorageConfig),
+    /// MariaDB/MySQL storage instance.
+    Mariadb(&'a MariadbStorageConfig),
     /// Qdrant storage instance.
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
@@ -5757,6 +5765,7 @@ impl ActiveStorage<'_> {
             ActiveStorage::None => "none",
             ActiveStorage::Sqlite(_) => "sqlite",
             ActiveStorage::Postgres(_) => "postgres",
+            ActiveStorage::Mariadb(_) => "mariadb",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
             ActiveStorage::Lucid(_) => "lucid",
@@ -13184,7 +13193,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// parallel to `[providers.models.<type>.<alias>]`. Each backend has its own typed
 /// config struct. `MemoryConfig.backend` carries a dotted reference (`"sqlite.default"`,
 /// `"postgres.work"`) that resolves to one of these entries via
-/// [`Config::resolve_active_storage`].
+/// [`Config::resolve_active_storage`]. Supported kinds: SQLite (default),
+/// PostgreSQL, MariaDB/MySQL, Qdrant, Markdown, and Lucid.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "storage"]
@@ -13197,6 +13207,11 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub postgres: HashMap<String, PostgresStorageConfig>,
+    /// MariaDB/MySQL storage instances (`[storage.mariadb.<alias>]`).
+    /// Keyword recall only; embeddings/vector search are not stored.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub mariadb: HashMap<String, MariadbStorageConfig>,
     /// Qdrant storage instances (`[storage.qdrant.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -13261,6 +13276,50 @@ impl Default for PostgresStorageConfig {
             connect_timeout_secs: None,
             vector_enabled: false,
             vector_dimensions: default_pgvector_dimensions(),
+        }
+    }
+}
+
+/// MariaDB/MySQL storage backend (`[storage.mariadb.<alias>]`).
+///
+/// Mirrors the PostgreSQL connection fields. Persists memory rows without
+/// embeddings: CRUD plus case-insensitive substring recall. `[memory]
+/// embedding_*`, `search_mode`, and vector settings have no effect while this
+/// backend is active. Native MariaDB `VECTOR` support is not implemented.
+/// Requires MariaDB 11.4.5+ (CI tests 11.8) or MySQL 8.0.17+ for the NO PAD
+/// collation used by exact keys and scope identifiers; recall also uses
+/// `CAST(... AS DOUBLE)`.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "storage_mariadb"]
+#[serde(default)]
+pub struct MariadbStorageConfig {
+    /// Connection URL (e.g. `"mysql://user:pass@host:3306/zeroclaw"`).
+    /// Accepts legacy aliases: dbURL, database_url, databaseUrl.
+    #[serde(alias = "dbURL", alias = "database_url", alias = "databaseUrl")]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub db_url: Option<String>,
+    /// Optional database name. Empty uses the database from `db_url`;
+    /// the PostgreSQL default `"public"` is treated as unset for
+    /// MariaDB/MySQL compatibility.
+    pub schema: String,
+    /// Table name for memory entries.
+    pub table: String,
+    /// Optional connection timeout in seconds.
+    pub connect_timeout_secs: Option<u64>,
+    /// Require TLS for the connection.
+    pub tls: bool,
+}
+
+impl Default for MariadbStorageConfig {
+    fn default() -> Self {
+        Self {
+            db_url: None,
+            schema: String::new(),
+            table: default_storage_table(),
+            connect_timeout_secs: None,
+            tls: false,
         }
     }
 }
@@ -35903,6 +35962,7 @@ auto_save = true
         let storage = StorageConfig::default();
         assert!(storage.sqlite.is_empty());
         assert!(storage.postgres.is_empty());
+        assert!(storage.mariadb.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
         assert!(storage.lucid.is_empty());
@@ -35934,6 +35994,59 @@ auto_save = true
         assert_eq!(pg.vector_dimensions, 1536);
         assert_eq!(pg.schema, "public");
         assert_eq!(pg.table, "memories");
+    }
+
+    #[test]
+    async fn storage_mariadb_defaults_and_roundtrip() {
+        let toml = r#"
+            [mariadb.default]
+            dbURL = "mysql://user:pw@host:3306/zeroclaw"
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("default").expect("alias present");
+        assert_eq!(
+            db.db_url.as_deref(),
+            Some("mysql://user:pw@host:3306/zeroclaw")
+        );
+        assert_eq!(db.schema, "");
+        assert_eq!(db.table, "memories");
+        assert!(!db.tls);
+
+        let toml = r#"
+            [mariadb.work]
+            db_url = "mysql://user:pw@host:3306/zeroclaw"
+            schema = "zeroclaw_mem"
+            table = "agent_memories"
+            connect_timeout_secs = 5
+            tls = true
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("work").expect("alias present");
+        assert_eq!(db.schema, "zeroclaw_mem");
+        assert_eq!(db.table, "agent_memories");
+        assert_eq!(db.connect_timeout_secs, Some(5));
+        assert!(db.tls);
+    }
+
+    #[test]
+    async fn resolve_active_storage_accepts_mariadb_and_mysql_names() {
+        let mut config = Config::default();
+        config
+            .storage
+            .mariadb
+            .insert("default".to_string(), MariadbStorageConfig::default());
+
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
+
+        config.memory.backend = "mysql.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
     }
 
     #[test]

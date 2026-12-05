@@ -385,6 +385,9 @@ fn runtime_picker_options(snapshot: Option<&QuickstartStateResult>) -> Vec<Picke
 }
 
 fn memory_options() -> Vec<PickerOption> {
+    // MariaDB is config-driven (`[storage.mariadb.<alias>]`) and hidden from
+    // fresh onboarding until the picker can collect a db_url and verify the
+    // compiled feature.
     let variants: [MemoryKind; 6] = [
         MemoryKind::Sqlite,
         MemoryKind::Markdown,
@@ -3519,6 +3522,19 @@ mod tests {
             },
             buf: value.to_string(),
         }
+    }
+
+    #[test]
+    fn memory_options_exclude_mariadb() {
+        let options = memory_options();
+        assert!(
+            !options.iter().any(|option| option.value == "mariadb"),
+            "MariaDB must stay out of fresh onboarding: {:?}",
+            options
+                .iter()
+                .map(|option| option.value.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     /// A FormState with every real selector satisfied.
