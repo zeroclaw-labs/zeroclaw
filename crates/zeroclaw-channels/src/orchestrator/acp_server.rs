@@ -8124,9 +8124,15 @@ mod tests {
             let sessions = server.sessions.lock().await;
             let session = sessions.get(sid).expect("restored").lock().await;
             assert!(
-                zeroclaw_api::model_provider::durable_chat_messages(session.agent.history())
+                session
+                    .agent
+                    .history()
                     .iter()
-                    .any(|message| message.content.contains("fixture answer"))
+                    .any(|message| matches!(message,
+                    ConversationMessage::Chat(chat) if chat.content.contains("fixture answer"))
+                        || matches!(message,
+                        ConversationMessage::AssistantToolCalls {text: Some(text), ..}
+                            if text.contains("fixture answer")))
             );
         }
     }

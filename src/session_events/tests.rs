@@ -148,9 +148,15 @@ async fn persistent_cli_import_restore_and_clear_use_events_and_fence_legacy_sav
         let raw = serde_json::to_vec(&legacy).expect("legacy codec");
         std::fs::write(&path, &raw).expect("legacy file");
         let mut config = zeroclaw_config::schema::Config::default();
+        config
+            .risk_profiles
+            .insert("fixture".into(), Default::default());
         config.agents.insert(
             "fixture".into(),
-            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
         );
         let authority = zeroclaw_runtime::live_config_authority::LiveConfigAuthority::new(config);
         let port = open_cli_session(
@@ -300,9 +306,15 @@ async fn cli_native_admission_retries_without_polling_and_checks_current_authori
     for backend in ["sqlite", "jsonl"] {
         let dir = tempfile::TempDir::new().expect("dir");
         let mut config = zeroclaw_config::schema::Config::default();
+        config
+            .risk_profiles
+            .insert("fixture".into(), Default::default());
         config.agents.insert(
             "fixture".into(),
-            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
         );
         let authority = zeroclaw_runtime::live_config_authority::LiveConfigAuthority::new(config);
         let port = new_cli_session(
@@ -1033,13 +1045,22 @@ async fn interrupted_child_is_recovered_without_replay(cli: bool) {
         let mut config = zeroclaw_config::schema::Config::default();
         config.data_dir = directory.path().to_owned();
         config.channels.session_backend = backend.into();
+        config
+            .risk_profiles
+            .insert("fixture".into(), Default::default());
         config.agents.insert(
             "fixture".into(),
-            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
         );
         config.agents.insert(
             "fixture-child".into(),
-            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
         );
         config.agents.get_mut("fixture").expect("parent").delegates =
             serde_json::from_value(serde_json::json!(["fixture-child"])).expect("delegates");

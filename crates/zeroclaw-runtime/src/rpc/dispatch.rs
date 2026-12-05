@@ -30992,9 +30992,12 @@ mod tests {
                 let agent = sessions.get_agent(sid).await.expect("restored agent");
                 let restored = agent.lock().await.history().to_vec();
                 assert!(
-                    zeroclaw_api::model_provider::durable_chat_messages(&restored)
-                        .iter()
-                        .any(|message| message.content.contains("fixture answer")),
+                    restored.iter().any(|message| matches!(message,
+                        zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
+                            if chat.content.contains("fixture answer"))
+                        || matches!(message,
+                            zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {text: Some(text), ..}
+                                if text.contains("fixture answer"))),
                     "backend={backend}, mode={mode}, restored={restored:?}"
                 );
                 assert_eq!(

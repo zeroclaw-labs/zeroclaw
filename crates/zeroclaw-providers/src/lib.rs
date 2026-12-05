@@ -127,7 +127,7 @@ impl Drop for RuntimeProxyTestGuard {
 
 pub use traits::{
     ChatMessage, ChatRequest, ChatResponse, ConversationMessage, ModelProvider,
-    ProviderCapabilityError, ToolCall, ToolResultMessage, durable_chat_messages,
+    ProviderCapabilityError, ToolCall, ToolResultMessage,
 };
 
 use reliable::{ReliableModelProvider, ReliableModelProviderEntry};
