@@ -44,9 +44,7 @@ pub async fn open_cli_session(
     state_file: Option<&Path>,
 ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
     use zeroclaw_infra::session_events::cli_state::{CliStateBinding, CliStateGuard};
-    use zeroclaw_infra::session_events::import::{
-        LegacyImport, LegacySnapshot, import_legacy_snapshot,
-    };
+    use zeroclaw_infra::session_events::import::{LegacyImport, import_legacy_snapshot};
     use zeroclaw_infra::session_events::scoped::ScopedEventStore;
     let data_dir = data_dir.to_owned();
     let alias = alias.to_owned();
@@ -103,13 +101,10 @@ pub async fn open_cli_session(
                 if !file.metadata().map_err(|error| AppendError::StorageUnavailable(error.to_string()))?.is_file() {
                     return Err(AppendError::StorageUnavailable("CLI source is not a regular file".into()));
                 }
-                let state: zeroclaw_runtime::agent::history::InteractiveSessionState = serde_json::from_reader(std::io::BufReader::new(file))
-                    .map_err(|error| AppendError::Corrupt(error.to_string()))?;
-                let crumb = if state.version >= 2 {Some(state.history_has_trim_breadcrumb)} else {
-                    state.history.iter().find(|message| message.role != "system")
-                        .map(|message| zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&message.content))
-                };
-                Ok(LegacySnapshot {messages:state.history.into_iter().map(|message| zeroclaw_infra::session_events::import::TimestampedMessage { message, created_at: None }).collect(), history_has_trim_breadcrumb:crumb, metadata:vec![]})
+                zeroclaw_infra::session_events::upgrade::legacy_cli::read_snapshot(
+                    std::io::BufReader::new(file),
+                    &zeroclaw_runtime::i18n::get_required_cli_string("history-trim-breadcrumb"),
+                )
             })?;
             anyhow::ensure!(imported == stream, "CLI import identity differs from path binding");
         } else if !published {

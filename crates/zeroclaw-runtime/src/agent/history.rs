@@ -1,7 +1,4 @@
 use crate::agent::history_pruner::remove_orphaned_tool_messages;
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use std::path::Path;
 use zeroclaw_providers::ChatMessage;
 use zeroclaw_providers::multimodal::AttachmentDisposition;
 use zeroclaw_providers::multimodal::attachment_dispositions;
@@ -203,35 +200,9 @@ pub fn trim_history(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InteractiveSessionState {
-    pub version: u32,
-    pub history: Vec<ChatMessage>,
-    #[serde(default)]
-    pub history_has_trim_breadcrumb: bool,
-}
-
-impl InteractiveSessionState {
-    pub fn from_history_with_crumb(history: &[ChatMessage], has_crumb: bool) -> Self {
-        Self {
-            version: 2,
-            history: history.to_vec(),
-            history_has_trim_breadcrumb: has_crumb,
-        }
-    }
-}
-
-pub fn load_interactive_session_history(
-    path: &Path,
-    system_prompt: &str,
-) -> Result<Vec<ChatMessage>> {
-    let (history, _) = load_interactive_session_history_with_crumb(path, system_prompt)?;
-    Ok(history)
-}
-
 /// Canonical breadcrumb text used for trim markers. This is the English
 /// string that has been stable across all locales; it is the locale-
-/// independent anchor for legacy migration. Injected breadcrumbs are always
+/// independent anchor for identifying a recorded trim breadcrumb. They are
 /// produced via `get_required_cli_string("history-trim-breadcrumb")`, which
 /// currently resolves to this same English text in every locale. Checking
 /// the canonical value makes restore independent of the current process
@@ -243,90 +214,9 @@ pub fn is_history_trim_breadcrumb_text(text: &str) -> bool {
     if text == HISTORY_TRIM_BREADCRUMB_CANONICAL {
         return true;
     }
-    // Best-effort cross-locale coverage: if a future translation changes the
-    // breadcrumb in a non-English locale, a legacy v1 file trimmed in that
-    // locale will still be recognised after a restart with a different locale.
-    // v2 files carry an explicit flag and never reach this path.
+    // Callers also require the explicit trim flag; matching text alone must
+    // never classify an ordinary user message as a synthetic breadcrumb.
     text == crate::i18n::get_required_cli_string("history-trim-breadcrumb")
-}
-
-/// Load interactive history plus the persisted breadcrumb provenance. Legacy
-/// files without the flag are migrated by inspecting the restored history:
-/// if the first non-system message equals the breadcrumb string, the flag is
-/// recovered as true. v2 records carry an explicit
-/// `history_has_trim_breadcrumb` (true or false) so a genuine user message
-/// that collides with the breadcrumb text keeps its real turn-boundary role.
-/// Legacy v1 migration is locale-independent: it checks the canonical
-/// English breadcrumb plus the current-locale string, covering both the
-/// stable historical value and any future translated variant. A v1 file whose
-/// first user turn genuinely equals the breadcrumb text cannot be
-/// distinguished from a synthetic marker on its one-time migration; after the
-/// next persist the file becomes v2 with the (mis)classified flag, which is
-/// the documented one-time limitation for unmarked legacy state.
-pub fn load_interactive_session_history_with_crumb(
-    path: &Path,
-    system_prompt: &str,
-) -> Result<(Vec<ChatMessage>, bool)> {
-    if !path.exists() {
-        return Ok((vec![ChatMessage::system(system_prompt)], false));
-    }
-
-    let raw = std::fs::read_to_string(path)?;
-    let mut state: InteractiveSessionState = serde_json::from_str(&raw)?;
-    if state.history.is_empty() {
-        state.history.push(ChatMessage::system(system_prompt));
-    } else if state.history.first().map(|msg| msg.role.as_str()) != Some("system") {
-        state.history.insert(0, ChatMessage::system(system_prompt));
-    }
-    normalize_system_messages(&mut state.history);
-    if state.history.first().map(|msg| msg.role.as_str()) != Some("system") {
-        state.history.insert(0, ChatMessage::system(system_prompt));
-    }
-
-    remove_orphaned_tool_messages(&mut state.history);
-
-    // Migration: only legacy v1 files lack explicit provenance. v2 records
-    // carry an explicit `history_has_trim_breadcrumb` (true or false) — a
-    // fresh v2 session where the user legitimately sent the breadcrumb text
-    // must not be reclassified as synthetic. Infer only when the persisted
-    // version is < 2 and the flag is false.
-    let mut has_crumb = state.history_has_trim_breadcrumb;
-    if !has_crumb && state.version < 2 {
-        let leading_system = state
-            .history
-            .iter()
-            .take_while(|m| m.role == "system")
-            .count();
-        if let Some(first) = state.history.get(leading_system)
-            && first.role == "user"
-            && is_history_trim_breadcrumb_text(&first.content)
-        {
-            has_crumb = true;
-        }
-    }
-
-    Ok((state.history, has_crumb))
-}
-
-pub fn save_interactive_session_history(path: &Path, history: &[ChatMessage]) -> Result<()> {
-    save_interactive_session_history_with_crumb(path, history, false)
-}
-
-pub fn save_interactive_session_history_with_crumb(
-    path: &Path,
-    history: &[ChatMessage],
-    has_crumb: bool,
-) -> Result<()> {
-    let lease = zeroclaw_infra::session_events::cli_state::CliStateGuard::acquire_legacy(path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let payload = serde_json::to_string_pretty(&InteractiveSessionState::from_history_with_crumb(
-        history, has_crumb,
-    ))?;
-    std::fs::write(lease.path(), payload)?;
-    Ok(())
 }
 
 #[cfg(test)]

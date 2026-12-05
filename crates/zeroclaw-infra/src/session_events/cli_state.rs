@@ -1,6 +1,6 @@
 //! Physical binding of a legacy CLI state path to its native event family.
 //! A temporary sidecar fences incomplete imports. After archival, the backup
-//! itself fences legacy saves and events own the permanent session key.
+//! and events identify subsequent native opens without a permanent locator.
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -18,7 +18,7 @@ pub struct CliStateBinding {
 }
 
 /// Lock order: CLI path lease -> installation format -> physical store.
-/// Legacy saves hold this same lease, closing the first-cutover write race.
+/// Application composition holds the lease through import and archival.
 pub struct CliStateGuard {
     path: PathBuf,
     lock: File,
@@ -33,24 +33,6 @@ fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, AppendError> {
     Ok(path.with_file_name(name))
 }
 impl CliStateGuard {
-    /// Fail immediately for a bound native path. If the pointer races this
-    /// check, acquisition serializes with publication and checks again.
-    pub fn acquire_legacy(path: &Path) -> Result<Self, AppendError> {
-        for suffix in [".native-session", ".backup"] {
-            match fs::symlink_metadata(sibling(path, suffix)?) {
-                Ok(_) => {
-                    return Err(AppendError::InvalidTransition(
-                        "legacy CLI state writer is fenced by native family binding".into(),
-                    ));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(filesystem::storage(error)),
-            }
-        }
-        let guard = Self::acquire(path)?;
-        guard.require_legacy()?;
-        Ok(guard)
-    }
     pub fn acquire(path: &Path) -> Result<Self, AppendError> {
         let path = if path.is_absolute() {
             path.to_owned()
@@ -129,14 +111,7 @@ impl CliStateGuard {
             Err(error) => Err(filesystem::storage(error)),
         }
     }
-    pub fn require_legacy(&self) -> Result<(), AppendError> {
-        if self.binding.is_some() || self.has_backup()? {
-            return Err(AppendError::InvalidTransition(
-                "legacy CLI state writer is fenced by native family binding".into(),
-            ));
-        }
-        Ok(())
-    }
+
     pub fn bind(&mut self, binding: CliStateBinding) -> Result<(), AppendError> {
         if binding.version != 1
             || !binding.data_dir.is_absolute()
@@ -217,7 +192,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn archived_source_fences_legacy_saves_without_a_permanent_path_locator() {
+    fn archived_source_reopens_without_a_permanent_path_locator() {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("state.json");
         fs::write(&path, b"historical source").expect("source");
@@ -235,22 +210,8 @@ mod tests {
         lease.finish_archive().expect("remove temporary marker");
         assert!(!sibling(&path, ".native-session").expect("marker").exists());
         drop(lease);
-        assert!(CliStateGuard::acquire_legacy(&path).is_err());
         let mut lease = CliStateGuard::acquire(&path).expect("native reopen");
         lease.bind(binding).expect("verified family binding");
         assert!(!sibling(&path, ".native-session").expect("marker").exists());
-        assert!(lease.require_legacy().is_err());
-    }
-
-    #[test]
-    fn legacy_admission_rechecks_a_backup_published_before_lease_acquisition() {
-        let directory = tempfile::tempdir().expect("directory");
-        let path = directory.path().join("state.json");
-        let lease = CliStateGuard::acquire(&path).expect("lease without marker");
-        fs::write(sibling(&path, ".backup").expect("backup"), b"source").expect("backup");
-        assert!(
-            lease.require_legacy().is_err(),
-            "a stale marker check cannot reopen a legacy writer"
-        );
     }
 }

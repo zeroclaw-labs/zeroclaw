@@ -128,7 +128,7 @@ struct Effect {
 }
 
 #[tokio::test]
-async fn persistent_cli_import_restore_and_clear_use_events_and_fence_legacy_saves() {
+async fn persistent_cli_import_restore_and_clear_use_events_and_archive_source() {
     use zeroclaw_api::model_provider::ChatMessage;
     use zeroclaw_api::session_events::capture::{
         ContextSnapshot, ContextTransformIntent, EngineTurnInput, current_provider_admission,
@@ -136,16 +136,15 @@ async fn persistent_cli_import_restore_and_clear_use_events_and_fence_legacy_sav
     for backend in ["sqlite", "jsonl"] {
         let dir = tempfile::TempDir::new().expect("dir");
         let path = dir.path().join("interactive.json");
-        let legacy = zeroclaw_runtime::agent::history::InteractiveSessionState {
-            version: 2,
-            history: vec![
-                ChatMessage::system("fixture system"),
-                ChatMessage::user("legacy input"),
-                ChatMessage::assistant("legacy answer"),
-            ],
-            history_has_trim_breadcrumb: false,
-        };
-        let raw = serde_json::to_vec(&legacy).expect("legacy codec");
+        let legacy_history = vec![
+            ChatMessage::system("fixture system"),
+            ChatMessage::user("legacy input"),
+            ChatMessage::assistant("legacy answer"),
+        ];
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "version":2, "history":legacy_history, "history_has_trim_breadcrumb":false,
+        }))
+        .expect("legacy codec");
         std::fs::write(&path, &raw).expect("legacy file");
         let mut config = zeroclaw_config::schema::Config::default();
         config
@@ -176,18 +175,13 @@ async fn persistent_cli_import_restore_and_clear_use_events_and_fence_legacy_sav
         assert_eq!(
             canonical_json(&restored.messages).expect("restored messages"),
             canonical_json(
-                &legacy
-                    .history
+                &legacy_history
                     .iter()
                     .cloned()
                     .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
                     .collect::<Vec<_>>()
             )
             .expect("source messages")
-        );
-        assert!(
-            zeroclaw_runtime::agent::history::save_interactive_session_history(&path, &[]).is_err(),
-            "native lease must fail legacy writes without waiting"
         );
         assert!(!path.exists(), "legacy source is archived after upgrade");
         assert!(

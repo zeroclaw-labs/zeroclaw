@@ -12,6 +12,7 @@ mod acp;
 #[doc(hidden)]
 pub mod fixtures;
 pub(crate) mod legacy_acp;
+pub mod legacy_cli;
 pub(super) mod legacy_media;
 pub(crate) mod readers;
 

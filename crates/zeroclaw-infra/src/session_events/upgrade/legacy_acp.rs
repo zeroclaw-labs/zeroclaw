@@ -696,7 +696,7 @@ impl LegacyAcpStore {
     /// column stops being `NULL` and later restores read the recorded fact
     /// instead of re-inferring it from message text on every load. This
     /// mirrors the JSONL interactive-session migration in
-    /// `zeroclaw_runtime::agent::history::load_interactive_session_history_with_crumb`,
+    /// `session_events::upgrade::legacy_cli::read_snapshot`,
     /// restricted to the locale-independent canonical string because this
     /// crate sits below the runtime i18n layer.
     fn infer_legacy_trim_breadcrumb(messages: &[ConversationMessage]) -> bool {

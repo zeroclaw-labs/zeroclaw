@@ -312,10 +312,8 @@ pub use super::cost::{
 
 // History management moved to `super::history`.
 pub use super::history::{
-    append_or_merge_system_message, estimate_history_tokens, load_interactive_session_history,
-    load_interactive_session_history_with_crumb, normalize_system_messages,
-    save_interactive_session_history, save_interactive_session_history_with_crumb, trim_history,
-    truncate_tool_result,
+    append_or_merge_system_message, estimate_history_tokens, normalize_system_messages,
+    trim_history, truncate_tool_result,
 };
 
 /// Minimum user-message length (in chars) for auto-save to memory.
@@ -1900,6 +1898,11 @@ async fn run_inner(
     mut overrides: AgentRunOverrides,
 ) -> Result<String> {
     use ::zeroclaw_log::Instrument;
+    anyhow::ensure!(
+        session_state_file.is_none()
+            || zeroclaw_api::session_events::capture::current_session_execution().is_some(),
+        "native_cli_session_binding_missing"
+    );
     let execution_admission = if let Some(admission) = overrides.execution_admission.take() {
         Some(admission)
     } else if let Some(capability) = overrides.execution_capability.as_ref() {
@@ -3136,9 +3139,8 @@ async fn run_inner(
                 ))
             })?;
 
-            // Persistent conversation history across turns, with explicit
-            // breadcrumb provenance. Legacy v1 files are migrated by inspecting
-            // the restored history for a leading breadcrumb.
+            // Restore typed history and explicit trim provenance. Legacy state
+            // has already been imported by application composition.
             let (mut history, mut history_has_trim_breadcrumb) = if let Some(port) =
                 zeroclaw_api::session_events::capture::current_session_execution()
             {
@@ -3168,8 +3170,6 @@ async fn run_inner(
                 )
                 .await?;
                 (history, crumb)
-            } else if let Some(path) = session_state_file.as_deref() {
-                load_interactive_session_history_with_crumb(path, &system_prompt)?
             } else {
                 (vec![ChatMessage::system(&system_prompt)], false)
             };
@@ -3277,16 +3277,6 @@ async fn run_inner(
                             println!("Conversation cleared ({cleared} memory entries removed).\n");
                         } else {
                             println!("Conversation cleared.\n");
-                        }
-                        if zeroclaw_api::session_events::capture::current_session_execution()
-                            .is_none()
-                            && let Some(path) = session_state_file.as_deref()
-                        {
-                            save_interactive_session_history_with_crumb(
-                                path,
-                                &history,
-                                history_has_trim_breadcrumb,
-                            )?;
                         }
                         continue;
                     }
@@ -3974,12 +3964,6 @@ async fn run_inner(
                         "cli_post_turn_context",
                     )
                     .await?;
-                } else if let Some(path) = session_state_file.as_deref() {
-                    save_interactive_session_history_with_crumb(
-                        path,
-                        &history,
-                        history_has_trim_breadcrumb,
-                    )?;
                 }
             }
         }
@@ -5017,8 +5001,7 @@ mod tests {
 
     use super::{
         apply_text_tool_prompt_policy, effort_scoped_provider_config, effort_turn_route,
-        estimate_history_tokens, load_interactive_session_history, make_query_summary,
-        maybe_inject_channel_delivery_defaults, save_interactive_session_history,
+        estimate_history_tokens, make_query_summary, maybe_inject_channel_delivery_defaults,
         seed_channel_handles, truncate_tool_result,
     };
 
@@ -5183,7 +5166,7 @@ mod tests {
         );
     }
 
-    use crate::agent::history::{DEFAULT_MAX_HISTORY_MESSAGES, InteractiveSessionState};
+    use crate::agent::history::DEFAULT_MAX_HISTORY_MESSAGES;
     use crate::agent::tool_execution::{ToolDispatchContext, execute_one_tool};
     use parking_lot::RwLock;
     use std::collections::HashMap;
@@ -5481,148 +5464,6 @@ mod tests {
         let est = estimate_history_tokens(&history);
         // The structured tool identity contributes 16 bytes: 40016.div_ceil(4) + 4 = 10008.
         assert_eq!(est, 10_008);
-    }
-
-    #[test]
-    fn interactive_session_state_round_trips_history() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let history = vec![
-            ChatMessage::system("system"),
-            ChatMessage::user("hello"),
-            ChatMessage::assistant("hi"),
-        ];
-
-        save_interactive_session_history(&path, &history).unwrap();
-        let restored = load_interactive_session_history(&path, "fallback").unwrap();
-
-        assert_eq!(restored.len(), 3);
-        assert_eq!(restored[0].role, "system");
-        assert_eq!(restored[1].content, "hello");
-        assert_eq!(restored[2].content, "hi");
-    }
-
-    #[test]
-    fn interactive_session_state_adds_missing_system_prompt() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let payload = serde_json::to_string_pretty(&InteractiveSessionState {
-            version: 1,
-            history: vec![ChatMessage::user("orphan")],
-            history_has_trim_breadcrumb: false,
-        })
-        .unwrap();
-        std::fs::write(&path, payload).unwrap();
-
-        let restored = load_interactive_session_history(&path, "fallback system").unwrap();
-
-        assert_eq!(restored[0].role, "system");
-        assert_eq!(restored[0].content, "fallback system");
-        assert_eq!(restored[1].content, "orphan");
-    }
-
-    #[test]
-    fn load_interactive_session_merges_non_leading_system_messages() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let payload = serde_json::to_string_pretty(&InteractiveSessionState {
-            version: 1,
-            history: vec![
-                ChatMessage::system("base system"),
-                ChatMessage::user("first question"),
-                ChatMessage::assistant("first answer"),
-                ChatMessage::system("late loop-detection guidance"),
-                ChatMessage::user("follow-up"),
-            ],
-            history_has_trim_breadcrumb: false,
-        })
-        .unwrap();
-        std::fs::write(&path, payload).unwrap();
-
-        let restored = load_interactive_session_history(&path, "fallback").unwrap();
-
-        assert_eq!(
-            restored
-                .iter()
-                .filter(|message| message.role == "system")
-                .count(),
-            1,
-            "loaded session must not contain non-leading system messages: {:?}",
-            restored
-                .iter()
-                .map(|message| message.role.as_str())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(restored[0].role, "system");
-        assert!(restored[0].content.contains("base system"));
-        assert!(restored[0].content.contains("late loop-detection guidance"));
-        assert_eq!(
-            restored
-                .iter()
-                .map(|message| message.role.as_str())
-                .collect::<Vec<_>>(),
-            vec!["system", "user", "assistant", "user"]
-        );
-    }
-
-    #[test]
-    fn load_interactive_session_replaces_empty_system_messages_with_fallback() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let payload = serde_json::to_string_pretty(&InteractiveSessionState {
-            version: 1,
-            history: vec![
-                ChatMessage::system(""),
-                ChatMessage::user("follow-up"),
-                ChatMessage::system(""),
-            ],
-            history_has_trim_breadcrumb: false,
-        })
-        .unwrap();
-        std::fs::write(&path, payload).unwrap();
-
-        let restored = load_interactive_session_history(&path, "fallback system").unwrap();
-
-        assert_eq!(
-            restored
-                .iter()
-                .map(|message| (message.role.as_str(), message.content.as_str()))
-                .collect::<Vec<_>>(),
-            vec![("system", "fallback system"), ("user", "follow-up")]
-        );
-    }
-
-    #[test]
-    fn load_interactive_session_heals_orphaned_tool_result() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let orphan_tool =
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "toolu_01OrphanFromCompaction".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "stale result".into(),
-                attachments: Vec::new(),
-            });
-        let payload = serde_json::to_string_pretty(&InteractiveSessionState {
-            version: 1,
-            history: vec![
-                ChatMessage::system("sys"),
-                orphan_tool,
-                ChatMessage::user("next question"),
-            ],
-            history_has_trim_breadcrumb: false,
-        })
-        .unwrap();
-        std::fs::write(&path, payload).unwrap();
-
-        let restored = load_interactive_session_history(&path, "fallback").unwrap();
-
-        assert!(
-            !restored.iter().any(|m| m.role == "tool"),
-            "orphaned tool_result should be removed on load; got roles {:?}",
-            restored.iter().map(|m| &m.role).collect::<Vec<_>>()
-        );
     }
 
     use super::*;
