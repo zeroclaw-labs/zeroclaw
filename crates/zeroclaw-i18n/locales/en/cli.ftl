@@ -1871,3 +1871,14 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+cli-svc-installed =
+    installed: {$name} ({$account})
+      start: auto, restart on failure (5s/10s/30s)
+cli-svc-run-start = run: zeroclaw svc-start
+cli-svc-removed = removed {$name} (marked for deletion; gone when handles close)
+cli-svc-start-requested = {$name} start requested
+cli-svc-stop-requested = {$name} stop requested
+cli-svc-profile-warning =
+    warning: {$exe} is under a user profile that {$account} may not be able to read;
+    \u0020\u0020\u0020move the binary to a shared path (e.g. C:\\ProgramData\\ZeroClaw\\) if start fails
+cli-svc-error = zeroclaw service error: {$error}

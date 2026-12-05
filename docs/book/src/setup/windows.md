@@ -241,7 +241,13 @@ If you're using **Option 1**, you don't need the Rust toolchain; the binary is s
 
 ## Running as a service
 
-On Windows, ZeroClaw installs as a **user-scoped scheduled task** named `ZeroClaw Daemon`. There is no Windows Service / LocalSystem option in the current release; the underlying code path always installs a scheduled task, regardless of whether `zeroclaw service install` is run from an elevated or non-elevated shell.
+On Windows, ZeroClaw installs as a **user-scoped scheduled task**
+named `ZeroClaw Daemon`. For a machine-wide service that starts before any
+user logs on and restarts on failure, see
+[Windows Service (SCM)](./windows-service.md) (`zeroclaw svc-install`).
+The underlying code path for `zeroclaw service install` always installs a
+scheduled task, regardless of whether it is run from an elevated or
+non-elevated shell.
 
 ```cmd
 zeroclaw service install

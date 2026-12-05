@@ -1010,6 +1010,8 @@ mod service;
 mod skills;
 #[cfg(feature = "agent-runtime")]
 mod sop;
+#[cfg(all(windows, feature = "agent-runtime"))]
+mod svc; // real SCM Windows service
 #[cfg(feature = "agent-runtime")]
 mod tools;
 #[cfg(feature = "agent-runtime")]
@@ -9329,7 +9331,91 @@ fn install_daemon_sigbus_reset() -> Result<()> {
     Ok(())
 }
 
+/// Strict parser for `svc-install` arguments, validated before any LSA or
+/// SCM mutation: a missing value, a repeated flag, or an unknown argument is
+/// an error. Silently ignoring them would let `svc-install --user` (no value)
+/// or a misspelled `--usr bob` install an auto-starting service under
+/// LocalSystem — a more privileged identity than the operator intended.
+/// An explicit no-argument install remains the documented LocalSystem mode.
+#[cfg(any(test, all(windows, feature = "agent-runtime")))]
+fn parse_svc_install(argv: &[String]) -> Result<(Option<&str>, Option<&str>), String> {
+    let mut user: Option<&str> = None;
+    let mut config_dir: Option<&str> = None;
+    let mut it = argv.iter();
+    while let Some(arg) = it.next() {
+        let slot = match arg.as_str() {
+            "--user" if user.is_none() => &mut user,
+            "--config-dir" if config_dir.is_none() => &mut config_dir,
+            "--user" | "--config-dir" => return Err(format!("{arg} given more than once")),
+            other => return Err(format!("unknown argument {other}")),
+        };
+        *slot = Some(
+            it.next()
+                .map(String::as_str)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{arg} requires a value"))?,
+        );
+    }
+    Ok((user, config_dir))
+}
+
+#[cfg(test)]
+mod svc_install_parser_tests {
+    use super::parse_svc_install;
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn trailing_user_flag_without_value_is_rejected() {
+        assert!(parse_svc_install(&args(&["--user"])).is_err());
+    }
+    #[test]
+    fn flag_shaped_value_is_rejected() {
+        assert!(parse_svc_install(&args(&["--user", "--config-dir", "C:\\x"])).is_err());
+    }
+    #[test]
+    fn misspelled_flag_is_rejected() {
+        assert!(parse_svc_install(&args(&["--usr", "bob"])).is_err());
+    }
+    #[test]
+    fn duplicate_flag_is_rejected() {
+        assert!(parse_svc_install(&args(&["--user", "a", "--user", "b"])).is_err());
+    }
+    #[test]
+    fn no_args_is_explicit_localsystem_mode() {
+        assert_eq!(parse_svc_install(&args(&[])).unwrap(), (None, None));
+    }
+    #[test]
+    fn full_form_parses() {
+        assert_eq!(
+            parse_svc_install(&args(&["--user", "svc", "--config-dir", "D:\\c"])).unwrap(),
+            (Some("svc"), Some("D:\\c"))
+        );
+    }
+}
+
 fn main() -> Result<()> {
+    // mode is exclusive and decided before anything else —
+    // SCM service process (--svc) or management verbs, else the CLI.
+    #[cfg(all(windows, feature = "agent-runtime"))]
+    {
+        let argv: Vec<String> = std::env::args().collect();
+        match argv.get(1).map(String::as_str) {
+            Some(svc::SVC_ARG) => return svc::service_entry(),
+            Some("svc-install") => {
+                let (user, config_dir) = match parse_svc_install(&argv[2..]) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => return Err(anyhow::anyhow!("svc-install: {msg}")),
+                };
+                return svc::install(user, config_dir);
+            }
+            Some("svc-uninstall") => return svc::uninstall(),
+            Some("svc-start") => return svc::start(),
+            Some("svc-stop") => return svc::stop(),
+            Some("svc-status") => return svc::status_cmd(),
+            _ => {}
+        }
+    }
     let command = Cli::command();
 
     // Locale detection runs while clap builds localized help, so expose the CLI
