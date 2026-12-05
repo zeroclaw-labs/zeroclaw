@@ -4439,7 +4439,9 @@ impl Agent {
 
     /// Run one ordinary turn inside the host-provided execution scope.
     pub async fn turn(&mut self, user_message: &str) -> Result<String> {
-        let Some(port) = self.session_execution.clone() else {
+        let Some(port) = zeroclaw_api::session_events::capture::current_session_execution()
+            .or_else(|| self.session_execution.clone())
+        else {
             return self.turn_inner(user_message).await;
         };
         zeroclaw_api::session_events::capture::scope_session_execution(
@@ -4982,7 +4984,8 @@ impl Agent {
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
-        let port = self.session_execution.clone();
+        let port = zeroclaw_api::session_events::capture::current_session_execution()
+            .or_else(|| self.session_execution.clone());
         let body = self.turn_streamed_with_steering_body(
             user_message,
             event_tx,

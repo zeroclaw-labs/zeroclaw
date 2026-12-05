@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_providers::turn_accounting::UsageFold;
 
+mod native;
+
 pub enum TurnOutcome {
     Completed {
         text: String,
@@ -143,6 +145,11 @@ where
         + Send,
 {
     let (prepare, on_event) = callbacks;
+    // Transfer the host's pending command before spawning. Tokio task locals
+    // do not propagate; the spawned owner must retain native admission through
+    // engine cleanup and terminal persistence.
+    let native = native::NativeTurnBinding::current()
+        .map_err(|error| TurnError::AgentError(error.to_string()))?;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel_clone = cancel.clone();
     let session_key = attribution.session_key.clone();
@@ -156,19 +163,19 @@ where
         let mut steering_rx = steering_rx;
         let guard = agent.lock_owned().await;
         let mut guard = prepare(guard).await?;
-        // Judged on this guard, with no await before the turn starts under
-        // it: every earlier check predates at least this lock wait.
-        if let Some(admit) = admission
-            && let Err(refusal) = admit(&mut guard)
-        {
-            return Err(StreamedTurnError {
-                error: anyhow::Error::new(refusal),
-                committed_response: String::new(),
-                new_messages: Vec::new(),
-            });
-        }
         let sk = attribution.session_key.clone();
-        crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+        let engine = crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+            // Native durable admission may wait too. Judge on the Agent guard
+            // when the admitted engine is actually polled, after that wait.
+            if let Some(admit) = admission
+                && let Err(refusal) = admit(&mut guard)
+            {
+                return Err(StreamedTurnError {
+                    error: anyhow::Error::new(refusal),
+                    committed_response: String::new(),
+                    new_messages: Vec::new(),
+                });
+            }
             use ::zeroclaw_log::Instrument as _;
             let span = ::zeroclaw_log::info_span!(
                 target: "zeroclaw_log_internal_scope",
@@ -192,8 +199,11 @@ where
                         .instrument(span),
                 )
                 .await
-        })
-        .await
+        });
+        match native {
+            Some(binding) => binding.execute(engine).await,
+            None => engine.await,
+        }
     });
 
     let mut turn_handle_guard = TurnHandleGuard(Some(turn_handle));
@@ -1169,7 +1179,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_turn_scopes_cost_context_so_usage_is_persisted() {
+    async fn execute_turn_transfers_native_binding_and_persists_cost_context() {
         use crate::agent::agent::Agent;
         use crate::agent::dispatcher::NativeToolDispatcher;
         use crate::cost::CostTracker;
@@ -1178,13 +1188,37 @@ mod tests {
         use std::collections::HashMap;
         use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
         use zeroclaw_api::model_provider::ModelProvider;
+        use zeroclaw_api::session_events::capture::{
+            EngineInputPart, EngineTurnFuture, EngineTurnInput, SessionContextPort,
+            SessionControlPort, SessionExecutionPort, current_engine_turn_id,
+            current_session_execution, scope_engine_input, scope_session_execution,
+        };
         use zeroclaw_memory::Memory;
         use zeroclaw_providers::ChatRequest;
+
+        struct Execution;
+        #[async_trait]
+        impl SessionContextPort for Execution {}
+        #[async_trait]
+        impl SessionControlPort for Execution {}
+        #[async_trait]
+        impl SessionExecutionPort for Execution {
+            async fn execute(
+                &self,
+                input: EngineTurnInput,
+                engine: EngineTurnFuture<'_>,
+            ) -> anyhow::Result<String> {
+                scope_engine_input(input, engine).await
+            }
+        }
+        let native: Arc<dyn SessionExecutionPort> = Arc::new(Execution);
 
         // Minimal provider that returns a final answer carrying non-zero token
         // usage on the non-streaming `chat` path (the default the engine takes
         // when the provider does not advertise streaming).
-        struct UsageProvider;
+        struct UsageProvider {
+            expected_execution: Arc<dyn SessionExecutionPort>,
+        }
 
         #[async_trait]
         impl ModelProvider for UsageProvider {
@@ -1204,6 +1238,11 @@ mod tests {
                 _model: &str,
                 _temperature: Option<f64>,
             ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+                assert!(Arc::ptr_eq(
+                    &self.expected_execution,
+                    &current_session_execution().expect("native execution scope"),
+                ));
+                assert_eq!(current_engine_turn_id().as_deref(), Some("rpc-cost-turn"));
                 Ok(zeroclaw_providers::ChatResponse {
                     text: Some("done".into()),
                     tool_calls: vec![],
@@ -1259,7 +1298,10 @@ mod tests {
             .with_agent_alias("rpc-agent");
 
         let agent = Agent::builder()
-            .model_provider(Box::new(UsageProvider))
+            .model_provider(Box::new(UsageProvider {
+                expected_execution: native.clone(),
+            }))
+            .session_execution(Arc::new(Execution))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
                 vec![],
             ))
@@ -1273,7 +1315,7 @@ mod tests {
             .build()
             .expect("agent builder should succeed");
 
-        let outcome = execute_turn(
+        let pending = execute_turn(
             Arc::new(Mutex::new(agent)),
             "hello".to_string(),
             CancellationToken::new(),
@@ -1289,6 +1331,22 @@ mod tests {
             None,
             None,
             noop,
+        );
+        let outcome = scope_session_execution(
+            native,
+            scope_engine_input(
+                EngineTurnInput {
+                    execution_workspace: None,
+                    turn_id: "rpc-cost-turn".into(),
+                    agent_alias: Some("rpc-agent".into()),
+                    ingress: zeroclaw_api::ingress::IngressContext::interactive(),
+                    reply_route: None,
+                    parts: vec![EngineInputPart::Text("hello".into())],
+                    provider_ref: "mock-provider".into(),
+                    model: "test-model".into(),
+                },
+                pending,
+            ),
         )
         .await
         .expect("turn should complete");
