@@ -10660,6 +10660,7 @@ path = "{trigger_path}"
 
     #[tokio::test]
     async fn http_turns_scope_the_gateway_source_across_spawn_and_restore_the_caller_scope() {
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
         let tmp = tempfile::tempdir().unwrap();
         let mut state = sse_test_state(Arc::new(MockModelProvider::default()));
         state.config.write().data_dir = tmp.path().to_owned();
@@ -10672,18 +10673,18 @@ path = "{trigger_path}"
         let caller: Arc<zeroclaw_session_host::SessionSource> = Arc::new(
             zeroclaw_session_host::NativeSessionHub::new(state.config.clone()),
         );
-        let caller_for_task = caller.clone();
         zeroclaw_spawn::spawn!(async move {
             assert!(zeroclaw_session_host::current_session_source().is_none());
-            zeroclaw_session_host::scope_session_source(caller_for_task.clone(), async {
-                let response = run_gateway_chat_with_tools(&state, "hello", Some("http"), None)
-                    .await
-                    .unwrap();
+            zeroclaw_session_host::scope_session_source(caller.clone(), async {
+                let response =
+                    run_gateway_chat_with_tools(&state, "source-scope-http", Some("http"), None)
+                        .await
+                        .unwrap();
                 assert_eq!(response.response, "ok");
                 let (events, mut received) = tokio::sync::mpsc::channel(4);
                 let response = dispatch_gateway_turn_streaming(
                     &state,
-                    "hello",
+                    "source-scope-stream",
                     events,
                     &tokio_util::sync::CancellationToken::new(),
                     Some("streamed"),
@@ -10695,7 +10696,7 @@ path = "{trigger_path}"
                 assert_eq!(response, "ok");
                 assert!(received.recv().await.is_some());
                 let restored = zeroclaw_session_host::current_session_source().unwrap();
-                assert!(Arc::ptr_eq(&restored, &caller_for_task));
+                assert!(Arc::ptr_eq(&restored, &caller));
             })
             .await;
             assert!(zeroclaw_session_host::current_session_source().is_none());
