@@ -1291,14 +1291,18 @@ mod tests {
         write_heartbeat_of(config, chrono::Utc::now(), std::process::id());
     }
 
-    /// The pid of a process that has already exited, so nothing runs under it.
+    /// A pid no process can have, so nothing runs under it: every Unix keeps
+    /// its pids far below `i32::MAX` (Linux stops at 2^22, macOS and the BSDs
+    /// below 100000).
+    ///
+    /// The pid of a child started and reaped here would race the other tests
+    /// in this module: a child started while one of them holds its ownership
+    /// lock shares that open lock file, so the lock stays taken after the test
+    /// lets go of it, until the child closes the file too, and that test's
+    /// next probe finds it taken.
     #[cfg(unix)]
-    fn exited_pid() -> u32 {
-        let mut child = std::process::Command::new("true")
-            .spawn()
-            .expect("`true` is available");
-        child.wait().expect("`true` exits");
-        child.id()
+    fn absent_pid() -> u32 {
+        i32::MAX.unsigned_abs()
     }
 
     fn with_trust_flipped(config: &Config) -> Config {
@@ -1701,11 +1705,11 @@ mod tests {
 
         #[cfg(unix)]
         {
-            write_heartbeat_of(&config, now, exited_pid());
+            write_heartbeat_of(&config, now, absent_pid());
             assert_eq!(
                 running_daemon(&config),
                 None,
-                "a fresh stamp left behind by a process that exited"
+                "a fresh stamp that names no running process"
             );
             write_heartbeat_of(&config, now, 1);
             assert_eq!(
