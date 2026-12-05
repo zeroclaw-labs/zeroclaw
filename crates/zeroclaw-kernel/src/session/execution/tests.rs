@@ -103,6 +103,7 @@ impl TurnExecutorPort for ContextExecutor {
         admission
             .observe_model_change(
                 ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: "fixture".into(),
                     model: "selected".into(),
                     thinking: None,
@@ -114,6 +115,7 @@ impl TurnExecutorPort for ContextExecutor {
         admission
             .observe_model_change(
                 ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: "absent".into(),
                     model: "rejected".into(),
                     thinking: None,

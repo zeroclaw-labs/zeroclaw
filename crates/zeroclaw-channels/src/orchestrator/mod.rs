@@ -2676,6 +2676,7 @@ async fn record_channel_model_switch(
             .map(|level| level.as_str().to_string());
         port.observe_model_change(
             zeroclaw_api::session_events::capture::ModelOverrideSelection::Set {
+                route_credentials: true,
                 provider_ref: provider_ref.into(),
                 model: model.into(),
                 thinking,
@@ -4906,8 +4907,10 @@ fn channel_selection_with_thinking(
             provider_ref,
             model,
             route_mode,
+            route_credentials,
             ..
         }) => ModelOverrideSelection::Set {
+            route_credentials,
             provider_ref,
             model,
             thinking,
@@ -5415,6 +5418,7 @@ async fn handle_runtime_command_for_delivery(
                 ModelOverrideSelection::Inherit { thinking }
             } else {
                 ModelOverrideSelection::Set {
+                    route_credentials: matches!(&command_kind, ChannelRuntimeCommand::SetModel(_)),
                     provider_ref: current.model_provider.clone(),
                     model: current.model.clone(),
                     thinking,
@@ -9267,14 +9271,19 @@ async fn process_channel_message_body_inner(
                         model,
                         thinking,
                         route_mode,
+                        route_credentials,
                     } => {
                         let snapshot = runtime_defaults_snapshot(ctx.as_ref());
-                        let api_key = selected_route_api_key(
-                            &snapshot.config.model_routes,
-                            &provider_ref,
-                            &model,
-                        )
-                        .map(str::to_owned);
+                        let api_key = if route_credentials {
+                            selected_route_api_key(
+                                &snapshot.config.model_routes,
+                                &provider_ref,
+                                &model,
+                            )
+                            .map(str::to_owned)
+                        } else {
+                            None
+                        };
                         ctx.route_overrides
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
@@ -32008,6 +32017,7 @@ api_key = "other-key"
                     .expect("open")
                     .expect("native port");
                 let explicit = ModelOverrideSelection::Set {
+                    route_credentials: true,
                     provider_ref: "openai.primary".into(),
                     model: "test-model".into(),
                     thinking: Some("high".into()),
@@ -32016,6 +32026,7 @@ api_key = "other-key"
                 for literal_model in ["pinned", "TEST-MODEL"] {
                     port.observe_model_change(
                         ModelOverrideSelection::Set {
+                            route_credentials: true,
                             provider_ref: "openai.primary".into(),
                             model: literal_model.into(),
                             thinking: Some("high".into()),
@@ -32060,6 +32071,38 @@ api_key = "other-key"
                     restored.api_key.as_deref(),
                     route_key.then_some("fixture-route-before")
                 );
+
+                msg.id = "select-profile-credentials".into();
+                msg.content = "/models openai.primary".into();
+                process_channel_message(ctx.clone(), msg.clone(), CancellationToken::new()).await;
+                ctx.route_overrides.lock().unwrap().clear();
+                msg.id = "restore-profile-credentials".into();
+                msg.content = "/model".into();
+                process_channel_message(ctx.clone(), msg.clone(), CancellationToken::new()).await;
+                assert_eq!(
+                    ctx.route_overrides
+                        .lock()
+                        .unwrap()
+                        .get(&family)
+                        .unwrap()
+                        .api_key,
+                    None,
+                    "restoration must retain the plain profile credential choice"
+                );
+                // Change only thinking and prove it cannot change the credential source.
+                msg.id = "thinking-on-profile".into();
+                msg.content = "/thinking high".into();
+                process_channel_message(ctx.clone(), msg.clone(), CancellationToken::new()).await;
+                let Some(ModelOverrideSelection::Set {
+                    route_credentials, ..
+                }) = port.restore_model_override().await.unwrap()
+                else {
+                    panic!("explicit profile selection")
+                };
+                assert!(!route_credentials);
+                port.observe_model_change(explicit.clone(), ModelChangeDisposition::Applied)
+                    .await
+                    .unwrap();
 
                 config
                     .providers
@@ -32259,6 +32302,7 @@ api_key = "other-key"
                     port.restore_model_override().await.expect("selection"),
                     Some(if mode == ModelRouteMode::Manual {
                         ModelOverrideSelection::Set {
+                            route_credentials: true,
                             provider_ref: "openrouter.cloud".into(),
                             model: model.into(),
                             thinking: Some("high".into()),
@@ -32377,6 +32421,7 @@ api_key = "other-key"
                             .expect("reset selection"),
                         Some(if mode == ModelRouteMode::Manual {
                             ModelOverrideSelection::Set {
+                                route_credentials: true,
                                 provider_ref: provider_ref.into(),
                                 model: model.into(),
                                 thinking: None,
@@ -32435,6 +32480,7 @@ api_key = "other-key"
                                 .expect("retained selection"),
                             Some(if mode == ModelRouteMode::Manual {
                                 ModelOverrideSelection::Set {
+                                    route_credentials: true,
                                     provider_ref: provider_ref.into(),
                                     model: model.into(),
                                     thinking: Some("high".into()),
@@ -32568,6 +32614,7 @@ api_key = "other-key"
                             }
                         } else {
                             ModelOverrideSelection::Set {
+                                route_credentials: true,
                                 provider_ref: "openrouter.default".into(),
                                 model: "switched-model".into(),
                                 thinking: Some("high".into()),

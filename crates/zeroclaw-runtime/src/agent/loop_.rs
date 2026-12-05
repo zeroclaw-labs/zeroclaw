@@ -1743,6 +1743,7 @@ async fn record_cli_model_selection(
         }
     };
     let selection = ModelOverrideSelection::Set {
+        route_credentials: true,
         provider_ref: provider_ref.into(),
         model: model.into(),
         thinking: crate::agent::thinking::restore_session_thinking_override()
@@ -2216,17 +2217,20 @@ async fn run_inner(
              [providers.models.{provider_name}.<alias>].model is unset and --model was not passed"
             ),
         };
+        let mut restored_route_credentials = false;
         if automatic_model_routing
             && let Some(port) = zeroclaw_api::session_events::capture::current_session_execution()
             && let Some(zeroclaw_api::session_events::capture::ModelOverrideSelection::Set {
                 provider_ref,
                 model,
                 route_mode,
+                route_credentials,
                 ..
             }) = port.restore_model_override().await?
         {
             provider_name = provider_ref;
             model_name = model;
+            restored_route_credentials = route_credentials;
             automatic_model_routing =
                 route_mode == zeroclaw_api::session_events::capture::ModelRouteMode::Automatic;
         }
@@ -2242,6 +2246,7 @@ async fn run_inner(
             )? {
                 provider_name = selection.model_provider;
                 model_name = selection.model;
+                restored_route_credentials = false;
                 effort_provider_config = Some(effort_scoped_provider_config(
                     &config,
                     selection.allowed_provider_refs.as_ref(),
@@ -2267,14 +2272,22 @@ async fn run_inner(
         // inherits the agent alias's key or options. An effort route hands the
         // source the route-scoped config, so fallbacks stay inside that route.
         let provider_config = effort_provider_config.as_deref().unwrap_or(&config);
-        let mut model_provider: Box<dyn ModelProvider> =
-            capabilities.model_provider(&crate::composition::ProviderRequest {
-                config: provider_config,
-                agent_alias,
-                provider_ref: Some(&provider_name),
-                model: Some(&model_name),
-                principal: principal.as_ref(),
-            })?;
+        let provider_request = crate::composition::ProviderRequest {
+            config: provider_config,
+            agent_alias,
+            provider_ref: Some(&provider_name),
+            model: Some(&model_name),
+            principal: principal.as_ref(),
+        };
+        let mut model_provider: Box<dyn ModelProvider> = if restored_route_credentials {
+            Box::new(
+                capabilities
+                    .providers
+                    .switched_model_provider(&provider_request)?,
+            )
+        } else {
+            capabilities.model_provider(&provider_request)?
+        };
 
         let mut turn_guard = crate::observability::AgentTurnGuard::start(
             observer.as_ref(),

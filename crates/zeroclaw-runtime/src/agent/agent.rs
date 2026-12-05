@@ -22150,6 +22150,7 @@ model_provider = "custom.only"
                 assert_eq!(
                     observations[0].0,
                     ModelOverrideSelection::Set {
+                        route_credentials: true,
                         provider_ref: "ollama".into(),
                         model: "llama3".into(),
                         thinking: None,
@@ -22209,6 +22210,7 @@ model_provider = "custom.only"
         );
         agent
             .restore_session_model_selection(ModelOverrideSelection::Set {
+                route_credentials: true,
                 provider_ref: "ollama".into(),
                 model: "llama3".into(),
                 thinking: None,
@@ -22493,6 +22495,7 @@ model_provider = "custom.only"
                     (None, "after disable", None, Some(8_192)),
                     (
                         Some(ModelOverrideSelection::Set {
+                            route_credentials: false,
                             provider_ref: "custom.old".into(),
                             model: "old-model".into(),
                             thinking: Some("high".into()),
@@ -22504,6 +22507,7 @@ model_provider = "custom.only"
                     ),
                     (
                         Some(ModelOverrideSelection::Set {
+                            route_credentials: false,
                             provider_ref: "custom.old".into(),
                             model: "old-model".into(),
                             thinking: None,
@@ -22751,6 +22755,7 @@ model_provider = "custom.only"
                 assert_eq!(
                     port.restore_model_override().await.unwrap(),
                     Some(ModelOverrideSelection::Set {
+                        route_credentials: true,
                         provider_ref: "custom.next".into(),
                         model: "next-model".into(),
                         thinking: Some("high".into()),
@@ -22951,6 +22956,7 @@ model_provider = "custom.only"
         assert!(agent.automatic_model_routing);
 
         let explicit = ModelOverrideSelection::Set {
+            route_credentials: false,
             provider_ref: "custom.large".into(),
             model: "explicit-model".into(),
             thinking: Some("high".into()),
@@ -22981,6 +22987,7 @@ model_provider = "custom.only"
         for route_mode in [ModelRouteMode::Manual, ModelRouteMode::Automatic] {
             agent
                 .restore_session_model_selection(ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: "openai".into(),
                     model: "gpt-4o-mini".into(),
                     thinking: None,
@@ -22995,6 +23002,7 @@ model_provider = "custom.only"
         assert!(
             agent
                 .restore_session_model_selection(ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: "missing.provider".into(),
                     model: "missing-model".into(),
                     thinking: None,

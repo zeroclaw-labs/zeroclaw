@@ -8681,6 +8681,7 @@ impl RpcDispatcher {
                     })
                     .unwrap_or_default();
                 zeroclaw_api::session_events::capture::ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref,
                     model,
                     thinking: thinking.clone(),
@@ -8763,6 +8764,7 @@ impl RpcDispatcher {
                     .agent(&alias)
                     .ok_or_else(|| rpc_err(INVALID_PARAMS, "Agent not configured"))?;
                 ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: merged
                         .model_provider
                         .clone()
@@ -18820,11 +18822,12 @@ mod tests {
                 .unwrap()
                 .as_secs()
                 + 2;
-            let mut binding = caller.auth.write();
-            let principal = &mut Arc::make_mut(binding.as_mut().unwrap()).principal;
-            principal.expires_at = Some(if expires { deadline } else { deadline + 60 });
-            principal.revalidate_by = Some(if due { deadline } else { deadline + 60 });
-            drop(binding);
+            {
+                let mut binding = caller.auth.write();
+                let principal = &mut Arc::make_mut(binding.as_mut().unwrap()).principal;
+                principal.expires_at = Some(if expires { deadline } else { deadline + 60 });
+                principal.revalidate_by = Some(if due { deadline } else { deadline + 60 });
+            }
             let add = zeroclaw_spawn::spawn!(async move {
                 caller
                     .handle_cron_add(&json!({
@@ -37611,6 +37614,7 @@ mod tests {
                 .expect("command")
                 .expect("native session");
             let selection = ModelOverrideSelection::Set {
+                route_credentials: false,
                 provider_ref: "openai.pinned_provider".into(),
                 model: "pinned-model".into(),
                 thinking: None,
@@ -37894,6 +37898,7 @@ mod tests {
                     .await
                     .expect("model switch");
                 let expected = ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: "openai.test-provider".into(),
                     model: "new-model".into(),
                     thinking: Some("high".into()),
@@ -38020,6 +38025,7 @@ mod tests {
                 restored
                     .observe_model_change(
                         ModelOverrideSelection::Set {
+                            route_credentials: false,
                             provider_ref: "openai.test-provider".into(),
                             model: "new-model".into(),
                             thinking: Some("high".into()),

@@ -13,6 +13,7 @@ pub struct ResolvedModelSelection {
     pub provider_ref: String,
     pub model: String,
     pub route_mode: ModelRouteMode,
+    pub route_credentials: bool,
 }
 
 impl ResolvedModelSelection {
@@ -21,22 +22,24 @@ impl ResolvedModelSelection {
         selection: ModelOverrideSelection,
         defaults: impl FnOnce() -> anyhow::Result<(String, String)>,
     ) -> anyhow::Result<Self> {
-        let (provider_ref, model, route_mode) = match selection {
+        let (provider_ref, model, route_mode, route_credentials) = match selection {
             ModelOverrideSelection::Set {
                 provider_ref,
                 model,
                 route_mode,
+                route_credentials,
                 ..
-            } => (provider_ref, model, route_mode),
+            } => (provider_ref, model, route_mode, route_credentials),
             ModelOverrideSelection::Inherit { .. } | ModelOverrideSelection::Clear => {
                 let (provider, model) = defaults()?;
-                (provider, model, ModelRouteMode::Automatic)
+                (provider, model, ModelRouteMode::Automatic, false)
             }
         };
         Ok(Self {
             provider_ref,
             model,
             route_mode,
+            route_credentials,
         })
     }
 
@@ -55,6 +58,7 @@ impl ResolvedModelSelection {
             admission
                 .observe_model_change(
                     ModelOverrideSelection::Set {
+                        route_credentials: self.route_credentials,
                         provider_ref: self.provider_ref,
                         model: self.model,
                         thinking,
@@ -180,6 +184,7 @@ mod tests {
     fn explicit_selection_does_not_resolve_defaults() {
         let resolved = ResolvedModelSelection::resolve(
             ModelOverrideSelection::Set {
+                route_credentials: false,
                 provider_ref: "openai.selected".into(),
                 model: "model".into(),
                 thinking: None,

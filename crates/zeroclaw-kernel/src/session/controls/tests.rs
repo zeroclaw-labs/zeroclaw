@@ -407,6 +407,7 @@ async fn inherited_model_selection_round_trips_without_freezing_configured_route
         let (mut port, authority) = session(dir.path(), backend);
         port.observe_model_change(
             ModelOverrideSelection::Set {
+                route_credentials: false,
                 provider_ref: "old.configured".into(),
                 model: "old-model".into(),
                 thinking: None,
@@ -515,12 +516,14 @@ async fn turn_model_selection_keeps_session_mode_across_turns_branches_and_reope
         let dir = tempfile::TempDir::new().expect("directory");
         let (port, authority) = session(dir.path(), backend);
         let baseline = ModelOverrideSelection::Set {
+            route_credentials: false,
             provider_ref: "fixture".into(),
             model: "baseline".into(),
             thinking: Some("high".into()),
             route_mode: ModelRouteMode::Automatic,
         };
         let temporary = ModelOverrideSelection::Set {
+            route_credentials: false,
             provider_ref: "fixture".into(),
             model: "temporary".into(),
             thinking: Some("high".into()),
@@ -825,6 +828,7 @@ async fn cancelled_turn_cannot_apply_late_persistent_or_temporary_model_selectio
                 admission
                     .observe_model_change(
                         ModelOverrideSelection::Set {
+                            route_credentials: false,
                             provider_ref: "late.provider".into(),
                             model: "late-model".into(),
                             thinking: None,
@@ -880,6 +884,7 @@ async fn idle_commands_project_canonical_messages_and_recheck_revocation() {
         for (selection, outcome) in [
             (
                 ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: "fixture".into(),
                     model: "model-a".into(),
                     thinking: None,
@@ -889,6 +894,7 @@ async fn idle_commands_project_canonical_messages_and_recheck_revocation() {
             ),
             (
                 ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: "absent".into(),
                     model: "model-b".into(),
                     thinking: None,
@@ -3551,6 +3557,7 @@ async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes()
             .await
             .expect("branch");
         let frozen_model = ModelOverrideSelection::Set {
+            route_credentials: false,
             provider_ref: "fixture".into(),
             model: "copied-model".into(),
             thinking: None,
@@ -3664,6 +3671,7 @@ async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits(
             .await
             .expect("messages");
         let inherited_selection = ModelOverrideSelection::Set {
+            route_credentials: false,
             provider_ref: "fixture".into(),
             model: "frozen-model".into(),
             thinking: None,
@@ -3692,6 +3700,7 @@ async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits(
         child
             .observe_model_change(
                 ModelOverrideSelection::Set {
+                    route_credentials: false,
                     provider_ref: "fixture".into(),
                     model: "branch-model".into(),
                     thinking: None,

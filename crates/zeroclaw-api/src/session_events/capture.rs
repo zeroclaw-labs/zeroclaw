@@ -198,6 +198,10 @@ pub enum ModelOverrideSelection {
         thinking: Option<String>,
         #[serde(default)]
         route_mode: ModelRouteMode,
+        /// Resolve model-route credentials before falling back to the profile's.
+        /// This records intent only; resolve the secret from current config.
+        #[serde(default)]
+        route_credentials: bool,
     },
     /// Legacy spelling of `Inherit { thinking: None }`.
     Clear,
@@ -821,6 +825,7 @@ mod tests {
         ));
         let mut automatic = legacy.clone();
         automatic["route_mode"] = serde_json::json!("automatic");
+        automatic["route_credentials"] = serde_json::json!(false);
         let selection: ModelOverrideSelection = serde_json::from_value(automatic.clone()).unwrap();
         assert!(matches!(
             selection,

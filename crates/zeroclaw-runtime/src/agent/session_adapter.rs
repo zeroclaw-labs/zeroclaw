@@ -89,8 +89,7 @@ impl Agent {
     ) -> Result<Option<String>> {
         use zeroclaw_api::session_events::capture::{ModelChangeDisposition, ModelRouteMode};
         use zeroclaw_kernel::session::model_selection::ResolvedModelSelection;
-        let prepared = self.prepare_model_switch(current_model, routed_provider, &provider, &model);
-        ResolvedModelSelection {
+        let selection = ResolvedModelSelection {
             provider_ref: provider.clone(),
             model: model.clone(),
             route_mode: if self.automatic_model_routing {
@@ -98,16 +97,22 @@ impl Agent {
             } else {
                 ModelRouteMode::Manual
             },
-        }
-        .observe(match &prepared {
-            Ok(_) if turn_base.is_some() => ModelChangeDisposition::AppliedForTurn,
-            Ok(_) => ModelChangeDisposition::Applied,
-            Err(error) => ModelChangeDisposition::Rejected {
-                reason_key: "model_switch_construction_failed".into(),
-                diagnostic: Some(Self::session_execution_diagnostic(error)),
-            },
-        })
-        .await?;
+            route_credentials: true,
+        };
+        let prepared = self.prepare_model_switch(
+            routed_provider.is_none().then_some(current_model),
+            &selection,
+        );
+        selection
+            .observe(match &prepared {
+                Ok(_) if turn_base.is_some() => ModelChangeDisposition::AppliedForTurn,
+                Ok(_) => ModelChangeDisposition::Applied,
+                Err(error) => ModelChangeDisposition::Rejected {
+                    reason_key: "model_switch_construction_failed".into(),
+                    diagnostic: Some(Self::session_execution_diagnostic(error)),
+                },
+            })
+            .await?;
         match prepared {
             Ok(Some(binding)) => {
                 let previous = self.install_model_binding(binding);
@@ -137,11 +142,7 @@ impl Agent {
         use zeroclaw_api::session_events::capture::ModelRouteMode;
         use zeroclaw_kernel::session::model_selection::ResolvedModelSelection;
         self.sync_config_generation();
-        let ResolvedModelSelection {
-            provider_ref: provider,
-            model,
-            route_mode,
-        } = ResolvedModelSelection::resolve(selection, || {
+        let selection = ResolvedModelSelection::resolve(selection, || {
             let config = self
                 .provider_switch_config
                 .as_ref()
@@ -158,25 +159,25 @@ impl Agent {
                     .ok_or_else(|| anyhow::Error::msg("session_default_model_missing"))?,
             ))
         })?;
-        if let Some(binding) =
-            self.prepare_model_switch(&self.model_name, None, &provider, &model)?
-        {
+        // Rebuild even for the same model: credentials may have changed since
+        // admission, or the explicit choice may now select the profile key.
+        if let Some(binding) = self.prepare_model_switch(None, &selection)? {
             self.install_model_binding(binding);
         }
-        self.automatic_model_routing = route_mode == ModelRouteMode::Automatic;
+        self.automatic_model_routing = selection.route_mode == ModelRouteMode::Automatic;
         Ok(())
     }
 
     fn prepare_model_switch(
         &self,
-        current_effective_model: &str,
-        routed_provider: Option<&str>,
-        new_model_provider: &str,
-        new_model: &str,
+        current_effective_model: Option<&str>,
+        selection: &zeroclaw_kernel::session::model_selection::ResolvedModelSelection,
     ) -> Result<Option<SessionModelProvider>> {
-        if routed_provider.is_none()
+        let new_model_provider = selection.provider_ref.as_str();
+        let new_model = selection.model.as_str();
+        if (current_effective_model == Some(new_model)
+            || (self.provider_switch_config.is_none() && new_model == self.model_name))
             && new_model_provider == self.model_provider_name
-            && new_model == current_effective_model
         {
             return Ok(None);
         }
@@ -185,15 +186,21 @@ impl Agent {
             .ok_or_else(|| anyhow::Error::msg(
                 "model_switch requested but agent has no provider_switch_config; cannot rebuild provider safely"))?;
         if let Some(bound) = &self.supplied_capabilities {
-            let provider = bound.capabilities.providers.switched_model_provider(
-                &crate::composition::ProviderRequest {
-                    config,
-                    agent_alias: &self.agent_alias,
-                    provider_ref: Some(new_model_provider),
-                    model: Some(new_model),
-                    principal: bound.principal.as_ref(),
-                },
-            )?;
+            let request = crate::composition::ProviderRequest {
+                config,
+                agent_alias: &self.agent_alias,
+                provider_ref: Some(new_model_provider),
+                model: Some(new_model),
+                principal: bound.principal.as_ref(),
+            };
+            let provider = if selection.route_credentials {
+                bound
+                    .capabilities
+                    .providers
+                    .switched_model_provider(&request)?
+            } else {
+                bound.capabilities.providers.model_provider(&request)?
+            };
             return Ok(Some(SessionModelProvider {
                 provider: Box::new(provider),
                 provider_ref: new_model_provider.into(),
@@ -205,12 +212,20 @@ impl Agent {
                 ),
             }));
         }
-        zeroclaw_providers::factory::build_switched_model_provider(
-            config,
-            &self.agent_alias,
-            new_model_provider,
-            new_model,
-        )
+        if selection.route_credentials {
+            zeroclaw_providers::factory::build_switched_model_provider(
+                config,
+                &self.agent_alias,
+                new_model_provider,
+                new_model,
+            )
+        } else {
+            zeroclaw_providers::factory::build_session_model_provider(
+                config,
+                new_model_provider,
+                Some(new_model),
+            )
+        }
         .map(Some)
     }
 

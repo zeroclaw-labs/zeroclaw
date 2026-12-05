@@ -222,6 +222,12 @@ explicit `always_ask`, missing approvers, timeouts and transport errors still
 fail closed. This outcome is not operator approval: the shell continues under
 its ordinary command policy and current authority checks.
 
+An explicit model selection records whether to resolve model-route credentials
+or profile credentials. This is a selection decision, not a credential snapshot.
+Restoration uses current configuration and preserves a plain profile selection
+even when the same provider/model also has a route-specific key. Thinking-only
+changes retain this decision.
+
 RPC prompt handles resolve authentication from the connection's shared binding.
 Re-initializing the same identity refreshes the credential deadline seen by an
 in-flight approval and its durable capture. The prompt's admitted identity stays
