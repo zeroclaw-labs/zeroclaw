@@ -13968,6 +13968,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -13975,6 +13976,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "strum",
  "strum_macros",
  "thiserror 2.0.21",
@@ -14334,6 +14336,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-kernel"
+version = "0.9.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "zeroclaw-api",
+ "zeroclaw-config",
+]
+
+[[package]]
 name = "zeroclaw-log"
 version = "0.9.0"
 dependencies = [
@@ -14611,6 +14625,7 @@ dependencies = [
  "zeroclaw-config",
  "zeroclaw-i18n",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",
