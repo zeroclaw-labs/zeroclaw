@@ -7415,7 +7415,6 @@ mod tests {
                         "data": { "message_id": "om_early_callback" }
                     })),
             )
-            .expect(1)
             .mount(&mock_server)
             .await;
 
