@@ -312,10 +312,19 @@ impl Memory for MarkdownMemory {
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
-        let all = self.read_all_entries().await?;
-        Ok(all
-            .into_iter()
-            .find(|e| e.key == key || e.content.contains(key)))
+        let mut entries = self.read_all_entries().await?;
+        if let Some(index) = entries.iter().position(|entry| entry.key == key) {
+            return Ok(Some(entries.swap_remove(index)));
+        }
+        Ok(entries.into_iter().find(|entry| {
+            entry.content.strip_prefix("**").is_some_and(|row| {
+                let stored_key = row
+                    .split_once("**: ")
+                    .map(|(stored_key, _)| stored_key)
+                    .or_else(|| row.strip_suffix("**:"));
+                stored_key == Some(key)
+            })
+        }))
     }
 
     async fn list(
