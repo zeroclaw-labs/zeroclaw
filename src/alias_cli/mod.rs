@@ -598,8 +598,9 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
             };
             // Capture the workspace path while the `from` entry still exists
             // (custom paths are read off the entry, which the rename moves).
-            let old_ws = config.agent_workspace_dir(&from);
+            let old_ws = config.checked_agent_workspace_dir(&from)?;
             rename_config(config, &AliasKind::Agent, &from, &to)?;
+            config.prepare_agent_rename_workspace(&to, Some(&old_ws), false)?;
             // Persist the config rename before the irreversible owned-state side
             // effects (workspace move + DB re-point), so a later failure can't
             // leave the config and owned state split.
@@ -650,6 +651,7 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
                     AgentMutationRoute::Offline(ownership) => ownership,
                 }
             };
+            let workspace = config.checked_agent_workspace_dir(&alias)?;
             if dry_run {
                 print_impact(&AliasKind::Agent, &alias, config);
                 return Ok(());
@@ -668,11 +670,7 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
             // Owned-state HARD gate (live ACP sessions) runs BEFORE the config
             // cascade so a refusal mutates nothing.
             agent_delete_precheck(config, &alias)?;
-            // Resolve the workspace dir while the entry still exists (a custom
-            // `workspace.path` is read off it), then apply + PERSIST the config
-            // change before any irreversible owned-state side effects — so a
-            // later failure can't leave the config and owned state split.
-            let workspace = config.agent_workspace_dir(&alias);
+            // Persist the config change before touching owned state.
             let owned_state_handles = build_owned_state_handles(config)?;
             apply_delete(config, &AliasKind::Agent, &alias)?;
             save(config).await?;
@@ -829,10 +827,15 @@ async fn agent_rename_owned_state(
     // alias-independent → old_ws == new_ws → skip).
     let new_ws = config.agent_workspace_dir(to);
     if old_ws != new_ws && old_ws.exists() {
-        if let Some(parent) = new_ws.parent() {
-            tokio::fs::create_dir_all(parent).await.ok();
-        }
-        if let Err(e) = tokio::fs::rename(old_ws, &new_ws).await {
+        let moved = match new_ws.try_exists() {
+            Ok(false) => tokio::fs::rename(old_ws, &new_ws).await,
+            Ok(true) => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                new_ws.display().to_string(),
+            )),
+            Err(error) => Err(error),
+        };
+        if let Err(e) = moved {
             let es = e.to_string();
             eprintln!(
                 "{}",

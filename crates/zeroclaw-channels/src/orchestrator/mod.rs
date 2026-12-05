@@ -13344,14 +13344,24 @@ fn maybe_restart_managed_daemon_service() -> Result<bool> {
     feature = "channel-discord",
     feature = "channel-lark",
     feature = "channel-matrix",
+    feature = "channel-qq",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
     feature = "channel-wechat",
+    feature = "channel-wecom-ws",
     feature = "whatsapp-web",
 ))]
-fn one_shot_channel_workspace_dir(config: &Config, channel_type: &str, alias: &str) -> PathBuf {
-    config.channel_workspace_dir(&format!("{channel_type}.{alias}"))
+fn one_shot_channel_workspace_dir(
+    config: &Config,
+    channel_type: &str,
+    alias: &str,
+) -> Result<PathBuf> {
+    let channel_ref = format!("{channel_type}.{alias}");
+    config.agent_for_channel(&channel_ref).map_or_else(
+        || Ok(config.data_dir.clone()),
+        |agent| config.ensure_agent_workspace_dir(agent),
+    )
 }
 
 #[cfg(feature = "channel-slack")]
@@ -13428,7 +13438,7 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("telegram", &alias))
             };
-            let workspace_dir = one_shot_channel_workspace_dir(&config, "telegram", &alias);
+            let workspace_dir = one_shot_channel_workspace_dir(&config, "telegram", &alias)?;
             let voice_peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
                 let cfg_arc = config_arc.clone();
                 let alias = alias.clone();
@@ -13489,7 +13499,7 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("discord", &alias))
             };
-            let workspace_dir = one_shot_channel_workspace_dir(&config, "discord", &alias);
+            let workspace_dir = one_shot_channel_workspace_dir(&config, "discord", &alias)?;
             Ok(Arc::new(
                 DiscordChannel::new(
                     dc.bot_token.clone(),
@@ -13535,7 +13545,7 @@ fn build_channel_by_id(
             };
             let thread_context_max_messages_resolver =
                 slack_thread_context_max_messages_resolver(config_arc, &alias);
-            let workspace_dir = one_shot_channel_workspace_dir(&config, "slack", &alias);
+            let workspace_dir = one_shot_channel_workspace_dir(&config, "slack", &alias)?;
             let bot_token = sl.resolved_bot_token().with_context(|| {
                 format!(
                     "Slack channel '{alias}': bot_token is not set. Provide it in config \
@@ -13617,7 +13627,7 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("signal", &alias))
             };
-            let workspace_dir = one_shot_channel_workspace_dir(&config, "signal", &alias);
+            let workspace_dir = one_shot_channel_workspace_dir(&config, "signal", &alias)?;
             Ok(Arc::new(
                 SignalChannel::new(
                     sg.http_url.clone(),
@@ -13653,7 +13663,7 @@ fn build_channel_by_id(
                     Arc::new(move || cfg_arc.read().channel_external_peers("matrix", &alias))
                 };
                 let ack = mx.ack_reactions.unwrap_or(config.channels.ack_reactions);
-                let workspace_dir = one_shot_channel_workspace_dir(&config, "matrix", &alias);
+                let workspace_dir = one_shot_channel_workspace_dir(&config, "matrix", &alias)?;
                 let transcription_config_arc = config_arc.clone();
                 let transcription_channel_key = format!("matrix.{alias}");
                 let tts_config_arc = config_arc.clone();
@@ -13731,7 +13741,7 @@ fn build_channel_by_id(
                             .unwrap_or_default()
                     })
                 };
-                let workspace_dir = one_shot_channel_workspace_dir(&config, "whatsapp", &alias);
+                let workspace_dir = one_shot_channel_workspace_dir(&config, "whatsapp", &alias)?;
                 Ok(Arc::new(
                     WhatsAppWebChannel::new(wa, alias, peer_resolver, allowed_groups_resolver)
                         .with_persistence_authority(authority.clone())
@@ -13763,7 +13773,7 @@ fn build_channel_by_id(
                     alias,
                     peer_resolver,
                 )
-                .with_workspace_dir(one_shot_channel_workspace_dir(&config, "qq", "default")),
+                .with_workspace_dir(one_shot_channel_workspace_dir(&config, "qq", "default")?),
             ))
         }
         #[cfg(not(feature = "channel-qq"))]
@@ -13788,7 +13798,7 @@ fn build_channel_by_id(
                     LarkChannel::from_config(lk, alias, peer_resolver)
                         .with_workspace_dir(one_shot_channel_workspace_dir(
                             &config, "lark", "default",
-                        ))
+                        )?)
                         .with_approval_timeout_secs(lk.approval_timeout_secs)
                         .with_per_user_session(lk.per_user_session)
                         .with_ack_reactions(
@@ -13887,7 +13897,7 @@ fn build_channel_by_id(
                 wc,
                 alias.clone(),
                 policy_resolver,
-                &config.channel_workspace_dir(&format!("wecom_ws.{alias}")),
+                &one_shot_channel_workspace_dir(&config, "wecom_ws", &alias)?,
             )?))
         }
         #[cfg(not(feature = "channel-wecom-ws"))]
@@ -13912,7 +13922,7 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("wechat", &alias))
             };
-            let workspace_dir = one_shot_channel_workspace_dir(&config, "wechat", &alias);
+            let workspace_dir = one_shot_channel_workspace_dir(&config, "wechat", &alias)?;
             Ok(Arc::new(
                 WeChatChannel::new(
                     alias,
@@ -14483,6 +14493,15 @@ struct ActiveChannelAliases {
 }
 
 impl ActiveChannelAliases {
+    fn without_blocked_workspaces(mut self, blocked: &HashSet<String>) -> Self {
+        self.enabled_bindings
+            .retain(|channel| !blocked.contains(channel));
+        self.approval_route_bindings
+            .retain(|channel| !blocked.contains(channel));
+        self.all_known_bindings.extend(blocked.iter().cloned());
+        self
+    }
+
     /// Returns true when `channel_ref` is agent-bound, named by an approval
     /// route, or when no explicit agent bindings exist and legacy "accept all
     /// enabled channels" mode applies.
@@ -14940,6 +14959,7 @@ fn collect_configured_channels(
         sop_engine,
         sop_audit,
         sop_driver_sink,
+        &HashSet::new(),
     )
 }
 
@@ -14951,6 +14971,7 @@ fn collect_configured_channels_with_authority(
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    blocked_workspace_bindings: &HashSet<String>,
 ) -> Vec<ConfiguredChannel> {
     let _ = authority;
     let _ = matrix_skip_context;
@@ -14965,7 +14986,8 @@ fn collect_configured_channels_with_authority(
     // outlive the function capture `config_arc.clone()`.
     let config = config_arc.read();
 
-    let active_channel_aliases = ActiveChannelAliases::compute(&config);
+    let active_channel_aliases = ActiveChannelAliases::compute(&config)
+        .without_blocked_workspaces(blocked_workspace_bindings);
 
     if active_channel_aliases.disabled_owners_exist() {
         let skipped: Vec<&String> = active_channel_aliases.all_known_bindings.iter().collect();
@@ -16668,6 +16690,13 @@ fn explicit_owner_by_channel_key(
     owner_by_channel_key
 }
 
+fn legacy_channel_owner<'a>(config: &'a Config, enabled_agents: &'a [String]) -> Option<&'a str> {
+    config
+        .resolved_runtime_agent_alias()
+        .filter(|alias| enabled_agents.iter().any(|enabled| enabled == *alias))
+        .or_else(|| enabled_agents.first().map(String::as_str))
+}
+
 fn build_owner_by_channel_key(
     config: &Config,
     enabled_agents: &[String],
@@ -16698,21 +16727,15 @@ fn build_owner_by_channel_key(
     // existing deterministic fallback so on-disk session hydration and the
     // pre-existing `build_owner_by_channel_key_legacy_fallback_*` tests
     // continue to work.
-    if !collected_channel_keys.is_empty() {
-        let fallback_owner = config
-            .resolved_runtime_agent_alias()
-            .filter(|alias| enabled_agents.iter().any(|enabled| enabled == *alias))
-            .map(ToString::to_string)
-            .or_else(|| enabled_agents.first().cloned());
-
-        if let Some(owner_alias) = fallback_owner {
-            for channel_key in collected_channel_keys {
-                owner_by_channel_key.insert(channel_key.clone(), owner_alias.clone());
-                if let Some((bare, _)) = channel_key.split_once('.') {
-                    owner_by_channel_key
-                        .entry(bare.to_string())
-                        .or_insert_with(|| owner_alias.clone());
-                }
+    if !collected_channel_keys.is_empty()
+        && let Some(owner_alias) = legacy_channel_owner(config, enabled_agents)
+    {
+        for channel_key in collected_channel_keys {
+            owner_by_channel_key.insert(channel_key.clone(), owner_alias.to_string());
+            if let Some((bare, _)) = channel_key.split_once('.') {
+                owner_by_channel_key
+                    .entry(bare.to_string())
+                    .or_insert_with(|| owner_alias.to_string());
             }
         }
     }
@@ -17201,9 +17224,44 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         return Ok(());
     }
 
-    let enabled_agents = enabled_agent_aliases(&config);
+    let configured_agents = enabled_agent_aliases(&config);
+    let mut enabled_agents = configured_agents.clone();
     if enabled_agents.is_empty() {
         anyhow::bail!("start_channels requires at least one enabled [agents.<alias>] entry");
+    }
+
+    // Channel media adapters keep their workspace for the generation.
+    // Establish the owners' real directories before constructing adapters.
+    let mut blocked_workspace_bindings = HashSet::new();
+    enabled_agents.retain(|alias| {
+        if let Err(error) = config.ensure_agent_workspace_dir(alias) {
+            blocked_workspace_bindings.extend(
+                config.agents[alias]
+                    .channels
+                    .iter()
+                    .map(|channel| channel.as_str().to_string()),
+            );
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"alias": alias, "error": error.to_string()})),
+                "Agent channels skipped because the workspace could not be admitted"
+            );
+            return false;
+        }
+        true
+    });
+    if enabled_agents.is_empty()
+        || (config
+            .agents
+            .values()
+            .all(|agent| agent.channels.is_empty())
+            && legacy_channel_owner(&config, &configured_agents)
+                .is_some_and(|owner| !enabled_agents.iter().any(|agent| agent == owner)))
+    {
+        cancel.cancelled().await;
+        return Ok(());
     }
 
     let observer: Arc<dyn Observer> =
@@ -17584,11 +17642,13 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     sop_engine.clone(),
                     sop_audit.clone(),
                     sop_driver_sink.clone(),
+                    &blocked_workspace_bindings,
                 );
 
             #[cfg(feature = "channel-nostr")]
             {
-                let active = ActiveChannelAliases::compute(&config);
+                let active = ActiveChannelAliases::compute(&config)
+                    .without_blocked_workspaces(&blocked_workspace_bindings);
                 // Materialize the work list into owned values BEFORE any
                 // `.await` so we don't hold any lock across the async
                 // constructor (parking_lot guards are not Send). Mirrors
@@ -17628,7 +17688,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             }
             #[cfg(feature = "channel-filesystem")]
             if let (Some(engine), Some(audit)) = (sop_engine.as_ref(), sop_audit.as_ref()) {
-                let active = ActiveChannelAliases::compute(&config);
+                let active = ActiveChannelAliases::compute(&config)
+                    .without_blocked_workspaces(&blocked_workspace_bindings);
                 for (alias, fs_cfg) in &config.channels.filesystem {
                     if !active.contains(&format!("filesystem.{alias}")) {
                         continue;
@@ -17868,7 +17929,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     }
 
     let owner_by_channel_key =
-        build_owner_by_channel_key(&config, &enabled_agents, &collected_channel_keys);
+        build_owner_by_channel_key(&config, &configured_agents, &collected_channel_keys);
 
     // Hydrate persisted session histories into the owning agent's
     // `conversation_histories` LRU. Sessions whose channel has no enabled
@@ -18098,6 +18159,9 @@ pub async fn deliver_announcement(
     output: &str,
 ) -> anyhow::Result<()> {
     use zeroclaw_api::channel::SendMessage;
+    if let Some(alias) = config.agent_for_channel(channel) {
+        config.ensure_agent_workspace_dir(alias)?;
+    }
 
     let safe_output = redact_channel_outbound_leaks(
         output,
@@ -53888,7 +53952,7 @@ This is an example JSON object for profile settings."#;
             },
         );
 
-        let resolved = one_shot_channel_workspace_dir(&config, "telegram", "default");
+        let resolved = one_shot_channel_workspace_dir(&config, "telegram", "default").unwrap();
 
         assert_eq!(resolved, config.agent_workspace_dir("alice"));
         assert_ne!(resolved, config.data_dir);

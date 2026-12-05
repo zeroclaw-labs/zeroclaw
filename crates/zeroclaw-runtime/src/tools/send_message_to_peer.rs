@@ -275,26 +275,17 @@ impl Tool for SendMessageToPeerTool {
             });
         }
 
-        let target_norm = target.trim_start_matches('@').to_ascii_lowercase();
-        let target_is_agent = self
+        let actual_target = target.trim_start_matches('@');
+        let canonical = self
             .config
             .agents
             .keys()
-            .any(|alias| alias.to_ascii_lowercase() == target_norm);
-
-        if target_is_agent {
-            // The target's resolved alias may differ in case from the
-            // raw input ("@Beta" -> "beta"). Look up the canonical
-            // alias once so the agent loop's `agent_alias` field
-            // matches the [agents.<alias>] config key.
-            let canonical = self
-                .config
-                .agents
-                .keys()
-                .find(|alias| alias.to_ascii_lowercase() == target_norm)
-                .cloned()
-                .unwrap_or_else(|| target.clone());
-
+            .find(|alias| {
+                zeroclaw_infra::agent_alias::matches_agent_reference(alias, actual_target)
+            })
+            .cloned();
+        if let Some(canonical) = canonical {
+            self.config.check_agent_identity(&canonical)?;
             let admission = self
                 .execution_capability
                 .as_ref()
@@ -823,7 +814,9 @@ fn agent_listens_on_channel_ref(config: &Config, alias: &str, channel_ref: &str)
     config
         .agents
         .iter()
-        .find(|(configured_alias, _)| configured_alias.eq_ignore_ascii_case(alias))
+        .find(|(configured_alias, _)| {
+            zeroclaw_infra::agent_alias::matches_agent_reference(configured_alias, alias)
+        })
         .is_some_and(|(_, agent)| agent.channels.iter().any(|channel| channel == channel_ref))
 }
 
@@ -2205,14 +2198,15 @@ mod tests {
             } else {
                 SendMessageToPeerTool::new(Arc::clone(&config), "sender")
             };
-            let error = result
+            let message = result
                 .err()
-                .expect("workspace error must refuse construction");
+                .expect("workspace error must refuse construction")
+                .to_string();
             assert!(
-                error
-                    .to_string()
-                    .contains("failed to create agent workspace dir")
+                message.contains("expected a real agent directory"),
+                "{message}"
             );
+            assert!(message.contains(workspace.to_string_lossy().as_ref()));
             assert_eq!(std::fs::read(&workspace).unwrap(), b"keep this file");
             assert!(
                 !config.data_dir.exists(),

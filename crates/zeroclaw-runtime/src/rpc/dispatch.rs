@@ -645,6 +645,10 @@ fn memory_embeddings_use_provider(
             .any(|route| route.model_provider.trim() == model_provider_ref)
 }
 
+fn agent_workspace_rpc_error(error: anyhow::Error) -> JsonRpcError {
+    rpc_err(INVALID_PARAMS, error.to_string())
+}
+
 fn rename_error_to_rpc(
     path: &str,
     from: &str,
@@ -665,10 +669,15 @@ async fn move_renamed_agent_workspace(
     if old_workspace == new_workspace || !old_workspace.exists() {
         return None;
     }
-    if let Some(parent) = new_workspace.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    match tokio::fs::rename(old_workspace, new_workspace).await {
+    let moved = match new_workspace.try_exists() {
+        Ok(false) => tokio::fs::rename(old_workspace, new_workspace).await,
+        Ok(true) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            new_workspace.display().to_string(),
+        )),
+        Err(error) => Err(error),
+    };
+    match moved {
         Ok(()) => None,
         Err(err) => Some(format!(
             "workspace move {} -> {} failed: {err}",
@@ -3201,8 +3210,9 @@ impl RpcDispatcher {
         &self,
         config: &zeroclaw_config::schema::Config,
         from: &str,
+        old_workspace: Option<&std::path::Path>,
     ) -> bool {
-        if config.agent_workspace_dir(from).exists() {
+        if old_workspace.is_some_and(std::path::Path::exists) {
             return true;
         }
         if crate::cron::list_jobs_by_agent(config, from)
@@ -5026,18 +5036,16 @@ impl RpcDispatcher {
             ));
         }
 
+        let agent_workspace = config
+            .checked_agent_workspace_dir(&req.agent_alias)
+            .map_err(agent_workspace_rpc_error)?;
         // The session cwd: caller-supplied wins, then a resumed ACP session's
         // persisted cwd, then the agent's workspace dir.
         let cwd = req
             .cwd
             .clone()
             .or_else(|| preloaded_acp.as_ref().map(|d| d.workspace_dir.clone()))
-            .unwrap_or_else(|| {
-                config
-                    .agent_workspace_dir(&req.agent_alias)
-                    .to_string_lossy()
-                    .to_string()
-            });
+            .unwrap_or_else(|| agent_workspace.to_string_lossy().into_owned());
 
         // Whichever workspace was chosen becomes the agent's jail root below,
         // so it is authorized here, before anything is built or inserted. A
@@ -6871,13 +6879,23 @@ impl RpcDispatcher {
         if !req.attachments.is_empty() {
             use super::attachments::process_file_entry;
 
-            let upload_root = self
+            let workspace = self
                 .ctx
                 .config
                 .read()
-                .agent_workspace_dir(&agent_alias)
-                .to_string_lossy()
-                .to_string();
+                .ensure_agent_workspace_dir(&agent_alias);
+            let upload_root = match workspace {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(error) => {
+                    return Err(self
+                        .refuse_admitted_prompt(
+                            sid,
+                            req.client_turn_generation,
+                            agent_workspace_rpc_error(error),
+                        )
+                        .await);
+                }
+            };
             let is_remote = self.is_remote_caller();
             // Resolve + authorize attachment sources once; the returned slots
             // are index-aligned with req.attachments and carry the exact
@@ -11336,14 +11354,20 @@ impl RpcDispatcher {
             }
 
             let mut working = config_commit.current_config();
-            let old_workspace = is_agent.then(|| working.agent_workspace_dir(&req.from));
+            let old_workspace = is_agent
+                .then(|| working.check_agent_rename_source(&req.from, &req.to))
+                .transpose()
+                .map_err(agent_workspace_rpc_error)?
+                .flatten();
             // If a prior call saved config as `to` but crashed before side effects,
             // re-running `from -> to` should converge lagging owned state instead
             // of failing because `from` is no longer a config key.
             let resume_committed_to = is_agent
                 && working.agent(&req.from).is_none()
                 && working.agent(&req.to).is_some()
-                && self.agent_rename_residue_exists(&working, &req.from).await;
+                && self
+                    .agent_rename_residue_exists(&working, &req.from, old_workspace.as_deref())
+                    .await;
 
             // Cascade the prepared config WITHOUT persisting: the save moves
             // into the retained transaction task below so request cancellation
@@ -11369,7 +11393,16 @@ impl RpcDispatcher {
             } else {
                 0
             };
-            let new_workspace = is_agent.then(|| working.agent_workspace_dir(&req.to));
+            let new_workspace = is_agent
+                .then(|| {
+                    working.prepare_agent_rename_workspace(
+                        &req.to,
+                        old_workspace.as_deref(),
+                        resume_committed_to,
+                    )
+                })
+                .transpose()
+                .map_err(agent_workspace_rpc_error)?;
 
             let warnings = if is_agent {
                 // Agent rename: spawn the retained transaction before the
@@ -11928,7 +11961,12 @@ impl RpcDispatcher {
             self.selector_agent(Method::PersonalityList, agent)?;
         }
         let config = self.ctx.config.read().clone();
-        let workspace = req.agent.as_deref().map(|a| config.agent_workspace_dir(a));
+        let workspace = req
+            .agent
+            .as_deref()
+            .map(|alias| config.checked_agent_workspace_dir(alias))
+            .transpose()
+            .map_err(agent_workspace_rpc_error)?;
         let files: Vec<PersonalityFileEntry> =
             crate::agent::personality::EDITABLE_PERSONALITY_FILES
                 .iter()
@@ -11983,7 +12021,9 @@ impl RpcDispatcher {
                 format!("Not an editable file: {}", req.filename),
             ));
         }
-        let workspace = config.agent_workspace_dir(&req.agent);
+        let workspace = config
+            .checked_agent_workspace_dir(&req.agent)
+            .map_err(agent_workspace_rpc_error)?;
         // Read beneath a handle on the entitled agent's workspace, without
         // following a link out of it. Joining the pathname and reading it would
         // let an allowlisted name that is a symlink redirect the read outside
@@ -12030,7 +12070,9 @@ impl RpcDispatcher {
                 ),
             ));
         }
-        let workspace = config.agent_workspace_dir(&req.agent);
+        let workspace = config
+            .ensure_agent_workspace_dir(&req.agent)
+            .map_err(agent_workspace_rpc_error)?;
         // Write beneath a handle on the entitled agent's workspace, without
         // following a link out of it, for the same reason the read side does.
         let mtime_ms = write_personality_file(&workspace, &req.filename, &req.content)
@@ -12685,7 +12727,8 @@ impl RpcDispatcher {
                         .ctx
                         .config
                         .read()
-                        .agent_workspace_dir(&target.agent_alias)
+                        .ensure_agent_workspace_dir(&target.agent_alias)
+                        .map_err(agent_workspace_rpc_error)?
                         .to_string_lossy()
                         .to_string();
                     let stored = super::attachments::persist_into_index(
@@ -37562,22 +37605,33 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_agent_rename_test_config(&tmp);
         let data_dir = config.data_dir.clone();
-        let (dispatcher, _sessions, _chat_backend, _acp_store) =
+        let (dispatcher, _sessions, _chat_backend, acp_store) =
             make_persistence_test_dispatcher(config, &data_dir);
+
+        let cwd = tmp.path().to_str().unwrap();
+        acp_store
+            .create_session("retained-scout-session", "alpha", cwd, None)
+            .unwrap();
 
         let result = dispatcher
             .handle_config_map_key_rename(&json!({
                 "path": "agents",
                 "from": "alpha",
-                "to": "beta"
+                "to": "审核助手"
             }))
             .await
             .expect("agent rename must succeed");
 
         assert_eq!(result["renamed"], true);
+        let persisted = acp_store
+            .load_session("retained-scout-session")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.agent_alias, "审核助手");
+        assert_eq!(persisted.workspace_dir, cwd);
         assert_eq!(result["path"], "agents");
         assert_eq!(result["from"], "alpha");
-        assert_eq!(result["to"], "beta");
+        assert_eq!(result["to"], "审核助手");
         assert!(result["rewritten"].as_u64().is_some_and(|count| count > 2));
         assert!(
             result.get("warnings").is_none(),
@@ -37586,43 +37640,46 @@ mod tests {
 
         let config = dispatcher.ctx.config.read().clone();
         assert!(!config.agents.contains_key("alpha"));
-        assert!(config.agents.contains_key("beta"));
-        assert_eq!(config.heartbeat.agent, "beta");
-        assert_eq!(config.acp.default_agent.as_deref(), Some("beta"));
+        assert!(config.agents.contains_key("审核助手"));
+        assert_eq!(config.heartbeat.agent, "审核助手");
+        assert_eq!(config.acp.default_agent.as_deref(), Some("审核助手"));
         assert_eq!(
-            config.agents["beta"].delegates,
+            config.agents["审核助手"].delegates,
             vec![zeroclaw_config::schema::DelegateTargetConfig::bounded(
-                "beta"
+                "审核助手"
             )]
         );
         assert!(
-            config.agents["beta"]
+            config.agents["审核助手"]
                 .workspace
                 .access
-                .contains_key(&zeroclaw_config::multi_agent::AgentAlias::new("beta"))
+                .contains_key(&zeroclaw_config::multi_agent::AgentAlias::new("审核助手"))
         );
         assert_eq!(
             config.agents["reviewer"].delegates,
             vec![zeroclaw_config::schema::DelegateTargetConfig::bounded(
-                "beta"
+                "审核助手"
             )]
         );
         assert_eq!(
             config.agents["reviewer"].workspace.read_memory_from,
             vec![zeroclaw_config::multi_agent::MemoryGrant::Agent(
-                zeroclaw_config::multi_agent::AgentAlias::new("beta")
+                zeroclaw_config::multi_agent::AgentAlias::new("审核助手")
             )]
         );
         assert_eq!(
             config.peer_groups["crew"].agents,
-            vec![zeroclaw_config::multi_agent::AgentAlias::new("beta")]
+            vec![zeroclaw_config::multi_agent::AgentAlias::new("审核助手")]
         );
 
         let written = std::fs::read_to_string(&config.config_path).unwrap();
-        assert!(written.contains("[agents.beta]"), "{written}");
+        assert!(written.contains("[agents.\"审核助手\"]"), "{written}");
         assert!(!written.contains("[agents.alpha]"), "{written}");
-        assert!(written.contains("agent = \"beta\""), "{written}");
-        assert!(written.contains("default_agent = \"beta\""), "{written}");
+        assert!(written.contains("agent = \"审核助手\""), "{written}");
+        assert!(
+            written.contains("default_agent = \"审核助手\""),
+            "{written}"
+        );
     }
 
     #[tokio::test]
@@ -37727,7 +37784,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_rename_cascades_profile_selectors_into_the_live_resolver() {
+    fn native_agent_rename_cascades_profile_selectors_into_the_live_resolver() {
         use zeroclaw_api::grants::{Resource, Verb};
 
         run_on_a_large_stack(|| async move {
@@ -37754,7 +37811,7 @@ mod tests {
             // incremental dirty-path save rather than a first full write.
             config.save().await.expect("seed config.toml");
             let old_workspace = config.agent_workspace_dir("alpha");
-            let new_workspace = config.agent_workspace_dir("beta");
+            let new_workspace = config.agent_workspace_dir("审核助手");
             std::fs::create_dir_all(&old_workspace).unwrap();
             std::fs::write(old_workspace.join("marker.txt"), "owned state").unwrap();
 
@@ -37771,7 +37828,7 @@ mod tests {
                 &mut rx,
                 1,
                 "config/map-key-rename",
-                json!({"path": "agents", "from": "alpha", "to": "beta"}),
+                json!({"path": "agents", "from": "alpha", "to": "审核助手"}),
             )
             .await;
             assert_eq!(response["result"]["renamed"], json!(true), "{response}");
@@ -37792,7 +37849,7 @@ mod tests {
                 Some(generation + 1)
             );
             alice
-                .selector_session_agent(Method::SessionNew, "beta")
+                .selector_session_agent(Method::SessionNew, "审核助手")
                 .expect("the selector followed the rename");
             let denied = alice
                 .selector_session_agent(Method::SessionNew, "alpha")
@@ -37801,12 +37858,15 @@ mod tests {
 
             assert_eq!(
                 ctx.config.read().permission_profiles["reader"].allowed_agents,
-                vec!["beta".to_string()]
+                vec!["审核助手".to_string()]
             );
             let on_disk = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
-            assert!(on_disk.contains("allowed_agents = [\"beta\"]"), "{on_disk}");
+            assert!(
+                on_disk.contains("allowed_agents = [\"审核助手\"]"),
+                "{on_disk}"
+            );
             assert!(!on_disk.contains("\"alpha\""), "{on_disk}");
-            assert!(on_disk.contains("[agents.beta]"), "{on_disk}");
+            assert!(on_disk.contains("[agents.\"审核助手\"]"), "{on_disk}");
             assert!(!on_disk.contains("[agents.alpha]"), "{on_disk}");
             // The owned-state cascade still runs after the commit.
             assert!(new_workspace.join("marker.txt").exists());
@@ -41649,18 +41709,22 @@ mod tests {
         let workspace = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let mut config = make_secret_test_config(&tmp);
-        config.config_path = blocked_parent.join("config.toml");
         config
             .create_map_key("agents", "preserve")
             .expect("create disposable agent");
         config.agents.get_mut("preserve").unwrap().workspace.path = Some(workspace.clone());
+        config.config_path = blocked_parent.join("config.toml");
         let dispatcher = make_config_set_test_dispatcher(config);
         let generation = dispatcher.ctx.agent_lifecycle.alias_generation("preserve");
 
-        dispatcher
+        let error = dispatcher
             .handle_agent_delete(&json!({ "alias": "preserve" }))
             .await
             .expect_err("save failure must abort deletion");
+        assert!(
+            error.message.starts_with("Config save failed:"),
+            "expected a persistence failure, got {error:?}"
+        );
 
         assert!(dispatcher.ctx.config.read().agents.contains_key("preserve"));
         assert!(workspace.exists());

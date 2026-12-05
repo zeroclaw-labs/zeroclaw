@@ -2755,7 +2755,9 @@ async fn run_quickstart_cli(
                     .with_prompt(t("cli-quickstart-agent-alias-prompt", "Agent alias"))
                     .allow_empty(false)
                     .validate_with(|input: &String| {
-                        zeroclaw_config::helpers::validate_alias_key(input)
+                        zeroclaw_config::agent_aliases::validate_agent_alias(input).map_err(
+                            |error| qta("cli-quickstart-agent-alias-invalid", &[("error", &error)]),
+                        )
                     });
                 if !default_name.is_empty() {
                     input = input.default(default_name);
@@ -7580,6 +7582,12 @@ async fn install_admitted_source(
 
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
+    /// Check agent aliases and existing workspace ownership without writing files
+    CheckAgentAliases {
+        /// Emit machine-readable results.
+        #[arg(long)]
+        json: bool,
+    },
     /// Dump the full configuration JSON Schema to stdout. With `--path`, returns
     /// the schema fragment for that property only — same payload `OPTIONS
     /// /api/config/prop?path=...` returns over HTTP.
@@ -10122,7 +10130,18 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         None
     };
 
-    // All other commands need config loaded first
+    // This inspection must precede config initialization and migration.
+    if let Commands::Config {
+        config_command: ConfigCommands::CheckAgentAliases { json },
+    } = &cli.command
+    {
+        let status = commands::check_agent_aliases::check_agent_aliases(*json).await?;
+        if status != 0 {
+            std::process::exit(status);
+        }
+        return Ok(());
+    }
+
     let mut config = Box::pin(Config::load_or_init()).await?;
     #[cfg(feature = "agent-runtime")]
     if let Some((expected_data_dir, _)) = daemon_ownership.as_ref() {
@@ -12973,6 +12992,9 @@ Add pricing to the active provider profile or supply a catalog entry."
         },
 
         Commands::Config { config_command } => match config_command {
+            ConfigCommands::CheckAgentAliases { .. } => {
+                unreachable!("checked before loading config")
+            }
             ConfigCommands::Schema { path } => {
                 #[cfg(feature = "schema-export")]
                 {

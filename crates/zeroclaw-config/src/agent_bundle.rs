@@ -266,6 +266,9 @@ pub enum ExportError {
     #[error("failed to serialize configuration for export: {0}")]
     Serialize(String),
 
+    #[error("cannot export the agent workspace: {0}")]
+    Workspace(String),
+
     #[error(
         "refusing to write the bundle: encrypted config ciphertext survived scrubbing at `{path}`. \
          This is a bug in the export scrubber — please report it rather than working around it."
@@ -292,6 +295,14 @@ pub fn plan_export(config: &Config, alias: &str) -> Result<ExportPlan, ExportErr
         .agents
         .get(alias)
         .ok_or_else(|| ExportError::UnknownAgent(alias.to_string()))?;
+    // The export writer resolves explicit paths itself, including `..` and
+    // symlinks. Default paths also need to be checked against other aliases.
+    let admission = if agent.workspace.path.is_some() {
+        config.check_agent_identity(alias)
+    } else {
+        config.checked_agent_workspace_dir(alias).map(|_| ())
+    };
+    admission.map_err(|error| ExportError::Workspace(error.to_string()))?;
 
     // Mask before selecting: `mask_secrets` is the schema's own definition of
     // which leaves are credentials (including dynamically-keyed maps like an
@@ -858,34 +869,10 @@ fn unportable_component(component: &str) -> Option<&'static str> {
     if component.ends_with('.') {
         return Some("ends in a dot, which Windows strips to a different name");
     }
-    if is_windows_device_name(component) {
+    if zeroclaw_infra::agent_alias::is_windows_device_name(component) {
         return Some("is a Windows device name");
     }
     None
-}
-
-/// Whether `component` names a Windows character device.
-///
-/// The device is matched on the stem, before the first dot: `nul.json` opens
-/// the null device there exactly as `nul` does, so an extension is no escape.
-fn is_windows_device_name(component: &str) -> bool {
-    let stem = component
-        .split('.')
-        .next()
-        .unwrap_or(component)
-        .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
-    }
-    // `COM1`-`COM9` and `LPT1`-`LPT9`. `COM0` and `LPT0` are refused with
-    // them rather than left to differ between Windows versions.
-    let Some(port) = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-    else {
-        return false;
-    };
-    port.len() == 1 && port.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// Whether `alias` is safe to use as one path component inside a bundle.

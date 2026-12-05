@@ -53,7 +53,7 @@ pub async fn handle_browse(
 
 fn browse_error_response(err: BrowseError) -> Response {
     let status = match &err {
-        BrowseError::Escape(_) => StatusCode::BAD_REQUEST,
+        BrowseError::Escape(_) | BrowseError::AgentWorkspace(_) => StatusCode::BAD_REQUEST,
         BrowseError::NotFound(_) => StatusCode::NOT_FOUND,
         BrowseError::NotADirectory(_) => StatusCode::BAD_REQUEST,
         BrowseError::Protected(_) => StatusCode::FORBIDDEN,

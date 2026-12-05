@@ -1,4 +1,3 @@
-use anyhow::Context as _;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -6266,17 +6265,7 @@ impl SecurityPolicy {
         // Per-agent workspace becomes the SecurityPolicy boundary so
         // file_read/write/edit and the shell tool jail to the agent's
         // own dir, not the install-wide legacy path.
-        let agent_workspace = config.agent_workspace_dir(agent_alias);
-        // The per-agent workspace is the shell tool's spawn cwd and the file-tool
-        // jail root. Create it here so every path that builds a per-agent policy
-        // (agent loop, gateway, channels) has the directory present. A missing cwd
-        // makes the shell tool's process spawn fail with ENOENT on a fresh agent.
-        std::fs::create_dir_all(&agent_workspace).with_context(|| {
-            format!(
-                "SecurityPolicy::for_agent: failed to create agent workspace dir {}",
-                agent_workspace.display()
-            )
-        })?;
+        let agent_workspace = config.ensure_agent_workspace_dir(agent_alias)?;
         let mut policy = Self::from_profiles(risk_profile, runtime_profile, &agent_workspace);
         if let Some(agent_cfg) = config.agents.get(agent_alias) {
             policy.risk_profile_name = agent_cfg.risk_profile.trim().to_string();
@@ -6294,7 +6283,11 @@ impl SecurityPolicy {
 
         if let Some(agent_cfg) = config.agents.get(agent_alias) {
             for (sibling_alias, mode) in &agent_cfg.workspace.access {
-                let sibling_dir = config.agent_workspace_dir(sibling_alias.as_str());
+                let Ok(Some(sibling_dir)) =
+                    config.existing_agent_workspace_dir(sibling_alias.as_str())
+                else {
+                    continue;
+                };
                 match mode {
                     crate::multi_agent::AccessMode::Read => {
                         policy.allowed_roots_read_only.push(sibling_dir);
@@ -11841,9 +11834,10 @@ mod tests {
         use crate::multi_agent::{AccessMode, AgentAlias};
         use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
+        let root = tempfile::tempdir().unwrap();
         let mut cfg = Config {
-            data_dir: PathBuf::from("/tmp/zeroclaw-for-agent-test"),
-            config_path: PathBuf::from("/tmp/zeroclaw-for-agent-test/config.toml"),
+            data_dir: root.path().join("data"),
+            config_path: root.path().join("config.toml"),
             ..Config::default()
         };
         cfg.risk_profiles.insert(
@@ -11883,6 +11877,14 @@ mod tests {
             .insert(AgentAlias::from("readonly_sibling"), AccessMode::Read);
         cfg.agents.insert("test_agent".into(), test_agent);
 
+        let unverified = SecurityPolicy::for_agent(&cfg, "test_agent").unwrap();
+        assert!(
+            !unverified
+                .allowed_roots_write_only
+                .contains(&cfg.agent_workspace_dir("writable_sibling"))
+        );
+        cfg.ensure_agent_workspace_dir("writable_sibling").unwrap();
+        cfg.ensure_agent_workspace_dir("readonly_sibling").unwrap();
         let policy = SecurityPolicy::for_agent(&cfg, "test_agent").unwrap();
 
         let writable_sibling_dir = cfg.agent_workspace_dir("writable_sibling");

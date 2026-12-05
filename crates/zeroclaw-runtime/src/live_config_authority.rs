@@ -325,6 +325,8 @@ pub enum AgentExecutionError {
     Admission(#[from] AgentAdmissionError),
     #[error("agent `{alias}` is not configured in the live authority")]
     UnknownAlias { alias: String },
+    #[error("{0}")]
+    UnsafeAlias(String),
 }
 
 /// Explicit capability for admitting work against the authority-owned live
@@ -374,7 +376,9 @@ impl AgentExecutionSelection {
         let canonical = self
             .generations
             .keys()
-            .find(|alias| alias.eq_ignore_ascii_case(requested_alias.trim()))
+            .find(|alias| {
+                zeroclaw_infra::agent_alias::matches_agent_reference(alias, requested_alias.trim())
+            })
             .cloned()
             .unwrap_or_else(|| requested_alias.trim().to_string());
         let generation = self.generations.get(&canonical).cloned().ok_or_else(|| {
@@ -476,7 +480,9 @@ impl AgentExecutionCapability {
             .read()
             .agents
             .keys()
-            .find(|alias| alias.eq_ignore_ascii_case(requested_alias))
+            .find(|alias| {
+                zeroclaw_infra::agent_alias::matches_agent_reference(alias, requested_alias)
+            })
             .cloned()
             .unwrap_or_else(|| requested_alias.to_string());
         self.admit(&canonical)
@@ -506,6 +512,9 @@ impl AgentExecutionCapability {
                 alias: alias.to_string(),
             });
         }
+        snapshot
+            .checked_agent_workspace_dir(alias)
+            .map_err(|error| AgentExecutionError::UnsafeAlias(error.to_string()))?;
         Ok(AgentExecutionAdmission {
             config: Arc::new(snapshot),
             lease: Arc::new(lease),
@@ -547,12 +556,15 @@ impl AgentExecutionAdmission {
             .agent_lifecycle
             .validate_turn_at(&self.alias, self.generation)
             .map_err(AgentExecutionError::Admission)?;
-        if self.capability.config.read().agent(&self.alias).is_none() {
+        let config = self.capability.config.read();
+        if config.agent(&self.alias).is_none() {
             return Err(AgentExecutionError::UnknownAlias {
                 alias: self.alias.clone(),
             });
         }
-        Ok(())
+        config
+            .check_agent_identity(&self.alias)
+            .map_err(|error| AgentExecutionError::UnsafeAlias(error.to_string()))
     }
 }
 

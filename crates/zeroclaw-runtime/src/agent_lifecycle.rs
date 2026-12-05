@@ -86,7 +86,20 @@ pub fn plan_agent_delete_with_acp_count(
         Some(count) => format!("ACP sessions (if any; {count} live)"),
         None => "ACP sessions (state unavailable)".to_string(),
     });
-    let workspace = config.agent_workspace_dir(alias);
+    let workspace = match config.checked_agent_workspace_dir(alias) {
+        Ok(path) => path,
+        Err(error) => {
+            blockers.push(error.to_string());
+            return AgentDeletePreflight {
+                alias: alias.to_string(),
+                allowed: false,
+                blockers,
+                scrubs: Vec::new(),
+                owned_state,
+                workspace: None,
+            };
+        }
+    };
     if workspace.exists() {
         owned_state.insert(0, format!("workspace ({})", workspace.display()));
     }

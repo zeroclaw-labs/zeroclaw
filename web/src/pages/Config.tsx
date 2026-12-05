@@ -474,6 +474,9 @@ export default function Config() {
     // inline + Add affordance. Mirrors the two-tier AliasListView pattern but
     // skips the type-selection step since the section IS the type.
     if (isOneTierAliasSection) {
+      const refreshAgentNavigator = () => {
+        if (activeSection.key === "agents") setNavRefresh((n) => n + 1);
+      };
       return (
         <AliasListView
           sectionKey={activeSection.key}
@@ -485,10 +488,12 @@ export default function Config() {
           }
           onCreateAlias={async (alias) => {
             await selectSectionItem(activeSection.key, alias);
+            refreshAgentNavigator();
             navigate(
               `/config/${encodeURIComponent(activeSection.key)}/${encodeURIComponent(alias)}`,
             );
           }}
+          onRenamed={refreshAgentNavigator}
           onBack={() => navigate("/config")}
         />
       );
@@ -740,30 +745,34 @@ export default function Config() {
 
 // Alias list page: /config/:section/:type
 // Shows existing aliases as clickable rows + an inline "new alias" input.
-/// Help block shown above every alias-input field. Mirrors the wizard's
-/// `AliasHelpBox` text — keep both in sync if the validator's rules
-/// (`zeroclaw_config::helpers::validate_alias_key`) ever change.
-function ConfigAliasHelpBox() {
+/// Help block for the alias list. Agent names use their own gateway validator.
+function ConfigAliasHelpBox({ isAgent }: { isAgent: boolean }) {
   return (
     <div
       className="rounded-[var(--radius-md)] border border-pc-border px-3 py-2 text-xs text-pc-text-secondary"
       style={{ background: "var(--pc-bg-surface-subtle)" }}
     >
-      <p className="mb-1">
-        <strong>{t("config.alias_help_term")}</strong>{" "}
-        {t("config.alias_help_intro")}{" "}
-        <code>
-          {"<type>"}.{"<alias>"}
-        </code>
-        {t("config.alias_help_examples_pre")}{" "}
-        <code>work</code> {t("config.alias_help_examples_mid")}{" "}
-        <code>personal</code> {t("config.alias_help_examples_post")}
-      </p>
-      <p className="mb-0">
-        {t("config.alias_help_rules")}{" "}
-        <strong>{t("config.alias_help_no_rename")}</strong>{" "}
-        {t("config.alias_help_rename_advice")}
-      </p>
+      {isAgent ? (
+        <p className="mb-0">{t("config.agent_alias_help")}</p>
+      ) : (
+        <>
+          <p className="mb-1">
+            <strong>{t("config.alias_help_term")}</strong>{" "}
+            {t("config.alias_help_intro")}{" "}
+            <code>
+              {"<type>"}.{"<alias>"}
+            </code>
+            {t("config.alias_help_examples_pre")}{" "}
+            <code>work</code> {t("config.alias_help_examples_mid")}{" "}
+            <code>personal</code> {t("config.alias_help_examples_post")}
+          </p>
+          <p className="mb-0">
+            {t("config.alias_help_rules")}{" "}
+            <strong>{t("config.alias_help_no_rename")}</strong>{" "}
+            {t("config.alias_help_rename_advice")}
+          </p>
+        </>
+      )}
     </div>
   );
 }
@@ -789,6 +798,7 @@ function AliasListView({
   sectionHelp,
   onOpenAlias,
   onCreateAlias,
+  onRenamed,
   onBack,
 }: {
   sectionKey: string;
@@ -803,6 +813,7 @@ function AliasListView({
   onOpenAlias: (alias: string) => void;
   /** Creates a new entry, then opens it. */
   onCreateAlias: (alias: string) => Promise<void>;
+  onRenamed?: () => void;
   onBack: () => void;
 }) {
   const [aliases, setAliases] = useState<string[]>([]);
@@ -814,6 +825,7 @@ function AliasListView({
   // Two-tier sections (providers, channels) put the type in the path;
   // one-tier sections (agents, risk_profiles, etc.) just use the section
   // key as-is. The map-keys endpoint then returns the alias names directly.
+  const isAgent = sectionKey === "agents";
   const mapPath = typeKey ? `${sectionKey}.${typeKey}` : sectionKey;
 
   useEffect(() => {
@@ -838,15 +850,15 @@ function AliasListView({
   }, [mapPath]);
 
   const submit = async () => {
-    const trimmed = newAlias.trim() || suggestConfigAlias(aliases);
+    const name = (isAgent ? newAlias : newAlias.trim()) || suggestConfigAlias(aliases);
     setAliasError(null);
-    const validationError = validateConfigAlias(trimmed);
+    const validationError = isAgent ? null : validateConfigAlias(name);
     if (validationError) {
       setAliasError(validationError);
       return;
     }
     try {
-      await onCreateAlias(trimmed);
+      await onCreateAlias(name);
     } catch (e) {
       setAliasError(
         e instanceof ApiError
@@ -876,7 +888,7 @@ function AliasListView({
         </p>
       )}
 
-      <ConfigAliasHelpBox />
+      <ConfigAliasHelpBox isAgent={isAgent} />
 
       {error && (
         <div className="rounded-[var(--radius-md)] border border-status-error/25 bg-status-error/10 p-3 text-sm text-status-error">
@@ -908,6 +920,7 @@ function AliasListView({
               onDeleteError={(msg) => setError(msg)}
               onRenamed={(to, warnings) => {
                 setAliases((prev) => prev.map((a) => (a === alias ? to : a)));
+                onRenamed?.();
                 if (warnings.length > 0) {
                   setError(
                     `${t("config.rename_warnings_prefix")} ${warnings.join("; ")}`,
@@ -1346,7 +1359,7 @@ function AliasRow({
     setMode("renaming");
   };
   const commitRename = () => {
-    const to = renameValue.trim();
+    const to = mapPath === "agents" ? renameValue : renameValue.trim();
     if (!to || to === alias) {
       setMode("idle");
       return;

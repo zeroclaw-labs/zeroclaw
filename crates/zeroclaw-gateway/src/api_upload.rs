@@ -105,8 +105,8 @@ pub async fn handle_upload(
         ));
     };
 
-    // Resolve workspace and size limit from live config at use time.
-    let (workspace, max_bytes) = {
+    // Resolve the size limit from live config at use time.
+    let max_bytes = {
         let cfg = state.config.read();
         if cfg.agent(agent_alias).is_none() {
             return Err(err(
@@ -118,10 +118,7 @@ pub async fn handle_upload(
             ));
         }
         let (_, max_image_size_mb) = cfg.multimodal.effective_limits();
-        (
-            cfg.agent_workspace_dir(agent_alias),
-            max_image_size_mb.saturating_mul(1024 * 1024),
-        )
+        max_image_size_mb.saturating_mul(1024 * 1024)
     };
 
     let ext = classify_upload(&body, max_bytes).map_err(|reject| match reject {
@@ -143,6 +140,17 @@ pub async fn handle_upload(
         ),
     })?;
 
+    let workspace = state
+        .config
+        .read()
+        .ensure_agent_workspace_dir(agent_alias)
+        .map_err(|error| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "invalid_agent_workspace",
+                &error.to_string(),
+            )
+        })?;
     let save_dir = workspace.join("webui_uploads");
     if let Err(e) = tokio::fs::create_dir_all(&save_dir).await {
         ::zeroclaw_log::record!(

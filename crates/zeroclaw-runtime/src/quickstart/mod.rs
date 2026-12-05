@@ -2124,18 +2124,20 @@ fn apply_personality_files(
     if files.is_empty() {
         return;
     }
-    let workspace = config.agent_workspace_dir(agent_alias);
-    if let Err(err) = std::fs::create_dir_all(&workspace) {
-        errors.push(QuickstartError::for_surface(
-            ctx,
-            QuickstartStep::Agent,
-            "personality_files",
-            format!("could not create agent workspace: {err}"),
-            "cli-quickstart-error-personality-workspace",
-            &[("err", &err.to_string())],
-        ));
-        return;
-    }
+    let workspace = match config.ensure_agent_workspace_dir(agent_alias) {
+        Ok(path) => path,
+        Err(err) => {
+            errors.push(QuickstartError::for_surface(
+                ctx,
+                QuickstartStep::Agent,
+                "personality_files",
+                format!("could not create agent workspace: {err}"),
+                "cli-quickstart-error-personality-workspace",
+                &[("err", &err.to_string())],
+            ));
+            return;
+        }
+    };
     for (idx, file) in files.iter().enumerate() {
         let trimmed = file.filename.trim();
         if trimmed.is_empty() {

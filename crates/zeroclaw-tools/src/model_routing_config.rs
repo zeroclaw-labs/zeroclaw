@@ -1238,6 +1238,12 @@ impl ModelRoutingConfigTool {
         zeroclaw_config::migration::ensure_disk_at_current_version(&self.config.config_path)?;
         let mut cfg = self.load_config_without_env()?;
         let existing_agent = cfg.agents.get(&name).cloned();
+        if existing_agent.is_none() {
+            // This tool can initialize the exact `default` agent, unlike
+            // general alias CRUD. The config validator still checks its key.
+            cfg.create_map_key("agents", &name)
+                .map_err(anyhow::Error::msg)?;
+        }
 
         // Validate the provider route before mutating any provider, profile, or agent state.
         let agent_model_provider_ref = if let Some((family, alias)) = provider_ref_parts {
@@ -1443,6 +1449,18 @@ impl ModelRoutingConfigTool {
             }
             name.clone()
         };
+
+        if risk_profile_is_new
+            || runtime_profile_is_new
+            || (model.is_some() && cfg.providers.models.find(&model_provider, &name).is_none())
+        {
+            zeroclaw_config::helpers::validate_alias_key(&name).map_err(|error| {
+                anyhow::Error::msg(crate::i18n::get_required_tool_string_with_args(
+                    "tool-model-routing-config-error-derived-alias",
+                    &[("agent", &name), ("error", &error)],
+                ))
+            })?;
+        }
 
         // Bare families synthesize providers.models[family][agent] from inline params.
         if let Some(model) = model {

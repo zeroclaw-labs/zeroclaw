@@ -4493,7 +4493,7 @@ fn build_owned_step_system_prompt(
         None
     };
     crate::agent::loop_::build_system_prompt_for_turn(
-        &config.agent_workspace_dir(alias),
+        &config.checked_agent_workspace_dir(alias)?,
         &owned.model,
         &tool_descs,
         &owned.mcp_prompt_section,
@@ -9439,6 +9439,15 @@ mod sop_step_reassembly_tests {
         );
     }
 
+    fn stepper_test_config(root: &std::path::Path) -> zeroclaw_config::schema::Config {
+        let mut config = zeroclaw_config::schema::Config {
+            config_path: root.join("config.toml"),
+            ..Default::default()
+        };
+        config.agents.insert("stepper".into(), Default::default());
+        config
+    }
+
     /// Seed a step agent's owned execution context directly (the memo cache is
     /// caller-owned precisely so tests can drive the REAL nested loop with a
     /// scripted child provider — `assemble_owned_execution` binds providers
@@ -10649,7 +10658,8 @@ mod sop_step_reassembly_tests {
     #[tokio::test]
     async fn cross_agent_step_never_sends_parent_history_to_child_provider() {
         let (engine, run_id, action) = start_single_cross_agent_step("stepper");
-        let config = zeroclaw_config::schema::Config::default();
+        let install = tempfile::tempdir().unwrap();
+        let config = stepper_test_config(install.path());
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
@@ -10753,7 +10763,8 @@ mod sop_step_reassembly_tests {
         use zeroclaw_config::schema::{ToolFilterGroup, ToolFilterGroupMode};
 
         let (engine, run_id, action) = start_single_cross_agent_step("stepper");
-        let config = zeroclaw_config::schema::Config::default();
+        let install = tempfile::tempdir().unwrap();
+        let config = stepper_test_config(install.path());
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
@@ -10853,7 +10864,8 @@ mod sop_step_reassembly_tests {
     #[tokio::test]
     async fn cross_agent_step_stamps_effective_identity_with_parent_correlation() {
         let (engine, run_id, action) = start_single_cross_agent_step("stepper");
-        let config = zeroclaw_config::schema::Config::default();
+        let install = tempfile::tempdir().unwrap();
+        let config = stepper_test_config(install.path());
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
@@ -11307,7 +11319,8 @@ mod sop_step_reassembly_tests {
     #[tokio::test]
     async fn cross_agent_step_model_switch_never_leaks_into_parent_loop() {
         let (engine, run_id, action) = start_single_cross_agent_step("stepper");
-        let config = zeroclaw_config::schema::Config::default();
+        let install = tempfile::tempdir().unwrap();
+        let config = stepper_test_config(install.path());
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
