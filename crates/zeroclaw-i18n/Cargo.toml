@@ -1,0 +1,28 @@
+[package]
+name = "zeroclaw-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fluent locale table, CLI/tool catalog loading, and localization helpers for ZeroClaw."
+repository.workspace = true
+homepage.workspace = true
+publish = true
+
+[dependencies]
+directories = "6.0"
+fluent = "0.16"
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+sys-locale.workspace = true
+toml = "1.0"
+zeroclaw-config.workspace = true
+zeroclaw-log.workspace = true
+
+[features]
+schema-export = ["zeroclaw-config/schema-export"]
+
+[dev-dependencies]
+tempfile = "3.26"
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

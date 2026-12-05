@@ -146,7 +146,7 @@ assert_selection "package build script" scoped '["zeroclaw","zeroclaw-channels"]
 printf '%s\n' 'build.rs' > "$paths_file"
 assert_selection "root build script" full '[]' '' "$paths_file"
 
-printf '%s\n' 'crates/zeroclaw-runtime/locales/en/cli.ftl' > "$paths_file"
+printf '%s\n' 'crates/zeroclaw-i18n/locales/en/cli.ftl' > "$paths_file"
 assert_selection "plugin-host package locale resource" scoped '["zeroclaw","zeroclaw-runtime"]' '' "$paths_file" true
 
 printf '%s\n' 'locales/en/cli.ftl' > "$paths_file"
