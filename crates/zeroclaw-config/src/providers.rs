@@ -28,9 +28,10 @@ use super::schema::{
     QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
     SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
     StepfunModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
-    TogetherModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
-    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
-    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
+    TogetherModelProviderConfig, TrustedRouterModelProviderConfig, UpstageModelProviderConfig,
+    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
+    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    ZerorouterModelProviderConfig,
 };
 use super::schema::{
     AssemblyAiTranscriptionProviderConfig, DeepgramTranscriptionProviderConfig,
@@ -203,6 +204,7 @@ macro_rules! for_each_model_provider_slot {
             (cloudflare, "cloudflare", CloudflareModelProviderConfig),
             (atlascloud, "atlascloud", AtlasCloudModelProviderConfig),
             (cheaperinference, "cheaperinference", CheaperInferenceModelProviderConfig),
+            (trustedrouter, "trustedrouter", TrustedRouterModelProviderConfig),
             (bf16, "bf16", Bf16ModelProviderConfig),
             (ovh, "ovh", OvhModelProviderConfig),
             (copilot, "copilot", CopilotModelProviderConfig),
