@@ -12,6 +12,9 @@ use crate::config_application::{
     ConfigApplicationLedger, ConfigApplicationStatus, ConfigApplicationTarget,
 };
 
+mod history;
+pub use history::{AgentHistoryAdmission, AgentHistoryAuthority};
+
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
