@@ -3,15 +3,21 @@
 
 pub mod acp_session_store;
 pub mod conversation_owners;
+pub mod cron_expr;
 pub mod debounce;
 pub mod gateway_session;
+pub mod health;
 pub mod net_guard;
+pub mod redact;
 pub mod session_backend;
 pub mod session_prompts;
 pub mod session_queue;
 pub mod session_sqlite;
 pub mod session_store;
+pub mod shell_output;
 pub mod stall_watchdog;
+pub mod truncate;
+pub mod util;
 
 use std::net::SocketAddr;
 use std::path::Path;

@@ -768,7 +768,7 @@ pub enum ToolConfigVerdict {
 ///
 /// The runtime resolves a tool instance's configuration before it runs any
 /// guest code, and skips the tool when that fails. This runs the same
-/// resolution, [`crate::tools::resolve_instance_config`], under the scope the
+/// resolution (`resolve_instance_config`) under the scope the
 /// plan's tool pass admits. A report of whether a tool loads, such as
 /// `plugin info`, asks this so it gives the runtime's answer for the
 /// configuration as well as for the component.
@@ -791,8 +791,7 @@ pub fn tool_instance_config_verdict(
     }
     let scope = tool_binding_scope(manifest)?;
     let instance_key = scope.id().config_entry_key()?;
-    let resolved =
-        crate::tools::resolve_instance_config(manifest, &scope, &instance_key, || config);
+    let resolved = resolve_instance_config(manifest, &scope, &instance_key, || config);
     Ok(match resolved {
         Ok(_) => ToolConfigVerdict::Accepted,
         Err(error) => ToolConfigVerdict::Refused {
@@ -1174,13 +1173,9 @@ pub async fn configured_plugin_channels_with_webhooks(
         // `config_entry_key()` at request time. The same live view is cloned
         // into config reads and sender authorization, so each resolves the
         // current canonical row independently rather than snapshotting it.
-        let egress_service =
-            crate::tools::plugin_egress_service(Arc::clone(&config), live_config.clone());
-        let host_services = crate::tools::plugin_host_services(
-            Arc::clone(&host),
-            Arc::clone(&config),
-            live_config.clone(),
-        );
+        let egress_service = plugin_egress_service(Arc::clone(&config), live_config.clone());
+        let host_services =
+            plugin_host_services(Arc::clone(&host), Arc::clone(&config), live_config.clone());
         let limits = plugin_limits(&config);
         let details = host.channel_plugin_details();
         let scopes: Vec<_> = plan.scopes(PluginCapability::Channel).collect();
@@ -1264,6 +1259,302 @@ pub async fn configured_plugin_channels_with_webhooks(
         );
         finalize_plugin_webhooks(candidates, webhook_registry).await
     }
+}
+
+/// The TLS coherence witness for one plugin instance, over the inputs read from
+/// the same locked config view as its policy or its frame's values. The keyed
+/// derivation lives in `zeroclaw_plugins`; this only hands over those inputs.
+#[cfg(feature = "plugins-wasm")]
+fn plugin_tls_config_witness(
+    config: &Config,
+    instance_key: &str,
+) -> Result<zeroclaw_plugins::egress::TlsConfigWitness, zeroclaw_plugins::error::PluginError> {
+    let mut entries = config
+        .plugins
+        .entries
+        .iter()
+        .filter(|entry| entry.name == instance_key);
+    let entry = entries.next();
+    if entries.next().is_some() {
+        return Err(zeroclaw_plugins::error::PluginError::InvalidConfig(
+            "plugin TLS coherence inputs are unavailable".to_string(),
+        ));
+    }
+    // Borrow sorted values: no plaintext serialization buffer is built.
+    let values = entry.map(|entry| {
+        entry
+            .config
+            .iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
+    zeroclaw_plugins::egress::TlsConfigWitness::derive(&(
+        instance_key,
+        entry.map(|entry| {
+            (
+                &entry.egress_hosts,
+                &entry.egress_allow_private,
+                &entry.tls_profiles,
+            )
+        }),
+        values,
+        &config.security.nat64_prefixes,
+        config.plugins.limits.max_connections_per_instance,
+    ))
+}
+
+/// One plugin instance's egress policy, read from canonical config at use time.
+///
+/// `instance_key` is the instance's
+/// [`PluginInstanceScope::config_entry_key`][key] — the very same
+/// `plugins.entries[].name` that [`plugin_config_values`] resolves against, so
+/// a single row carries both an instance's config and its granted reach.
+///
+/// The operator's `plugins.entries[].egress_hosts` is the only source of reach.
+/// The deployment's NAT64 prefixes and connection ceiling are read from the same
+/// config so a plugin and a built-in tool cannot classify one answer set
+/// differently.
+///
+/// [key]: zeroclaw_plugins::instance::PluginInstanceScope::config_entry_key
+#[cfg(feature = "plugins-wasm")]
+fn plugin_egress_policy(
+    config: &Config,
+    instance_key: &str,
+    may_read_config: bool,
+) -> Result<zeroclaw_plugins::egress::EgressPolicy, zeroclaw_plugins::egress::EgressError> {
+    use zeroclaw_plugins::egress::{
+        EgressError, EgressPolicy, TlsClientIdentity, TlsProfile, TlsProfileName,
+    };
+    let (hosts, allow_private) = config.plugins.entry_egress(instance_key);
+    let profiles = config
+        .plugins
+        .entry_tls_profiles(instance_key)
+        .into_iter()
+        .map(|profile| {
+            let secret = |field: &str, name: Option<String>| {
+                name.map(|name| {
+                    zeroclaw_api::plugin_key::SecretPropertyRef::parse(name).map_err(|_| {
+                        EgressError::InvalidTlsProfile {
+                            profile: profile.name.clone(),
+                            reason: format!("{field} is not a portable secret property"),
+                        }
+                    })
+                })
+                .transpose()
+            };
+            let custom_ca = secret("custom_ca_secret", profile.custom_ca_secret.clone())?;
+            let certificate = secret(
+                "client_certificate_secret",
+                profile.client_certificate_secret.clone(),
+            )?;
+            let private_key = secret(
+                "client_private_key_secret",
+                profile.client_private_key_secret.clone(),
+            )?;
+            let identity = match (certificate, private_key) {
+                (Some(certificate), Some(private_key)) => {
+                    Some(TlsClientIdentity::new(certificate, private_key))
+                }
+                (None, None) => None,
+                _ => {
+                    return Err(EgressError::InvalidTlsProfile {
+                        profile: profile.name.clone(),
+                        reason: "client certificate and private key must be set together"
+                            .to_string(),
+                    });
+                }
+            };
+            TlsProfile::new(
+                TlsProfileName::new(profile.name.clone())?,
+                &profile.hosts,
+                profile.system_roots,
+                custom_ca,
+                identity,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    EgressPolicy::new(
+        &hosts,
+        &allow_private,
+        &config.security.nat64_prefixes,
+        config.plugins.limits.max_connections_per_instance,
+    )?
+    .with_tls_profiles(profiles)
+    .and_then(|policy| {
+        // Permissionless transports must not inspect the material inputs merely
+        // to authorize a destination. Materialization will fail closed later.
+        if !may_read_config {
+            return Ok(policy);
+        }
+        let witness = plugin_tls_config_witness(config, instance_key)
+            .map_err(|error| EgressError::PolicyUnavailable(error.to_string()))?;
+        Ok(policy.with_tls_config_witness(witness))
+    })
+}
+
+/// The one host-owned egress authority shared by every plugin instance in a
+/// registry.
+///
+/// It resolves a *view* of canonical config at the moment each request is made
+/// rather than snapshotting one here, so an operator edit takes effect without
+/// re-instantiating the guest. The live handle is preferred; one-shot callers
+/// that have none fall back to the documented `root_config` snapshot.
+///
+/// A fresh service is built per registry, and that is deliberately fine: the
+/// per-instance connection budget does *not* live in the service. It lives in
+/// `zeroclaw_plugins::egress`'s process-wide registry, keyed by canonical
+/// instance identity, so the agent loop, the gateway, the channels
+/// orchestrator, and the delegate tool spend one ceiling between them rather
+/// than one each.
+///
+/// Egress and config resolve the **same** `[[plugins.entries]]` row: both key on
+/// the instance's `config_entry_key()` (the opaque `zpi1_` instance key), never
+/// on the package name or the raw binding. Keying egress by the binding would
+/// miss the row `zeroclaw plugin install` seeds and deny every destination the
+/// operator granted.
+#[cfg(feature = "plugins-wasm")]
+pub(crate) fn plugin_egress_service(
+    config: Arc<Config>,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+) -> zeroclaw_plugins::egress::EgressHostService {
+    zeroclaw_plugins::egress::EgressHostService::new(
+        zeroclaw_plugins::egress::EgressPolicyResolver::new(move |scope| {
+            let instance_key = scope.id().config_entry_key().map_err(|error| {
+                zeroclaw_plugins::egress::EgressError::PolicyUnavailable(error.to_string())
+            })?;
+            let may_read_config = scope
+                .grants()
+                .allows(zeroclaw_plugins::PluginPermission::ConfigRead);
+            match live_config.as_ref() {
+                Some(handle) => {
+                    plugin_egress_policy(&handle.read(), &instance_key, may_read_config)
+                }
+                None => plugin_egress_policy(&config, &instance_key, may_read_config),
+            }
+        }),
+    )
+}
+
+/// The secret properties an instance's TLS profiles reference.
+///
+/// That material (a CA bundle, a client certificate and its private key) is
+/// read by the host when it builds a TLS connection. Resolved config marks it
+/// host-only so the guest's `secrets` import cannot return it. A reference that
+/// is not a portable property name is skipped here: the egress policy rejects
+/// the profile, and no secret by that name can be resolved.
+#[cfg(feature = "plugins-wasm")]
+pub(crate) fn plugin_tls_secret_properties(
+    config: &Config,
+    instance_key: &str,
+) -> Vec<zeroclaw_api::plugin_key::SecretPropertyRef> {
+    config
+        .plugins
+        .entry_tls_profiles(instance_key)
+        .into_iter()
+        .flat_map(|profile| {
+            [
+                profile.custom_ca_secret,
+                profile.client_certificate_secret,
+                profile.client_private_key_secret,
+            ]
+        })
+        .flatten()
+        .filter_map(|name| zeroclaw_api::plugin_key::SecretPropertyRef::parse(name).ok())
+        .collect()
+}
+
+#[cfg(feature = "plugins-wasm")]
+fn plugin_config_values(
+    config: &Config,
+    instance_key: &str,
+    package: &str,
+) -> Result<Option<HashMap<String, String>>, zeroclaw_plugins::error::PluginError> {
+    config
+        .plugins
+        .entry_config(instance_key)
+        .map(|configured| configured.cloned())
+        .map_err(|_| {
+            zeroclaw_plugins::error::PluginError::InvalidConfig(format!(
+                "plugin '{package}' has duplicate config entries for its instance key"
+            ))
+        })
+}
+
+/// Resolve one plugin instance's configuration from canonical config: the row
+/// under `config_entry_key`, validated by
+/// [`zeroclaw_plugins::config::resolve_plugin_config_from`] under `scope`, with
+/// the instance's TLS secret material reserved for the host and the TLS
+/// coherence witness of the same config view.
+///
+/// This is the runtime's whole per-instance config check. The host services'
+/// resolver runs it for every instance the runtime constructs, and
+/// [`tool_instance_config_verdict`] runs it for a report, so the two cannot
+/// disagree. `read` yields the config view; it is called at most once, after
+/// the schema and grant checks that need no values.
+#[cfg(feature = "plugins-wasm")]
+pub(crate) fn resolve_instance_config<C: std::ops::Deref<Target = Config>>(
+    manifest: &zeroclaw_plugins::PluginManifest,
+    scope: &zeroclaw_plugins::instance::PluginInstanceScope,
+    config_entry_key: &str,
+    read: impl FnOnce() -> C,
+) -> Result<zeroclaw_plugins::config::ResolvedPluginConfig, zeroclaw_plugins::error::PluginError> {
+    let package = scope.id().package();
+    // Filled from the same config view the values come from, so the reserved
+    // set and the secrets it withholds share one revision.
+    let mut host_only = Vec::new();
+    let mut witness = None;
+    let resolved = zeroclaw_plugins::config::resolve_plugin_config_from(manifest, scope, || {
+        let config = read();
+        witness = Some(plugin_tls_config_witness(&config, config_entry_key)?);
+        host_only = plugin_tls_secret_properties(&config, config_entry_key);
+        plugin_config_values(&config, config_entry_key, package)
+    })?;
+    let resolved = resolved.reserve_for_host(host_only);
+    // A schema permitted to withhold config does not invoke the source
+    // closure. Preserve that empty view; it cannot materialize TLS secrets.
+    Ok(match witness {
+        Some(witness) => resolved.with_tls_config_witness(witness),
+        None => resolved,
+    })
+}
+
+#[cfg(feature = "plugins-wasm")]
+pub(crate) fn plugin_host_services(
+    host: Arc<zeroclaw_plugins::host::PluginHost>,
+    config: Arc<Config>,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+) -> zeroclaw_plugins::services::PluginHostServices {
+    let data_dir = config.data_dir.clone();
+    let config_dir = config
+        .config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    // A live daemon handle and a fallback snapshot are mutually exclusive in
+    // the long-lived service, so the resolver never retains two config sources.
+    let fallback_config = live_config.is_none().then_some(config);
+    let config = zeroclaw_plugins::config::PluginConfigResolver::new(move |scope| {
+        let package = scope.id().package();
+        let config_entry_key = scope.id().config_entry_key()?;
+        let manifest = host
+            .manifest(package)
+            .ok_or_else(|| zeroclaw_plugins::error::PluginError::NotFound(package.to_string()))?;
+        if let Some(live_config) = &live_config {
+            // Transient per-call view: schema/grant checks happen before this
+            // access, and the global lock is released before guest setup.
+            resolve_instance_config(manifest, scope, &config_entry_key, || live_config.read())
+        } else {
+            let config = fallback_config.as_ref().ok_or_else(|| {
+                zeroclaw_plugins::error::PluginError::InvalidConfig(
+                    "plugin config source is unavailable".to_string(),
+                )
+            })?;
+            resolve_instance_config(manifest, scope, &config_entry_key, || &**config)
+        }
+    });
+    let state = zeroclaw_plugins::services::PluginStateService::new(
+        crate::plugin_state::PluginStateStore::new(&data_dir, &config_dir),
+    );
+    zeroclaw_plugins::services::PluginHostServices::new(config, state)
 }
 
 #[cfg(all(test, feature = "plugins-wasm"))]
@@ -2062,13 +2353,9 @@ mod tests {
                         ..zeroclaw_config::schema::PluginEntryConfig::default()
                     });
             }
-            let runtime = crate::tools::plugin_host_services(
-                Arc::clone(&host),
-                Arc::new(config.clone()),
-                None,
-            )
-            .resolve_config(&scope)
-            .map(drop);
+            let runtime = plugin_host_services(Arc::clone(&host), Arc::new(config.clone()), None)
+                .resolve_config(&scope)
+                .map(drop);
 
             match (
                 tool_instance_config_verdict(&config, manifest).unwrap(),
