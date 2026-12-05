@@ -235,6 +235,7 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
             api_url.or(Some(Self::DEFAULT_URL)),
             key,
             opts,
+            false,
         ) {
             return Ok(p);
         }
@@ -286,7 +287,7 @@ fn merge_extra_body(
 }
 
 /// Apply cross-cutting compat overrides (timeout, headers, api_path,
-/// max_tokens, reasoning effort, TLS CA, `provider_extra`,
+/// max_tokens, reasoning effort, native-tool, TLS CA, `provider_extra`,
 /// `chat_template_kwargs`) to a compat builder before calling `.build()` and
 /// boxing the trait object. Single source of the override chain — every compat
 /// impl funnels through here.
@@ -294,6 +295,9 @@ pub fn apply_compat_options(
     mut b: crate::compatible::OpenAiCompatibleBuilder,
     opts: &ModelProviderRuntimeOptions,
 ) -> Box<dyn ModelProvider> {
+    if let Some(native_tools) = opts.native_tools {
+        b = b.with_native_tools(native_tools);
+    }
     if let Some(t) = opts.provider_timeout_secs {
         b = b.timeout_secs(t);
     }
@@ -325,7 +329,9 @@ pub fn apply_compat_options(
     // The configured `[multimodal]` policy. Without this the provider boundary
     // would re-normalize already-prepared messages under defaults and could
     // trim images the runtime had accepted under the operator's settings.
-    b = b.multimodal(opts.multimodal.clone());
+    b = b
+        .multimodal(opts.multimodal.clone())
+        .nat64_prefixes(opts.nat64_prefixes.clone());
     if opts.cache_passthrough {
         b = b.with_cache_passthrough();
     }
@@ -389,11 +395,14 @@ fn build_responses_provider_if_requested(
     base_url: Option<&str>,
     key: Option<&str>,
     opts: &ModelProviderRuntimeOptions,
+    single_tool_rounds_supported: bool,
 ) -> Option<Box<dyn ModelProvider>> {
     if wire_api != Some(zeroclaw_config::schema::WireApi::Responses) {
         return None;
     }
-    let mut builder = crate::openai::OpenAiResponsesModelProvider::builder(alias).credential(key);
+    let mut builder = crate::openai::OpenAiResponsesModelProvider::builder(alias)
+        .credential(key)
+        .single_tool_rounds_supported(single_tool_rounds_supported);
     if let Some(url) = base_url {
         builder = builder.api_url(url);
     }
@@ -553,10 +562,11 @@ pub(crate) fn fallback_auth_ready_for_alias(
 
 use zeroclaw_config::schema::{
     Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
-    AnyscaleModelProviderConfig, ArceeModelProviderConfig, AstraiModelProviderConfig,
-    AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig, AuthMode,
-    AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
-    BasetenModelProviderConfig, BedrockModelProviderConfig, CerebrasModelProviderConfig,
+    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
+    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig,
+    AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
+    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
+    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
     CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
@@ -652,6 +662,18 @@ impl CompatFamilySpec for CloudflareModelProviderConfig {
 impl CompatFamilySpec for AtlasCloudModelProviderConfig {
     const DISPLAY: &'static str = "Atlas Cloud";
     const DEFAULT_URL: &'static str = "https://api.atlascloud.ai/v1";
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for CheaperInferenceModelProviderConfig {
+    const DISPLAY: &'static str = "Cheaper Inference";
+    const DEFAULT_URL: &'static str =
+        zeroclaw_config::schema::CheaperInferenceEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+}
+impl CompatFamilySpec for Bf16ModelProviderConfig {
+    const DISPLAY: &'static str = "bf16.ai";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::Bf16Endpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const PUBLIC_MODEL_LISTING: bool = true;
 }
@@ -1009,6 +1031,7 @@ impl FamilyProviderFactory for XaiModelProviderConfig {
             api_url.or(Some(fixed_family_endpoint::<Self>())),
             key,
             opts,
+            false,
         ) {
             return Ok(p);
         }
@@ -1191,7 +1214,8 @@ impl FamilyProviderFactory for OpenRouterModelProviderConfig {
     ) -> Result<Box<dyn ModelProvider>> {
         let mut b = crate::openrouter::OpenRouterModelProvider::builder(alias)
             .credential(key)
-            .max_tokens(opts.provider_max_tokens);
+            .max_tokens(opts.provider_max_tokens)
+            .tool_result_image_policy(opts.tool_result_image_policy);
         if let Some(t) = opts.provider_timeout_secs {
             b = b.timeout_secs(t);
         }
@@ -1215,6 +1239,9 @@ impl FamilyProviderFactory for AnthropicModelProviderConfig {
         let mut b = crate::anthropic::AnthropicModelProvider::builder(alias)
             .credential(key)
             .server_fallback_models(self.server_fallback_models.clone())
+            .single_tool_rounds_supported(
+                api_url.is_none_or(|url| url.trim_end_matches('/') == crate::anthropic::BASE_URL),
+            )
             .base_url(api_url.unwrap_or(fixed_family_endpoint::<Self>()));
         if let Some(mt) = opts.provider_max_tokens {
             b = b.max_tokens(mt);
@@ -1271,13 +1298,27 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
         // OpenAIModelProviderConfig::default() (persisted-slot creation). Bare/
         // dangling dispatch uses openai_missing_entry_fallback_config() and stays
         // on the chat wire; unset/legacy configs also fall through below.
-        if let Some(p) =
-            build_responses_provider_if_requested(self.base.wire_api, alias, api_url, key, opts)
-        {
+        if let Some(p) = build_responses_provider_if_requested(
+            self.base.wire_api,
+            alias,
+            api_url,
+            key,
+            opts,
+            api_url.is_none_or(|url| {
+                matches!(
+                    url.trim_end_matches('/'),
+                    crate::openai::BASE_URL | crate::openai::RESPONSES_URL
+                )
+            }),
+        ) {
             return Ok(p);
         }
         // Fallback: chat_completions wire (explicit opt-in or legacy unset configs).
-        let mut b = crate::openai::OpenAiModelProvider::builder(alias).credential(key);
+        let mut b = crate::openai::OpenAiModelProvider::builder(alias)
+            .credential(key)
+            .single_tool_rounds_supported(
+                api_url.is_none_or(|url| url.trim_end_matches('/') == crate::openai::BASE_URL),
+            );
         if let Some(url) = api_url {
             b = b.base_url(url);
         }
@@ -1727,6 +1768,8 @@ impl FamilyProviderFactory for CopilotModelProviderConfig {
 impl FamilyProviderFactory for GeminiCliModelProviderConfig {
     const ENDPOINT: ProviderEndpoint = ProviderEndpoint::CliBacked;
 
+    /// Retired: always refuses with the shared migration message so an agent
+    /// still pointing at a `gemini_cli` alias fails at startup with the fix.
     fn create_provider(
         &self,
         alias: &str,
@@ -1734,13 +1777,25 @@ impl FamilyProviderFactory for GeminiCliModelProviderConfig {
         _api_url: Option<&str>,
         _opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::gemini_cli::GeminiCliModelProvider::builder(alias)
-                .binary_path(self.binary_path.as_deref())
-                .build(),
-        ))
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "model_provider": format!("gemini_cli.{alias}"),
+                    "error_key": "gemini_cli_retired",
+                })),
+            "gemini_cli: retired model provider refused"
+        );
+        anyhow::bail!(
+            "providers.models.gemini_cli.{alias}: {}",
+            zeroclaw_config::schema::GEMINI_CLI_PROVIDER_RETIRED
+        )
     }
 
+    /// Always ready, so a fallback naming a retired alias reaches
+    /// `create_provider` and reports the migration message rather than a
+    /// request for credentials the provider would never use.
     fn fallback_auth_ready(&self, _key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
         true
     }
@@ -1756,16 +1811,12 @@ impl FamilyProviderFactory for GrokCliModelProviderConfig {
         _api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        if has_api_key(key) {
-            anyhow::bail!(
-                "grok_cli does not accept api_key; use `grok login`, or export `XAI_API_KEY` and list it in the alias env_passthrough"
-            );
-        }
         Ok(Box::new(
             crate::grok_cli::GrokCliModelProvider::builder(alias)
                 .binary_path(self.binary_path.as_deref())
                 .working_directory(&self.working_directory)
                 .env_passthrough(self.env_passthrough.clone())
+                .api_key(key)
                 .extra_args(self.extra_args.clone())
                 .max_acp_stdout_bytes(self.max_acp_stdout_bytes)
                 .timeout_secs(self.base.timeout_secs)
@@ -1780,6 +1831,51 @@ impl FamilyProviderFactory for GrokCliModelProviderConfig {
 
     fn fallback_auth_ready(&self, _key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
         true
+    }
+}
+
+impl FamilyProviderFactory for AntigravityCliModelProviderConfig {
+    const ENDPOINT: ProviderEndpoint = ProviderEndpoint::CliBacked;
+
+    fn create_provider(
+        &self,
+        alias: &str,
+        key: Option<&str>,
+        _api_url: Option<&str>,
+        opts: &ModelProviderRuntimeOptions,
+    ) -> Result<Box<dyn ModelProvider>> {
+        let state_root = opts.zeroclaw_dir.clone().unwrap_or_else(|| {
+            directories::UserDirs::new().map_or_else(
+                || std::path::PathBuf::from(".zeroclaw"),
+                |dirs| dirs.home_dir().join(".zeroclaw"),
+            )
+        });
+        Ok(Box::new(
+            crate::antigravity_cli::AntigravityCliModelProvider::builder(alias)
+                .binary_path(self.binary_path.as_deref())
+                .working_directory(&self.working_directory)
+                .state_directory(self.state_directory.as_deref())
+                .state_root(state_root)
+                .auth_method(self.auth_method)
+                .api_key(key)
+                .env_passthrough(self.env_passthrough.clone())
+                .extra_args(self.extra_args.clone())
+                .max_acp_stdout_bytes(self.max_acp_stdout_bytes)
+                .timeout_secs(self.base.timeout_secs)
+                .vision_enabled(opts.vision == Some(true))
+                .build()?,
+        ))
+    }
+
+    fn fallback_auth_ready(&self, key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
+        use zeroclaw_config::schema::AntigravityCliAuthMethod;
+        match self.auth_method {
+            AntigravityCliAuthMethod::GeminiApiKey => has_api_key(key),
+            AntigravityCliAuthMethod::AgentPlatform | AntigravityCliAuthMethod::OauthBusiness => {
+                true
+            }
+            AntigravityCliAuthMethod::OauthPersonal => false,
+        }
     }
 }
 
@@ -1867,6 +1963,7 @@ impl FamilyProviderFactory for LlamacppModelProviderConfig {
             Some(base_url),
             Some(llama_cpp_key),
             opts,
+            false,
         ) {
             return Ok(p);
         }
@@ -1970,6 +2067,7 @@ impl FamilyProviderFactory for CustomModelProviderConfig {
             Some(base_url),
             key,
             opts,
+            false,
         ) {
             return Ok(p);
         }
@@ -2009,9 +2107,14 @@ impl FamilyProviderFactory for zeroclaw_config::schema::ModelProviderConfig {
                  `[providers.models.<family>.<alias>] uri = \"https://your-api.com\"` in config.toml.",
             )
         })?;
-        if let Some(p) =
-            build_responses_provider_if_requested(self.wire_api, alias, Some(base_url), key, opts)
-        {
+        if let Some(p) = build_responses_provider_if_requested(
+            self.wire_api,
+            alias,
+            Some(base_url),
+            key,
+            opts,
+            false,
+        ) {
             return Ok(p);
         }
         let mut b = OpenAiCompatibleModelProvider::builder(alias)
@@ -2355,7 +2458,7 @@ mod tests {
                 "{family} requires operator endpoint input"
             );
         }
-        for family in ["gemini_cli", "grok_cli", "kilocli"] {
+        for family in ["gemini_cli", "grok_cli", "antigravity_cli", "kilocli"] {
             assert_eq!(
                 endpoint_for_family(family),
                 Some(ProviderEndpoint::CliBacked),
@@ -2379,22 +2482,41 @@ mod tests {
     }
 
     #[test]
-    fn grok_cli_factory_rejects_typed_api_key_instead_of_ignoring_it() {
+    fn grok_cli_factory_accepts_typed_api_key_but_not_with_env_passthrough_key() {
         let working_directory = tempfile::tempdir().expect("temporary working directory");
         let config = GrokCliModelProviderConfig {
+            binary_path: Some(
+                std::env::current_exe()
+                    .expect("current test executable")
+                    .display()
+                    .to_string(),
+            ),
             working_directory: working_directory.path().display().to_string(),
             ..Default::default()
         };
-        let error = match config.create_provider(
+        config
+            .create_provider(
+                "default",
+                Some("typed-test-key"),
+                None,
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("typed api_key builds the Grok CLI provider");
+
+        let both = GrokCliModelProviderConfig {
+            env_passthrough: vec!["XAI_API_KEY".to_string()],
+            ..config
+        };
+        let error = match both.create_provider(
             "default",
             Some("typed-test-key"),
             None,
             &ModelProviderRuntimeOptions::default(),
         ) {
-            Ok(_) => panic!("grok_cli api_key must not be silently ignored"),
+            Ok(_) => panic!("two API-key sources must be rejected"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("does not accept api_key"));
+        assert!(error.to_string().contains("not both"));
     }
 
     #[test]
@@ -2445,8 +2567,85 @@ mod tests {
         assert!(provider.capabilities().vision);
     }
 
+    fn antigravity_cli_config(
+        working_directory: &std::path::Path,
+        auth_method: zeroclaw_config::schema::AntigravityCliAuthMethod,
+    ) -> AntigravityCliModelProviderConfig {
+        AntigravityCliModelProviderConfig {
+            binary_path: Some(
+                std::env::current_exe()
+                    .expect("current test executable")
+                    .display()
+                    .to_string(),
+            ),
+            working_directory: working_directory.display().to_string(),
+            auth_method,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    #[allow(deprecated)]
+    fn antigravity_cli_factory_uses_typed_api_key_and_isolated_state() {
+        use zeroclaw_config::schema::AntigravityCliAuthMethod;
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config = antigravity_cli_config(temp.path(), AntigravityCliAuthMethod::GeminiApiKey);
+        let opts = ModelProviderRuntimeOptions {
+            zeroclaw_dir: Some(temp.path().join("zeroclaw")),
+            vision: Some(true),
+            ..Default::default()
+        };
+
+        let missing = match config.create_provider("default", None, None, &opts) {
+            Ok(_) => panic!("gemini_api_key without api_key must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            missing
+                .to_string()
+                .contains("requires this alias's api_key")
+        );
+        assert!(!config.fallback_auth_ready(None, &opts));
+        assert!(config.fallback_auth_ready(Some("test-key"), &opts));
+
+        let provider = config
+            .create_provider("default", Some("test-key"), None, &opts)
+            .expect("typed api_key builds the Antigravity CLI provider");
+        assert!(provider.capabilities().vision);
+    }
+
+    #[test]
+    fn antigravity_cli_factory_refuses_personal_sign_in() {
+        use zeroclaw_config::schema::AntigravityCliAuthMethod;
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let config = antigravity_cli_config(temp.path(), AntigravityCliAuthMethod::OauthPersonal);
+        let opts = ModelProviderRuntimeOptions {
+            zeroclaw_dir: Some(temp.path().join("zeroclaw")),
+            ..Default::default()
+        };
+        assert!(!config.fallback_auth_ready(None, &opts));
+        let error = match config.create_provider("default", None, None, &opts) {
+            Ok(_) => panic!("oauth_personal must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("oauth_personal"));
+
+        for method in [
+            AntigravityCliAuthMethod::AgentPlatform,
+            AntigravityCliAuthMethod::OauthBusiness,
+        ] {
+            let config = antigravity_cli_config(temp.path(), method);
+            assert!(config.fallback_auth_ready(None, &opts));
+            config
+                .create_provider("default", None, None, &opts)
+                .expect("keyless Antigravity methods build");
+        }
+    }
+
+    #[test]
+    #[expect(
+        deprecated,
+        reason = "the test still pins the deprecated get_default_url shim"
+    )]
     fn atlascloud_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{AtlasCloudEndpoint, ModelEndpoint};
         assert_eq!(
@@ -2457,6 +2656,26 @@ mod tests {
         assert_eq!(
             get_default_url("atlascloud"),
             Some("https://api.atlascloud.ai/v1")
+        );
+    }
+
+    #[test]
+    fn bf16_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{Bf16Endpoint, ModelEndpoint};
+        assert_eq!(
+            <Bf16ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            Bf16Endpoint::default().uri(),
+            "schema Bf16Endpoint and factory DEFAULT_URL disagree"
+        );
+    }
+
+    #[test]
+    fn cheaperinference_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{CheaperInferenceEndpoint, ModelEndpoint};
+        assert_eq!(
+            <CheaperInferenceModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            CheaperInferenceEndpoint::default().uri(),
+            "schema CheaperInferenceEndpoint and factory DEFAULT_URL disagree"
         );
     }
 
@@ -2656,6 +2875,89 @@ mod tests {
             .create_provider("test", None, None, &ModelProviderRuntimeOptions::default())
             .unwrap();
         assert!(!provider.capabilities().native_tool_calling);
+    }
+
+    #[test]
+    fn single_tool_round_support_is_limited_to_documented_factory_endpoints() {
+        let opts = ModelProviderRuntimeOptions::default();
+        for wire_api in [
+            None,
+            Some(WireApi::ChatCompletions),
+            Some(WireApi::Responses),
+        ] {
+            let config = OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    wire_api,
+                    ..Default::default()
+                },
+            };
+            assert!(
+                config
+                    .create_provider("test", Some("test-key"), None, &opts)
+                    .unwrap()
+                    .supports_single_tool_rounds("gpt-4o")
+            );
+            assert!(
+                !config
+                    .create_provider(
+                        "test",
+                        Some("test-key"),
+                        Some("https://custom.example/v1"),
+                        &opts
+                    )
+                    .unwrap()
+                    .supports_single_tool_rounds("gpt-4o")
+            );
+        }
+        let anthropic = AnthropicModelProviderConfig::default();
+        assert!(
+            anthropic
+                .create_provider("test", Some("test-key"), None, &opts)
+                .unwrap()
+                .supports_single_tool_rounds("claude-sonnet-4-6")
+        );
+        assert!(
+            !anthropic
+                .create_provider(
+                    "test",
+                    Some("test-key"),
+                    Some("https://custom.example"),
+                    &opts
+                )
+                .unwrap()
+                .supports_single_tool_rounds("claude-sonnet-4-6")
+        );
+        assert!(
+            !OvhModelProviderConfig::default()
+                .create_provider("test", Some("test-key"), None, &opts)
+                .unwrap()
+                .supports_single_tool_rounds("model")
+        );
+        let custom = CustomModelProviderConfig {
+            base: ModelProviderConfig {
+                wire_api: Some(WireApi::Responses),
+                ..Default::default()
+            },
+        };
+        assert!(
+            !custom
+                .create_provider(
+                    "test",
+                    Some("test-key"),
+                    Some(crate::openai::BASE_URL),
+                    &opts
+                )
+                .unwrap()
+                .supports_single_tool_rounds("gpt-4o")
+        );
+        assert!(
+            !OpenAiCompatibleModelProvider::builder("test")
+                .display_name("custom")
+                .base_url(crate::openai::BASE_URL)
+                .auth_style(AuthStyle::Bearer)
+                .build()
+                .supports_single_tool_rounds("gpt-4o")
+        );
     }
 
     #[test]
@@ -3295,6 +3597,38 @@ mod tests {
             )
             .unwrap();
         assert_ne!(provider.default_wire_api(), "responses");
+    }
+
+    #[test]
+    fn compat_factory_honors_native_tools_override_true() {
+        let cfg = VeniceModelProviderConfig::default();
+        let options = ModelProviderRuntimeOptions {
+            native_tools: Some(true),
+            ..Default::default()
+        };
+        let provider = cfg
+            .create_provider("default", None, None, &options)
+            .unwrap();
+        assert!(
+            provider.capabilities().native_tool_calling,
+            "native_tools = true must override a compat family's prompt-guided default"
+        );
+    }
+
+    #[test]
+    fn compat_factory_honors_native_tools_override_false() {
+        let cfg = OpencodeModelProviderConfig::default();
+        let options = ModelProviderRuntimeOptions {
+            native_tools: Some(false),
+            ..Default::default()
+        };
+        let provider = cfg
+            .create_provider("default", None, None, &options)
+            .unwrap();
+        assert!(
+            !provider.capabilities().native_tool_calling,
+            "native_tools = false must force prompt-guided tools for a compat family"
+        );
     }
 
     #[test]

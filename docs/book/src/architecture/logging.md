@@ -37,6 +37,8 @@ The mechanism, end to end:
 
 This is the whole point of the design: per-thing logging code is zero. You impl the trait once and wrap the entry point once; every emission underneath is attributed for free.
 
+When inheriting attribution, a composite group belongs to the nearest span whose stored attribution contains any of its keys: `<prefix>`, `<prefix>_type`, or `<prefix>_alias`. Missing members of that group do not inherit from an outer span unless the inner group contains only `<prefix>_type` and the outer group has the same type. For example, an inner `scope!(channel: "telegram", ...)` retains an outer `channel = "telegram.outer"` and `channel_alias = "outer"`, while an inner `scope!(channel: "webhook", ...)` stays type-only under that outer Telegram span. An explicit inner composite such as `telegram.inner` keeps its own instance even when the outer type matches. Plain attribution fields and unrelated composite groups still inherit normally. Late field recording within one span continues to fill that span's missing fields.
+
 ### The `Attributable` trait
 
 Lives in `crates/zeroclaw-api/src/attribution.rs` so every crate can implement it without depending on `zeroclaw-log`:
@@ -204,7 +206,7 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
   "severity_number": 9,
   "severity_text": "INFO",
   "event": { "category": "channel", "action": "inbound", "outcome": "success" },
-  "service": { "name": "zeroclaw", "version": "0.8.5" },
+  "service": { "name": "zeroclaw", "version": "0.9.0" },
   "trace_id": "<turn id>",
   "span_id": "<sub-span id>",
   "zeroclaw": {
@@ -266,7 +268,7 @@ RPC streams do not read the broadcast channel directly. A `SubscriptionHub` (`ze
   - A `since_seq` ahead of the newest frame in the same epoch is refused with `INVALID_PARAMS`.
 - **Gaps:** a gap is reported, never skipped. A cursor that points at frames that are gone (evicted by the caps or the budget, or overrun on the bus) receives `subscription/lagged{subscription_id, from_seq, resume_seq}` and continues at `resume_seq`. `from_seq` is never greater than `resume_seq`. A replay batch stops at a gap, so the cursor never jumps over a recorded loss.
 - **Cancel:** `subscription/cancel{subscription_id}` (grant `Logs:Read`, the same as subscribing) ends one subscription on the calling connection. Closing the connection ends them all.
-- **Authority:** these streams and `events/history` are unscoped-only. Their frames come from every principal's work (session messages, cron results, log lines), and many name no owner, so they cannot be filtered per principal. The caller needs `Logs:Read`, and it must be an administrator or the unauthenticated shared operator, the same principals that bypass session ownership. An authenticated non-admin principal is refused, even with the `*` agent selector: addressing every agent is not owning every user's sessions.
+- **Authority:** these streams, `events/history`, and the persisted log read through `logs/query` and `logs/get` are unscoped-only. Their frames and records come from every principal's work (session messages, cron results, log lines, other principals' authorization denials), and many name no owner, so they cannot be filtered per principal. The caller needs `Logs:Read`, and it must be an administrator or the unauthenticated shared operator, the same principals that bypass session ownership. An authenticated non-admin principal is refused, even with the `*` agent selector: addressing every agent is not owning every user's sessions.
 - **Recheck:** every delivery, whether a frame or a `lagged` notice, is rechecked against the caller's live credential. When the policy changes, the principal is resolved again, and demoting it or removing `Logs:Read` ends the stream.
 - **Replay reach:** an administrator or the shared operator can replay frames from before it connected, up to the ring caps.
 - **Pairing credentials** are dropped before they reach a ring, so neither stream can deliver or replay them.
@@ -340,11 +342,15 @@ Archive discovery rejects symlinks. Matching the writer's filename shape is not 
 | Policy | Active-file behavior | Retention owner |
 |---|---|---|
 | `none` | No new JSONL writes. | None. |
-| `rolling` | After each append past `max_entries`, rewrite the retained tail entries to a temporary file and rename it over the active file. | The writer keeps the configured active-window size. It creates no archives and leaves archives from an earlier `rotating` configuration unmanaged. |
+| `rolling` | After each append past `max_entries`, rewrite the retained tail entries to a temporary file and rename it over the active file. A trim that fails before the rename removes its temporary file and leaves the active file unchanged. | The writer keeps the configured active-window size. It creates no archives and leaves archives from an earlier `rotating` configuration unmanaged. |
 | `full` | Append without writer-managed trim or rotation. | The operator owns file growth and any external rotation. |
 | `rotating` | Before a new UTC day's first append, or after an append reaches the byte or entry-count threshold, rename the active file to a timestamped archive. | After each successful rotation, the writer prunes matching archives by age and then count. Removal is best-effort and never fails the enclosing append. |
 
 Age and count retention run only after rotation. They do not sweep continuously, do not apply to `full` or `rolling`, and do not delete arbitrary neighboring files: archive discovery accepts only names generated from the active path's archive shape. Under `rotating`, the live `/api/logs` reader merges the active file with all retained archives; under the other policies it reads the active file alone. See [Reader cursors](#reader-cursors-span-the-active-file-and-retained-archives).
+
+Only `rotating` lists the log directory when the writer starts: it needs the highest archive number already on disk to keep the archive sequence increasing. The other policies create no archives, so the writer skips that listing for them.
+
+Both entry caps count undecodable rows as nonblank. Rolling trim copies the raw bytes of retained rows, so an undecodable row ages out with its neighbors while the configured window is enforced.
 
 ## Schema migration is an active-file rewrite
 

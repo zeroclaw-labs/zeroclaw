@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::{Config, MultimodalConfig, PacingConfig, ResolvedContextLimits};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 use zeroclaw_tool_call_parser::{strip_think_tags, strip_trailing_terminal_markers};
 
@@ -60,6 +61,7 @@ async fn emit_summary_attempt_usage(
                     provider_ref: summary.provider_ref.clone(),
                     model: summary.model.clone(),
                     accepted: summary.accepted,
+                    estimated_input_tokens: summary.estimated_input_tokens,
                 })
                 .await;
         }
@@ -94,6 +96,10 @@ pub(crate) async fn finish_after_max_iterations(
     crumb_present: &mut bool,
     reported_usage: Option<super::ReportedRequestUsage>,
     observer: &dyn crate::observability::Observer,
+    vision_source: Option<super::VisionProviderSource<'_>>,
+    // The summary request leaves out older turns' tool rows, as every ordinary
+    // request does; it is prepared from that view, before and after each trim.
+    tool_context: super::ToolContextRetention<'_>,
 ) -> Result<String> {
     let exhaustion = limit.explanation();
     ::zeroclaw_log::record!(
@@ -143,17 +149,20 @@ pub(crate) async fn finish_after_max_iterations(
 
     // Resolve against the real latest user turn, before the synthetic summary
     // prompt could hide a fresh image from the vision-capability policy.
-    let (vision_provider, degrade_strip_images) = super::vision_route::resolve_vision_provider(
-        config,
-        model_provider,
-        history,
-        multimodal_config,
-        provider_name,
-        model,
-        dispatch_model,
-        security,
-    )
-    .await?;
+    let (vision_provider, degrade_strip_images) =
+        super::vision_route::resolve_vision_provider_with_allowed_refs(
+            config,
+            model_provider,
+            history,
+            multimodal_config,
+            provider_name,
+            model,
+            dispatch_model,
+            security,
+            vision_source,
+            knobs.provider_attempt_allowlist.as_deref(),
+        )
+        .await?;
     let (model_provider, provider_name, model, dispatch_model) = match vision_provider.as_ref() {
         Some(route) => (
             route.provider.as_ref(),
@@ -179,6 +188,9 @@ pub(crate) async fn finish_after_max_iterations(
     // final-summary billed work. Declared outside the call block so the
     // match arms below can read it after the future completes.
     let mut summary_attempts = Vec::new();
+    // Estimate of the request actually dispatched (the collapsed view plus the
+    // summary prompt), for the display-only fallback below.
+    let mut dispatched_estimate = 0u64;
     let summary_call = {
         // Preparation and hooks belong to the same timeout/cancellation scope
         // as dispatch; only a successful summary persists the prompt.
@@ -186,8 +198,8 @@ pub(crate) async fn finish_after_max_iterations(
             // Exclude the synthetic prompt so trailing tool-result images
             // remain in the latest run and receive normal image validation.
             let mut messages = super::vision_route::prepare_messages_for_iteration(
-                history,
-                multimodal_config,
+                &tool_context.request_view(history, *crumb_present).messages,
+                ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_deref_mut(),
             )
@@ -265,8 +277,8 @@ pub(crate) async fn finish_after_max_iterations(
                     }
                     dropped_turns += 1;
                     messages = super::vision_route::prepare_messages_for_iteration(
-                        history,
-                        multimodal_config,
+                        &tool_context.request_view(history, *crumb_present).messages,
+                        ImagePreparationPolicy::for_turn(multimodal_config, config),
                         degrade_strip_images,
                         image_cache.as_deref_mut(),
                     )
@@ -339,15 +351,22 @@ pub(crate) async fn finish_after_max_iterations(
                     );
                 }
                 if floor {
+                    // The summary call is tools-free, so the schemas cost nothing here.
                     return Err(super::context_window_exceeded_error(
                         (provider_name, &selected_model),
                         context_limits,
                         tokens,
                         token_counter.source(),
+                        (
+                            crate::agent::history::estimate_history_tokens(&messages),
+                            crate::agent::history::estimate_system_floor_tokens(&messages),
+                            0,
+                        ),
                     ));
                 }
                 break;
             }
+            dispatched_estimate = crate::agent::history::estimate_history_tokens(&messages) as u64;
             let summary_request = zeroclaw_providers::ChatRequest {
                 messages: &messages,
                 tools: None, // No tools — force a text response
@@ -442,6 +461,24 @@ pub(crate) async fn finish_after_max_iterations(
             ));
         }
         SummaryCall::Done(Ok(resp)) => {
+            // When the provider omitted `input_tokens` on the accepted
+            // summary, carry a display-only estimate of the summary request
+            // so the context meter keeps its numerator after the final-summary
+            // event. Rejected attempts and accounting stay provider-reported.
+            let accepted_estimate = resp
+                .usage
+                .as_ref()
+                .and_then(|u| u.input_tokens)
+                .is_none()
+                .then_some(dispatched_estimate)
+                .filter(|&est| est > 0);
+            if let Some(est) = accepted_estimate {
+                for summary in &mut summary_attempts {
+                    if summary.accepted {
+                        summary.estimated_input_tokens = Some(est);
+                    }
+                }
+            }
             emit_summary_attempt_usage(event_tx, &summary_attempts).await;
             resp
         }
@@ -591,6 +628,46 @@ mod graceful_summary_metering_tests {
         }
     }
 
+    /// Provider that omits `usage` entirely, like llama.cpp and other
+    /// local OpenAI-compatible servers.
+    struct UsageOmittingProvider;
+
+    #[async_trait]
+    impl ModelProvider for UsageOmittingProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("wrap-up summary".to_string())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                text: Some("wrap-up summary".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl Attributable for UsageOmittingProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "usage-omitting-provider"
+        }
+    }
+
     async fn run_summary_with_events(
         provider: &dyn ModelProvider,
         accumulated_display_text: String,
@@ -628,6 +705,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
     }
@@ -703,6 +782,49 @@ mod graceful_summary_metering_tests {
         }
         // Exactly the summary call's accepted attempt — no more, no less.
         assert_eq!(usage_events, vec![(Some(100), Some(20), true)]);
+    }
+
+    // The graceful summary now fails closed on budget exhaustion: it was the one
+    // tool-loop provider call that skipped the budget check. A tripped budget
+    // (negative limit) makes the seam bail BEFORE spending, so the provider is
+    // never called and the cap is surfaced as an error.
+    #[tokio::test]
+    async fn graceful_summary_carries_estimate_when_provider_omits_input_tokens() {
+        let provider = UsageOmittingProvider;
+        let ctx = ToolLoopCostTrackingContext::usage_only();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+
+        let out = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(
+                Some(ctx),
+                run_summary_with_events(&provider, String::new(), Some(&event_tx), None),
+            )
+            .await
+            .expect("graceful summary should succeed");
+
+        assert!(out.contains("wrap-up summary"), "unexpected summary: {out}");
+        let mut usage_events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let TurnEvent::Usage {
+                input_tokens,
+                estimated_input_tokens,
+                accepted,
+                ..
+            } = event
+            {
+                usage_events.push((input_tokens, estimated_input_tokens, accepted));
+            }
+        }
+        // The provider omitted input_tokens; the accepted summary carries a
+        // display-only estimate, not a measured count.
+        assert_eq!(usage_events.len(), 1, "expected exactly one usage event");
+        let (input_tokens, estimated, accepted) = usage_events[0];
+        assert_eq!(input_tokens, None, "measured input_tokens must stay None");
+        assert!(
+            estimated.is_some_and(|est| est > 0),
+            "accepted summary must carry a positive estimate, got {estimated:?}"
+        );
+        assert!(accepted, "summary attempt must be accepted");
     }
 
     // The graceful summary now fails closed on budget exhaustion: it was the one
@@ -952,6 +1074,8 @@ mod graceful_summary_metering_tests {
                 &mut crumb_present,
                 None,
                 &crate::observability::NoopObserver,
+                None,
+                crate::agent::turn::ToolContextRetention::keep_all(),
             )
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1101,6 +1225,8 @@ mod graceful_summary_metering_tests {
                 &mut crumb_present,
                 None,
                 &crate::observability::NoopObserver,
+                None,
+                crate::agent::turn::ToolContextRetention::keep_all(),
             )
             .await
             .expect("graceful summary succeeds");
@@ -1175,6 +1301,8 @@ mod graceful_summary_metering_tests {
                 &mut crumb_present,
                 None,
                 &crate::observability::NoopObserver,
+                None,
+                crate::agent::turn::ToolContextRetention::keep_all(),
             )
             .await
             .expect_err("summary prompt must be included in the floor decision");
@@ -1205,6 +1333,123 @@ mod graceful_summary_metering_tests {
             assert!(!retained.breadcrumb);
             assert_eq!(retained.retained_messages.len(), 2);
         }
+    }
+
+    // The summary request leaves out older turns' tool rows exactly as an
+    // ordinary request does, instead of resending output the collapse hid.
+    #[tokio::test]
+    async fn graceful_summary_sends_the_collapsed_view_of_older_turns() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: Arc::clone(&seen),
+            ..Default::default()
+        };
+        let mut history = Vec::new();
+        for n in 1..=4 {
+            history.push(ChatMessage::user(format!("request {n}")));
+            history.push(ChatMessage::assistant(format!(
+                r#"{{"tool_calls":[{{"id":"call_{n}","name":"shell","arguments":"{{}}"}}]}}"#
+            )));
+            history.push(ChatMessage::tool(format!(
+                r#"{{"tool_call_id":"call_{n}","content":"output of turn {n} {}"}}"#,
+                "x".repeat(2_000)
+            )));
+            history.push(ChatMessage::assistant(format!("answer {n}")));
+        }
+        let working_history = history.clone();
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let pacing = PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+        let mut memory_preamble = None;
+        let mut crumb_present = false;
+        let summary = finish_after_max_iterations(
+            &mut memory_preamble,
+            &provider,
+            &mut history,
+            "custom",
+            "test-model",
+            "test-model",
+            None,
+            &pacing,
+            None,
+            CompletionLimit::LocalIterations(2),
+            String::new(),
+            "trace-collapsed-summary",
+            &knobs,
+            Some(&event_tx),
+            None,
+            None,
+            None,
+            &multimodal_config,
+            None,
+            None,
+            None,
+            None,
+            |_, _| ResolvedContextLimits::legacy_fallback(0),
+            &mut crumb_present,
+            None,
+            &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention {
+                keep_prior_turns: 1,
+                known_tools: &known,
+            },
+        );
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ToolLoopCostTrackingContext::usage_only()), summary)
+            .await
+            .expect("graceful summary should succeed");
+
+        // The provider reported no input tokens, so the accepted summary
+        // carries an estimate. It is of the collapsed request that was sent,
+        // not of the full working history.
+        let mut estimates = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let TurnEvent::Usage {
+                estimated_input_tokens: Some(estimate),
+                accepted: true,
+                ..
+            } = event
+            {
+                estimates.push(estimate);
+            }
+        }
+        let full = crate::agent::history::estimate_history_tokens(&working_history) as u64;
+        assert_eq!(estimates.len(), 1, "one accepted summary estimate");
+        assert!(
+            estimates[0] < full,
+            "estimate {} counts hidden tool output (full history {full})",
+            estimates[0]
+        );
+
+        let captured = seen.lock().unwrap().join("\n");
+        for n in [1, 2] {
+            assert!(
+                !captured.contains(&format!("output of turn {n}")),
+                "turn {n}'s collapsed tool output reached the summary request: {captured}"
+            );
+            assert!(captured.contains(&format!("answer {n}")), "{captured}");
+        }
+        for n in [3, 4] {
+            assert!(
+                captured.contains(&format!("output of turn {n}")),
+                "turn {n} is inside the retention window: {captured}"
+            );
+        }
+        assert_eq!(
+            history[..working_history.len()]
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            working_history
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            "the working history keeps every row"
+        );
     }
 
     // The summary request must drop declared audio attachments before dispatch,
@@ -1263,6 +1508,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1346,6 +1593,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1444,6 +1693,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1492,7 +1743,7 @@ mod graceful_summary_metering_tests {
         let mut history = vec![
             ChatMessage::user("call the tool and describe the screenshot"),
             ChatMessage::assistant(r#"{"tool_calls":[{"id":"toolu_legacy"}]}"#),
-            ChatMessage::tool(tool_content),
+            ChatMessage::tool(tool_content.clone()),
         ];
         let pacing = PacingConfig::default();
         let knobs = LoopKnobs::default();
@@ -1525,6 +1776,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1541,10 +1794,11 @@ mod graceful_summary_metering_tests {
         );
         // A legacy carrier is delivered as its bytes: the body reaches the
         // provider verbatim, quoted marker syntax and raw path included, as
-        // text. Nothing infers, sweeps, or strips it.
-        let body = format!("saw {marker} in output");
+        // text. Nothing infers, sweeps, or strips it. Compare the whole
+        // carrier: its JSON escaping doubles a Windows path's backslashes, so
+        // the unescaped body never appears in it there.
         assert!(
-            captured.contains(&body),
+            captured.contains(&tool_content),
             "the legacy body is delivered verbatim: {captured}"
         );
         assert!(
@@ -1615,6 +1869,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1669,6 +1925,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1755,6 +2013,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1844,6 +2104,8 @@ mod graceful_summary_metering_tests {
             &mut false,
             None,
             &crate::observability::NoopObserver,
+            None,
+            crate::agent::turn::ToolContextRetention::keep_all(),
         )
         .await
         .expect("graceful summary should succeed");

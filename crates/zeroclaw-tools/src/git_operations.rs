@@ -1689,8 +1689,12 @@ impl GitOperationsTool {
 
         let branch_name = &sanitized[0];
 
-        // Block dangerous branch names
-        if branch_name.contains('@') || branch_name.contains('^') || branch_name.contains('~') {
+        // Block dangerous branch names and leading-dash option injection
+        if branch_name.starts_with('-')
+            || branch_name.contains('@')
+            || branch_name.contains('^')
+            || branch_name.contains('~')
+        {
             anyhow::bail!("Branch name contains invalid characters");
         }
 
@@ -1752,10 +1756,9 @@ impl GitOperationsTool {
                     cmd.push("-u".into());
                 }
                 if !paths_raw.is_empty() {
+                    let sanitized_paths = self.sanitize_git_args(&paths_raw)?;
                     cmd.push("--".into());
-                    for p in paths_raw.split_whitespace() {
-                        cmd.push(p.to_string());
-                    }
+                    cmd.extend(sanitized_paths);
                 }
                 let cmd_refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
                 self.run_git_command(&cmd_refs, working_dir).await
@@ -1925,12 +1928,21 @@ impl GitOperationsTool {
                     .get("branch")
                     .and_then(|value| value.as_str())
                     .unwrap_or_default();
-                let mut git_args = vec!["worktree", "add", "--", git_worktree_path];
+                let mut git_args: Vec<String> = vec![
+                    "worktree".into(),
+                    "add".into(),
+                    "--".into(),
+                    git_worktree_path.into(),
+                ];
                 if !branch.is_empty() {
-                    self.sanitize_git_args(branch)?;
-                    git_args.push(branch);
+                    let sanitized_branch = self.sanitize_git_args(branch)?;
+                    if sanitized_branch.len() != 1 || sanitized_branch[0].starts_with('-') {
+                        anyhow::bail!("Invalid branch specification for worktree add");
+                    }
+                    git_args.push(sanitized_branch[0].clone());
                 }
-                self.run_git_command(&git_args, working_dir).await?;
+                let arg_refs: Vec<&str> = git_args.iter().map(String::as_str).collect();
+                self.run_git_command(&arg_refs, working_dir).await?;
                 Ok(ToolResult {
                     success: true,
                     output: format!("Worktree added at: {git_worktree_path}").into(),
@@ -3097,24 +3109,57 @@ mod tests {
 
     #[tokio::test]
     async fn git_credential_op_fails_fast_without_terminal_prompt() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/private/repo.git/info/refs"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("WWW-Authenticate", "Basic realm=\"zeroclaw-test-only\""),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
         let tmp = TempDir::new().unwrap();
-        git_init_no_sign(tmp.path(), &[]);
-        let tool = test_tool(tmp.path());
+        // Authorize the physical workspace, including /var aliases and Windows 8.3 paths.
+        let workspace = tmp.path().canonicalize().unwrap();
+        git_init_no_sign(&workspace, &[]);
+        let tool = test_tool(&workspace);
+        let remote = format!("{}/private/repo.git", server.uri());
 
-        let fetch = tool.run_git_command(
-            &["fetch", "https://127.0.0.1:1/private/repo.git"],
-            tmp.path(),
-        );
+        // Isolate only this invocation from credential helpers, askpass,
+        // proxy settings and extra headers; production must disable prompting.
+        let args = [
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.askPass=",
+            "-c",
+            "http.proxy=",
+            "-c",
+            "http.extraHeader=",
+            "fetch",
+            &remote,
+        ];
+        let fetch = tool.run_git_command(&args, &workspace);
         let res = tokio::time::timeout(std::time::Duration::from_secs(10), fetch).await;
-
         assert!(
             res.is_ok(),
             "git fetch hung — it likely prompted for credentials on the terminal"
         );
+        let error = res
+            .unwrap()
+            .expect_err("an unauthenticated private remote must fail");
         assert!(
-            res.unwrap().is_err(),
-            "fetch to an unreachable private remote should fail, not succeed"
+            error.to_string().contains("terminal prompts disabled"),
+            "the real 401 must reach Git's non-interactive credential boundary: {error}"
         );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("authorization"));
+        server.verify().await;
     }
 
     #[tokio::test]

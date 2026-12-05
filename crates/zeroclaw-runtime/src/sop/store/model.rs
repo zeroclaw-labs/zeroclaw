@@ -1,4 +1,4 @@
-//! Durable run-state store — versioned wire shapes (EPIC B).
+//! Durable run-state store — versioned wire shapes.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,12 @@ pub struct PersistedRun {
     pub redacted: bool,
     /// Origin of the run, for per-source caps + audit.
     pub trigger_source: SopTriggerSource,
+    /// The engine that wrote this revision. The store accepts a same-revision
+    /// write only as a byte-identical retry, so two engines that build the
+    /// same state from the same revision still conflict, while a retry from
+    /// the writing engine matches. `None` on records written without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<String>,
 }
 
 impl PersistedRun {
@@ -34,6 +40,7 @@ impl PersistedRun {
             last_progress_at,
             redacted: false,
             trigger_source,
+            writer: None,
         }
     }
 
@@ -44,7 +51,7 @@ impl PersistedRun {
 }
 
 /// CAS claim handle. Opaque to the engine; the store validates it. The single
-/// admission primitive A1's concurrency tick and C's out-of-band approver share.
+/// admission primitive the concurrency tick and the out-of-band approver share.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimToken {
     pub run_id: String,
@@ -64,14 +71,14 @@ pub struct SopEventRecord {
     pub ts: String,
     /// e.g. `run_started` | `step_completed` | `entered_waiting_approval` | …
     pub kind: String,
-    /// Approver / actor identity (EPIC C threads this in).
+    /// Approver / actor identity (set by the approval plane).
     pub actor: Option<String>,
     pub reason: Option<String>,
     /// Redacted before append.
     pub payload: serde_json::Value,
 }
 
-/// Lifecycle of a procedural-memory proposal (EPIC F, strictly-last consumer).
+/// Lifecycle of a procedural-memory proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalStatus {
