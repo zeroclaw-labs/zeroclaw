@@ -59,6 +59,16 @@ pub struct NativeSessionHub {
     owners: Arc<tokio::sync::Mutex<SessionOwners>>,
     stores: Arc<EventStorePool>,
 }
+
+/// Scope a gateway/channel future with the generation's source without making
+/// edge crates depend on the kernel task-local implementation. This transfers
+/// only the source handle; it does not admit a session or open storage.
+pub async fn scope_native_session_source<F: std::future::Future>(
+    source: Arc<NativeSessionHub>,
+    future: F,
+) -> F::Output {
+    zeroclaw_kernel::session::engine::scope_engine_session_source(source, future).await
+}
 impl NativeSessionHub {
     pub fn new(config: LiveConfigHandle) -> Self {
         Self {

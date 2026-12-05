@@ -2009,36 +2009,39 @@ async fn process_chat_message(
     // The shared Agent turn boundary owns safeguard attribution and returns it
     // alongside the undecorated transcript. This transport only renders the
     // typed result as a standalone WS frame.
-    let turn_fut = Box::pin(async {
-        use ::zeroclaw_log::Instrument as _;
-        let span = ::zeroclaw_log::info_span!(
-            target: "zeroclaw_log_internal_scope",
-            "zeroclaw_scope",
-            session_key = %session_key_owned,
-            agent_alias = %turn_alias,
-            model_provider = %turn_provider,
-            model = %turn_model,
-            channel = WS_CHANNEL_KEY,
-        );
-        zeroclaw_runtime::agent::loop_::scope_session_key(
-            Some(session_key_owned.clone()),
-            zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-                turn_usage.clone(),
-                zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                    cost_tracking_context.clone(),
-                    agent
-                        .turn_streamed_with_steering_state(
-                            &content_owned,
-                            event_tx,
-                            Some(cancel_token.as_ref().clone()),
-                            Some(&mut steering_rx),
-                        )
-                        .instrument(span),
+    let turn_fut = Box::pin(zeroclaw_session_host::scope_native_session_source(
+        state.native_session_hub.clone(),
+        async {
+            use ::zeroclaw_log::Instrument as _;
+            let span = ::zeroclaw_log::info_span!(
+                target: "zeroclaw_log_internal_scope",
+                "zeroclaw_scope",
+                session_key = %session_key_owned,
+                agent_alias = %turn_alias,
+                model_provider = %turn_provider,
+                model = %turn_model,
+                channel = WS_CHANNEL_KEY,
+            );
+            zeroclaw_runtime::agent::loop_::scope_session_key(
+                Some(session_key_owned.clone()),
+                zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                    turn_usage.clone(),
+                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        cost_tracking_context.clone(),
+                        agent
+                            .turn_streamed_with_steering_state(
+                                &content_owned,
+                                event_tx,
+                                Some(cancel_token.as_ref().clone()),
+                                Some(&mut steering_rx),
+                            )
+                            .instrument(span),
+                    ),
                 ),
-            ),
-        )
-        .await
-    });
+            )
+            .await
+        },
+    ));
 
     // Drive both futures concurrently: the agent turn produces events
     // and we relay them over WebSocket. Track streamed chunks so we
