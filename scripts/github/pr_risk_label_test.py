@@ -1077,7 +1077,9 @@ class WorkflowContractTest(unittest.TestCase):
             "TRUSTED_REF: ${{ github.event_name == 'pull_request_target' && github.sha || github.event.repository.default_branch }}",
             workflow,
         )
-        self.assertIn("?ref=$TRUSTED_REF", workflow)
+        self.assertIn('gh api "repos/$REPOSITORY/commits/$TRUSTED_REF" --jq .sha', workflow)
+        self.assertIn("?ref=$trusted_sha", workflow)
+        self.assertNotIn("?ref=$TRUSTED_REF", workflow)
         self.assertIn('test -s "$output"', workflow)
         self.assertIn('"$RUNNER_TEMP/pr_risk_label.py"', workflow)
 
@@ -1103,6 +1105,10 @@ class WorkflowContractTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 'case "$1" in api) ;; *) exit 45 ;; esac\n'
                 'case "$FETCH_CASE" in api-failure) exit 42 ;; esac\n'
+                'case "$2" in repos/zeroclaw-labs/zeroclaw/commits/trusted-workflow-sha)\n'
+                '  [ "$FETCH_CASE" = resolve-failure ] || printf "%s\\n" "$RESOLVED_SHA"; exit 0 ;;\n'
+                'esac\n'
+                'case "$2" in *"?ref=$RESOLVED_SHA") ;; *) exit 47 ;; esac\n'
                 'case "$*" in *pr_risk_label.py*) printf "%s" "$ENCODED_CLASSIFIER" ;; *risk-labeler.yml*) printf "%s" "$ENCODED_POLICY" ;; *) exit 46 ;; esac\n',
                 encoding="utf-8",
             )
@@ -1117,7 +1123,14 @@ class WorkflowContractTest(unittest.TestCase):
             gh_stub.chmod(0o755)
             base64_stub.chmod(0o755)
 
-            for fetch_case in ("api-failure", "decode-failure", "empty-classifier", "empty-policy", "success"):
+            for fetch_case in (
+                "api-failure",
+                "resolve-failure",
+                "decode-failure",
+                "empty-classifier",
+                "empty-policy",
+                "success",
+            ):
                 with self.subTest(fetch_case=fetch_case):
                     classifier_path = temp_path / "pr_risk_label.py"
                     policy_path = temp_path / "risk-labeler.yml"
@@ -1134,6 +1147,7 @@ class WorkflowContractTest(unittest.TestCase):
                         "REPOSITORY": "zeroclaw-labs/zeroclaw",
                         "RUNNER_TEMP": str(temp_path),
                         "TRUSTED_REF": "trusted-workflow-sha",
+                        "RESOLVED_SHA": "c" * 40,
                         "PATH": f"{bin_path}{os.pathsep}{os.environ['PATH']}",
                     }
                     result = subprocess.run(
@@ -1150,6 +1164,11 @@ class WorkflowContractTest(unittest.TestCase):
                         self.assertEqual(policy_path.read_text(encoding="utf-8"), '{"risk:high":[]}\n')
                     else:
                         self.assertNotEqual(result.returncode, 0)
+                        if fetch_case == "resolve-failure":
+                            self.assertIn(
+                                "could not resolve the trusted ref to a commit: trusted-workflow-sha",
+                                result.stderr,
+                            )
                         if fetch_case == "empty-classifier":
                             self.assertIn(
                                 "trusted file fetch produced an empty file: scripts/github/pr_risk_label.py",
