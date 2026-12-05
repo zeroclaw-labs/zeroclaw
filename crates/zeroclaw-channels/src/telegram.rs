@@ -10984,6 +10984,71 @@ mod tests {
         assert_eq!(ch.multi_message_delay_ms(), 0);
     }
 
+    #[test]
+    fn trusted_topic_resolves_live_from_canonical_config() {
+        let alias = "telegram_test_alias";
+        let authority = telegram_alias_config(alias, 0);
+        let mut config = authority.snapshot_config();
+        config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .trusted_groups = vec!["-100200300".into()];
+        authority.publish_for_test(config);
+
+        let live = authority.live_handle();
+        let resolver_alias = alias.to_string();
+        let ch = TelegramChannel::new("fake-token".into(), alias, Arc::new(Vec::new), false)
+            .with_trusted_group_resolver(Arc::new(move || {
+                live.read()
+                    .channels
+                    .telegram
+                    .get(&resolver_alias)
+                    .map(|tg| tg.trusted_groups.clone())
+                    .unwrap_or_default()
+            }));
+
+        let message = |thread_id: Option<i64>, is_topic: bool| {
+            let mut message = serde_json::json!({
+                "message_id": 94,
+                "text": "hello",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            });
+            if let Some(thread_id) = thread_id {
+                message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
+            }
+            serde_json::json!({ "message": message })
+        };
+
+        assert!(
+            ch.parse_update_message(&message(Some(42), true)).is_some(),
+            "a whole-group entry must admit a topic"
+        );
+
+        let mut config = authority.snapshot_config();
+        config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .trusted_groups = vec!["-100200300:42".into()];
+        authority.publish_for_test(config);
+
+        assert!(
+            ch.parse_update_message(&message(Some(42), true)).is_some(),
+            "the running channel must resolve the updated topic entry from live config"
+        );
+        assert!(
+            ch.parse_update_message(&message(Some(43), true)).is_none(),
+            "the updated topic entry must not admit another topic"
+        );
+    }
+
     impl TelegramChannel {
         fn with_mock_api_base(mut self, api_base: String) -> Self {
             // Mock servers can be pooled across tests whose Tokio runtimes are not.
