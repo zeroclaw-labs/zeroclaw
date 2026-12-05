@@ -271,6 +271,7 @@ mod approval {
         pub destination: String,
         pub registration: Arc<()>,
         pub message_id: Option<String>,
+        pub strict_session_prompt_approval: bool,
     }
 
     #[derive(Default)]
@@ -285,6 +286,7 @@ mod approval {
             sender: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
             destination: String,
             registration: Arc<()>,
+            strict_session_prompt_approval: bool,
             mut generate: impl FnMut() -> String,
         ) -> anyhow::Result<String> {
             for _ in 0..16 {
@@ -299,6 +301,7 @@ mod approval {
                         destination,
                         registration,
                         message_id: None,
+                        strict_session_prompt_approval,
                     },
                 );
                 return Ok(token);
@@ -351,6 +354,11 @@ mod approval {
                 return PendingApprovalResolution::NotFound;
             };
             if !responder_allowed || destination.is_empty() || pending.destination != destination {
+                return PendingApprovalResolution::Rejected;
+            }
+            if pending.strict_session_prompt_approval
+                && response == ChannelApprovalResponse::AlwaysApprove
+            {
                 return PendingApprovalResolution::Rejected;
             }
             let Some(pending) = self.pending.remove(token) else {
@@ -462,6 +470,15 @@ mod approval {
         bot_user_id: Option<&matrix_sdk::ruma::UserId>,
         typed_instructions: bool,
     ) -> String {
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return crate::util::build_approve_deny_approval_prompt_with_policy(
+                token,
+                &request.tool_name,
+                &request.arguments_summary,
+                request.position_counter(),
+                true,
+            );
+        }
         if bot_user_id.is_none() {
             return crate::util::build_approve_deny_approval_prompt(
                 token,
@@ -6191,6 +6208,8 @@ impl Channel for MatrixChannel {
         request: &ChannelApprovalRequest,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let client = self.ensure_client().await?;
+        let strict_session_prompt_approval =
+            zeroclaw_api::is_strict_session_prompt_approval(request);
         let room_id = client::resolve_room(client, &self.alias_cache, recipient).await?;
         let destination = room_id.to_string();
         let (tx, rx) = oneshot::channel();
@@ -6199,6 +6218,7 @@ impl Channel for MatrixChannel {
             tx,
             destination,
             Arc::clone(&registration),
+            strict_session_prompt_approval,
             approval::generate_token_default,
         )?;
         let mut guard = approval::Guard::new(
@@ -6213,20 +6233,40 @@ impl Channel for MatrixChannel {
             self.config.approval_typed_instructions,
         );
 
-        let send_msg = approval::build_prompt_message(prompt, recipient);
-        let event_id = match outbound::send(&self.outbox(client), &send_msg).await {
+        let send_result = if strict_session_prompt_approval {
+            // The proposed text is approval data, not an outbound instruction:
+            // bypass marker expansion, Markdown rendering and body truncation.
+            async {
+                let room =
+                    outbound::resolve_joined_room(client, &self.alias_cache, recipient).await?;
+                let mut content =
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                        &prompt,
+                    );
+                // An explicit empty mention set also disables legacy push rules
+                // that could interpret proposed @room text as a notification.
+                content.mentions = Some(matrix_sdk::ruma::events::Mentions::new());
+                Ok(room.send(content).await?.response.event_id)
+            }
+            .await
+        } else {
+            let send_msg = approval::build_prompt_message(prompt, recipient);
+            outbound::send(&self.outbox(client), &send_msg).await
+        };
+        let event_id = match send_result {
             Ok(event_id) => event_id,
             Err(e) => {
                 guard.remove().await;
                 return Err(e);
             }
         };
-        let still_live =
-            self.pending_approvals
-                .lock()
-                .await
-                .bind(&token, &registration, event_id.to_string());
-        if !still_live {
+        let still_live = !strict_session_prompt_approval
+            && self.pending_approvals.lock().await.bind(
+                &token,
+                &registration,
+                event_id.to_string(),
+            );
+        if !strict_session_prompt_approval && !still_live {
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -6241,10 +6281,12 @@ impl Channel for MatrixChannel {
         // Catch-up and seeding must not delay a typed answer or stretch the
         // timeout. Dropping the request cancels both alongside the decision wait.
         let seed = async {
-            self.prepare_approval_reactions(
-                client, &room_id, &event_id, still_live, recipient, &token,
-            )
-            .await;
+            if !strict_session_prompt_approval {
+                self.prepare_approval_reactions(
+                    client, &room_id, &event_id, still_live, recipient, &token,
+                )
+                .await;
+            }
             std::future::pending().await
         };
 
@@ -6300,6 +6342,166 @@ fn streaming_key(recipient: &str, message_id: &str) -> Result<streaming::DraftKe
 // ─── tests ─────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
+    mod strict_approval_delivery {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use matrix_sdk::ruma::{event_id, room_id};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use zeroclaw_api::channel::{
+            ApprovalSource, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
+        };
+        use zeroclaw_config::schema::MatrixConfig;
+
+        use super::super::MatrixChannel;
+
+        /// A refused SDK send releases the pending token rather than parking it.
+        #[tokio::test]
+        async fn strict_preview_send_failure_removes_pending() {
+            use wiremock::matchers::{method, path_regex};
+            use wiremock::{Mock, ResponseTemplate};
+
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room_id = room_id!("!approval:localhost");
+            matrix.sync_joined_room(&client, room_id).await;
+            Mock::given(method("PUT"))
+                .and(path_regex(r"/send/m\.room\.message/"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"errcode": "M_BAD_JSON", "error": "synthetic rejection"}),
+                ))
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            let workspace = tempfile::TempDir::new().expect("synthetic workspace");
+            let channel = MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".into()),
+                    ..MatrixConfig::default()
+                },
+                "approval-test",
+                Arc::new(Vec::new),
+                workspace.path().to_path_buf(),
+            )
+            .expect("Matrix channel");
+            assert!(channel.client.set(client).is_ok());
+            let request = ChannelApprovalRequest {
+                tool_name: "session_prompt_set".into(),
+                arguments_summary: "[FILE:report.txt]".into(),
+                raw_arguments: None,
+                position: None,
+                strict_session_prompt_approval: true,
+            };
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    channel.request_approval_attributed(room_id.as_str(), &request),
+                )
+                .await
+                .expect("bounded delivery")
+                .is_err()
+            );
+            assert!(channel.pending_approvals.lock().await.pending.is_empty());
+        }
+
+        /// Real SDK delivery must leave proposed file/media markers visible,
+        /// without uploading workspace data before the operator decides.
+        #[tokio::test]
+        async fn strict_preview_is_literal_and_never_expands_attachments() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room_id = room_id!("!approval:localhost");
+            matrix.sync_joined_room(&client, room_id).await;
+            matrix
+                .mock_room_send()
+                .ok(event_id!("$approval"))
+                .expect(1)
+                .mount()
+                .await;
+
+            let workspace = tempfile::TempDir::new().expect("synthetic workspace");
+            std::fs::write(workspace.path().join("report.txt"), "private-test-report")
+                .expect("synthetic attachment");
+            let channel = MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".into()),
+                    approval_timeout_secs: 1,
+                    ..MatrixConfig::default()
+                },
+                "approval-test",
+                Arc::new(Vec::new),
+                workspace.path().to_path_buf(),
+            )
+            .expect("Matrix channel")
+            .with_workspace_dir(workspace.path().to_path_buf());
+            assert!(channel.client.set(client).is_ok());
+            let marker_host = wiremock::MockServer::start().await;
+            let summary = format!(
+                "content_escaped: \"[FILE:report.txt] [image:{}/x.png] **literal** @room <b>text</b>\"",
+                marker_host.uri()
+            );
+            let request = ChannelApprovalRequest {
+                tool_name: "session_prompt_set".into(),
+                arguments_summary: summary.clone(),
+                raw_arguments: None,
+                position: None,
+                strict_session_prompt_approval: true,
+            };
+
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                channel.request_approval_attributed(room_id.as_str(), &request),
+            )
+            .await
+            .expect("bounded approval delivery")
+            .expect("literal send")
+            .expect("timeout decision");
+            assert_eq!(response.response, ChannelApprovalResponse::Deny);
+            assert_eq!(response.source, ApprovalSource::TimedOut);
+            assert!(channel.pending_approvals.lock().await.pending.is_empty());
+
+            let requests = matrix
+                .server()
+                .received_requests()
+                .await
+                .expect("HTTP requests");
+            let sends: Vec<_> = requests
+                .iter()
+                .filter(|request| request.url.path().contains("/send/m.room.message/"))
+                .collect();
+            assert_eq!(sends.len(), 1);
+            let body: serde_json::Value = sends[0].body_json().expect("message event");
+            assert_eq!(body["msgtype"], "m.text");
+            assert!(body["body"].as_str().expect("text body").contains(&summary));
+            assert!(body.get("formatted_body").is_none());
+            assert!(body.get("format").is_none());
+            assert_eq!(body["m.mentions"], serde_json::json!({}));
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| !(request.url.path().contains("/media/")
+                        && request.url.path().contains("/upload"))),
+                "unexpected media upload endpoints: {:?}",
+                requests
+                    .iter()
+                    .map(|request| request.url.path())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                marker_host
+                    .received_requests()
+                    .await
+                    .expect("marker requests")
+                    .is_empty()
+            );
+            assert!(sends.iter().all(|request| request.method == "PUT"));
+        }
+    }
+
     /// Regression: Matrix
     /// streams paragraphs via `update_draft` and does NOT implement the
     /// `flush_draft_turn` narration contract, so it must NOT opt into the
@@ -8470,6 +8672,7 @@ mod tests {
             ctx.pending_approvals.lock().await.pending.insert(
                 "APPROVAL".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: test_room().to_string(),
 
@@ -8580,6 +8783,7 @@ mod tests {
                 ctx.pending_approvals.lock().await.pending.insert(
                     token.to_string(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         sender,
                         destination: test_room().to_string(),
                         registration: Arc::clone(&registration),
@@ -8670,6 +8874,7 @@ mod tests {
                 approvals.pending.insert(
                     "AUTH0001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: approved_tx,
@@ -8679,6 +8884,7 @@ mod tests {
                 approvals.pending.insert(
                     "WRONG001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: wrong_tx,
@@ -8688,6 +8894,7 @@ mod tests {
                 approvals.pending.insert(
                     "OTHER001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: unauthorized_tx,
@@ -9223,6 +9430,7 @@ mod tests {
                 pending.lock().await.pending.insert(
                     "APPROVAL".to_string(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         sender: tx,
                         destination: room.to_string(),
 
@@ -9302,6 +9510,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVAL".into(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: room.into(),
                     registration: std::sync::Arc::new(()),
@@ -9332,6 +9541,7 @@ mod tests {
                 arguments_summary: "pwd".into(),
                 raw_arguments: None,
                 position: None,
+                strict_session_prompt_approval: false,
             }
         }
 
@@ -9622,6 +9832,7 @@ mod tests {
             channel.pending_approvals.lock().await.pending.insert(
                 "APPROVAL".into(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: "!room:localhost".into(),
                     registration: std::sync::Arc::new(()),
@@ -9726,6 +9937,7 @@ mod tests {
                     arguments_summary: "pwd".to_string(),
                     raw_arguments: None,
                     position: None,
+                    strict_session_prompt_approval: false,
                 };
                 let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
                     tokio::join!(
@@ -9882,6 +10094,7 @@ mod tests {
                 arguments_summary: "pwd".to_string(),
                 raw_arguments: None,
                 position: None,
+                strict_session_prompt_approval: false,
             };
             let expected_messages = if typed_instructions { 1 } else { 2 };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -9988,6 +10201,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVAL".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     registration: std::sync::Arc::new(()),
                     message_id: None,
                     sender: tx,
@@ -10047,6 +10261,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVE2".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     registration: std::sync::Arc::new(()),
                     message_id: None,
                     sender: approve_tx,
@@ -10081,6 +10296,7 @@ mod tests {
                     sender,
                     "!room:example.invalid".into(),
                     Arc::clone(&registration),
+                    false,
                     || "APPROVAL".into(),
                 )
                 .unwrap();
@@ -10126,6 +10342,7 @@ mod tests {
                         sender,
                         "!room:example.invalid".into(),
                         Arc::clone(&original),
+                        false,
                         || "APPROVAL".into(),
                     )
                     .unwrap();
@@ -10144,9 +10361,13 @@ mod tests {
                     let (sender, _receiver) = tokio::sync::oneshot::channel();
                     let mut entries = state.lock().await;
                     let next = entries
-                        .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                            format!("T{index:07}")
-                        })
+                        .register(
+                            sender,
+                            "!room:example.invalid".into(),
+                            Arc::new(()),
+                            false,
+                            || format!("T{index:07}"),
+                        )
                         .unwrap();
                     assert!(entries.resolve_reply(
                         &next,
@@ -10165,6 +10386,7 @@ mod tests {
                             sender,
                             "!room:example.invalid".into(),
                             Arc::clone(&replacement),
+                            false,
                             || token.clone()
                         )
                         .unwrap(),
@@ -10213,9 +10435,13 @@ mod tests {
             let mut state = State::default();
             let (sender, receiver) = tokio::sync::oneshot::channel();
             state
-                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                    "RETIRED1".into()
-                })
+                .register(
+                    sender,
+                    "!room:example.invalid".into(),
+                    Arc::new(()),
+                    false,
+                    || "RETIRED1".into(),
+                )
                 .unwrap();
             assert!(state.resolve_reply(
                 "RETIRED1",
@@ -10226,17 +10452,25 @@ mod tests {
             assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             state
-                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                    "LIVE0001".into()
-                })
+                .register(
+                    sender,
+                    "!room:example.invalid".into(),
+                    Arc::new(()),
+                    false,
+                    || "LIVE0001".into(),
+                )
                 .unwrap();
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             let mut tokens = ["RETIRED1", "LIVE0001", "FRESH001"].into_iter();
             assert_eq!(
                 state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        tokens.next().unwrap().into()
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || { tokens.next().unwrap().into() }
+                    )
                     .unwrap(),
                 "FRESH001"
             );
@@ -10244,10 +10478,16 @@ mod tests {
             let mut attempts = 0;
             assert!(
                 state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        attempts += 1;
-                        "LIVE0001".into()
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || {
+                            attempts += 1;
+                            "LIVE0001".into()
+                        }
+                    )
                     .is_err()
             );
             assert_eq!(attempts, 16);
@@ -10260,9 +10500,13 @@ mod tests {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 drop(receiver);
                 let token = state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        format!("T{index:07}")
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || format!("T{index:07}"),
+                    )
                     .unwrap();
                 assert_eq!(
                     state.resolve(

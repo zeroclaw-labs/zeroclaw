@@ -785,12 +785,26 @@ pub fn parse_approval_reply(
     Some((token, response))
 }
 
+/// Compatibility wrapper for ordinary approval tests; strict callers pass the
+/// daemon-owned marker through [`build_yesno_approval_prompt_with_policy`].
+#[cfg(test)]
+pub(crate) fn build_yesno_approval_prompt(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+) -> String {
+    build_yesno_approval_prompt_with_policy(token, tool_name, arguments_summary, position, false)
+}
+
 /// Localized text-reply approval prompt using yes/no/always reply keywords:
 /// Discord's plaintext fallback, Signal, WhatsApp, and Slack's polling-mode
 /// fallback all send this exact shape. The heading/labels/instruction come
 /// from the runtime Fluent catalogue; `token`/`tool_name`/`arguments_summary`
-/// are protocol-exact values echoed verbatim — never localized — so a locale
-/// switch cannot desync the prompt from [`parse_approval_reply`].
+/// are protocol-exact values echoed verbatim - never localized - so a locale
+/// switch cannot desync the prompt from [`parse_approval_reply`]. The
+/// daemon-owned policy marker is the only input that can suppress the
+/// persistent-action `always` reply.
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
@@ -800,11 +814,12 @@ pub fn parse_approval_reply(
     feature = "whatsapp-web",
     test
 ))]
-pub(crate) fn build_yesno_approval_prompt(
+pub(crate) fn build_yesno_approval_prompt_with_policy(
     token: &str,
     tool_name: &str,
     arguments_summary: &str,
     position: Option<(u32, u32)>,
+    strict_session_prompt_approval: bool,
 ) -> String {
     let position_line = approval_position_line(position);
     let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
@@ -812,15 +827,25 @@ pub(crate) fn build_yesno_approval_prompt(
     let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
     let yes_command = format!("{token} {APPROVAL_REPLY_YES}");
     let no_command = format!("{token} {APPROVAL_REPLY_NO}");
-    let always_command = format!("{token} {APPROVAL_REPLY_ALWAYS}");
-    let reply = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
-        "channel-approval-reply-instruction-yesno",
-        &[
-            ("yes_command", yes_command.as_str()),
-            ("no_command", no_command.as_str()),
-            ("always_command", always_command.as_str()),
-        ],
-    );
+    let reply = if strict_session_prompt_approval {
+        zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "channel-approval-reply-instruction-yesno-once",
+            &[
+                ("yes_command", yes_command.as_str()),
+                ("no_command", no_command.as_str()),
+            ],
+        )
+    } else {
+        let always_command = format!("{token} {APPROVAL_REPLY_ALWAYS}");
+        zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "channel-approval-reply-instruction-yesno",
+            &[
+                ("yes_command", yes_command.as_str()),
+                ("no_command", no_command.as_str()),
+                ("always_command", always_command.as_str()),
+            ],
+        )
+    };
     format!(
         "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}\n\n{reply}"
     )
@@ -877,6 +902,33 @@ pub(crate) fn build_approve_deny_approval_prompt(
     format!("{header}\n\n{reply}")
 }
 
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn build_approve_deny_approval_prompt_with_policy(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+    strict_session_prompt_approval: bool,
+) -> String {
+    let header = build_approval_prompt_header(token, tool_name, arguments_summary, position);
+    if !strict_session_prompt_approval {
+        return format!(
+            "{header}\n\n{}",
+            build_approve_deny_reply_instruction(token)
+        );
+    }
+    let approve_command = format!("{token} {APPROVAL_REPLY_APPROVE}");
+    let deny_command = format!("{token} {APPROVAL_REPLY_DENY}");
+    let reply = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+        "channel-approval-reply-instruction-approve-deny-once",
+        &[
+            ("approve_command", approve_command.as_str()),
+            ("deny_command", deny_command.as_str()),
+        ],
+    );
+    format!("{header}\n\n{reply}")
+}
+
 /// The `<TOKEN> approve` / `<TOKEN> deny` / `<TOKEN> always` reply line of an
 /// approve/deny approval prompt.
 #[cfg(any(feature = "channel-matrix", test))]
@@ -923,6 +975,7 @@ pub(crate) struct PendingApproval {
     pub(crate) sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
     pub(crate) destination: String,
     pub(crate) tool_name: String,
+    pub(crate) strict_session_prompt_approval: bool,
 }
 
 #[cfg(any(
@@ -999,6 +1052,17 @@ pub(crate) async fn resolve_pending_approval_with_tool(
         return (PendingApprovalResolution::NotFound, None);
     };
     if !responder_allowed || destination.is_empty() || pending.destination != destination {
+        return (PendingApprovalResolution::Rejected, None);
+    }
+
+    // Required session-prompt approval is single-use. Keep the request parked
+    // when an old client or stale button submits `always`; consuming it here
+    // would prevent the operator from answering with the valid one-time action.
+    if matches!(
+        response,
+        zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove
+    ) && pending.strict_session_prompt_approval
+    {
         return (PendingApprovalResolution::Rejected, None);
     }
 
@@ -1695,6 +1759,34 @@ mod tests {
     }
 
     #[test]
+    fn session_prompt_text_approval_prompt_hides_persistent_action() {
+        let prompt = super::build_yesno_approval_prompt_with_policy(
+            "ab12cd",
+            "session_prompt_set",
+            "action: set",
+            None,
+            true,
+        );
+        assert!(prompt.contains("ab12cd yes"));
+        assert!(prompt.contains("ab12cd no"));
+        assert!(
+            !prompt.contains("ab12cd always"),
+            "strict session-prompt approval must not advertise always: {prompt:?}"
+        );
+
+        let ordinary =
+            super::build_yesno_approval_prompt_with_policy("ab12cd", "shell", "ls", None, false);
+        assert!(ordinary.contains("ab12cd always"));
+
+        let explicit_strict =
+            super::build_yesno_approval_prompt_with_policy("ab12cd", "shell", "ls", None, true);
+        assert!(
+            !explicit_strict.contains("ab12cd always"),
+            "the explicit policy marker must be the only strictness input: {explicit_strict:?}"
+        );
+    }
+
+    #[test]
     fn approval_prompt_shows_batch_position_when_batch_has_several_calls() {
         // Back-to-back cards from one message are indistinguishable before the
         // operator taps, so a multi-call batch must say which call it is.
@@ -1741,6 +1833,7 @@ mod tests {
             arguments_summary: "action: deactivate".to_string(),
             raw_arguments: None,
             position: Some(ApprovalPosition { index: 2, total: 3 }),
+            strict_session_prompt_approval: false,
         };
 
         assert_eq!(request.position_counter(), Some((2, 3)));
@@ -1755,6 +1848,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         assert_eq!(request.position_counter(), None);
@@ -1775,6 +1869,25 @@ mod tests {
                 "prompt should show the exact reply {reply:?}; got {prompt:?}"
             );
         }
+    }
+
+    #[test]
+    fn session_prompt_matrix_approval_prompt_hides_persistent_action() {
+        let prompt = super::build_approve_deny_approval_prompt_with_policy(
+            "AB12CD34",
+            "session_prompt_delete",
+            "action: delete",
+            None,
+            true,
+        );
+        assert!(prompt.contains("AB12CD34 approve"));
+        assert!(prompt.contains("AB12CD34 deny"));
+        assert!(!prompt.contains("AB12CD34 always"));
+
+        let explicit_strict = super::build_approve_deny_approval_prompt_with_policy(
+            "AB12CD34", "shell", "ls", None, true,
+        );
+        assert!(!explicit_strict.contains("AB12CD34 always"));
     }
 
     #[test]
@@ -1862,6 +1975,7 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -1936,6 +2050,7 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -1953,6 +2068,46 @@ mod tests {
             "a consumed approval must not fall through after its receiver closes"
         );
         assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_always_does_not_consume_session_prompt_approval() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        pending.lock().await.insert(
+            "approval-id".to_string(),
+            PendingApproval {
+                sender: tx,
+                destination: "room-a".to_string(),
+                tool_name: "session_prompt_set".to_string(),
+                strict_session_prompt_approval: true,
+            },
+        );
+
+        let resolution = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::AlwaysApprove,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(resolution, PendingApprovalResolution::Rejected);
+        assert!(pending.lock().await.contains_key("approval-id"));
+        assert!(rx.try_recv().is_err());
+
+        let resolution = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::Approve,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(resolution, PendingApprovalResolution::Resolved);
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
     }
 
     #[test]

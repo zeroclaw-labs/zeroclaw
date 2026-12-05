@@ -28,12 +28,26 @@ impl StreamTextGuard {
         }
     }
 
+    pub(crate) fn for_strict_text() -> Self {
+        Self {
+            inner: zeroclaw_tool_call_parser::StreamTextGuard::for_strict_text(),
+        }
+    }
+
+    pub(crate) fn finish_with_context(&mut self, response: &str) -> Option<String> {
+        self.inner.finish_with_context(
+            response,
+            crate::agent::prompt::special_token_session_prompt_invocation,
+        )
+    }
+
     pub(crate) fn push(&mut self, chunk: &str) -> Option<String> {
         self.inner.push(chunk)
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(&mut self) -> Option<String> {
-        self.inner.finish()
+        self.finish_with_context("")
     }
 
     pub(crate) fn suppressed_protocol(&self) -> bool {
@@ -268,7 +282,7 @@ mod stream_text_guard_tests {
                 forwarded.push_str(&text);
             }
         }
-        if let Some(tail) = guard.finish() {
+        if let Some(tail) = guard.finish_with_context(&chunks.concat()) {
             forwarded.push_str(&tail);
         }
         forwarded
@@ -279,6 +293,32 @@ mod stream_text_guard_tests {
     /// and whole-delta outcomes can be compared for equality.
     fn guard_outcome(chunks: &[&str]) -> (String, bool, Option<ProtocolSuppressionDiagnostic>) {
         guard_outcome_with(chunks, guard_with_tool)
+    }
+
+    #[test]
+    fn special_token_opening_delimiter_is_buffered_at_each_split() {
+        let opener = zeroclaw_tool_call_parser::SPECIAL_TOKEN_TOOL_CALL_OPEN;
+        for split in 0..=opener.len() {
+            let first = format!("Ordinary prose. {}", &opener[..split]);
+            let second = format!(
+                "{}fixture_tool(value='neutral')<|tool_call_end|>",
+                &opener[split..]
+            );
+            let (visible, suppressed, _) = guard_outcome(&[&first, &second]);
+            assert_eq!(visible, "Ordinary prose. ", "split {split}");
+            assert!(suppressed, "split {split}");
+        }
+        assert_eq!(guard_outcome(&["Value <", " 10"]).0, "Value < 10");
+        let literal = format!("The delimiter `{opener}` marks a tool call.");
+        assert_eq!(guard_outcome(&[&literal]).0, literal);
+    }
+
+    #[test]
+    fn strict_text_releases_a_disproved_delimiter_before_finish() {
+        let mut guard = StreamTextGuard::for_strict_text();
+        assert_eq!(guard.push("Value <").as_deref(), Some("Value "));
+        assert_eq!(guard.push(" 10").as_deref(), Some("< 10"));
+        assert!(!guard.suppressed_protocol());
     }
 
     /// The same scenario through a differently constructed guard, so
