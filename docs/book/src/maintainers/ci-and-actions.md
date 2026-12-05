@@ -9,6 +9,10 @@ Every workflow lives in `.github/workflows/`. The sections below group them by t
 Fires on every PR targeting `master` and on trusted pushes to `master`.
 Composite job with multiple matrix legs:
 
+Optional channel legs run their named feature without default channels. Signal
+and Slack have dedicated runtime tests, including transport approval handling;
+the `ci-all` lint build alone only proves those tests compile.
+
 - **fmt**: `cargo fmt --all -- --check`
 - **history-guard**: fetches the whole commit graph as a treeless clone
   (`filter: tree:0`: every commit, without the trees and blobs behind them)

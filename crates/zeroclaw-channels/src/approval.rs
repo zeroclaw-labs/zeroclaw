@@ -179,6 +179,7 @@ impl ApprovalRegistration for PendingApproval {
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-matrix",
+    feature = "channel-lark",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
@@ -195,6 +196,7 @@ pub(crate) enum PendingApprovalResolution {
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-matrix",
+    feature = "channel-lark",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
@@ -211,6 +213,7 @@ impl PendingApprovalResolution {
 /// operation supplied by the receiving adapter, rather than stored policy.
 #[cfg(any(
     test,
+    feature = "channel-lark",
     feature = "channel-discord",
     feature = "channel-signal",
     feature = "channel-slack",
@@ -226,13 +229,14 @@ pub(crate) struct PendingApprovalReply<'a> {
 
 #[cfg(any(
     test,
+    feature = "channel-lark",
     feature = "channel-discord",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
 ))]
 impl PendingApprovalReply<'_> {
-    fn rejection_evidence(&self) -> serde_json::Value {
+    pub(crate) fn rejection_evidence(&self) -> serde_json::Value {
         serde_json::json!({
             "request_id": self.token, "destination": self.destination,
             "actor": self.actor, "response": self.response,
@@ -242,6 +246,7 @@ impl PendingApprovalReply<'_> {
 
 #[cfg(any(
     test,
+    feature = "channel-lark",
     feature = "channel-discord",
     feature = "channel-signal",
     feature = "channel-slack",
@@ -353,6 +358,50 @@ pub(crate) async fn resolve_pending_approval(
         return Ok((PendingApprovalResolution::NotFound, None));
     };
     drop(entries);
+    let tool_name = entry.tool_name;
+    let resolution = deliver_approval_reply(
+        ApprovalReplySink {
+            audit: entry.audit,
+            sender: entry.sender,
+        },
+        reply,
+        authorize,
+    )
+    .await?;
+    Ok((
+        resolution,
+        (resolution == PendingApprovalResolution::Resolved).then_some(tool_name),
+    ))
+}
+
+#[cfg(any(
+    test,
+    feature = "channel-lark",
+    feature = "channel-discord",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
+pub(crate) struct ApprovalReplySink {
+    pub(crate) audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
+    pub(crate) sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
+}
+
+/// Deliver through the original reply sink only after persistence and current
+/// authorization. Each adapter retains ownership of its registry and UI state.
+#[cfg(any(
+    test,
+    feature = "channel-lark",
+    feature = "channel-discord",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
+pub(crate) async fn deliver_approval_reply(
+    entry: ApprovalReplySink,
+    reply: PendingApprovalReply<'_>,
+    authorize: impl Fn() -> bool + Send,
+) -> anyhow::Result<PendingApprovalResolution> {
     if entry.sender.is_closed() {
         if let Some(audit) = entry.audit {
             audit
@@ -360,9 +409,10 @@ pub(crate) async fn resolve_pending_approval(
                     "receiver_closed".into(),
                     reply.rejection_evidence(),
                 )
-                .await?;
+                .await
+                .map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
         }
-        return Ok((PendingApprovalResolution::ReceiverClosed, None));
+        return Ok(PendingApprovalResolution::ReceiverClosed);
     }
     let reply_event_id = if let Some(audit) = &entry.audit {
         match audit
@@ -400,7 +450,7 @@ pub(crate) async fn resolve_pending_approval(
             let _ = entry.sender.send(Err(waiter_error));
             return Err(handler_error);
         }
-        return Ok((PendingApprovalResolution::Rejected, None));
+        return Ok(PendingApprovalResolution::Rejected);
     }
     if entry
         .sender
@@ -410,7 +460,7 @@ pub(crate) async fn resolve_pending_approval(
         ))
         .is_ok()
     {
-        Ok((PendingApprovalResolution::Resolved, Some(entry.tool_name)))
+        Ok(PendingApprovalResolution::Resolved)
     } else {
         if let Some(audit) = entry.audit {
             audit
@@ -418,9 +468,10 @@ pub(crate) async fn resolve_pending_approval(
                     "receiver_closed".into(),
                     reply.rejection_evidence(),
                 )
-                .await?;
+                .await
+                .map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
         }
-        Ok((PendingApprovalResolution::ReceiverClosed, None))
+        Ok(PendingApprovalResolution::ReceiverClosed)
     }
 }
 

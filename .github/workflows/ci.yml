@@ -1677,6 +1677,10 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-wechat --lib wechat::"
           - name: Lark
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-lark --lib lark::"
+          - name: Signal
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-signal --lib signal::"
+          - name: Slack
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-slack --lib slack::"
           - name: Matrix
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-matrix --lib matrix::"
           - name: MQTT
