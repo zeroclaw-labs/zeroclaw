@@ -61,6 +61,16 @@ const MAX_VERIFIER_REASON_CHARS: usize = 2_000;
 const MAX_VERIFIER_BLOCKERS: usize = 16;
 const MAX_VERIFIER_BLOCKER_MESSAGE_CHARS: usize = 2_000;
 const LIFECYCLE_PERSISTENCE_FAILED: &str = "lifecycle_persistence_failed";
+#[derive(Debug)]
+struct GoalCheckpointPersistence;
+
+impl std::fmt::Display for GoalCheckpointPersistence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not save stopped Goal history")
+    }
+}
+
+impl std::error::Error for GoalCheckpointPersistence {}
 /// Maximum UTF-8 bytes accepted before parsing a verifier response.
 const MAX_VERIFIER_RESPONSE_BYTES: usize = 1_048_576;
 /// Maximum compact-JSON bytes retained for one blocker payload.
@@ -71,6 +81,7 @@ pub(super) const MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES: usize = 4_096;
 pub enum GoalExecutionOutcome {
     Completed,
     VerifierBlocked,
+    PausedForLocalStop,
     /// The admitted operation settled after its exact task/epoch was fenced.
     Fenced,
 }
@@ -3699,16 +3710,52 @@ impl GoalExecutionEngine {
                     Arc::clone(&self.registry),
                     scope.clone(),
                     async {
-                        let parent_result = lease
-                            .run_parent_turn(
-                                &operation_scope,
-                                GoalParentTurn {
-                                    kind: parent_turn_kind,
-                                    objective: objective.to_owned(),
-                                    working_history: std::mem::take(&mut working_history),
-                                },
-                            )
+                        let (parent_result, checkpoint_rows) = super::GOAL_PARENT_CHECKPOINT_ROWS
+                            .scope(std::cell::RefCell::new(Some(Vec::new())), async {
+                                let parent_result = lease
+                                    .run_parent_turn(
+                                        &operation_scope,
+                                        GoalParentTurn {
+                                            kind: parent_turn_kind,
+                                            objective: objective.to_owned(),
+                                            working_history: std::mem::take(&mut working_history),
+                                        },
+                                    )
+                                    .await;
+                                let rows =
+                                    super::GOAL_PARENT_CHECKPOINT_ROWS.with(|rows| rows.take());
+                                (parent_result, rows)
+                            })
                             .await;
+                        if let Err(error) = &parent_result
+                            && super::local_parent_stop(error).is_some()
+                        {
+                            if let Err(pairing) =
+                                crate::tool_pairing::ensure_goal_tool_pairing_clean()
+                            {
+                                return (parent_result, Err(pairing));
+                            }
+                            let Some(checkpoint_rows) = checkpoint_rows else {
+                                return (
+                                    parent_result,
+                                    Err(anyhow::Error::msg(
+                                        "Goal parent ran work outside its paired tool checkpoint",
+                                    )),
+                                );
+                            };
+                            if !checkpoint_rows.is_empty()
+                                && let Err(persistence) = lease
+                                    .append_stopped_parent_checkpoint(&checkpoint_rows)
+                                    .await
+                            {
+                                // Keep the batch marker: recovery must not infer
+                                // that a partial checkpoint can be replayed.
+                                return (
+                                    parent_result,
+                                    Err(persistence.context(GoalCheckpointPersistence)),
+                                );
+                            }
+                        }
                         let pairing_result =
                             crate::tool_pairing::finalize_goal_tool_pairing().await;
                         (parent_result, pairing_result)
@@ -3786,6 +3833,55 @@ impl GoalExecutionEngine {
                     {
                         return Ok(outcome);
                     }
+                    if let Some(kind) = super::local_parent_stop(&parent_error) {
+                        self.require_complete_accounting(
+                            scope,
+                            accountant.as_ref(),
+                            &mut error_report,
+                        )
+                        .await?;
+                        if self.exact_running_task_or_fenced(scope).await?.is_none() {
+                            return Ok(GoalExecutionOutcome::Fenced);
+                        }
+                        let transition = self
+                            .registry
+                            .pause_session_goal(
+                                scope.task_id(),
+                                scope.session_id(),
+                                scope.execution_epoch(),
+                                GoalPauseState {
+                                    reason: kind.pause_reason(),
+                                    description: None,
+                                    blockers: Vec::new(),
+                                },
+                            )
+                            .await;
+                        match transition {
+                            Ok(GoalTransitionResult::Applied) => {
+                                lease
+                                    .publish_goal_notice(GoalExecutionNotice::PausedForLocalStop(
+                                        kind,
+                                    ))
+                                    .await?;
+                                return Ok(GoalExecutionOutcome::PausedForLocalStop);
+                            }
+                            Ok(GoalTransitionResult::Stale | GoalTransitionResult::Missing)
+                                if self.exact_running_task_or_fenced(scope).await?.is_none() =>
+                            {
+                                return Ok(GoalExecutionOutcome::Fenced);
+                            }
+                            Ok(GoalTransitionResult::Stale | GoalTransitionResult::Missing) => {}
+                            Err(error) => {
+                                return Err(report_transition_error(
+                                    &mut error_report,
+                                    GoalAccountingFailure::preserving_primary_error(
+                                        parent_error,
+                                        error,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     let error = match self
                         .ordinary_spend_refusal_outcome(
                             parent_error,
@@ -3820,6 +3916,14 @@ impl GoalExecutionEngine {
                     return Err(error);
                 }
                 (Err(parent_error), Err(pairing_error)) => {
+                    if pairing_error.is::<GoalCheckpointPersistence>() {
+                        let transition = self.fail(scope, "candidate_persistence_failed").await;
+                        let error = match transition {
+                            Ok(()) => pairing_error,
+                            Err(transition) => pairing_error.context(format!("{transition:#}")),
+                        };
+                        return Err(report_transition_error(&mut error_report, error));
+                    }
                     let transition = self.fail(scope, "goal_tool_pairing_incomplete").await;
                     let context = match &transition {
                         Err(error) => format!(

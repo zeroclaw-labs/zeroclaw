@@ -257,7 +257,7 @@ pub(super) async fn assert_recall_scenario(
                             assert_eq!(candidate, candidates[seen.len()]);
                             seen.push(candidate);
                         }
-                        SessionGoalUpdate::PausedForBlocker { session_id } if index == 0 => {
+                        SessionGoalUpdate::PausedForBlocker { session_id, .. } if index == 0 => {
                             assert_eq!(session_id, SESSION_ID);
                             break;
                         }

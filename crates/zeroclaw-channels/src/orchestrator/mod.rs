@@ -4471,15 +4471,19 @@ fn append_sender_turn_inner(
     // The durable transcript still owns its breadcrumb; only the capped
     // cache lost it. Do not infer ownership from a successor's matching text.
     if owned_breadcrumb && front_evicted {
-        let mut flags = ctx
-            .history_crumb_flags
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(flag) = flags.peek_mut(sender_key) {
-            *flag = false;
-        }
+        clear_cached_sender_breadcrumb(ctx, sender_key);
     }
     Some(retained)
+}
+
+fn clear_cached_sender_breadcrumb(ctx: &ChannelRuntimeContext, sender_key: &str) {
+    let mut flags = ctx
+        .history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(flag) = flags.peek_mut(sender_key) {
+        *flag = false;
+    }
 }
 
 /// The user-configured max_history_messages, falling back to
@@ -4537,14 +4541,21 @@ fn append_bound_exchange(
 
     if kept > 0 {
         let max_history = channel_history_cap(ctx);
-        let mut histories = ctx
-            .conversation_histories
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
-        turns.extend(messages[..kept].iter().cloned());
-        while turns.len() > max_history {
-            turns.remove(0);
+        let front_evicted = {
+            let mut histories = ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
+            turns.extend(messages[..kept].iter().cloned());
+            let front_evicted = turns.len() > max_history;
+            while turns.len() > max_history {
+                turns.remove(0);
+            }
+            front_evicted
+        };
+        if front_evicted {
+            clear_cached_sender_breadcrumb(ctx, sender_key);
         }
     }
 
@@ -12309,6 +12320,9 @@ fn render_goal_projection(projection: &zeroclaw_goal::GoalStatusProjection) -> S
                 GoalPauseReason::BudgetExhausted => "goal-mode-pause-reason-budget-exhausted",
                 GoalPauseReason::BudgetUnavailable => "goal-mode-pause-reason-budget-unavailable",
                 GoalPauseReason::DaemonRestart => "goal-mode-pause-reason-daemon-restarted",
+                GoalPauseReason::ContextWindow => "goal-mode-pause-reason-context-window",
+                GoalPauseReason::PendingToolApproval => "goal-mode-pause-reason-tool-approval",
+                GoalPauseReason::IdenticalToolOutput => "goal-mode-pause-reason-tool-repetition",
             })
         })
         .unwrap_or_else(|| channel_runtime_cli_string("goal-mode-none"));
@@ -21003,6 +21017,32 @@ fn bound_exchange_survives_a_concurrent_channel_turns_trim_resync() {
         reloaded.len() == expected.len() && reloaded.iter().zip(&expected).all(|(a, b)| same(a, b)),
         "the durable transcript must agree with the cache: got {reloaded:?}"
     );
+}
+
+/// A cold Matrix history read retains both rows of a checkpointed tool exchange.
+#[cfg(test)]
+#[test]
+fn stopped_goal_checkpoint_survives_matrix_history_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
+    let sender = "matrix_goal_checkpoint_fixture";
+    let before = test_channel_ctx_with_backend(store.clone());
+    assert!(
+        append_sender_turn_durably(before.as_ref(), sender, ChatMessage::user("run the check"))
+            .is_some()
+    );
+    let pair = [
+        ChatMessage::assistant("fixture tool call"),
+        ChatMessage::tool(r#"{"tool_call_id":"fixture","content":"already ran","attachments":[]}"#),
+    ];
+    append_bound_exchange(before.as_ref(), sender, &pair).unwrap();
+    let after = test_channel_ctx_with_backend(store);
+    let (restored, _) = read_goal_canonical_history(after.as_ref(), sender).unwrap();
+    assert_eq!(restored.len(), 3);
+    for (actual, expected) in restored[1..].iter().zip(&pair) {
+        assert_eq!(actual.role, expected.role);
+        assert_eq!(actual.content, expected.content);
+    }
 }
 
 /// The bound exchange lands as one contiguous pair between a channel turn's

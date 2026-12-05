@@ -32,6 +32,98 @@ impl Tool for ReceiptTool {
 /// Fixed verdicts isolate presentation and persistence from model judgment.
 pub(super) struct ReceiptResponses;
 
+/// Exercise the production identical-output detector with billable mock
+/// responses and four distinct tool calls that all return the same result.
+#[derive(Default)]
+pub(super) struct LocalStopResponses(AtomicUsize);
+
+impl Respond for LocalStopResponses {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "goal-worker", "a local stop must not verify");
+        let index = self.0.fetch_add(1, Ordering::SeqCst);
+        assert!(index < 4, "no successor model call after the stop");
+        let call = json!({"id":format!("repeat-{index}"),"type":"function",
+            "function":{"name":TOOL_NAME,"arguments":"{}"}});
+        let usage = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12});
+        if body["stream"] == true {
+            let mut call = call;
+            call["index"] = json!(0);
+            let chunk =
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":null}]});
+            let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            let totals = json!({"choices":[],"usage":usage});
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!(
+                    "data: {chunk}\n\ndata: {finish}\n\ndata: {totals}\n\ndata: [DONE]\n\n"
+                ))
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices":[{"message":{"role":"assistant","content":null,"tool_calls":[call]},"finish_reason":"tool_calls"}],
+                "usage":usage
+            }))
+        }
+    }
+}
+
+/// Both native transports preserve the original error, then publish the
+/// typed pause only after all executed tool results are durable.
+pub(super) async fn assert_local_stop(
+    fixture: &ActiveGoalFixture,
+    transport: &mut GoalTestTransport,
+    remote: bool,
+) {
+    let tui_sig = fixture.context.tui_registry.sign(TUI_ID).unwrap();
+    transport.send("initialize", json!({"protocol_version":1,"tui_id":TUI_ID,"tui_sig":tui_sig,"auth_token":remote.then_some("zc_goal_test")}), 1).await;
+    assert_eq!(transport.receive().await["id"], 1);
+    transport.send("session/goal", json!({"session_id":SESSION_ID,"command":"/goal start --unlimited Verify the repeated output safeguard."}), 2).await;
+    let admitted = transport.receive().await;
+    assert_eq!(admitted["id"], 2);
+    assert!(admitted["error"].is_null(), "{admitted}");
+    let mut diagnostics = 0;
+    loop {
+        let frame = transport.receive().await;
+        match frame["method"].as_str() {
+            Some("session/update") => {
+                if let SessionUpdateEvent::TurnComplete {
+                    outcome, content, ..
+                } = serde_json::from_value(frame["params"].clone()).unwrap()
+                {
+                    assert_eq!(outcome, super::super::types::TurnCompletionOutcome::Failed);
+                    assert!(content.contains("identical tool output"), "{content}");
+                    diagnostics += 1;
+                }
+            }
+            Some("session/goal_update") => {
+                let update: SessionGoalUpdate =
+                    serde_json::from_value(frame["params"].clone()).unwrap();
+                assert!(
+                    matches!(
+                        update,
+                        SessionGoalUpdate::PausedForBlocker {
+                            reason: Some(GoalPauseReasonWire::IdenticalToolOutput),
+                            ..
+                        }
+                    ),
+                    "{update:?}"
+                );
+                break;
+            }
+            other => panic!("unexpected frame {other:?}: {frame}"),
+        }
+    }
+    assert_eq!(diagnostics, 1);
+    let rows = fixture.backend.load(&format!("rpc_{SESSION_ID}"));
+    let results: Vec<_> = rows.iter().filter(|row| row.role == "tool").collect();
+    assert_eq!(results.len(), 4, "{rows:?}");
+    for (index, row) in results.into_iter().enumerate() {
+        assert!(row.content.contains(&format!("repeat-{index}")));
+        assert!(row.content.contains("fixed echo evidence"));
+    }
+    assert_eq!(fixture.server.received_requests().await.unwrap().len(), 4);
+}
+
 /// Reject an empty, fully accounted primary completion; retain the verifier route.
 pub(super) struct FallbackReceiptResponses;
 

@@ -2129,10 +2129,20 @@ impl Agent {
             provider_attempt_allowlist: policy.allowed_provider_refs.clone(),
             yield_to_steering: false,
         };
-        let pacing = zeroclaw_config::schema::PacingConfig {
+        let mut pacing = zeroclaw_config::schema::PacingConfig {
             loop_detection_enabled: false,
             ..zeroclaw_config::schema::PacingConfig::default()
         };
+        if crate::goal_accounting::GoalForegroundContext::current()
+            .is_some_and(|context| context.depth() == 0)
+        {
+            // Matrix already uses the configured identical-output guard.
+            // Share just those settings, without enabling a different loop
+            // detector or changing ordinary isolated-turn pacing.
+            let configured = self.turn_pacing();
+            pacing.loop_detection_min_elapsed_secs = configured.loop_detection_min_elapsed_secs;
+            pacing.loop_ignore_tools = configured.loop_ignore_tools;
+        }
         let approval_bridge: Option<Box<dyn zeroclaw_api::channel::Channel>> =
             self.channel_handles.ask_user.as_ref().map(|handles| {
                 Box::new(crate::agent::approval_bridge::AskUserApprovalBridge::new(

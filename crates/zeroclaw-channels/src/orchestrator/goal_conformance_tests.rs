@@ -48,9 +48,15 @@ enum SessionScenario {
     PlainThenAnswered,
     AnswerMatchesObjective,
     PrefixMatchesObjective,
+    LocalStop,
+    ApprovalStop,
 }
 
 impl SessionScenario {
+    fn is_local_stop(self) -> bool {
+        matches!(self, Self::LocalStop | Self::ApprovalStop)
+    }
+
     fn objective(self) -> &'static str {
         if self == Self::AnswerMatchesObjective {
             ANSWER
@@ -109,6 +115,19 @@ impl Channel for RecordingMatrix {
 
     async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    async fn request_approval(
+        &self,
+        _recipient: &str,
+        request: &zeroclaw_api::channel::ChannelApprovalRequest,
+    ) -> anyhow::Result<Option<zeroclaw_api::channel::ChannelApprovalResponse>> {
+        Ok((request.tool_name == "shell"
+            && request
+                .raw_arguments
+                .as_ref()
+                .is_some_and(|args| args["command"] == "pwd"))
+        .then_some(zeroclaw_api::channel::ChannelApprovalResponse::Deny))
     }
 
     fn supports_draft_updates(&self) -> bool {
@@ -178,6 +197,86 @@ impl Channel for RecordingMatrix {
 
 /// Script decisions solely for boundary testing, not live verifier evaluation.
 struct ModelResponses;
+
+struct RepeatResponses {
+    calls: std::sync::atomic::AtomicUsize,
+    approval: bool,
+}
+
+impl Respond for RepeatResponses {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "goal-worker");
+        let index = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (limit, name, args) = if self.approval {
+            (2, "shell", json!({"command":"pwd"}))
+        } else {
+            (4, "fixture_echo", json!({"sequence":index}))
+        };
+        assert!(
+            index < limit,
+            "no verifier or successor call after the local stop"
+        );
+        let call = json!({"id":format!("repeat-{index}"),"type":"function",
+            "function":{"name":name,"arguments":args.to_string()}});
+        let usage = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12});
+        if body["stream"] == true {
+            let mut call = call;
+            call["index"] = json!(0);
+            let chunk =
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":null}]});
+            let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            let totals = json!({"choices":[],"usage":usage});
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!(
+                    "data: {chunk}\n\ndata: {finish}\n\ndata: {totals}\n\ndata: [DONE]\n\n"
+                ))
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices":[{"message":{"role":"assistant","content":null,"tool_calls":[call]},"finish_reason":"tool_calls"}],
+                "usage":usage
+            }))
+        }
+    }
+}
+
+struct CheckpointEcho {
+    approval: bool,
+}
+zeroclaw_api::mock_tool_attribution!(CheckpointEcho);
+
+#[async_trait]
+impl zeroclaw_api::tool::Tool for CheckpointEcho {
+    fn name(&self) -> &str {
+        if self.approval {
+            "shell"
+        } else {
+            "fixture_echo"
+        }
+    }
+    fn description(&self) -> &str {
+        "Return fixed test evidence without side effects."
+    }
+    fn parameters_schema(&self) -> Value {
+        if self.approval {
+            json!({"type":"object","properties":{"command":{"type":"string"}}})
+        } else {
+            json!({"type":"object","properties":{"sequence":{"type":"integer"}}})
+        }
+    }
+    async fn execute(&self, _: Value) -> anyhow::Result<zeroclaw_api::tool::ToolResult> {
+        assert!(
+            !self.approval,
+            "A denied fixture shell call must not execute"
+        );
+        Ok(zeroclaw_api::tool::ToolResult {
+            success: true,
+            output: "fixed echo evidence".into(),
+            error: None,
+        })
+    }
+}
 
 impl Respond for ModelResponses {
     fn respond(&self, request: &Request) -> ResponseTemplate {
@@ -387,10 +486,20 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     }
     let tmp = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ModelResponses)
-        .mount(&server)
-        .await;
+    if scenario.is_local_stop() {
+        Mock::given(method("POST"))
+            .respond_with(RepeatResponses {
+                calls: Default::default(),
+                approval: scenario == SessionScenario::ApprovalStop,
+            })
+            .mount(&server)
+            .await;
+    } else {
+        Mock::given(method("POST"))
+            .respond_with(ModelResponses)
+            .mount(&server)
+            .await;
+    }
     let mut config = Config {
         data_dir: tmp.path().to_path_buf(),
         config_path: tmp.path().join("config.toml"),
@@ -412,12 +521,24 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     slot.wire_api = Some(WireApi::ChatCompletions);
     slot.model = Some("goal-worker".into());
     slot.live_pricing = false;
-    let agent_config = AliasedAgentConfig {
+    let mut agent_config = AliasedAgentConfig {
         enabled: true,
         channels: vec!["matrix.goal-test".into()],
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };
+    if scenario.is_local_stop() {
+        agent_config.risk_profile = "local-stop".into();
+        config.pacing.loop_detection_min_elapsed_secs = Some(0);
+        config.risk_profiles.insert(
+            "local-stop".into(),
+            zeroclaw_config::schema::RiskProfileConfig {
+                auto_approve: vec!["fixture_echo".into()],
+                always_ask: vec!["shell".into()],
+                ..Default::default()
+            },
+        );
+    }
     config.agents.insert("test".into(), agent_config.clone());
     config.channels.matrix.insert(
         "goal-test".into(),
@@ -452,6 +573,22 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     ctx.model = Arc::new(model);
     ctx.agent_cfg = Arc::new(agent_config);
     ctx.workspace_dir = Arc::new(tmp.path().to_path_buf());
+    if scenario.is_local_stop() {
+        ctx.pacing = config.pacing.clone();
+        ctx.max_tool_iterations = 6;
+        ctx.approval_manager = Arc::new(
+            zeroclaw_runtime::approval::ApprovalManager::for_non_interactive(
+                &config.risk_profiles["local-stop"],
+            ),
+        );
+        ctx.tools_registry = Arc::new(
+            zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                CheckpointEcho {
+                    approval: scenario == SessionScenario::ApprovalStop,
+                },
+            )]),
+        );
+    }
     ctx.prompt_config = Arc::new(config.clone());
     ctx.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
 
@@ -470,6 +607,50 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
         }
     }
     super::process_channel_message(context.clone(), start, CancellationToken::new()).await;
+    if scenario.is_local_stop() {
+        let (key, diagnostic, count, request_count) = if scenario == SessionScenario::ApprovalStop {
+            (
+                "goal-mode-paused-tool-approval",
+                "repeated prompt-required tool call",
+                1,
+                2,
+            )
+        } else {
+            (
+                "goal-mode-paused-tool-repetition",
+                "identical tool output",
+                4,
+                4,
+            )
+        };
+        wait_for_notice(&channel, key).await;
+        let notice = zeroclaw_runtime::i18n::get_required_cli_string(key);
+        {
+            let events = channel.events.lock().await;
+            let index = events.iter().position(|(_, text)| text == &notice).unwrap();
+            assert!(
+                events[..index].iter().any(|(kind, text)| {
+                    *kind == DeliveryKind::Message && text.contains(diagnostic)
+                }),
+                "{events:?}"
+            );
+        }
+        let rows = backend.load(&history_key);
+        let results: Vec<_> = rows.iter().filter(|row| row.role == "tool").collect();
+        assert_eq!(results.len(), count, "{rows:?}");
+        for (index, row) in results.into_iter().enumerate() {
+            assert!(row.content.contains(&format!("repeat-{index}")));
+            if scenario == SessionScenario::LocalStop {
+                assert!(row.content.contains("fixed echo evidence"));
+            }
+        }
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            request_count
+        );
+        shutdown_conformance_daemon(daemon).await;
+        return;
+    }
     wait_for_notice(&channel, "goal-mode-paused-blocked").await;
     assert!(channel.events.lock().await.iter().any(|(kind, text)| {
         *kind == DeliveryKind::Message
@@ -658,6 +839,12 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
         rows.iter()
             .any(|row| row["role"] == "user" && row["content"] == ANSWER)
     );
+    shutdown_conformance_daemon(daemon).await;
+}
+
+async fn shutdown_conformance_daemon(
+    daemon: tokio::task::JoinHandle<anyhow::Result<zeroclaw_runtime::daemon::DaemonExit>>,
+) {
     // This runs only in the isolated Unix child; it cannot signal the parent
     // test harness or any operator daemon. Exercise cooperative teardown.
     let status = tokio::process::Command::new("kill")
@@ -745,6 +932,30 @@ async fn assert_turn_delivery(
             "configured draft updates must survive: {events:?}"
         );
     }
+}
+
+#[tokio::test]
+/// Drive a real Matrix Goal/tool turn and verify durable pairing and native
+/// notice ordering after the identical-output safeguard.
+async fn identical_output_local_stop_over_matrix() {
+    scenario(
+        "orchestrator::goal_conformance_tests::identical_output_local_stop_over_matrix",
+        MatrixStreamMode::Off,
+        SessionScenario::LocalStop,
+    )
+    .await;
+}
+
+#[tokio::test]
+/// A repeated denied shell request must not execute. The original denial
+/// remains paired in history before the native notice is delivered.
+async fn approval_repeat_local_stop_over_matrix() {
+    scenario(
+        "orchestrator::goal_conformance_tests::approval_repeat_local_stop_over_matrix",
+        MatrixStreamMode::Off,
+        SessionScenario::ApprovalStop,
+    )
+    .await;
 }
 
 #[tokio::test]

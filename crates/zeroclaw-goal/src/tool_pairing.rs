@@ -189,7 +189,8 @@ impl GoalToolBatch {
     ///
     /// The durable marker remains until the enclosing parent turn exits and
     /// every admitted sequential or nested batch has settled. The paired rows
-    /// are process-local; V1 persists accepted candidates and resume responses.
+    /// are normally process-local; recoverable stops persist their verified
+    /// checkpoint before the enclosing parent clears this marker.
     pub fn settle(mut self) -> Result<()> {
         let mut active = self.pairing.active.lock();
         let active_batch = active
@@ -229,6 +230,32 @@ impl Drop for GoalToolBatch {
 /// Clear the marker when every admitted batch was paired and settled, whether
 /// the parent returned successfully or errored. Open or unpaired batches fail
 /// closed; the engine separately classifies errors and accounting completeness.
+pub(crate) fn ensure_goal_tool_pairing_clean() -> Result<()> {
+    if let Ok(pairing) = GOAL_TOOL_PAIRING.try_with(Clone::clone) {
+        let active = pairing.active.lock();
+        if let Some(batch) = active.as_ref() {
+            ensure_clean_batch(batch)?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_clean_batch(batch: &ActiveGoalToolBatch) -> Result<()> {
+    ensure!(
+        batch.open_batches == 0,
+        "Goal parent turn returned with an unfinished tool batch"
+    );
+    ensure!(
+        !batch.nested_pairing_failed,
+        "Goal parent turn returned with an unpaired tool batch"
+    );
+    ensure!(
+        !batch.settling,
+        "Goal parent turn attempted duplicate tool-pairing settlement"
+    );
+    Ok(())
+}
+
 pub async fn finalize_goal_tool_pairing() -> Result<()> {
     let Some(pairing) = GOAL_TOOL_PAIRING.try_with(Clone::clone).ok() else {
         return Ok(());
@@ -238,18 +265,7 @@ pub async fn finalize_goal_tool_pairing() -> Result<()> {
         let Some(active_batch) = active.as_mut() else {
             return Ok(());
         };
-        ensure!(
-            active_batch.open_batches == 0,
-            "Goal parent turn returned with an unfinished tool batch"
-        );
-        ensure!(
-            !active_batch.nested_pairing_failed,
-            "Goal parent turn returned with an unpaired tool batch"
-        );
-        ensure!(
-            !active_batch.settling,
-            "Goal parent turn attempted duplicate tool-pairing settlement"
-        );
+        ensure_clean_batch(active_batch)?;
         active_batch.settling = true;
         active_batch.batch_id.clone()
     };

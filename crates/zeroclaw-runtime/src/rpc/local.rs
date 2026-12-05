@@ -2363,6 +2363,19 @@ mod tests {
         .await;
     }
 
+    /// Prove the actual provider/tool loop pauses after persisting the tool
+    /// checkpoint, and delivers the error before the typed notice over IPC.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn identical_output_local_stop_over_local_ipc() {
+        active_goal_local_fixture(
+            "rpc::local::tests::identical_output_local_stop_over_local_ipc",
+            crate::rpc::goal_transport_test_support::OBJECTIVE,
+            crate::rpc::goal_transport_test_support::ResumeScenario::LocalStop,
+        )
+        .await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn goal_budget_control_waits_for_the_turn_over_local_ipc() {
@@ -6079,6 +6092,11 @@ mod tests {
                 == crate::rpc::goal_transport_test_support::ResumeScenario::Diagnostics =>
             {
                 ActiveGoalFixture::with_diagnostics(tmp.path()).await
+            }
+            None if scenario
+                == crate::rpc::goal_transport_test_support::ResumeScenario::LocalStop =>
+            {
+                ActiveGoalFixture::with_local_stop(tmp.path()).await
             }
             None if scenario
                 == crate::rpc::goal_transport_test_support::ResumeScenario::RecallNoneControl =>

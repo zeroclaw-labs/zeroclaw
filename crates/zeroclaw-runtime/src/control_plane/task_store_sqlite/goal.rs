@@ -1438,6 +1438,12 @@ impl GoalTaskRegistry for SqliteTaskStore {
         expected_epoch: i64,
         pause: GoalPauseState,
     ) -> Result<GoalTransitionResult> {
+        let require_clean_stop = matches!(
+            pause.reason,
+            GoalPauseReason::ContextWindow
+                | GoalPauseReason::PendingToolApproval
+                | GoalPauseReason::IdenticalToolOutput
+        );
         let reason = pause_reason_to_db(pause.reason)?;
         let blockers = blockers_to_db(&pause.blockers)?;
         let dispatch_gate = self.goal_dispatch_gates.gate(session_id).lock_owned().await;
@@ -1452,11 +1458,16 @@ impl GoalTaskRegistry for SqliteTaskStore {
                 AND execution_epoch < 9223372036854775807
                 AND EXISTS (
                     SELECT 1 FROM goal_tasks WHERE task_id = tasks.id
+                    AND (?4 = 0 OR (
+                        accounting_state = 'complete'
+                        AND pending_call_id IS NULL AND pending_call_epoch IS NULL
+                        AND pending_tool_batch_id IS NULL AND pending_tool_epoch IS NULL
+                    ))
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM goal_session_dispositions WHERE session_id = ?2
                 )",
-            params![task_id, session_id, expected_epoch,],
+            params![task_id, session_id, expected_epoch, require_clean_stop],
         )?;
         if updated == 0 {
             return transition_failure(&tx, task_id);
@@ -2524,6 +2535,60 @@ mod tests {
             .await
             .expect_err("legacy negative token limits must not inflate to u64");
         assert!(format!("{err:#}").contains("get goal task"));
+    }
+
+    #[tokio::test]
+    async fn local_stop_pause_cannot_commit_over_pending_tool_work() {
+        let store = SqliteTaskStore::new_in_memory().unwrap();
+        let mut task = rec("goal-local-stop", "main", 1, "boot-1");
+        task.kind = TaskKind::Goal;
+        let session = "rpc_local-stop";
+        let epoch = 1;
+        task.session_id = Some(session.to_owned());
+        task.execution_epoch = epoch;
+        assert_eq!(
+            store
+                .create_or_replace_session_goal(
+                    task,
+                    goal_record("goal-local-stop", "complete the paired tool work"),
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let pause = || GoalPauseState {
+            reason: GoalPauseReason::IdenticalToolOutput,
+            description: None,
+            blockers: Vec::new(),
+        };
+        assert_eq!(
+            store
+                .admit_pending_tool_batch("goal-local-stop", session, epoch, "batch")
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        assert_eq!(
+            store
+                .pause_session_goal("goal-local-stop", session, epoch, pause())
+                .await
+                .unwrap(),
+            GoalTransitionResult::Stale
+        );
+        assert_eq!(
+            store
+                .settle_pending_tool_batch("goal-local-stop", session, epoch, "batch")
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        assert_eq!(
+            store
+                .pause_session_goal("goal-local-stop", session, epoch, pause())
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
     }
 
     #[tokio::test]

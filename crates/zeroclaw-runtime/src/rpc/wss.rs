@@ -2399,6 +2399,17 @@ mod accept_error_tests {
         .await;
     }
 
+    /// WSS shares the same checkpoint and diagnostic ordering as native IPC.
+    #[tokio::test]
+    async fn identical_output_local_stop_over_wss() {
+        active_goal_wss_fixture(
+            "rpc::wss::accept_error_tests::identical_output_local_stop_over_wss",
+            crate::rpc::goal_transport_test_support::OBJECTIVE,
+            crate::rpc::goal_transport_test_support::ResumeScenario::LocalStop,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn goal_budget_control_waits_for_the_turn_over_wss() {
         exercise_goal_boundary_over_wss("/goal budget set --tokens 100", None).await;
@@ -6494,6 +6505,10 @@ mod accept_error_tests {
                 _,
                 crate::rpc::goal_transport_test_support::ResumeScenario::Diagnostics,
             ) => ActiveGoalFixture::with_diagnostics(tmp.path()).await,
+            GoalWssScenario::Continuity(
+                _,
+                crate::rpc::goal_transport_test_support::ResumeScenario::LocalStop,
+            ) => ActiveGoalFixture::with_local_stop(tmp.path()).await,
             GoalWssScenario::Continuity(
                 _,
                 crate::rpc::goal_transport_test_support::ResumeScenario::RecallNoneControl,

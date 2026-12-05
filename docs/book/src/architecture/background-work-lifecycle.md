@@ -102,6 +102,19 @@ the actual cause and fence continuation while safe admitted work drains; they
 never justify cancelling the underlying admitted operation to manufacture
 settlement. Ordinary client EOF is neither an external stop nor disposal.
 
+A locally oversized provider request, a repeated tool call still awaiting
+approval, or a repeated tool-output safeguard can stop a parent turn without
+terminating its Goal. Matrix and ZeroCode checkpoint completed paired tool
+rounds in the original session before committing the pause. The Goal keeps its
+usage and requires an explicit authorized resume. An incomplete checkpoint,
+unsettled accounting, or an unpaired tool batch does not permit this pause.
+Provider, verifier and protocol failures retain their terminal classification.
+Both Goal surfaces honor the configured identical-output threshold and ignored
+tools without enabling that safeguard when the threshold is unset.
+On Matrix the completed rows must fit its configured history cap with room for
+a resume response. A checkpoint exceeding that cap cannot establish replay
+safety, even when the tools returned results and usage accounting is complete.
+
 Graceful Reload and Shutdown both close execution admission and fence every
 registered host and held launch before waiting on any one host. Clean eligible
 Running Goals pause as DaemonRestart; paused, cancelled and genuine terminal

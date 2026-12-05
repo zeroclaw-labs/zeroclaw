@@ -782,6 +782,7 @@ impl ZeroCodeGoalExecutionLease {
     }
 
     async fn publish_parent_turn_failure(&self, error: &anyhow::Error) -> Result<()> {
+        let error = zeroclaw_goal::control::GoalLocalStop::native_error(error);
         if error.is::<super::dispatch::GoalRpcRefusal>() {
             return Ok(());
         }
@@ -1191,6 +1192,45 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
         Ok(())
     }
 
+    async fn append_stopped_parent_checkpoint(&mut self, rows: &[ChatMessage]) -> Result<()> {
+        let mut agent = self.admit_agent_effect().await?;
+        let session_key = format!("rpc_{}", self.raw_session_id()?);
+        let backend = self
+            .context
+            .session_backend
+            .as_ref()
+            .context("ZeroCode Goal checkpoint requires durable session history")?;
+        run_session_write(|| -> Result<()> {
+            // Restore the complete native transcript on a failed append;
+            // removing flat rows can also erase earlier reply identities.
+            let before = backend.try_load_transcript_rows(&session_key)?;
+            let breadcrumb = backend
+                .get_session_trim_breadcrumb(&session_key)?
+                .unwrap_or(false);
+            for row in rows {
+                if let Err(error) = backend.append(&session_key, row) {
+                    let rollback = backend.replace_transcript_rows_if_exists(
+                        &session_key,
+                        &before,
+                        breadcrumb,
+                    );
+                    return match rollback {
+                        Ok(true) => Err(error.into()),
+                        Ok(false) if before.is_empty() => Err(error.into()),
+                        Ok(false) => Err(anyhow::Error::new(error)
+                            .context("Goal checkpoint rollback lost the original session")),
+                        Err(rollback) => Err(anyhow::Error::new(error)
+                            .context(format!("Goal checkpoint rollback also failed: {rollback}"))),
+                    };
+                }
+            }
+            Ok(())
+        })
+        .context("persist stopped ZeroCode Goal parent checkpoint")?;
+        agent.seed_history(rows);
+        Ok(())
+    }
+
     async fn publish_goal_notice(&mut self, notice: GoalExecutionNotice) -> Result<()> {
         // A failed launch can be reconciled before its first recipient is attached.
         // Never replace a current or pending reader; delivery still checks live authority.
@@ -1219,6 +1259,16 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 "paused_for_blocker",
                 crate::rpc::types::SessionGoalUpdate::PausedForBlocker {
                     session_id: session_id.to_owned(),
+                    reason: None,
+                },
+            ),
+            GoalExecutionNotice::PausedForLocalStop(kind) => (
+                "paused_for_blocker",
+                crate::rpc::types::SessionGoalUpdate::PausedForBlocker {
+                    session_id: session_id.to_owned(),
+                    reason: Some(crate::rpc::types::goal_pause_reason_wire(
+                        kind.pause_reason(),
+                    )),
                 },
             ),
             GoalExecutionNotice::Failed(reason) => (

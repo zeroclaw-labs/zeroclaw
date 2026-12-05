@@ -534,6 +534,95 @@ pub struct GoalParentTurnResult {
     working_history: Vec<ChatMessage>,
 }
 
+/// A local stop produced at an Agent boundary that did not abandon a live
+/// model request or an unpaired tool batch. The enclosing Goal must still
+/// persist the checkpoint and settle accounting before it can pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalLocalStopKind {
+    /// The next provider request did not fit before dispatch.
+    ContextWindow,
+    /// A repeated tool request still lacked approval before dispatch.
+    PendingToolApproval,
+    /// The existing identical-output safeguard stopped a completed tool round.
+    IdenticalToolOutput,
+}
+
+impl GoalLocalStopKind {
+    /// Persisted rationale used by both status surfaces.
+    pub fn pause_reason(self) -> GoalPauseReason {
+        match self {
+            Self::ContextWindow => GoalPauseReason::ContextWindow,
+            Self::PendingToolApproval => GoalPauseReason::PendingToolApproval,
+            Self::IdenticalToolOutput => GoalPauseReason::IdenticalToolOutput,
+        }
+    }
+}
+
+fn local_parent_stop(error: &anyhow::Error) -> Option<GoalLocalStopKind> {
+    // A timeout, child error, or accounting wrapper may contain an inner
+    // local stop. Only the error returned directly by the parent qualifies.
+    error
+        .chain()
+        .next()?
+        .downcast_ref::<GoalLocalStop>()
+        .map(|stop| stop.kind)
+}
+
+/// Process-local evidence for a recoverable parent turn stop.
+#[derive(Debug)]
+pub struct GoalLocalStop {
+    pub kind: GoalLocalStopKind,
+    source: anyhow::Error,
+}
+
+impl GoalLocalStop {
+    /// Preserve the original turn failure together with the verified stop kind.
+    pub fn new(kind: GoalLocalStopKind, source: anyhow::Error) -> Self {
+        Self { kind, source }
+    }
+
+    /// Present the original diagnostic, without repeating it for the
+    /// bookkeeping wrapper. A surrounding timeout or other error stays intact.
+    pub fn native_error(error: &anyhow::Error) -> &anyhow::Error {
+        error
+            .chain()
+            .next()
+            .and_then(|cause| cause.downcast_ref::<Self>())
+            .map_or(error, |stop| &stop.source)
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static GOAL_PARENT_CHECKPOINT_ROWS: std::cell::RefCell<Option<Vec<ChatMessage>>>;
+}
+
+/// Stage exactly the freshly paired rows of a parent tool round. The
+/// controller discards them after an ordinary successful parent turn.
+pub fn record_goal_parent_checkpoint_rows(rows: &[ChatMessage]) {
+    let _ = GOAL_PARENT_CHECKPOINT_ROWS.try_with(|pending| {
+        if let Some(checkpoint) = pending.borrow_mut().as_mut() {
+            checkpoint.extend_from_slice(rows);
+        }
+    });
+}
+
+/// Mark the parent as having run work not represented by paired tool rounds.
+pub fn invalidate_goal_parent_checkpoint() {
+    drop(GOAL_PARENT_CHECKPOINT_ROWS.try_with(|pending| pending.take()));
+}
+
+impl std::fmt::Display for GoalLocalStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for GoalLocalStop {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 impl GoalParentTurnResult {
     /// Build a result from a complete ordinary Agent transcript.
     ///
@@ -756,6 +845,7 @@ mod goal_failure_reason_tests {
 pub enum GoalExecutionNotice {
     Completed,
     PausedForBlocker,
+    PausedForLocalStop(GoalLocalStopKind),
     Failed(GoalFailureReason),
 }
 
@@ -817,6 +907,16 @@ pub trait GoalSessionExecutionLease: Send {
     /// This method persists only: it must not re-render or re-deliver the
     /// candidate. Ordinary agent events remain the parent turn's responsibility.
     async fn append_parent_candidate(&mut self, candidate: String) -> Result<()>;
+
+    /// Persist the stopped parent's ordinary transcript delta before clearing
+    /// the tool-batch marker. Do not publish the rows as a candidate reply.
+    async fn append_stopped_parent_checkpoint(&mut self, rows: &[ChatMessage]) -> Result<()> {
+        anyhow::ensure!(
+            rows.is_empty(),
+            "Goal session driver cannot persist a stopped parent"
+        );
+        Ok(())
+    }
     /// Render an original Goal execution error through the surface's ordinary
     /// native error path and egress scrub. This does not persist history, call
     /// a model, publish a lifecycle notice, or spawn a delivery task.

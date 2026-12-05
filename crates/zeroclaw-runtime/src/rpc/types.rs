@@ -71,7 +71,7 @@ fn goal_status_with_objective(
 
 fn goal_status_wire(status: &zeroclaw_goal::control::GoalStatusProjection) -> GoalStatusWire {
     use zeroclaw_api::task::TaskStatus;
-    use zeroclaw_goal::task::{GoalAccountingState, GoalPauseReason};
+    use zeroclaw_goal::task::GoalAccountingState;
 
     GoalStatusWire {
         task_id: status.task_id.clone(),
@@ -94,17 +94,7 @@ fn goal_status_wire(status: &zeroclaw_goal::control::GoalStatusProjection) -> Go
             GoalAccountingState::Invalid => GoalAccountingStateWire::Invalid,
             GoalAccountingState::OutcomeUnknown => GoalAccountingStateWire::OutcomeUnknown,
         },
-        pause_reason: status.pause_reason.map(|reason| match reason {
-            GoalPauseReason::OperatorPaused => GoalPauseReasonWire::OperatorPaused,
-            GoalPauseReason::NeedsUserInput => GoalPauseReasonWire::NeedsUserInput,
-            GoalPauseReason::HumanEscalation => GoalPauseReasonWire::HumanEscalation,
-            GoalPauseReason::ExternalDependency => GoalPauseReasonWire::ExternalDependency,
-            GoalPauseReason::ProviderUnavailable => GoalPauseReasonWire::ProviderUnavailable,
-            GoalPauseReason::VerifierBlocked => GoalPauseReasonWire::VerifierBlocked,
-            GoalPauseReason::BudgetExhausted => GoalPauseReasonWire::BudgetExhausted,
-            GoalPauseReason::BudgetUnavailable => GoalPauseReasonWire::BudgetUnavailable,
-            GoalPauseReason::DaemonRestart => GoalPauseReasonWire::DaemonRestart,
-        }),
+        pause_reason: status.pause_reason.map(goal_pause_reason_wire),
         resumable: status.resumable,
         usage_totals: status
             .usage_totals
@@ -115,6 +105,26 @@ fn goal_status_wire(status: &zeroclaw_goal::control::GoalStatusProjection) -> Go
                 pricing_available: totals.pricing_available,
                 ledger_complete: totals.ledger_complete,
             }),
+    }
+}
+
+pub(crate) fn goal_pause_reason_wire(
+    reason: zeroclaw_goal::GoalPauseReason,
+) -> GoalPauseReasonWire {
+    use zeroclaw_goal::GoalPauseReason;
+    match reason {
+        GoalPauseReason::OperatorPaused => GoalPauseReasonWire::OperatorPaused,
+        GoalPauseReason::NeedsUserInput => GoalPauseReasonWire::NeedsUserInput,
+        GoalPauseReason::HumanEscalation => GoalPauseReasonWire::HumanEscalation,
+        GoalPauseReason::ExternalDependency => GoalPauseReasonWire::ExternalDependency,
+        GoalPauseReason::ProviderUnavailable => GoalPauseReasonWire::ProviderUnavailable,
+        GoalPauseReason::VerifierBlocked => GoalPauseReasonWire::VerifierBlocked,
+        GoalPauseReason::BudgetExhausted => GoalPauseReasonWire::BudgetExhausted,
+        GoalPauseReason::BudgetUnavailable => GoalPauseReasonWire::BudgetUnavailable,
+        GoalPauseReason::DaemonRestart => GoalPauseReasonWire::DaemonRestart,
+        GoalPauseReason::ContextWindow => GoalPauseReasonWire::ContextWindow,
+        GoalPauseReason::PendingToolApproval => GoalPauseReasonWire::PendingToolApproval,
+        GoalPauseReason::IdenticalToolOutput => GoalPauseReasonWire::IdenticalToolOutput,
     }
 }
 

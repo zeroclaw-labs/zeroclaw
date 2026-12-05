@@ -1537,6 +1537,9 @@
           "verifier_blocked",
           "budget_exhausted",
           "budget_unavailable",
+          "context_window",
+          "pending_tool_approval",
+          "identical_tool_output",
           "daemon_restarted"
         ],
         "type": "string"
@@ -4091,6 +4094,16 @@
             "properties": {
               "paused_for_blocker": {
                 "properties": {
+                  "reason": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/GoalPauseReasonWire"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "session_id": {
                     "type": "string"
                   }

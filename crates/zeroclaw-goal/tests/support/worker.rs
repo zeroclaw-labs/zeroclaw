@@ -34,6 +34,9 @@ struct Script {
     fail_notice: AtomicBool,
     fail_notice_once: AtomicBool,
     fail_parent: AtomicBool,
+    local_parent_stop: std::sync::Mutex<Option<zeroclaw_goal::control::GoalLocalStopKind>>,
+    stopped_parent_rows: std::sync::Mutex<Vec<ChatMessage>>,
+    fail_stopped_parent_checkpoint: AtomicBool,
     // Observe the actual lease-return error, not a native transport send or a
     // physical accounting result. Real surface/ledger proof remains separate.
     returned_parent_errors: std::sync::Mutex<Vec<String>>,
@@ -74,6 +77,9 @@ impl Default for Script {
             fail_notice: AtomicBool::new(false),
             fail_notice_once: AtomicBool::new(false),
             fail_parent: AtomicBool::new(false),
+            local_parent_stop: std::sync::Mutex::new(None),
+            stopped_parent_rows: std::sync::Mutex::new(Vec::new()),
+            fail_stopped_parent_checkpoint: AtomicBool::new(false),
             returned_parent_errors: std::sync::Mutex::new(Vec::new()),
             parent_accounting_error: std::sync::Mutex::new(None),
             verifier_accounting_error: std::sync::Mutex::new(None),
@@ -260,6 +266,17 @@ impl GoalSessionExecutionLease for WorkerLease {
                 .push(format!("{error:#}"));
             return Err(error);
         }
+        if let Some(kind) = self.script.local_parent_stop.lock().unwrap().take() {
+            zeroclaw_goal::control::record_goal_parent_checkpoint_rows(&[
+                ChatMessage::assistant("fixture tool call"),
+                ChatMessage::tool("fixture result"),
+            ]);
+            return Err(zeroclaw_goal::control::GoalLocalStop::new(
+                kind,
+                anyhow::Error::msg("fixture local stop"),
+            )
+            .into());
+        }
         if self.script.fail_parent.load(Ordering::SeqCst) {
             let error = anyhow::Error::msg("fixture parent failed after its lifecycle fence");
             self.script
@@ -278,6 +295,22 @@ impl GoalSessionExecutionLease for WorkerLease {
 
     async fn append_parent_candidate(&mut self, _candidate: String) -> Result<()> {
         self.script.published.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn append_stopped_parent_checkpoint(&mut self, rows: &[ChatMessage]) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .script
+                .fail_stopped_parent_checkpoint
+                .load(Ordering::SeqCst),
+            "fixture checkpoint write failed"
+        );
+        self.script
+            .stopped_parent_rows
+            .lock()
+            .unwrap()
+            .extend_from_slice(rows);
         Ok(())
     }
 
@@ -2382,6 +2415,62 @@ async fn managed_successor_publication_conflict_requires_fresh_explicit_resume()
         task_id
     );
     assert!(supervisor.try_retire().await);
+}
+
+#[tokio::test]
+async fn clean_local_parent_stops_pause_only_after_checkpoint_and_never_verify() {
+    use zeroclaw_goal::control::GoalLocalStopKind;
+    for kind in [
+        GoalLocalStopKind::ContextWindow,
+        GoalLocalStopKind::PendingToolApproval,
+        GoalLocalStopKind::IdenticalToolOutput,
+    ] {
+        for fail_checkpoint in [false, true] {
+            let (driver, ingress, registry, supervisor) = running_worker().await;
+            let task = registry.0.lock().unwrap().task.as_ref().unwrap().clone();
+            let scope = GoalExecutionScope::new(
+                task.id.clone(),
+                ingress.session_key().durable_id(),
+                task.execution_epoch,
+            )
+            .unwrap();
+            *driver.script.local_parent_stop.lock().unwrap() = Some(kind);
+            driver
+                .script
+                .fail_stopped_parent_checkpoint
+                .store(fail_checkpoint, Ordering::SeqCst);
+            driver.script.release.add_permits(1);
+            let outcome = tokio::time::timeout(Duration::from_secs(1), supervisor.drain(&scope))
+                .await
+                .unwrap();
+            assert_eq!(driver.script.parent_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(driver.script.verified.load(Ordering::SeqCst), 0);
+            let state = registry.0.lock().unwrap();
+            if fail_checkpoint {
+                assert!(outcome.is_err());
+                assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Failed);
+                assert_eq!(
+                    state.terminal_reason.as_deref(),
+                    Some("candidate_persistence_failed")
+                );
+                assert!(driver.script.stopped_parent_rows.lock().unwrap().is_empty());
+            } else {
+                outcome.unwrap();
+                assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Paused);
+                assert_eq!(
+                    state.goal.as_ref().unwrap().pause_reason,
+                    Some(kind.pause_reason())
+                );
+                let rows = driver.script.stopped_parent_rows.lock().unwrap();
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| row.content.as_str())
+                        .collect::<Vec<_>>(),
+                    ["fixture tool call", "fixture result"]
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

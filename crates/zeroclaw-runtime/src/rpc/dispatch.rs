@@ -24099,7 +24099,7 @@ pub(crate) mod connection_test_support {
                 SessionGoalUpdate::Completed { session_id } if !split => {
                     assert_eq!(session_id, sid)
                 }
-                SessionGoalUpdate::PausedForBlocker { session_id } if split => {
+                SessionGoalUpdate::PausedForBlocker { session_id, .. } if split => {
                     assert_eq!(session_id, sid)
                 }
                 other => panic!("unexpected verifier outcome: {other:?}"),

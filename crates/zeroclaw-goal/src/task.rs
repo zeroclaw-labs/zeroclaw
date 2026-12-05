@@ -307,6 +307,12 @@ pub enum GoalPauseReason {
     BudgetExhausted,
     /// An effective limit exists but canonical usage records are unavailable.
     BudgetUnavailable,
+    /// The next provider request was refused locally before dispatch.
+    ContextWindow,
+    /// A repeated prompt-required tool call was refused before dispatch.
+    PendingToolApproval,
+    /// A tool-output loop stopped after its paired work was checkpointed.
+    IdenticalToolOutput,
     /// The daemon stopped before the goal could finish and restart recovery
     /// chose not to auto-continue it.
     #[serde(rename = "daemon_restarted", alias = "daemon_restart")]
@@ -763,6 +769,9 @@ mod tests {
             GoalPauseReason::VerifierBlocked,
             GoalPauseReason::BudgetExhausted,
             GoalPauseReason::BudgetUnavailable,
+            GoalPauseReason::ContextWindow,
+            GoalPauseReason::PendingToolApproval,
+            GoalPauseReason::IdenticalToolOutput,
             GoalPauseReason::DaemonRestart,
         ];
         for reason in reasons {
@@ -775,6 +784,9 @@ mod tests {
                 GoalPauseReason::VerifierBlocked => "verifier_blocked",
                 GoalPauseReason::BudgetExhausted => "budget_exhausted",
                 GoalPauseReason::BudgetUnavailable => "budget_unavailable",
+                GoalPauseReason::ContextWindow => "context_window",
+                GoalPauseReason::PendingToolApproval => "pending_tool_approval",
+                GoalPauseReason::IdenticalToolOutput => "identical_tool_output",
                 GoalPauseReason::DaemonRestart => "daemon_restarted",
             };
             let serialized = serde_json::to_string(&reason).unwrap();

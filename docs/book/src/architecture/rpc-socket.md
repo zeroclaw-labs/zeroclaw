@@ -238,6 +238,8 @@ do not gain the field.
 The control-plane database upgrade adds an internal objective revision and
 retains previous Goal and audit rows. Preserve a pre-upgrade database snapshot
 if you may need to roll back to a binary that predates this schema.
+A binary predating the local-stop pause reasons cannot read Goals paused with
+those reasons. Restore a compatible snapshot before such a rollback.
 
 Goal output follows the client that currently holds the session once it has
 read the complete session history (a `session/messages` request without

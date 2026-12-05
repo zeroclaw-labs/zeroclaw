@@ -707,7 +707,7 @@ impl Peer {
         assert_eq!(frame["method"], "session/goal_update", "{frame}");
         let update = serde_json::from_value::<SessionGoalUpdate>(frame["params"].clone()).unwrap();
         match update {
-            SessionGoalUpdate::PausedForBlocker { session_id } if blocked => {
+            SessionGoalUpdate::PausedForBlocker { session_id, .. } if blocked => {
                 assert_eq!(session_id, REATTACH_SID)
             }
             SessionGoalUpdate::Completed { session_id } if !blocked => {

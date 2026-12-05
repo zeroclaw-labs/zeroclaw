@@ -299,7 +299,11 @@ rpc_type! {
             reply_occurrence: Option<String>,
         },
         Completed { session_id: String },
-        PausedForBlocker { session_id: String },
+        PausedForBlocker {
+            session_id: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            reason: Option<GoalPauseReasonWire>,
+        },
         Failed {
             session_id: String,
             reason: GoalFailureReasonWire,
@@ -422,6 +426,9 @@ rpc_type! {
         VerifierBlocked,
         BudgetExhausted,
         BudgetUnavailable,
+        ContextWindow,
+        PendingToolApproval,
+        IdenticalToolOutput,
         #[serde(rename = "daemon_restarted", alias = "daemon_restart")]
         DaemonRestart,
     }

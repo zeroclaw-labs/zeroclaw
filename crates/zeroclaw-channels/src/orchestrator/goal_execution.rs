@@ -896,6 +896,7 @@ async fn publish_matrix_goal_core_error(
     message: &ChannelMessage,
     error: &anyhow::Error,
 ) {
+    let error = zeroclaw_goal::control::GoalLocalStop::native_error(error);
     let Some(error_text) = matrix_goal_core_error_text(context, message, error) else {
         return;
     };
@@ -2198,10 +2199,33 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
         Ok(())
     }
 
+    async fn append_stopped_parent_checkpoint(&mut self, rows: &[ChatMessage]) -> Result<()> {
+        ensure!(
+            self.context.session_store.is_some(),
+            "Matrix Goal checkpoint requires durable session history"
+        );
+        ensure!(
+            rows.len() < super::channel_history_cap(self.context.as_ref()),
+            "Matrix history cannot retain the stopped Goal's tool checkpoint"
+        );
+        super::append_bound_exchange(self.context.as_ref(), &self.session_key.durable_id(), rows)
+    }
+
     async fn publish_goal_notice(&mut self, notice: GoalExecutionNotice) -> Result<()> {
         let key = match notice {
             GoalExecutionNotice::Completed => "goal-mode-completed",
             GoalExecutionNotice::PausedForBlocker => "goal-mode-paused-blocked",
+            GoalExecutionNotice::PausedForLocalStop(kind) => match kind {
+                zeroclaw_goal::control::GoalLocalStopKind::ContextWindow => {
+                    "goal-mode-paused-context-window"
+                }
+                zeroclaw_goal::control::GoalLocalStopKind::PendingToolApproval => {
+                    "goal-mode-paused-tool-approval"
+                }
+                zeroclaw_goal::control::GoalLocalStopKind::IdenticalToolOutput => {
+                    "goal-mode-paused-tool-repetition"
+                }
+            },
             GoalExecutionNotice::Failed(reason) => matrix_goal_failure_key(reason),
         };
         let channel = find_channel_for_message(&self.context.channels_by_name, &self.message)

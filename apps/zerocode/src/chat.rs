@@ -159,6 +159,9 @@ fn goal_projection_message(projection: &crate::wire::GoalStatusProjection) -> St
             "budget_exhausted" => crate::i18n::t("zc-goal-pause-reason-budget-exhausted"),
             "budget_unavailable" => crate::i18n::t("zc-goal-pause-reason-budget-unavailable"),
             "daemon_restarted" => crate::i18n::t("zc-goal-pause-reason-daemon-restarted"),
+            "context_window" => crate::i18n::t("zc-goal-pause-reason-context-window"),
+            "pending_tool_approval" => crate::i18n::t("zc-goal-pause-reason-tool-approval"),
+            "identical_tool_output" => crate::i18n::t("zc-goal-pause-reason-tool-repetition"),
             _ => crate::i18n::t("zc-goal-value-unknown"),
         })
         .unwrap_or_else(|| crate::i18n::t("zc-goal-value-none"));
@@ -261,7 +264,7 @@ fn notification_session_id(notif: &RpcNotification) -> Option<String> {
         "session/goal_update" => parse_goal_update(&notif.params).map(|update| match update {
             GoalUpdate::VerifiedCandidate { session_id, .. }
             | GoalUpdate::Completed { session_id }
-            | GoalUpdate::PausedForBlocker { session_id }
+            | GoalUpdate::PausedForBlocker { session_id, .. }
             | GoalUpdate::Failed { session_id, .. }
             | GoalUpdate::CommandFailed { session_id }
             | GoalUpdate::Lifecycle { session_id, .. } => session_id.to_string(),
@@ -287,6 +290,7 @@ enum GoalUpdate<'a> {
     },
     PausedForBlocker {
         session_id: &'a str,
+        reason: Option<&'a str>,
     },
     Failed {
         session_id: &'a str,
@@ -321,9 +325,14 @@ fn parse_goal_update(params: &serde_json::Value) -> Option<GoalUpdate<'_>> {
             })
         }
         "completed" if payload.len() == 1 => Some(GoalUpdate::Completed { session_id }),
-        "paused_for_blocker" if payload.len() == 1 => {
-            Some(GoalUpdate::PausedForBlocker { session_id })
-        }
+        "paused_for_blocker" if payload.len() == 1 => Some(GoalUpdate::PausedForBlocker {
+            session_id,
+            reason: None,
+        }),
+        "paused_for_blocker" if payload.len() == 2 => Some(GoalUpdate::PausedForBlocker {
+            session_id,
+            reason: Some(payload.get("reason")?.as_str()?),
+        }),
         "failed" => {
             if payload.len() != 2 {
                 return None;
@@ -3321,7 +3330,7 @@ impl Chat {
         let session_id = match &update {
             GoalUpdate::VerifiedCandidate { session_id, .. }
             | GoalUpdate::Completed { session_id }
-            | GoalUpdate::PausedForBlocker { session_id }
+            | GoalUpdate::PausedForBlocker { session_id, .. }
             | GoalUpdate::Failed { session_id, .. }
             | GoalUpdate::CommandFailed { session_id }
             | GoalUpdate::Lifecycle { session_id, .. } => *session_id,
@@ -3359,11 +3368,17 @@ impl Chat {
                     ))));
                 state.mark_dirty_append();
             }
-            GoalUpdate::PausedForBlocker { .. } => {
+            GoalUpdate::PausedForBlocker { reason, .. } => {
+                let key = match reason {
+                    Some("context_window") => "zc-goal-paused-context-window",
+                    Some("pending_tool_approval") => "zc-goal-paused-tool-approval",
+                    Some("identical_tool_output") => "zc-goal-paused-tool-repetition",
+                    _ => "zc-goal-paused-blocked",
+                };
                 state
                     .entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
-                        "zc-goal-paused-blocked",
+                        key,
                     ))));
                 state.mark_dirty_append();
             }
@@ -14798,6 +14813,28 @@ pub async fn open_editor_for_content(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_blocker_update_accepts_old_and_typed_local_pause_notices() {
+        let legacy = serde_json::json!({"paused_for_blocker":{"session_id":"fixture"}});
+        assert!(matches!(
+            parse_goal_update(&legacy),
+            Some(GoalUpdate::PausedForBlocker { reason: None, .. })
+        ));
+        for reason in [
+            "context_window",
+            "pending_tool_approval",
+            "identical_tool_output",
+        ] {
+            let current = serde_json::json!({
+                "paused_for_blocker":{"session_id":"fixture", "reason":reason}
+            });
+            assert!(matches!(
+                parse_goal_update(&current),
+                Some(GoalUpdate::PausedForBlocker {reason: Some(actual), ..}) if actual == reason
+            ));
+        }
+    }
 
     #[test]
     fn goal_catalogue_help_lists_commands() {
@@ -28715,6 +28752,12 @@ mod tests {
             "zc-goal-pause-reason-budget-exhausted",
             "zc-goal-pause-reason-budget-unavailable",
             "zc-goal-pause-reason-daemon-restarted",
+            "zc-goal-pause-reason-context-window",
+            "zc-goal-pause-reason-tool-approval",
+            "zc-goal-pause-reason-tool-repetition",
+            "zc-goal-paused-context-window",
+            "zc-goal-paused-tool-approval",
+            "zc-goal-paused-tool-repetition",
             "zc-goal-value-unknown",
         ] {
             let value = crate::i18n::t(key);
@@ -29680,6 +29723,41 @@ mod tests {
             active_state(&mut chat).entries(),
             &[ChatEntry::AgentMessage("par".into())]
         );
+    }
+
+    /// A Goal-owned failed turn is shown once and followed by its localized
+    /// pause notice without putting ordinary chat into an error state.
+    #[tokio::test]
+    async fn local_stop_renders_native_goal_diagnostic_before_pause() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::AttachEntry, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        for (reason, key) in [
+            ("context_window", "zc-goal-paused-context-window"),
+            ("pending_tool_approval", "zc-goal-paused-tool-approval"),
+            ("identical_tool_output", "zc-goal-paused-tool-repetition"),
+        ] {
+            let error = "turn failed: fixture local stop";
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "turn_complete", "session_id": "sess-1", "outcome": "failed",
+                    "content": error, "goal_owned": true,
+                }),
+            );
+            chat.rpc.push_notification_for_test(
+                "session/goal_update",
+                serde_json::json!({
+                    "paused_for_blocker": {"session_id": "sess-1", "reason": reason},
+                }),
+            );
+            expected.push(ChatEntry::SystemMessage(error.into()));
+            expected.push(ChatEntry::SystemMessage(crate::i18n::t(key).into()));
+            chat.tick_transport_events();
+            let state = active_state(&mut chat);
+            assert_eq!(state.entries(), expected.as_slice());
+            assert!(state.last_error.is_none());
+        }
     }
 
     #[tokio::test]

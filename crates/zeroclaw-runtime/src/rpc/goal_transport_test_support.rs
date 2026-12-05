@@ -56,6 +56,7 @@ enum FixtureScript {
     FallbackReceipts,
     SwitchReceipts,
     RoutingControl,
+    LocalStop,
 }
 
 /// Exercise answer insertion separately from a resume without user input.
@@ -74,6 +75,7 @@ pub(crate) enum ResumeScenario {
     RoutingControl,
     OrdinarySwitchControl,
     OrdinaryFallbackControl,
+    LocalStop,
 }
 
 #[derive(Clone, Copy)]
@@ -288,6 +290,10 @@ impl zeroclaw_api::channel::Channel for GoalCapabilityStub {
 }
 
 impl ActiveGoalFixture {
+    pub(crate) async fn with_local_stop(path: &Path) -> Self {
+        Self::build_with_memory(path, None, None, false, FixtureScript::LocalStop).await
+    }
+
     pub(crate) async fn with_diagnostics(path: &Path) -> Self {
         // Install capture before native listeners create their execution spans.
         zeroclaw_log::try_install_capture_subscriber();
@@ -369,7 +375,12 @@ impl ActiveGoalFixture {
         let canonical_workspace = local_uid.map(|_| path.canonicalize().unwrap());
         let path = canonical_workspace.as_deref().unwrap_or(path);
         let server = MockServer::start().await;
-        if matches!(script, FixtureScript::RoutingControl) {
+        if matches!(script, FixtureScript::LocalStop) {
+            Mock::given(method("POST"))
+                .respond_with(receipts::LocalStopResponses::default())
+                .mount(&server)
+                .await;
+        } else if matches!(script, FixtureScript::RoutingControl) {
             Mock::given(method("POST"))
                 .respond_with(routing::RoutingResponses)
                 .mount(&server)
@@ -409,6 +420,9 @@ impl ActiveGoalFixture {
         config.goal.enabled = true;
         config.goal.verifier.model_provider = "openai.goal-test".into();
         config.goal.verifier.model = Some("goal-verifier".into());
+        if matches!(script, FixtureScript::LocalStop) {
+            config.pacing.loop_detection_min_elapsed_secs = Some(0);
+        }
         let provider = config
             .providers
             .models
@@ -567,7 +581,9 @@ impl ActiveGoalFixture {
                 )),
                 Box::new(receipts::ReceiptTool),
             ],
-            FixtureScript::Receipts | FixtureScript::FallbackReceipts => {
+            FixtureScript::Receipts
+            | FixtureScript::FallbackReceipts
+            | FixtureScript::LocalStop => {
                 vec![Box::new(receipts::ReceiptTool)]
             }
             _ => vec![],
@@ -586,7 +602,10 @@ impl ActiveGoalFixture {
             .observer(Arc::new(crate::observability::noop::NoopObserver))
             .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
             .workspace_dir(path.to_path_buf());
-        if matches!(script, FixtureScript::SwitchReceipts) {
+        if matches!(
+            script,
+            FixtureScript::SwitchReceipts | FixtureScript::LocalStop
+        ) {
             builder = builder.security(security).provider_switch_config(
                 crate::agent::agent::ProviderSwitchConfig {
                     config: Some(Arc::new(config.clone())),
@@ -1992,6 +2011,10 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
     }
     if scenario == ResumeScenario::Diagnostics {
         diagnostics::assert_diagnostics(fixture, transport, remote).await;
+        return;
+    }
+    if scenario == ResumeScenario::LocalStop {
+        receipts::assert_local_stop(fixture, transport, remote).await;
         return;
     }
     if scenario == ResumeScenario::OrdinarySwitchControl {

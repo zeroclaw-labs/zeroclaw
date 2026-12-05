@@ -2060,6 +2060,11 @@ fn stop_goal_batch_with_queued_actions(
     }
 }
 
+fn root_goal_turn() -> bool {
+    crate::goal_accounting::GoalForegroundContext::current()
+        .is_some_and(|context| context.depth() == 0)
+}
+
 fn run_tool_call_loop_impl<'a>(
     p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
@@ -3490,7 +3495,7 @@ async fn run_tool_call_loop_body<'a>(
         }
         let retained_tokens = dispatch_tokens(reported_population_estimated);
         if retained_tokens > model_context_window as u64 {
-            return Err(context_window_exceeded_error(
+            let error = context_window_exceeded_error(
                 (active_model_provider_name, provider_request_model),
                 active_context_limits,
                 retained_tokens,
@@ -3500,7 +3505,18 @@ async fn run_tool_call_loop_body<'a>(
                     crate::agent::history::estimate_system_floor_tokens(&provider_request_messages),
                     tool_schema_tokens,
                 ),
-            ));
+            );
+            return Err(
+                if root_goal_turn() && goal_phase.is_some_and(GoalToolPhase::clean) {
+                    zeroclaw_goal::control::GoalLocalStop::new(
+                        zeroclaw_goal::control::GoalLocalStopKind::ContextWindow,
+                        error,
+                    )
+                    .into()
+                } else {
+                    error
+                },
+            );
         }
 
         // Recovery must use the final dispatch population, never a snapshot
@@ -4293,6 +4309,7 @@ async fn run_tool_call_loop_body<'a>(
                 .await;
         }
 
+        let phase_before_preparation = *goal_phase;
         if let Some(phase) = goal_phase.as_mut() {
             phase.open();
             phase.validate(
@@ -4336,6 +4353,22 @@ async fn run_tool_call_loop_body<'a>(
                     executable_calls: Vec::new(),
                     stream_calls: Vec::new(),
                 }
+            }
+            Err(aborted)
+                if root_goal_turn()
+                    && phase_before_preparation.is_some_and(GoalToolPhase::clean)
+                    && zeroclaw_api::turn_stop::turn_stop(&aborted.error).is_some_and(|stop| {
+                        stop.code == zeroclaw_api::turn_stop::TurnStopCode::PromptRequiredRepeat
+                    }) =>
+            {
+                // The preparation branch abandoned every prepared executable
+                // slot; nothing in this batch reached tool dispatch.
+                *goal_phase = phase_before_preparation;
+                return Err(zeroclaw_goal::control::GoalLocalStop::new(
+                    zeroclaw_goal::control::GoalLocalStopKind::PendingToolApproval,
+                    aborted.error,
+                )
+                .into());
             }
             Err(aborted) => return Err(aborted.error),
         };
@@ -4847,6 +4880,7 @@ async fn run_tool_call_loop_body<'a>(
             ));
         }
 
+        let mut local_repetition_stop = None;
         if !cancelled_mid_batch
             && child_terminal_error.is_none()
             && repetition_guard.is_none()
@@ -4861,13 +4895,18 @@ async fn run_tool_call_loop_body<'a>(
                 turn_id,
             )
         {
-            return Err(stop_goal_batch_with_queued_actions(
-                &live_sop_queue,
-                *goal_phase,
-                error,
-            ));
+            if root_goal_turn() && goal_phase.is_some() {
+                local_repetition_stop = Some(error);
+            } else {
+                return Err(stop_goal_batch_with_queued_actions(
+                    &live_sop_queue,
+                    *goal_phase,
+                    error,
+                ));
+            }
         }
 
+        let paired_rows_start = turn_state.history.len();
         turn_state.append_tool_round(
             assistant_history_content,
             &native_tool_calls,
@@ -4881,6 +4920,25 @@ async fn run_tool_call_loop_body<'a>(
 
         if let Some(batch) = pending_goal_tool_batch {
             batch.settle()?;
+        }
+
+        if root_goal_turn() && goal_phase.is_some_and(GoalToolPhase::clean) {
+            zeroclaw_goal::control::record_goal_parent_checkpoint_rows(
+                &turn_state.history[paired_rows_start..],
+            );
+        }
+        if let Some(error) = local_repetition_stop {
+            let pending = std::collections::VecDeque::from(
+                crate::sop::executor::drain_live_actions(&live_sop_queue),
+            );
+            if !pending.is_empty() {
+                return Err(stop_goal_live_sop_actions(None, &pending, error));
+            }
+            return Err(zeroclaw_goal::control::GoalLocalStop::new(
+                zeroclaw_goal::control::GoalLocalStopKind::IdenticalToolOutput,
+                error,
+            )
+            .into());
         }
 
         // Pair the completed prefix and abandon only its unexecuted tail before
@@ -4930,6 +4988,11 @@ async fn run_tool_call_loop_body<'a>(
 
         let queued_sop_actions = crate::sop::executor::drain_live_actions(&live_sop_queue);
         if !queued_sop_actions.is_empty() {
+            // SOP continuation may change history independently of the
+            // enclosing tool round. That round alone cannot prove replay safety.
+            if root_goal_turn() {
+                zeroclaw_goal::control::invalidate_goal_parent_checkpoint();
+            }
             // Box the drive future: it inlines the full per-agent re-assembly
             // (a large async fn), which would otherwise inflate this loop's
             // stack-allocated future for every turn, SOP or not.
@@ -16351,6 +16414,44 @@ mod tool_lifecycle_abandonment_tests {
             events.push(event);
         }
         (result, events)
+    }
+
+    #[tokio::test]
+    async fn oversized_goal_prompt_is_a_local_stop_without_provider_dispatch() {
+        let sequence = Arc::new(Mutex::new(Vec::new()));
+        let provider = GateProvider(Arc::clone(&sequence));
+        let registry = registry_with(Vec::new());
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        for goal in [false, true] {
+            let mut history = vec![ChatMessage::user("fixture overflow ".repeat(250_000))];
+            let turn = run_scripted_loop_with_events(
+                &provider,
+                &registry,
+                &NoopObserver,
+                None,
+                &pacing,
+                "context-overflow-fixture",
+                false,
+                None,
+                &mut history,
+                1024,
+                None,
+                None,
+            );
+            let error = if goal {
+                scope_goal_phase_fixture(turn).await.unwrap_err()
+            } else {
+                turn.await.unwrap_err()
+            };
+            assert!(context_window_exceeded_from_error(&error).is_some());
+            assert_eq!(
+                error
+                    .downcast_ref::<zeroclaw_goal::control::GoalLocalStop>()
+                    .map(|stop| stop.kind),
+                goal.then_some(zeroclaw_goal::control::GoalLocalStopKind::ContextWindow)
+            );
+            assert!(sequence.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
