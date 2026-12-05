@@ -2212,9 +2212,23 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
     }
 
     async fn publish_goal_notice(&mut self, notice: GoalExecutionNotice) -> Result<()> {
-        let key = match notice {
+        let detail = match &notice {
+            GoalExecutionNotice::PausedForBlocker { detail } => detail.as_deref(),
+            _ => None,
+        }
+        .filter(|detail| {
+            let config = self.context.live_config.read();
+            let guarded = zeroclaw_providers::scrub_secret_patterns(detail);
+            let guarded = super::redact_channel_outbound_leaks(
+                &guarded,
+                &config.security.leak_detection,
+                super::OutboundContentFormat::PlainText,
+            );
+            RuntimeGoalDiagnosticTextGuard.guard_diagnostic_text(&guarded) == *detail
+        });
+        let key = match &notice {
             GoalExecutionNotice::Completed => "goal-mode-completed",
-            GoalExecutionNotice::PausedForBlocker => "goal-mode-paused-blocked",
+            GoalExecutionNotice::PausedForBlocker { .. } => "goal-mode-paused-blocked",
             GoalExecutionNotice::PausedForLocalStop(kind) => match kind {
                 zeroclaw_goal::control::GoalLocalStopKind::ContextWindow => {
                     "goal-mode-paused-context-window"
@@ -2226,14 +2240,23 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                     "goal-mode-paused-tool-repetition"
                 }
             },
-            GoalExecutionNotice::Failed(reason) => matrix_goal_failure_key(reason),
+            GoalExecutionNotice::Failed(reason) => matrix_goal_failure_key(*reason),
         };
+        let text = detail.map_or_else(
+            || zeroclaw_runtime::i18n::get_required_cli_string(key),
+            |detail| {
+                zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+                    "goal-mode-paused-blocked-detail",
+                    &[("detail", &super::render_matrix_goal_literal(detail))],
+                )
+            },
+        );
         let channel = find_channel_for_message(&self.context.channels_by_name, &self.message)
             .context("Matrix Goal channel is no longer available")?;
         channel
             .send(&zeroclaw_api::channel::SendMessage::reply_to(
                 &self.message,
-                zeroclaw_runtime::i18n::get_required_cli_string(key),
+                text,
             ))
             .await
             .context("deliver Matrix Goal lifecycle notice")

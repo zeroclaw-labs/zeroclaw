@@ -4121,6 +4121,31 @@
           },
           {
             "additionalProperties": false,
+            "description": "Optional safe display text sent after the compatible generic pause.",
+            "properties": {
+              "pause_blocker_detail": {
+                "properties": {
+                  "detail": {
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "session_id",
+                  "detail"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "pause_blocker_detail"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "properties": {
               "failed": {
                 "properties": {

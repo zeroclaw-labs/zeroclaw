@@ -1850,7 +1850,22 @@ async fn assert_running_objective_edit(
 ) {
     const ORIGINAL: &str = "Original running criterion";
     const REVISED: &str = "Revised running criterion";
+    const BLOCKER_DETAIL: &str = "Select which option should be applied.";
     let body = |request: &Request| serde_json::from_slice::<Value>(&request.body).unwrap();
+    Mock::given(method("POST"))
+        .and(move |request: &Request| body(request)["model"] == "goal-verifier")
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices":[{"message":{"role":"assistant","content":json!({
+                "decision":"blocked",
+                "reason":"User choice is required.",
+                "blockers":[{"kind":"needs_user_input","message":BLOCKER_DETAIL}]
+            }).to_string()},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}
+        })))
+        .with_priority(1)
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
     Mock::given(method("POST"))
         .and(move |request: &Request| {
             let body = body(request);
@@ -1906,6 +1921,7 @@ async fn assert_running_objective_edit(
 
     let mut queued = false;
     let mut updated = false;
+    let mut generic_pause_seen = false;
     let mut chunks = String::new();
     loop {
         let frame = transport.receive().await;
@@ -1937,7 +1953,22 @@ async fn assert_running_objective_edit(
                     assert!(queued);
                     updated = true;
                 }
-                SessionGoalUpdate::PausedForBlocker { .. } => break,
+                SessionGoalUpdate::PausedForBlocker { session_id, reason } => {
+                    assert_eq!(session_id, SESSION_ID);
+                    assert!(reason.is_none());
+                    assert_eq!(
+                        frame["params"],
+                        json!({"paused_for_blocker":{"session_id":SESSION_ID}})
+                    );
+                    assert_eq!(chunks, format!("{QUESTION}{QUESTION}"));
+                    generic_pause_seen = true;
+                }
+                SessionGoalUpdate::PauseBlockerDetail { session_id, detail } => {
+                    assert!(generic_pause_seen);
+                    assert_eq!(session_id, SESSION_ID);
+                    assert_eq!(detail, BLOCKER_DETAIL);
+                    break;
+                }
                 _ => {}
             }
         } else {

@@ -12257,8 +12257,13 @@ fn render_matrix_goal_objective(
     config: &zeroclaw_config::schema::LeakDetectionConfig,
 ) -> String {
     let objective = zeroclaw_runtime::security::scrub_goal_objective(objective, config);
-    let mut literal = String::with_capacity(objective.len());
-    for ch in objective.chars() {
+    let literal = render_matrix_goal_literal(&objective);
+    channel_runtime_cli_string_with_args("goal-mode-objective", &[("objective", &literal)])
+}
+
+fn render_matrix_goal_literal(text: &str) -> String {
+    let mut literal = String::with_capacity(text.len());
+    for ch in text.chars() {
         match ch {
             // Matrix scans for bracketed attachment markers before Markdown
             // processing, so a backslash alone is not enough here.
@@ -12271,7 +12276,7 @@ fn render_matrix_goal_objective(
             ch => literal.push(ch),
         }
     }
-    channel_runtime_cli_string_with_args("goal-mode-objective", &[("objective", &literal)])
+    literal
 }
 
 fn render_goal_projection(projection: &zeroclaw_goal::GoalStatusProjection) -> String {

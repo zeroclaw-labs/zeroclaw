@@ -304,6 +304,8 @@ rpc_type! {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             reason: Option<GoalPauseReasonWire>,
         },
+        /// Optional safe display text sent after the compatible generic pause.
+        PauseBlockerDetail { session_id: String, detail: String },
         Failed {
             session_id: String,
             reason: GoalFailureReasonWire,

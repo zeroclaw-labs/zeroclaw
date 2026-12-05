@@ -354,6 +354,12 @@ Provider and verifier-operation failures and genuinely incomplete accounting
 are also terminal under V1, not user-input pauses. Explicit operator pauses
 and daemon-restart recovery remain resumable; restart never auto-launches work.
 
+The verifier receives the declared objective and the worker's exact report,
+not the session history. If the objective refers to a plan or mission by
+shorthand, the worker reports the relevant requirements and results as
+evidence. Missing verifier context alone is not a user blocker. The worker
+asks the user directly about any decision required to finish.
+
 The agent's full response and ordinary visible events, including thinking,
 tool calls/results, drafts, text, and core errors, remain on their normal
 representation path.
@@ -363,7 +369,10 @@ lifecycle transition.
 Goal lifecycle notices supplement that output: start/resume precedes execution,
 and a blocker pause follows the agent's complete request. The pause rationale
 describes why execution stopped rather than replacing or paraphrasing the
-request. Matrix and ZeroCode share Goal decisions and transitions while using
+request. When safe and concise, the notice identifies the dependency needed
+to continue. Matrix displays that detail literally in the notice; newer
+ZeroCode clients show it after the compatible pause update.
+Matrix and ZeroCode share Goal decisions and transitions while using
 their native streaming, rendering, localization, and egress protections; the
 surfaces must not classify blockers or completion independently.
 Fluent catalogs and native rendering may differ, but status and transition

@@ -19,7 +19,11 @@ use zeroclaw_infra::{session_backend::SessionBackend, session_sqlite::SqliteSess
 
 const OBJECTIVE: &str = "Apply the selected option after asking the user to choose.";
 const QUESTION: &str = "Please choose option A or B before I continue.";
+const BLOCKER_DETAIL: &str = "Choose between [file:example.txt] and @room.";
+const LITERAL_BLOCKER_DETAIL: &str =
+    "Choose between &#91;file\\:example\\.txt\\] and @\u{200b}room\\.";
 const ANSWER: &str = "Choose A.\nKeep the second line unchanged.";
+const DETAILED_BLOCKER_NOTICE: &str = "goal-mode-paused-blocked-detail";
 const COMPLETION: &str = "Option A is applied; the declared Goal is complete.";
 const PREVIOUS_RESPONSE: &str = "The earlier request is complete.";
 
@@ -280,6 +284,12 @@ impl zeroclaw_api::tool::Tool for CheckpointEcho {
 
 impl Respond for ModelResponses {
     fn respond(&self, request: &Request) -> ResponseTemplate {
+        Self::with_blocker(request, QUESTION)
+    }
+}
+
+impl ModelResponses {
+    fn with_blocker(request: &Request, blocker: &str) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         let messages = body["messages"].as_array().unwrap();
         let answered = messages
@@ -296,7 +306,7 @@ impl Respond for ModelResponses {
             }) {
                 json!({"decision":"complete","reason":"The declared criterion is met.","blockers":[]}).to_string()
             } else {
-                json!({"decision":"blocked","reason":"User choice is required.","blockers":[{"kind":"needs_user_input","message":QUESTION}]}).to_string()
+                json!({"decision":"blocked","reason":"User choice is required.","blockers":[{"kind":"needs_user_input","message":blocker}]}).to_string()
             }
         } else if answered {
             COMPLETION.to_owned()
@@ -406,8 +416,19 @@ async fn isolated_phase<F>(
     );
 }
 
+fn fixture_notice(key: &str) -> String {
+    if key == DETAILED_BLOCKER_NOTICE {
+        zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            key,
+            &[("detail", LITERAL_BLOCKER_DETAIL)],
+        )
+    } else {
+        zeroclaw_runtime::i18n::get_required_cli_string(key)
+    }
+}
+
 async fn wait_for_notice(channel: &RecordingMatrix, key: &str) {
-    let notice = zeroclaw_runtime::i18n::get_required_cli_string(key);
+    let notice = fixture_notice(key);
     let delivered = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if channel
@@ -496,7 +517,7 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
             .await;
     } else {
         Mock::given(method("POST"))
-            .respond_with(ModelResponses)
+            .respond_with(|request: &Request| ModelResponses::with_blocker(request, BLOCKER_DETAIL))
             .mount(&server)
             .await;
     }
@@ -651,17 +672,19 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
         shutdown_conformance_daemon(daemon).await;
         return;
     }
-    wait_for_notice(&channel, "goal-mode-paused-blocked").await;
+    wait_for_notice(&channel, DETAILED_BLOCKER_NOTICE).await;
     assert!(channel.events.lock().await.iter().any(|(kind, text)| {
         *kind == DeliveryKind::Message
-            && text == "⏸️ Goal paused: resolution is required before it can continue."
+            && text.contains(LITERAL_BLOCKER_DETAIL)
+            && !text.contains("[file:")
+            && !text.contains("@room")
     }));
     assert_turn_delivery(
         &channel,
         mode,
         "goal-mode-started",
         QUESTION,
-        "goal-mode-paused-blocked",
+        DETAILED_BLOCKER_NOTICE,
     )
     .await;
     let plane = zeroclaw_runtime::control_plane::control_plane().unwrap();
@@ -698,13 +721,13 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
             CancellationToken::new(),
         )
         .await;
-        wait_for_notice(&channel, "goal-mode-paused-blocked").await;
+        wait_for_notice(&channel, DETAILED_BLOCKER_NOTICE).await;
         assert_turn_delivery(
             &channel,
             mode,
             "goal-mode-resumed",
             QUESTION,
-            "goal-mode-paused-blocked",
+            DETAILED_BLOCKER_NOTICE,
         )
         .await;
         let history = backend.load(&history_key);
@@ -901,7 +924,7 @@ async fn assert_turn_delivery(
             .count(),
         1
     );
-    let notice = zeroclaw_runtime::i18n::get_required_cli_string(notice);
+    let notice = fixture_notice(notice);
     let notice_index = events
         .iter()
         .position(|(kind, text)| *kind == DeliveryKind::Message && text == &notice)

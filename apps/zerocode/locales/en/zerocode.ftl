@@ -195,6 +195,7 @@ zc-goal-command-session-unavailable = ⚠️ This session is no longer available
 zc-goal-command-refused = ⚠️ The daemon refused this Goal command for this session.
 zc-goal-command-failed = ⚠️ Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs.
 zc-goal-paused-blocked = ⏸️ Goal paused: resolution is required before it can continue.
+zc-goal-pause-blocker-detail = Needed to continue: { $detail }
 zc-goal-status-running = running
 zc-goal-status-paused = paused
 zc-goal-status-completed = completed

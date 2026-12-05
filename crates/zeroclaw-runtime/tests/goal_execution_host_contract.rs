@@ -2776,7 +2776,10 @@ impl GoalSessionExecutionLease for UserInputExecutionLease {
         &mut self,
         notice: zeroclaw_goal::GoalExecutionNotice,
     ) -> anyhow::Result<()> {
-        if notice == zeroclaw_goal::GoalExecutionNotice::PausedForBlocker {
+        if matches!(
+            notice,
+            zeroclaw_goal::GoalExecutionNotice::PausedForBlocker { .. }
+        ) {
             self.events.lock().unwrap().push("paused");
         }
         Ok(())

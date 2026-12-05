@@ -166,7 +166,10 @@ Parent thinking, drafts, text, tool calls, results and errors retain the normal
 `session_unavailable` reply does not disclose a session's owner or Goal state;
 it is distinct from `no_current_goal`.
 Started/resumed notices precede execution; an agent's question precedes a
-verifier-blocked pause. The legacy `verified_candidate` update is a successful
+verifier-blocked pause. A concise blocker detail, when safe to display, arrives
+as a separate `pause_blocker_detail` update after the ordinary
+`paused_for_blocker` update. Clients that do not recognize the detail still
+receive the pause. The legacy `verified_candidate` update is a successful
 parent's presentation fallback after its ordinary event stream drains. It is
 not a verifier verdict or a persistence acknowledgement. A client that resumed
 while the parent was already running may use it to show the full response in

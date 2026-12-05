@@ -4321,6 +4321,7 @@ impl GoalExecutionEngine {
                     }
                 }
                 VerifierDecision::Blocked { reason, blockers } => {
+                    let detail = verifier_pause_notice_detail(&blockers, &candidate);
                     if let Err(error) = self.pause_verifier_blocked(scope, blockers).await {
                         log_verifier_diagnostic(
                             self.diagnostic_text_guard.as_deref(),
@@ -4347,7 +4348,7 @@ impl GoalExecutionEngine {
                         "after_controller_action",
                     );
                     lease
-                        .publish_goal_notice(GoalExecutionNotice::PausedForBlocker)
+                        .publish_goal_notice(GoalExecutionNotice::PausedForBlocker { detail })
                         .await?;
                     return Ok(GoalExecutionOutcome::VerifierBlocked);
                 }
@@ -4846,6 +4847,20 @@ impl GoalExecutionEngine {
             }
         }
     }
+}
+
+fn verifier_pause_notice_detail(blockers: &[GoalBlocker], candidate: &str) -> Option<String> {
+    // Keep the notice short without cutting text or exposing a fragment
+    // that the outbound credential detector would not recognize.
+    let message = blockers.first()?.message.trim();
+    if message.is_empty()
+        || message == candidate.trim()
+        || message.chars().count() > 240
+        || message.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(message.to_owned())
 }
 
 fn pause_reason_for_verifier_blockers(blockers: &[GoalBlocker]) -> GoalPauseReason {
@@ -7215,6 +7230,30 @@ mod tests {
         assert!(output.contains('К') && output.contains('🌻') && output.contains('\u{202e}'));
         let inputs = guard.inputs.lock().unwrap();
         assert!(inputs[0].chars().count() > 256);
+    }
+
+    #[test]
+    fn verifier_pause_notice_uses_a_distinct_short_dependency() {
+        let detail = |message: &str, candidate: &str| {
+            verifier_pause_notice_detail(
+                &[GoalBlocker {
+                    kind: GoalBlockerKind::ExternalDependency,
+                    message: message.to_owned(),
+                    payload: None,
+                }],
+                candidate,
+            )
+        };
+        assert_eq!(
+            detail(
+                "Restart the daemon.",
+                "I saved the change and will test it once the daemon is back."
+            ),
+            Some("Restart the daemon.".to_owned())
+        );
+        assert_eq!(detail("Repeat exactly.", " Repeat exactly. "), None);
+        assert_eq!(detail("a\nb", "Different candidate"), None);
+        assert_eq!(detail(&"🐾".repeat(241), "Different candidate"), None);
     }
 
     #[test]

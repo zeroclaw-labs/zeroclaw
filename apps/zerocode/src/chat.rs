@@ -265,6 +265,7 @@ fn notification_session_id(notif: &RpcNotification) -> Option<String> {
             GoalUpdate::VerifiedCandidate { session_id, .. }
             | GoalUpdate::Completed { session_id }
             | GoalUpdate::PausedForBlocker { session_id, .. }
+            | GoalUpdate::PauseBlockerDetail { session_id, .. }
             | GoalUpdate::Failed { session_id, .. }
             | GoalUpdate::CommandFailed { session_id }
             | GoalUpdate::Lifecycle { session_id, .. } => session_id.to_string(),
@@ -291,6 +292,10 @@ enum GoalUpdate<'a> {
     PausedForBlocker {
         session_id: &'a str,
         reason: Option<&'a str>,
+    },
+    PauseBlockerDetail {
+        session_id: &'a str,
+        detail: &'a str,
     },
     Failed {
         session_id: &'a str,
@@ -332,6 +337,10 @@ fn parse_goal_update(params: &serde_json::Value) -> Option<GoalUpdate<'_>> {
         "paused_for_blocker" if payload.len() == 2 => Some(GoalUpdate::PausedForBlocker {
             session_id,
             reason: Some(payload.get("reason")?.as_str()?),
+        }),
+        "pause_blocker_detail" if payload.len() == 2 => Some(GoalUpdate::PauseBlockerDetail {
+            session_id,
+            detail: payload.get("detail")?.as_str()?,
         }),
         "failed" => {
             if payload.len() != 2 {
@@ -3331,6 +3340,7 @@ impl Chat {
             GoalUpdate::VerifiedCandidate { session_id, .. }
             | GoalUpdate::Completed { session_id }
             | GoalUpdate::PausedForBlocker { session_id, .. }
+            | GoalUpdate::PauseBlockerDetail { session_id, .. }
             | GoalUpdate::Failed { session_id, .. }
             | GoalUpdate::CommandFailed { session_id }
             | GoalUpdate::Lifecycle { session_id, .. } => *session_id,
@@ -3387,6 +3397,14 @@ impl Chat {
                     .entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(
                         goal_failure_message(reason),
+                    )));
+                state.mark_dirty_append();
+            }
+            GoalUpdate::PauseBlockerDetail { detail, .. } => {
+                state
+                    .entries
+                    .push(ChatEntry::SystemMessage(Arc::<str>::from(
+                        crate::i18n::t_args("zc-goal-pause-blocker-detail", &[("detail", detail)]),
                     )));
                 state.mark_dirty_append();
             }
@@ -38789,6 +38807,35 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(matches!(&entries[0], ChatEntry::SystemMessage(text)
             if text.as_ref() == crate::i18n::t("zc-goal-command-failed")));
+    }
+
+    #[tokio::test]
+    async fn goal_blocker_detail_renders_after_the_compatible_pause_for_its_session() {
+        let (mut chat, _writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        let (notif_tx, notif_rx) = broadcast::channel(8);
+        chat.notif_rx = notif_rx;
+        for params in [
+            serde_json::json!({"paused_for_blocker":{"session_id":"sess-1"}}),
+            serde_json::json!({"pause_blocker_detail":{"session_id":"other-session","detail":"Not this session"}}),
+            serde_json::json!({"pause_blocker_detail":{"session_id":"sess-1","detail":"Restart the daemon."}}),
+        ] {
+            notif_tx
+                .send(RpcNotification {
+                    method: "session/goal_update".into(),
+                    params,
+                })
+                .unwrap();
+        }
+        chat.drain_notifications();
+        let entries = active_state(&mut chat).entries();
+        assert_eq!(entries.len(), 2);
+        assert!(
+            matches!(&entries[0], ChatEntry::SystemMessage(text) if text.as_ref() == crate::i18n::t("zc-goal-paused-blocked"))
+        );
+        assert!(
+            matches!(&entries[1], ChatEntry::SystemMessage(text) if text.starts_with("Needed to continue: ") && text.contains("Restart the daemon."))
+        );
     }
 
     #[tokio::test]

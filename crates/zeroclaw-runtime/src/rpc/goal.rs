@@ -1248,14 +1248,18 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 .await;
         }
         let session_id = self.raw_session_id()?;
-        let (kind, update) = match notice {
+        let detail = match &notice {
+            GoalExecutionNotice::PausedForBlocker { detail } => detail.as_deref(),
+            _ => None,
+        };
+        let (kind, update) = match &notice {
             GoalExecutionNotice::Completed => (
                 "completed",
                 crate::rpc::types::SessionGoalUpdate::Completed {
                     session_id: session_id.to_owned(),
                 },
             ),
-            GoalExecutionNotice::PausedForBlocker => (
+            GoalExecutionNotice::PausedForBlocker { .. } => (
                 "paused_for_blocker",
                 crate::rpc::types::SessionGoalUpdate::PausedForBlocker {
                     session_id: session_id.to_owned(),
@@ -1275,7 +1279,7 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 "failed",
                 crate::rpc::types::SessionGoalUpdate::Failed {
                     session_id: session_id.to_owned(),
-                    reason: crate::rpc::types::goal_failure_reason_wire(reason),
+                    reason: crate::rpc::types::goal_failure_reason_wire(*reason),
                 },
             ),
         };
@@ -1295,6 +1299,21 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                     })),
                 "ZeroCode Goal lifecycle notice was not delivered"
             );
+        } else if let Some(detail) = detail.filter(|detail| {
+            let guarded = zeroclaw_providers::scrub_secret_patterns(detail);
+            let guarded = crate::security::scrub_with_config(
+                &guarded,
+                &self.context.config.read().security.leak_detection,
+            );
+            crate::agent::turn::scrub_credentials(&guarded) == *detail
+        }) {
+            let detail =
+                encode_goal_update(crate::rpc::types::SessionGoalUpdate::PauseBlockerDetail {
+                    session_id: session_id.to_owned(),
+                    detail: detail.to_owned(),
+                })?;
+            self.publish_frame(session_id, detail, GoalFrameClass::Notice)
+                .await;
         }
         Ok(())
     }
