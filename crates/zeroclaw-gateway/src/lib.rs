@@ -3720,85 +3720,93 @@ pub(crate) async fn run_gateway_chat_with_tools(
     session_id: Option<&str>,
     agent_override: Option<&str>,
 ) -> anyhow::Result<GatewayChatOutcome> {
-    if let Some(err) = needs_quickstart_for(&state.model) {
-        return Err(err);
-    }
+    zeroclaw_session_host::scope_native_session_source(
+        Arc::clone(&state.native_session_hub),
+        async {
+            if let Some(err) = needs_quickstart_for(&state.model) {
+                return Err(err);
+            }
 
-    // Tests exercise webhook infrastructure (idempotency, auth, autosave)
-    // through handle_webhook, so dispatch to the mock model_provider directly
-    // instead of bootstrapping the full agent runtime. The mock path
-    // doesn't go through the cost-tracking scope.
-    #[cfg(test)]
-    {
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
-        let response = state
-            .model_provider
-            .chat_with_system(None, message, &state.model, state.temperature)
-            .await?;
-        Ok(GatewayChatOutcome { response })
-    }
+            // Tests exercise webhook infrastructure (idempotency, auth, autosave)
+            // through handle_webhook, so dispatch to the mock model_provider directly
+            // instead of bootstrapping the full agent runtime. The mock path
+            // doesn't go through the cost-tracking scope.
+            #[cfg(test)]
+            {
+                record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
+                let response = state
+                    .model_provider
+                    .chat_with_system(None, message, &state.model, state.temperature)
+                    .await?;
+                Ok(GatewayChatOutcome { response })
+            }
 
-    #[cfg(not(test))]
-    {
-        let initial_config = state.config.read().clone();
-        let requested_alias = require_gateway_chat_agent_alias(&initial_config, agent_override)?;
-        let execution_capability =
-            zeroclaw_runtime::live_config_authority::AgentExecutionCapability::from_parts(
-                state.config.clone(),
-                state.agent_lifecycle.clone(),
-            );
-        let execution_admission = execution_capability
-            .resolve_and_admit(&requested_alias)
-            .map_err(|error| anyhow::Error::msg(error.to_string()))?;
-        let agent_alias = execution_admission.alias().to_string();
-        let config = execution_admission.config().as_ref().clone();
-        // The admission snapshot is authoritative for both the alias and the
-        // target config, so a delete/recreate cannot run with predecessor data.
-        let current_alias = require_gateway_chat_agent_alias(&config, agent_override)?;
-        anyhow::ensure!(
-            current_alias == agent_alias,
-            "gateway chat agent changed during turn admission"
-        );
+            #[cfg(not(test))]
+            {
+                let initial_config = state.config.read().clone();
+                let requested_alias =
+                    require_gateway_chat_agent_alias(&initial_config, agent_override)?;
+                let execution_capability =
+                    zeroclaw_runtime::live_config_authority::AgentExecutionCapability::from_parts(
+                        state.config.clone(),
+                        state.agent_lifecycle.clone(),
+                    );
+                let execution_admission = execution_capability
+                    .resolve_and_admit(&requested_alias)
+                    .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+                let agent_alias = execution_admission.alias().to_string();
+                let config = execution_admission.config().as_ref().clone();
+                // The admission snapshot is authoritative for both the alias and the
+                // target config, so a delete/recreate cannot run with predecessor data.
+                let current_alias = require_gateway_chat_agent_alias(&config, agent_override)?;
+                anyhow::ensure!(
+                    current_alias == agent_alias,
+                    "gateway chat agent changed during turn admission"
+                );
 
-        // Scope the cost tracking context so per-LLM-call usage flows into
-        // the gateway's cost tracker and costs.jsonl. A separate
-        // `TOOL_LOOP_TURN_USAGE` task-local accumulates this turn's totals so
-        // the runtime-owned lifecycle guard can annotate its `AgentEnd`
-        // without racing concurrent requests sharing the same tracker.
-        // Pricing is built from the
-        // unified `build_model_provider_pricing` (alias-keyed, `cost.rates`
-        // wins over legacy per-alias pricing).
-        let cost_tracking_context = state.cost_tracker.as_ref().map(|tracker| {
-            let pricing = zeroclaw_runtime::agent::cost::build_model_provider_pricing(&config);
-            zeroclaw_runtime::agent::cost::ToolLoopCostTrackingContext::new(
-                tracker.clone(),
-                std::sync::Arc::new(pricing),
-            )
-            .with_agent_alias(&agent_alias)
-        });
-        let turn_usage = state.cost_tracker.as_ref().map(|_| {
-            std::sync::Arc::new(parking_lot::Mutex::new(
-                zeroclaw_runtime::agent::cost::TurnUsage::default(),
-            ))
-        });
-        let response = Box::pin(zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-            turn_usage.clone(),
-            zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission(
-                    config,
-                    state.config.clone(),
-                    &agent_alias,
-                    message,
-                    session_id,
-                    zeroclaw_api::ingress::TurnOrigin::Interactive,
-                    Some(execution_admission),
-                ),
-            ),
-        ))
-        .await?;
-        Ok(GatewayChatOutcome { response })
-    }
+                // Scope the cost tracking context so per-LLM-call usage flows into
+                // the gateway's cost tracker and costs.jsonl. A separate
+                // `TOOL_LOOP_TURN_USAGE` task-local accumulates this turn's totals so
+                // the runtime-owned lifecycle guard can annotate its `AgentEnd`
+                // without racing concurrent requests sharing the same tracker.
+                // Pricing is built from the
+                // unified `build_model_provider_pricing` (alias-keyed, `cost.rates`
+                // wins over legacy per-alias pricing).
+                let cost_tracking_context = state.cost_tracker.as_ref().map(|tracker| {
+                    let pricing =
+                        zeroclaw_runtime::agent::cost::build_model_provider_pricing(&config);
+                    zeroclaw_runtime::agent::cost::ToolLoopCostTrackingContext::new(
+                        tracker.clone(),
+                        std::sync::Arc::new(pricing),
+                    )
+                    .with_agent_alias(&agent_alias)
+                });
+                let turn_usage = state.cost_tracker.as_ref().map(|_| {
+                    std::sync::Arc::new(parking_lot::Mutex::new(
+                        zeroclaw_runtime::agent::cost::TurnUsage::default(),
+                    ))
+                });
+                let response = Box::pin(zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                    turn_usage.clone(),
+                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        cost_tracking_context,
+                        zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission(
+                            config,
+                            state.config.clone(),
+                            &agent_alias,
+                            message,
+                            session_id,
+                            zeroclaw_api::ingress::TurnOrigin::Interactive,
+                            Some(execution_admission),
+                        ),
+                    ),
+                ))
+                .await?;
+                Ok(GatewayChatOutcome { response })
+            }
+        },
+    )
+    .await
 }
 
 fn resolve_gateway_chat_agent_alias(
@@ -4824,72 +4832,78 @@ async fn dispatch_gateway_turn_streaming(
     agent_override: Option<&str>,
     session_key: &str,
 ) -> anyhow::Result<String> {
-    #[cfg(test)]
-    {
-        // Keep the lightweight provider fixture for the existing webhook
-        // infrastructure tests, but allow configured-agent fixtures to run
-        // through the same Agent construction and cost scope as production.
-        let configured_agent = {
-            let config = state.config.read();
-            resolve_gateway_chat_agent_alias(&config, agent_override)
-                .is_some_and(|alias| config.agent(&alias).is_some())
-        };
-        if configured_agent {
-            return dispatch_gateway_turn_streaming_with_agent(
-                state,
-                message,
-                event_tx,
-                cancel_token,
-                session_id,
-                agent_override,
-                session_key,
-            )
-            .await;
-        }
-
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
-        let call =
-            state
-                .model_provider
-                .chat_with_system(None, message, &state.model, state.temperature);
-        tokio::select! {
-            result = call => {
-                let response = result?;
-                // One chunk per line, so a fixture can emit more events than
-                // the relay's queue holds and prove the relay keeps reading.
-                // Delivered events are counted per session, so a test can
-                // tell a relay that closed its receiver early from one that
-                // drained everything.
-                for delta in response.split_inclusive('\n') {
-                    if event_tx
-                        .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: delta.to_owned() })
-                        .await
-                        .is_ok()
-                    {
-                        sse_test_record_event_delivered(session_id.unwrap_or("anonymous"));
-                    }
+    zeroclaw_session_host::scope_native_session_source(
+        Arc::clone(&state.native_session_hub),
+        async {
+            #[cfg(test)]
+            {
+                // Keep the lightweight provider fixture for the existing webhook
+                // infrastructure tests, but allow configured-agent fixtures to run
+                // through the same Agent construction and cost scope as production.
+                let configured_agent = {
+                    let config = state.config.read();
+                    resolve_gateway_chat_agent_alias(&config, agent_override)
+                        .is_some_and(|alias| config.agent(&alias).is_some())
+                };
+                if configured_agent {
+                    return dispatch_gateway_turn_streaming_with_agent(
+                        state,
+                        message,
+                        event_tx,
+                        cancel_token,
+                        session_id,
+                        agent_override,
+                        session_key,
+                    )
+                    .await;
                 }
-                Ok(response)
-            }
-            _ = cancel_token.cancelled() => Err(anyhow::Error::msg(
-                "streamed webhook turn cancelled",
-            )),
-        }
-    }
 
-    #[cfg(not(test))]
-    {
-        dispatch_gateway_turn_streaming_with_agent(
-            state,
-            message,
-            event_tx,
-            cancel_token,
-            session_id,
-            agent_override,
-            session_key,
-        )
-        .await
-    }
+                record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
+                let call =
+                    state
+                        .model_provider
+                        .chat_with_system(None, message, &state.model, state.temperature);
+                tokio::select! {
+                    result = call => {
+                        let response = result?;
+                        // One chunk per line, so a fixture can emit more events than
+                        // the relay's queue holds and prove the relay keeps reading.
+                        // Delivered events are counted per session, so a test can
+                        // tell a relay that closed its receiver early from one that
+                        // drained everything.
+                        for delta in response.split_inclusive('\n') {
+                            if event_tx
+                                .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: delta.to_owned() })
+                                .await
+                                .is_ok()
+                            {
+                                sse_test_record_event_delivered(session_id.unwrap_or("anonymous"));
+                            }
+                        }
+                        Ok(response)
+                    }
+                    _ = cancel_token.cancelled() => Err(anyhow::Error::msg(
+                        "streamed webhook turn cancelled",
+                    )),
+                }
+            }
+
+            #[cfg(not(test))]
+            {
+                dispatch_gateway_turn_streaming_with_agent(
+                    state,
+                    message,
+                    event_tx,
+                    cancel_token,
+                    session_id,
+                    agent_override,
+                    session_key,
+                )
+                .await
+            }
+        },
+    )
+    .await
 }
 
 /// Construct and drive the production Agent for a streamed gateway turn.
@@ -10416,6 +10430,7 @@ path = "{trigger_path}"
     #[derive(Default)]
     struct MockModelProvider {
         calls: AtomicUsize,
+        expected_session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
     }
 
     #[async_trait]
@@ -10427,6 +10442,11 @@ path = "{trigger_path}"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
+            if let Some(expected) = self.expected_session_source.as_ref() {
+                let source = zeroclaw_session_host::current_session_source()
+                    .expect("gateway turn must carry its native session source");
+                assert!(Arc::ptr_eq(&source, expected));
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok("ok".into())
         }
@@ -10636,6 +10656,54 @@ path = "{trigger_path}"
             webauthn: None,
             sop_driver_handles: None,
         }
+    }
+
+    #[tokio::test]
+    async fn http_turns_scope_the_gateway_source_across_spawn_and_restore_the_caller_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = sse_test_state(Arc::new(MockModelProvider::default()));
+        state.config.write().data_dir = tmp.path().to_owned();
+        let expected: Arc<zeroclaw_session_host::SessionSource> = state.native_session_hub.clone();
+        let provider = Arc::new(MockModelProvider {
+            expected_session_source: Some(expected),
+            ..Default::default()
+        });
+        state.model_provider = provider.clone();
+        let caller: Arc<zeroclaw_session_host::SessionSource> = Arc::new(
+            zeroclaw_session_host::NativeSessionHub::new(state.config.clone()),
+        );
+        let caller_for_task = caller.clone();
+        zeroclaw_spawn::spawn!(async move {
+            assert!(zeroclaw_session_host::current_session_source().is_none());
+            zeroclaw_session_host::scope_session_source(caller_for_task.clone(), async {
+                let response = run_gateway_chat_with_tools(&state, "hello", Some("http"), None)
+                    .await
+                    .unwrap();
+                assert_eq!(response.response, "ok");
+                let (events, mut received) = tokio::sync::mpsc::channel(4);
+                let response = dispatch_gateway_turn_streaming(
+                    &state,
+                    "hello",
+                    events,
+                    &tokio_util::sync::CancellationToken::new(),
+                    Some("streamed"),
+                    None,
+                    "streamed",
+                )
+                .await
+                .unwrap();
+                assert_eq!(response, "ok");
+                assert!(received.recv().await.is_some());
+                let restored = zeroclaw_session_host::current_session_source().unwrap();
+                assert!(Arc::ptr_eq(&restored, &caller_for_task));
+            })
+            .await;
+            assert!(zeroclaw_session_host::current_session_source().is_none());
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert!(!tmp.path().join("sessions/session-format.json").exists());
     }
 
     /// A local OpenAI-compatible HTTP fixture used by the production-shaped
