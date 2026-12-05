@@ -963,6 +963,11 @@ pub struct RpcDispatcher {
     /// [`Self::spawn_handle`] clone; each token is a child of
     /// `connection_cancel`, so teardown ends them all.
     subscriptions: Arc<parking_lot::Mutex<std::collections::HashMap<String, CancellationToken>>>,
+    /// Session IDs on this connection whose current consecutive ACP plan-write
+    /// failure episode has already emitted a `PlanPersistence` notice. Cleared
+    /// on a subsequent successful durable write or when the session is closed
+    /// or deleted on this connection.
+    plan_write_failure_notified: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     /// Chunked uploads this connection has begun and not yet committed.
     /// Owned by the connection: dropped, with their staged bytes, when it
     /// closes.
@@ -1105,6 +1110,7 @@ impl RpcDispatcher {
             connection_activity: None,
             prompt_tasks: Vec::new(),
             subscriptions: Arc::default(),
+            plan_write_failure_notified: Arc::default(),
             uploads: std::sync::Mutex::default(),
             initialize_deadline: None,
             peer_cert_fingerprint: None,
@@ -2970,6 +2976,7 @@ impl RpcDispatcher {
             connection_activity: self.connection_activity.clone(),
             prompt_tasks: Vec::new(),
             subscriptions: Arc::clone(&self.subscriptions),
+            plan_write_failure_notified: Arc::clone(&self.plan_write_failure_notified),
             // Prompt handles never serve upload methods; staging stays with
             // the connection's own dispatcher.
             uploads: std::sync::Mutex::default(),
@@ -5209,6 +5216,7 @@ impl RpcDispatcher {
             let mut message_count = 0;
             let mut seed_event = None;
             let mut plan = Vec::new();
+            let mut plan_persistence_failure = None;
             match chat_mode {
                 crate::rpc::types::ChatMode::Acp => {
                     // Reuse the data already loaded for cwd recovery on resume so the
@@ -5298,13 +5306,12 @@ impl RpcDispatcher {
                             // model round-trip. Robust against tmux detach, socket
                             // drop, suspend/resume, and daemon restart.
                             if let Some(ref store) = self.ctx.acp_session_store {
-                                let store = store.clone();
-                                let sid = session_id.clone();
-                                plan = tokio::task::spawn_blocking(move || {
-                                    store.get_plan(&sid).unwrap_or_default()
-                                })
-                                .await
-                                .unwrap_or_default();
+                                match load_plan_from_acp_store(store.clone(), session_id.clone())
+                                    .await
+                                {
+                                    Ok(entries) => plan = entries,
+                                    Err(failure) => plan_persistence_failure = Some(failure),
+                                }
                             }
                         }
                         Ok(Ok(AcpSessionNewLoad::Created)) => {}
@@ -5454,10 +5461,10 @@ impl RpcDispatcher {
                     .await
                     ?;
             }
-            Ok::<_, JsonRpcError>((message_count, seed_event, plan))
+            Ok::<_, JsonRpcError>((message_count, seed_event, plan, plan_persistence_failure))
         }
         .await;
-        let (message_count, seed_event, plan) = match prepared {
+        let (message_count, seed_event, plan, plan_persistence_failure) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 if unpublished.is_none() {
@@ -5504,6 +5511,14 @@ impl RpcDispatcher {
             published_generation,
         )
         .await?;
+        if let Some(failure) = plan_persistence_failure {
+            log_plan_persistence_failure(&session_id, &failure);
+            if let Some(notification) =
+                plan_persistence_notification(&session_id, failure.operation)
+            {
+                let _ = self.rpc.send_raw(notification).await;
+            }
+        }
 
         // Stamp the persisted chat row with the owning principal so the
         // session survives a daemon restart under the same isolation. ACP
@@ -5777,6 +5792,9 @@ impl RpcDispatcher {
         {
             return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
         }
+        self.plan_write_failure_notified
+            .lock()
+            .remove(&req.session_id);
         if let Some(ref hooks) = self.ctx.hooks {
             hooks.fire_session_end(&req.session_id, "rpc").await;
         }
@@ -6346,11 +6364,11 @@ impl RpcDispatcher {
         // construction snapshot's history policy, and no prompt can observe a
         // partially restored incarnation.
         agent.set_history_has_trim_breadcrumb(data.trim_breadcrumb);
-        let plan_sid = sid.to_string();
-        let plan =
-            tokio::task::spawn_blocking(move || store.get_plan(&plan_sid).unwrap_or_default())
-                .await
-                .unwrap_or_default();
+        let (plan, plan_persistence_failure) =
+            match load_plan_from_acp_store(store.clone(), sid.to_string()).await {
+                Ok(entries) => (entries, None),
+                Err(failure) => (Vec::new(), Some(failure)),
+            };
         let message_count = data.messages.len();
         // Contended gate means this session may be excluded from an in-flight
         // refresh transaction's `list_ids()` snapshot, so it is published with
@@ -6479,6 +6497,12 @@ impl RpcDispatcher {
         self.forward_seed_event(sid, seed_event).await;
         self.replay_session_plan(sid, method, &published_agent, published_generation)
             .await?;
+        if let Some(failure) = plan_persistence_failure {
+            log_plan_persistence_failure(sid, &failure);
+            if let Some(notification) = plan_persistence_notification(sid, failure.operation) {
+                let _ = self.rpc.send_raw(notification).await;
+            }
+        }
         self.ctx.sessions.touch(sid).await;
 
         ::zeroclaw_log::record!(
@@ -7134,6 +7158,7 @@ impl RpcDispatcher {
         // the latest TodoWrite plan (store-then-emit) before the plan
         // notification goes out. See `persist_plan_if_any`.
         let sessions_for_plan = self.ctx.sessions.clone();
+        let plan_write_failure_notified = Arc::clone(&self.plan_write_failure_notified);
         let checkpoint_turn_id_for_events = checkpoint_turn_id.clone();
         let checkpoint_error_for_events = Arc::clone(&checkpoint_error);
         let checkpoint_cancel = cancel.clone();
@@ -7250,6 +7275,7 @@ impl RpcDispatcher {
                 let sid = sid_owned.clone();
                 let acp_token_store = acp_token_store.clone();
                 let sessions_for_plan = sessions_for_plan.clone();
+                let plan_write_failure_notified = Arc::clone(&plan_write_failure_notified);
                 let checkpoint_turn_id = checkpoint_turn_id_for_events.clone();
                 let checkpoint_error = Arc::clone(&checkpoint_error_for_events);
                 let checkpoint_cancel = checkpoint_cancel.clone();
@@ -7272,8 +7298,27 @@ impl RpcDispatcher {
                         })
                         .await;
                     }
-                    persist_plan_if_any(&sessions_for_plan, acp_token_store.as_ref(), &sid, &event)
-                        .await;
+                    let plan_outcome = persist_plan_if_any(
+                        &sessions_for_plan,
+                        acp_token_store.as_ref(),
+                        &sid,
+                        &event,
+                    )
+                    .await;
+                    let should_notify = record_plan_write_failure_notice(
+                        &plan_write_failure_notified,
+                        &sid,
+                        &plan_outcome,
+                    );
+                    if let PlanPersistOutcome::Failed(failure) = plan_outcome {
+                        log_plan_persistence_failure(&sid, &failure);
+                        if should_notify
+                            && let Some(notification) =
+                                plan_persistence_notification(&sid, failure.operation)
+                        {
+                            let _ = rpc.send_raw(notification).await;
+                        }
+                    }
                     // Usage already carries the serving call's context limits.
                     // Keep checkpoint persistence ahead of the same projection.
                     if checkpoint_error.lock().await.is_some() {
@@ -9543,6 +9588,11 @@ impl RpcDispatcher {
             }
             None => false,
         };
+        if live_removed {
+            self.plan_write_failure_notified
+                .lock()
+                .remove(&req.session_id);
+        }
         if live_removed && let Some(ref hooks) = self.ctx.hooks {
             hooks.fire_session_end(&req.session_id, "rpc").await;
         }
@@ -14574,38 +14624,126 @@ async fn send_after_checkpoint_write(
 /// Writes both the in-memory live cache (`sessions`) and, when an ACP
 /// durable store is present, the on-disk `plan_json` column (via
 /// `spawn_blocking`, since SQLite is synchronous). No-op for every
-/// other event. Durable-write failures are logged-and-swallowed: the
-/// in-memory cache is still authoritative for the live session.
+/// other event. Durable-write failures are returned so the caller can
+/// log and emit a deduplicated `PlanPersistence` status notice while the
+/// in-memory cache remains authoritative for the live session.
 async fn persist_plan_if_any(
     sessions: &crate::rpc::session::SessionStore,
     acp_store: Option<&std::sync::Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
     session_id: &str,
     event: &TurnEvent,
-) {
+) -> PlanPersistOutcome {
     let TurnEvent::Plan { entries } = event else {
-        return;
+        return PlanPersistOutcome::Skipped;
     };
     sessions.set_plan(session_id, entries.clone()).await;
     if let Some(store) = acp_store {
-        let store = store.clone();
-        let sid = session_id.to_string();
-        let entries = entries.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = store.set_plan(&sid, &entries) {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "session_id": sid,
-                            "error": e.to_string(),
-                        })),
-                    "Failed to persist TodoWrite plan to ACP session store"
-                );
-            }
-        })
-        .await;
+        return match write_plan_to_acp_store(store.clone(), session_id.to_string(), entries.clone())
+            .await
+        {
+            Ok(()) => PlanPersistOutcome::Persisted,
+            Err(failure) => PlanPersistOutcome::Failed(failure),
+        };
     }
+    PlanPersistOutcome::Skipped
+}
+
+#[derive(Debug, Clone)]
+enum PlanPersistOutcome {
+    Skipped,
+    Persisted,
+    Failed(PlanPersistenceFailure),
+}
+
+/// Deduplicates consecutive durable plan-write failure notices per session on
+/// the connection. Returns `true` only for the first failure in an episode;
+/// any intervening successful durable write clears the flag so a later failure
+/// notifies again.
+fn record_plan_write_failure_notice(
+    notified: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    session_id: &str,
+    outcome: &PlanPersistOutcome,
+) -> bool {
+    match outcome {
+        PlanPersistOutcome::Skipped => false,
+        PlanPersistOutcome::Persisted => {
+            notified.lock().remove(session_id);
+            false
+        }
+        PlanPersistOutcome::Failed(_) => notified.lock().insert(session_id.to_string()),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlanPersistenceFailure {
+    operation: PlanPersistenceOperation,
+    error: String,
+}
+
+fn map_plan_task_result<T>(
+    operation: PlanPersistenceOperation,
+    result: Result<anyhow::Result<T>, tokio::task::JoinError>,
+) -> Result<T, PlanPersistenceFailure> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(PlanPersistenceFailure {
+            operation,
+            error: error.to_string(),
+        }),
+        Err(join) => Err(PlanPersistenceFailure {
+            operation,
+            error: join.to_string(),
+        }),
+    }
+}
+
+async fn load_plan_from_acp_store(
+    store: std::sync::Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+    session_id: String,
+) -> Result<Vec<zeroclaw_api::plan::PlanEntry>, PlanPersistenceFailure> {
+    let result = tokio::task::spawn_blocking(move || store.get_plan(&session_id)).await;
+    map_plan_task_result(PlanPersistenceOperation::Load, result)
+}
+
+async fn write_plan_to_acp_store(
+    store: std::sync::Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+    session_id: String,
+    entries: Vec<zeroclaw_api::plan::PlanEntry>,
+) -> Result<(), PlanPersistenceFailure> {
+    let result = tokio::task::spawn_blocking(move || store.set_plan(&session_id, &entries)).await;
+    map_plan_task_result(PlanPersistenceOperation::Write, result)
+}
+
+fn log_plan_persistence_failure(session_id: &str, failure: &PlanPersistenceFailure) {
+    let action = match failure.operation {
+        PlanPersistenceOperation::Load => ::zeroclaw_log::Action::Read,
+        PlanPersistenceOperation::Write => ::zeroclaw_log::Action::Write,
+    };
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), action)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "session_id": session_id,
+                "operation": failure.operation,
+                "error": failure.error,
+            })),
+        "TodoWrite plan persistence unavailable"
+    );
+}
+
+fn plan_persistence_notification(
+    session_id: &str,
+    operation: PlanPersistenceOperation,
+) -> Option<String> {
+    let update = SessionUpdateEvent::PlanPersistence {
+        session_id: session_id.to_string(),
+        operation,
+        status: PlanPersistenceStatus::Unavailable,
+    };
+    let params = serde_json::to_value(update).ok()?;
+    let n = JsonRpcNotification::new(notification::SESSION_UPDATE, params);
+    serde_json::to_string(&n).ok()
 }
 
 fn plan_replay_notification(
@@ -32246,6 +32384,18 @@ mod tests {
         assert!(plan_replay_notification("sess-9", &[]).is_none());
     }
 
+    #[test]
+    fn plan_persistence_notification_has_stable_status_shape() {
+        let json =
+            plan_persistence_notification("sess-10", PlanPersistenceOperation::Write).unwrap();
+        let v = parse(&json);
+        assert_eq!(v["method"], "session/update");
+        assert_eq!(v["params"]["type"], "plan_persistence");
+        assert_eq!(v["params"]["session_id"], "sess-10");
+        assert_eq!(v["params"]["operation"], "write");
+        assert_eq!(v["params"]["status"], "unavailable");
+    }
+
     async fn store_with_one_session(sid: &str) -> Arc<crate::rpc::session::SessionStore> {
         use zeroclaw_infra::session_queue::SessionActorQueue;
         let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
@@ -32286,7 +32436,10 @@ mod tests {
         let event = TurnEvent::Plan {
             entries: entries.clone(),
         };
-        persist_plan_if_any(&store, None, sid, &event).await;
+        assert!(matches!(
+            persist_plan_if_any(&store, None, sid, &event).await,
+            PlanPersistOutcome::Skipped
+        ));
         assert_eq!(store.get_plan(sid).await.unwrap(), entries);
     }
 
@@ -32294,7 +32447,10 @@ mod tests {
     async fn non_plan_event_does_not_touch_stored_plan() {
         let sid = "no-touch-sess";
         let store = store_with_one_session(sid).await;
-        persist_plan_if_any(&store, None, sid, &TurnEvent::Chunk { delta: "hi".into() }).await;
+        assert!(matches!(
+            persist_plan_if_any(&store, None, sid, &TurnEvent::Chunk { delta: "hi".into() }).await,
+            PlanPersistOutcome::Skipped
+        ));
         assert!(store.get_plan(sid).await.unwrap().is_empty());
     }
 
@@ -32319,12 +32475,184 @@ mod tests {
         let event = TurnEvent::Plan {
             entries: entries.clone(),
         };
-        persist_plan_if_any(&sessions, Some(&acp), sid, &event).await;
+        assert!(matches!(
+            persist_plan_if_any(&sessions, Some(&acp), sid, &event).await,
+            PlanPersistOutcome::Persisted
+        ));
 
         // In-memory cache updated…
         assert_eq!(sessions.get_plan(sid).await.unwrap(), entries);
         // …and durable store updated (survives daemon restart / eviction).
         assert_eq!(acp.get_plan(sid).unwrap(), entries);
+    }
+
+    #[tokio::test]
+    async fn plan_event_reports_durable_write_failure_but_keeps_memory_plan() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+        let sid = "durable-plan-write-failure";
+        let sessions = store_with_one_session(sid).await;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let acp =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        acp.create_session(sid, "alpha", tmp.path().to_str().unwrap(), None)
+            .unwrap();
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let entries = vec![PlanEntry {
+            content: "Still visible".to_string(),
+            status: PlanStatus::InProgress,
+            priority: PlanPriority::High,
+            active_form: None,
+        }];
+        let event = TurnEvent::Plan {
+            entries: entries.clone(),
+        };
+        let PlanPersistOutcome::Failed(failure) =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &event).await
+        else {
+            panic!("durable write failure should be reported");
+        };
+
+        assert_eq!(failure.operation, PlanPersistenceOperation::Write);
+        assert_eq!(sessions.get_plan(sid).await.unwrap(), entries);
+
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let refreshed = vec![PlanEntry {
+            content: "Persist after recovery".to_string(),
+            status: PlanStatus::Completed,
+            priority: PlanPriority::High,
+            active_form: None,
+        }];
+        let event = TurnEvent::Plan {
+            entries: refreshed.clone(),
+        };
+        assert!(matches!(
+            persist_plan_if_any(&sessions, Some(&acp), sid, &event).await,
+            PlanPersistOutcome::Persisted
+        ));
+        assert_eq!(sessions.get_plan(sid).await.unwrap(), refreshed);
+        assert_eq!(acp.get_plan(sid).unwrap(), refreshed);
+    }
+
+    #[tokio::test]
+    async fn plan_write_failure_notifications_dedup_and_reset_after_recovery() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+        let sid = "durable-plan-dedup";
+        let other_sid = "durable-plan-dedup-other";
+        let sessions = store_with_one_session(sid).await;
+        let notified = parking_lot::Mutex::new(std::collections::HashSet::new());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let acp =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        acp.create_session(sid, "alpha", tmp.path().to_str().unwrap(), None)
+            .unwrap();
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let make_event = |content: &str| TurnEvent::Plan {
+            entries: vec![PlanEntry {
+                content: content.to_string(),
+                status: PlanStatus::InProgress,
+                priority: PlanPriority::High,
+                active_form: None,
+            }],
+        };
+
+        // First write failure notifies.
+        let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 1")).await;
+        assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
+        assert!(record_plan_write_failure_notice(&notified, sid, &outcome));
+
+        // Consecutive write failure is deduplicated.
+        let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 2")).await;
+        assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
+        assert!(!record_plan_write_failure_notice(&notified, sid, &outcome));
+
+        // Non-plan events do not notify and do not reset dedup state.
+        let skipped = persist_plan_if_any(
+            &sessions,
+            Some(&acp),
+            sid,
+            &TurnEvent::Chunk { delta: "x".into() },
+        )
+        .await;
+        assert!(!record_plan_write_failure_notice(&notified, sid, &skipped));
+        let outcome = persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("step 3")).await;
+        assert!(matches!(outcome, PlanPersistOutcome::Failed(_)));
+        assert!(!record_plan_write_failure_notice(&notified, sid, &outcome));
+
+        // Another session is tracked independently.
+        assert!(record_plan_write_failure_notice(
+            &notified, other_sid, &outcome
+        ));
+
+        // Storage recovers: durable write succeeds and resets dedup state.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let recovered =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("recovered")).await;
+        assert!(matches!(recovered, PlanPersistOutcome::Persisted));
+        assert!(!record_plan_write_failure_notice(
+            &notified, sid, &recovered
+        ));
+
+        // Subsequent failure after recovery notifies again, then deduplicates.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+        let failed_again =
+            persist_plan_if_any(&sessions, Some(&acp), sid, &make_event("broken again")).await;
+        assert!(matches!(failed_again, PlanPersistOutcome::Failed(_)));
+        assert!(record_plan_write_failure_notice(
+            &notified,
+            sid,
+            &failed_again
+        ));
+        assert!(!record_plan_write_failure_notice(
+            &notified,
+            sid,
+            &failed_again
+        ));
+    }
+
+    #[tokio::test]
+    async fn plan_load_and_blocking_task_failures_are_classified() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let acp =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        let sid = "durable-plan-load-failure";
+        acp.create_session(sid, "alpha", tmp.path().to_str().unwrap(), None)
+            .unwrap();
+        let db_path = tmp.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let failure = load_plan_from_acp_store(acp, sid.to_string())
+            .await
+            .expect_err("missing plan_json should be surfaced");
+        assert_eq!(failure.operation, PlanPersistenceOperation::Load);
+
+        let joined = tokio::task::spawn_blocking(|| -> anyhow::Result<()> {
+            panic!("plan task panic");
+        })
+        .await;
+        let failure = map_plan_task_result(PlanPersistenceOperation::Write, joined)
+            .expect_err("join failure should be mapped");
+        assert_eq!(failure.operation, PlanPersistenceOperation::Write);
     }
 
     #[test]

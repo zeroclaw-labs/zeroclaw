@@ -1702,6 +1702,23 @@ rpc_type! {
 // ── Session update notifications ─────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════
 
+/// ACP plan-store operation whose durable projection failed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPersistenceOperation {
+    Load,
+    Write,
+}
+
+/// Stable status reported when ACP plan persistence is unavailable.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPersistenceStatus {
+    Unavailable,
+}
+
 /// Typed session update events pushed via `session/update` notifications.
 /// Replaces the hand-built `notification_for_turn_event` function.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1765,6 +1782,15 @@ pub enum SessionUpdateEvent {
     Plan {
         session_id: String,
         entries: Vec<zeroclaw_api::plan::PlanEntry>,
+    },
+    /// Emitted when the TodoWrite plan remains live in memory, but the ACP
+    /// durable store could not load or save the persisted projection. The
+    /// details stay in logs; the client gets a stable status it can present
+    /// without parsing storage errors.
+    PlanPersistence {
+        session_id: String,
+        operation: PlanPersistenceOperation,
+        status: PlanPersistenceStatus,
     },
     /// Terminal event for a turn. Replaces the response of `session/prompt`.
     /// `outcome` distinguishes a clean finish from a user-initiated cancel.
