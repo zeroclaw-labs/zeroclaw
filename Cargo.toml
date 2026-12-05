@@ -487,6 +487,7 @@ dev-sim = ["dep:zeroclaw-hardware", "zeroclaw-hardware/dev-sim"]
 sandbox-landlock = ["zeroclaw-runtime/sandbox-landlock"]
 sandbox-bubblewrap = ["zeroclaw-runtime/sandbox-bubblewrap"]
 browser-native = ["tools-external", "zeroclaw-tools/browser-native"]
+portable-ssh = ["zeroclaw-runtime/portable-ssh", "zeroclaw-tools/portable-ssh"]
 plugins-wasm = [
     "dep:zeroclaw-plugins", "dep:zeroclaw-tools",
     "dep:semver",
@@ -552,6 +553,7 @@ ci-all = [
     "plugins-wasm", "plugins-wasm-cranelift",
     "webauthn", "memory-postgres",
     "tools-saas", "tools-coding-cli", "tools-external",
+    "portable-ssh",
 ]
 
 [profile.dev]
