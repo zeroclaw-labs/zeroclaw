@@ -32,6 +32,29 @@ const OAUTH_REFRESH_MAX_ATTEMPTS: std::num::NonZeroUsize =
 const OAUTH_REFRESH_RETRY_BASE_DELAY_MS: u64 = 350;
 static REFRESH_BACKOFFS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
+/// A stored credential cannot satisfy an exact provider-local identity.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ExactProfileRejection {
+    #[error(
+        "Profile name must not have leading or trailing whitespace when resolved by exact name"
+    )]
+    PaddedSelector,
+    #[error("Profile {profile_id} belongs to model_provider {recorded}, not {requested}")]
+    ProviderMismatch {
+        profile_id: String,
+        recorded: String,
+        requested: String,
+    },
+    #[error(
+        "Profile {profile_id} records profile name {recorded:?}, not {requested:?}; store the token again using the exact alias as the profile name"
+    )]
+    NameMismatch {
+        profile_id: String,
+        recorded: String,
+        requested: String,
+    },
+}
+
 /// A configured provider could not refresh its credential during construction.
 ///
 /// This is not evidence of missing configuration. Consumers may retain
@@ -232,9 +255,7 @@ impl AuthService {
     ) -> Result<Option<AuthProfile>> {
         let model_provider = normalize_model_provider(model_provider)?;
         if profile_name != profile_name.trim() {
-            anyhow::bail!(
-                "Profile name must not have leading or trailing whitespace when resolved by exact name"
-            );
+            return Err(ExactProfileRejection::PaddedSelector.into());
         }
         let profile_id = profile_id(&model_provider, profile_name);
         let mut data = self.store.load().await?;
@@ -243,10 +264,12 @@ impl AuthService {
             return Ok(None);
         };
         if profile.profile_name != profile_name {
-            anyhow::bail!(
-                "Profile {profile_id} records profile name {:?}, not {profile_name:?}; store the token again using the exact alias as the profile name",
-                profile.profile_name
-            );
+            return Err(ExactProfileRejection::NameMismatch {
+                profile_id: crate::sanitize_api_error(&profile_id),
+                recorded: crate::sanitize_api_error(&profile.profile_name),
+                requested: crate::sanitize_api_error(profile_name),
+            }
+            .into());
         }
         Ok(Some(profile))
     }
@@ -753,11 +776,12 @@ fn take_profile_for_provider(
         return Ok(None);
     };
     if profile.model_provider != model_provider {
-        anyhow::bail!(
-            "Profile {profile_id} belongs to model_provider {}, not {}",
-            profile.model_provider,
-            model_provider
-        );
+        return Err(ExactProfileRejection::ProviderMismatch {
+            profile_id: crate::sanitize_api_error(profile_id),
+            recorded: crate::sanitize_api_error(&profile.model_provider),
+            requested: crate::sanitize_api_error(model_provider),
+        }
+        .into());
     }
     Ok(Some(profile))
 }

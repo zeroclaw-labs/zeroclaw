@@ -1045,7 +1045,18 @@ impl AnthropicModelProvider {
     ) -> anyhow::Result<ResolvedAnthropicCredential> {
         let profile = auth_service
             .get_profile_by_name("anthropic", profile_name)
-            .await?
+            .await
+            .map_err(
+                |error| match error.downcast::<crate::auth::ExactProfileRejection>() {
+                    Ok(rejection) => {
+                        anyhow::Error::new(crate::traits::NonRetryableProviderError::with_source(
+                            rejection.to_string(),
+                            rejection,
+                        ))
+                    }
+                    Err(error) => error,
+                },
+            )?
             .ok_or_else(Self::missing_credentials_error)?;
         // Anthropic's alias-bound OAuth contract currently supports the
         // setup-token profile shape only. Generic OAuth token sets require an
@@ -3290,7 +3301,9 @@ impl ModelProvider for AnthropicModelProvider {
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
         commit_safeguard_fallback(None);
-        let credential = self.resolve_credential().await?;
+        let credential = self.resolve_credential().await.inspect_err(|_| {
+            crate::dispatch::accounting::mark_current_attempt_rejected_before_generation();
+        })?;
 
         let system = system_prompt.map(|s| SystemPrompt::String(s.to_string()));
         let system = if credential.auth_kind == AnthropicAuthKind::Authorization {
@@ -3393,7 +3406,9 @@ impl ModelProvider for AnthropicModelProvider {
             crate::dispatch::accounting::suppress_current_attempt();
             return Err(anyhow::Error::new(refusal));
         }
-        let credential = self.resolve_credential().await?;
+        let credential = self.resolve_credential().await.inspect_err(|_| {
+            crate::dispatch::accounting::mark_current_attempt_rejected_before_generation();
+        })?;
 
         let (system_prompt, mut messages) =
             Self::convert_messages(request.messages, self.cache_ttl);
@@ -3983,6 +3998,7 @@ impl AnthropicModelProvider {
             (None, Some(service)) => CredentialSource::Profile(service),
             (None, None) => {
                 return stream::once(async {
+                    crate::dispatch::accounting::mark_current_attempt_rejected_before_generation();
                     Err(StreamError::ModelProvider(
                         Self::missing_credentials_error().to_string(),
                     ))
@@ -4009,6 +4025,7 @@ impl AnthropicModelProvider {
         };
         if let Err(error) = self.ensure_profile_auth_official_endpoint() {
             return stream::once(async move {
+                crate::dispatch::accounting::mark_current_attempt_rejected_before_generation();
                 Err(StreamError::ModelProvider(super::format_error_chain(
                     error.as_ref(),
                 )))
@@ -4020,9 +4037,21 @@ impl AnthropicModelProvider {
                 Self::resolve_profile_credential(&auth_service, &transport.alias).await;
             match credential {
                 Ok(credential) => Ok(Self::stream_prepared(prepared, credential, transport)),
-                Err(error) => Err(StreamError::ModelProvider(super::format_error_chain(
-                    error.as_ref(),
-                ))),
+                Err(error) => {
+                    crate::dispatch::accounting::mark_current_attempt_rejected_before_generation();
+                    if error
+                        .chain()
+                        .any(|cause| cause.is::<crate::auth::ExactProfileRejection>())
+                    {
+                        Err(StreamError::ModelProviderSource(Box::new(
+                            crate::traits::SharedProviderError::new(error),
+                        )))
+                    } else {
+                        Err(StreamError::ModelProvider(super::format_error_chain(
+                            error.as_ref(),
+                        )))
+                    }
+                }
             }
         })
         .try_flatten()
