@@ -36,9 +36,6 @@ libc = "0.2"
 same-file = "1.0"
 windows = { version = "0.61", features = ["Win32_System_Console", "Win32_Globalization"] }
 
-[features]
-schema-export = ["dep:schemars"]
-
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
@@ -53,6 +50,7 @@ harness = false
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
 [features]
+schema-export = ["dep:schemars"]
 # Old-schema writers used only to construct migration fixtures.
 test-util = []
 
