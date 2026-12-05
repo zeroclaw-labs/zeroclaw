@@ -216,6 +216,7 @@ impl ApprovalRegistration for PendingApproval {
 pub(crate) enum PendingApprovalResolution {
     #[cfg(any(
         test,
+        feature = "whatsapp-web",
         feature = "channel-mattermost",
         feature = "channel-discord",
         feature = "channel-matrix",

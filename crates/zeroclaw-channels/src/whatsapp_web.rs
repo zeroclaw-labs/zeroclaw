@@ -19,10 +19,8 @@ use zeroclaw_runtime::i18n;
 
 /// What a pending approval token is bound to.
 ///
-/// The Cloud transport's map stores only `token -> sender`, which is why a
-/// token is answerable by anyone who can see it. On Web the token is delivered
-/// into a chat that may have other members, so the binding travels with the
-/// token and is re-checked when a reply arrives.
+/// A token identifies an outstanding request. The issuing alias, destination
+/// and live peer policy determine who may answer it, independently of storage.
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ApprovalBinding {
@@ -48,14 +46,15 @@ struct ApprovalBinding {
 #[cfg(feature = "whatsapp-web")]
 struct PendingApproval {
     registration_id: uuid::Uuid,
-    responder: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
+    responder: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
     binding: ApprovalBinding,
 }
 
 #[cfg(feature = "whatsapp-web")]
 struct PendingApprovalRegistration {
     token: String,
-    receiver: tokio::sync::oneshot::Receiver<ChannelApprovalResponse>,
+    receiver: tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult>,
     binding: ApprovalBinding,
     guard: PendingApprovalGuard,
 }
@@ -153,6 +152,7 @@ async fn register_pending_approval(binding: ApprovalBinding) -> PendingApprovalR
             let registration_id = uuid::Uuid::new_v4();
             let (responder, receiver) = tokio::sync::oneshot::channel();
             slot.insert(PendingApproval {
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 registration_id,
                 responder,
                 binding: binding.clone(),
@@ -204,110 +204,32 @@ enum ApprovalRefusal {
     DmNoLongerAllowed,
 }
 
-/// Decide whether an approval reply may resolve `token`, and resolve it if so.
-///
-/// Returns `Ok(())` when the decision was delivered, or the refusal reason.
-///
-/// AUTHORIZATION, and the reason this is not a mirror of the Cloud path: a
-/// 6-character token is a correlator, not a credential. It is delivered in
-/// plaintext into a chat, so in a group every member can read it and reply with
-/// it. Treating possession of the token as authority makes the approval
-/// answerable by any group member, which is the shape confirmed on slack,
-/// telegram and matrix. Discord already gates the equivalent decision on the
-/// clicking user, so the gate is required rather than novel; this applies the
-/// same rule to a text reply.
+/// Live authorization and transport evidence for one reply. This view is
+/// borrowed for the callback; no peer policy is retained in the registration.
 #[cfg(feature = "whatsapp-web")]
-async fn resolve_approval_reply(
-    token: &str,
-    response: ChannelApprovalResponse,
-    from_alias: &str,
-    from_chat: &str,
-    responder_is_allowlisted: bool,
-) -> std::result::Result<(), ApprovalRefusal> {
-    let mut map = PENDING_APPROVALS.lock().await;
-    let Some(pending) = map.get(token) else {
-        return Err(ApprovalRefusal::UnknownToken);
-    };
-    // The issuing alias is checked FIRST, before the chat and before the
-    // allowlist. `responder_is_allowlisted` is computed by whichever instance
-    // received the reply, so evaluating it against another alias's request is
-    // the bypass itself: alias B's allowlist would decide alias A's approval.
-    // Two aliases can legitimately share a contact or a group, which is what
-    // makes the chat check alone insufficient here.
-    if pending.binding.alias != from_alias {
-        return Err(ApprovalRefusal::ForeignAlias);
-    }
-    if pending.binding.chat != from_chat {
-        return Err(ApprovalRefusal::ForeignChat);
-    }
-    if !responder_is_allowlisted {
-        return Err(ApprovalRefusal::UnauthorizedResponder);
-    }
-    // Only remove once the reply has cleared every gate. A refused reply must
-    // leave the request pending so the real operator can still answer it,
-    // otherwise anyone who can see the token can cancel the approval by
-    // replying to it badly.
-    let pending = map
-        .remove(token)
-        .expect("token was present under this same lock");
-    // Report acceptance ONLY when the decision reached a live receiver.
-    //
-    // `send` fails when the oneshot receiver is already gone, which happens
-    // when the requesting future was cancelled or dropped. Discarding that
-    // error would log the reply as accepted while no tool call can ever act on
-    // it, so the record would say the operator approved and the system would
-    // disagree. A stale token is a refusal, not an approval, and the caller
-    // logs each refusal distinctly.
-    pending
-        .responder
-        .send(response)
-        .map_err(|_| ApprovalRefusal::ReceiverGone)?;
-    Ok(())
+struct ApprovalReplyContext<'a> {
+    alias: &'a str,
+    chat: &'a str,
+    responder: &'a str,
+    is_group: bool,
+    responder_allowed: &'a (dyn Fn() -> bool + Send + Sync),
+    allowed_groups: &'a (dyn Fn() -> Vec<String> + Send + Sync),
+    group_policy: &'a zeroclaw_config::schema::WhatsAppChatPolicy,
+    dm_policy: &'a zeroclaw_config::schema::WhatsAppChatPolicy,
+    self_chat: SelfChatVerdict,
 }
 
-/// Re-check live group admission before resolving a pending approval reply.
 #[cfg(feature = "whatsapp-web")]
-async fn resolve_approval_reply_with_group_admission(
-    token: &str,
-    response: ChannelApprovalResponse,
-    from_alias: &str,
-    from_chat: &str,
-    is_group: bool,
-    responder_is_allowlisted: bool,
-    allowed_groups_resolver: &(dyn Fn() -> Vec<String> + Send + Sync),
-    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy,
-    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy,
-    self_chat: SelfChatVerdict,
-) -> std::result::Result<(), ApprovalRefusal> {
-    // The policies are re-read here, not captured when the approval was issued:
-    // an operator who closes access while a prompt is outstanding must not have
-    // that reply honoured.
-    //
-    // A reply executes the pending tool, so it clears the same two gates an
-    // ordinary message clears. The chat-type gate decides whether this KIND of
-    // chat is answered at all; the identity gate decides whether THIS group is
-    // listed. `is_group_chat_allowed` is only the second, and a non-empty list
-    // matching this chat satisfies it under every policy, `ignore` included, so
-    // the identity gate alone would honour a reply in a chat the operator told
-    // this channel to ignore.
-    //
-    // Only the two ignore verdicts are consulted. Responder authorization stays
-    // with `resolve_approval_reply`, which reports it as `UnauthorizedResponder`
-    // rather than collapsing it into a chat refusal.
-    match self_chat {
-        // The channel ignores this thread entirely, so a reply in it cannot
-        // resolve a pending tool either.
-        SelfChatVerdict::Disabled => return Err(ApprovalRefusal::DmNoLongerAllowed),
-        // The documented personal-mode exception: the operator's own thread is
-        // admitted whatever `dm_policy` says, and a reply must be admitted on
-        // the same terms or the prompt it answers can never be answered.
-        SelfChatVerdict::Admitted => {}
-        SelfChatVerdict::NotSelfChat => {
-            match chat_type_policy_decision(
-                is_group,
-                group_policy,
-                dm_policy,
-                responder_is_allowlisted,
+impl ApprovalReplyContext<'_> {
+    fn admission(&self) -> std::result::Result<(), ApprovalRefusal> {
+        match self.self_chat {
+            SelfChatVerdict::Disabled => return Err(ApprovalRefusal::DmNoLongerAllowed),
+            SelfChatVerdict::Admitted => {}
+            SelfChatVerdict::NotSelfChat => match chat_type_policy_decision(
+                self.is_group,
+                self.group_policy,
+                self.dm_policy,
+                (self.responder_allowed)(),
             ) {
                 ChatPolicyDecision::DropGroupIgnored => {
                     return Err(ApprovalRefusal::GroupNoLongerAllowed);
@@ -316,21 +238,115 @@ async fn resolve_approval_reply_with_group_admission(
                     return Err(ApprovalRefusal::DmNoLongerAllowed);
                 }
                 ChatPolicyDecision::Admit | ChatPolicyDecision::DropUnrecognizedSender => {}
-            }
+            },
         }
+        if self.is_group
+            && !is_group_chat_allowed(self.chat, &(self.allowed_groups)(), self.group_policy)
+        {
+            return Err(ApprovalRefusal::GroupNoLongerAllowed);
+        }
+        if !(self.responder_allowed)() {
+            return Err(ApprovalRefusal::UnauthorizedResponder);
+        }
+        Ok(())
     }
-    if is_group && !is_group_chat_allowed(from_chat, &allowed_groups_resolver(), group_policy) {
-        return Err(ApprovalRefusal::GroupNoLongerAllowed);
-    }
+}
 
-    resolve_approval_reply(
+/// Resolve only the original registration, persist the reply, then re-check
+/// live peers and chat admission before waking the waiting tool. Protocol
+/// refusals remain distinct from sourceful capture errors.
+#[cfg(feature = "whatsapp-web")]
+async fn resolve_approval_reply(
+    token: &str,
+    response: ChannelApprovalResponse,
+    context: &ApprovalReplyContext<'_>,
+) -> anyhow::Result<std::result::Result<(), ApprovalRefusal>> {
+    use crate::approval::{ApprovalReplySink, PendingApprovalReply, PendingApprovalResolution};
+    use zeroclaw_api::attribution::{ChannelKind, Role};
+    let reply = PendingApprovalReply {
         token,
+        registration_id: None,
         response,
-        from_alias,
-        from_chat,
-        responder_is_allowlisted,
+        destination: context.chat,
+        actor: zeroclaw_api::session_events::EventActor::ChannelResponder {
+            channel: format!(
+                "{}.{}",
+                Role::Channel(ChannelKind::WhatsappWeb)
+                    .composite_type()
+                    .unwrap_or("channel"),
+                context.alias
+            ),
+            responder_id: context.responder.into(),
+        },
+    };
+    let mut map = PENDING_APPROVALS.lock().await;
+    let Some(pending) = map.get(token) else {
+        return Ok(Err(ApprovalRefusal::UnknownToken));
+    };
+    let refusal = if pending.binding.alias != context.alias {
+        Some(ApprovalRefusal::ForeignAlias)
+    } else if pending.binding.chat != context.chat {
+        Some(ApprovalRefusal::ForeignChat)
+    } else {
+        context.admission().err()
+    };
+    if let Some(refusal) = refusal {
+        let audit = pending.audit.clone();
+        let registration_id = pending.registration_id;
+        drop(map);
+        if let Some(audit) = audit
+            && let Err(error) = audit
+                .record_approval_reply_rejected(
+                    match refusal {
+                        ApprovalRefusal::ForeignAlias => "foreign_alias",
+                        ApprovalRefusal::ForeignChat => "foreign_chat",
+                        ApprovalRefusal::GroupNoLongerAllowed => "group_no_longer_allowed",
+                        ApprovalRefusal::DmNoLongerAllowed => "dm_no_longer_allowed",
+                        ApprovalRefusal::UnauthorizedResponder => "unauthorized_responder",
+                        ApprovalRefusal::UnknownToken => "unknown_token",
+                        ApprovalRefusal::ReceiverGone => "receiver_closed",
+                    }
+                    .into(),
+                    reply.rejection_evidence(),
+                )
+                .await
+        {
+            let (handler_error, waiter_error) =
+                zeroclaw_api::session_events::capture::share_capture_failure(error);
+            let mut map = PENDING_APPROVALS.lock().await;
+            if map
+                .get(token)
+                .is_some_and(|entry| entry.registration_id == registration_id)
+                && let Some(entry) = map.remove(token)
+            {
+                let _ = entry.responder.send(Err(waiter_error));
+            }
+            return Err(handler_error);
+        }
+        return Ok(Err(refusal));
+    }
+    let Some(pending) = map.remove(token) else {
+        return Ok(Err(ApprovalRefusal::UnknownToken));
+    };
+    drop(map);
+    let outcome = crate::approval::deliver_approval_reply(
+        ApprovalReplySink {
+            sender: pending.responder,
+            audit: pending.audit,
+        },
+        reply,
+        || context.admission().is_ok(),
     )
-    .await
+    .await?;
+    Ok(match outcome {
+        PendingApprovalResolution::Resolved => Ok(()),
+        PendingApprovalResolution::ReceiverClosed => Err(ApprovalRefusal::ReceiverGone),
+        PendingApprovalResolution::Rejected => Err(context
+            .admission()
+            .err()
+            .unwrap_or(ApprovalRefusal::UnauthorizedResponder)),
+        PendingApprovalResolution::NotFound => Err(ApprovalRefusal::UnknownToken),
+    })
 }
 
 /// Test-only interception point for the approval prompt's send.
@@ -938,24 +954,23 @@ impl WhatsAppWebChannel {
             .text_content()
             .and_then(crate::util::parse_approval_reply)
         {
-            // `normalized` is Some only when a sender candidate matched
-            // an authorized peer, so it IS the authorization signal, already
-            // computed above for the message path.
-            match resolve_approval_reply_with_group_admission(
-                &token,
-                response,
-                &context.alias,
-                &reply_target,
+            let responder_allowed = || {
+                let refs: Vec<&str> = sender_candidates.iter().map(String::as_str).collect();
+                Self::are_numbers_allowed_for_list(&(context.peer_resolver)(), &refs)
+            };
+            let reply_context = ApprovalReplyContext {
+                alias: &context.alias,
+                chat: &reply_target,
+                responder: &sender_jid.to_string(),
                 is_group,
-                normalized.is_some(),
-                context.allowed_groups_resolver.as_ref(),
-                &context.group_policy,
-                &context.dm_policy,
+                responder_allowed: &responder_allowed,
+                allowed_groups: context.allowed_groups_resolver.as_ref(),
+                group_policy: &context.group_policy,
+                dm_policy: &context.dm_policy,
                 self_chat,
-            )
-            .await
-            {
-                Ok(()) => {
+            };
+            match resolve_approval_reply(&token, response, &reply_context).await {
+                Ok(Ok(())) => {
                     ::zeroclaw_log::record!(
                         INFO,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -964,21 +979,24 @@ impl WhatsAppWebChannel {
                     );
                     return;
                 }
-                Err(ApprovalRefusal::UnknownToken) => {
-                    // Not ours, already answered, or timed out. Fall through:
-                    // a bare 6-char word plus "yes" is plausible conversation.
-                }
-                Err(refusal) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                Ok(Err(ApprovalRefusal::UnknownToken)) => {}
+                Ok(Err(refusal)) => {
+                    ::zeroclaw_log::record!(WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "denial": format!("{:?}", refusal),
-                                "chat": reply_target,
-                                "is_group": is_group,
-                            })),
+                            .with_attrs(::serde_json::json!({"denial": format!("{:?}", refusal), "chat": reply_target, "is_group": is_group})),
                         "rejecting unauthorized approval reply"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    // The original waiter also receives this sourceful error.
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                        "WhatsApp Web approval reply capture failed"
                     );
                     return;
                 }
@@ -4676,6 +4694,17 @@ impl Channel for WhatsAppWebChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> Result<Option<ChannelApprovalResponse>> {
+        Ok(self
+            .request_approval_attributed(recipient, request)
+            .await?
+            .map(|reply| reply.response))
+    }
+
+    async fn request_approval_attributed(
+        &self,
+        recipient: &str,
+        request: &ChannelApprovalRequest,
+    ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         // Bind the token to the issuing alias AND the chat it is about to be
         // posted into, so a reply from anywhere else cannot answer it. The
         // alias matters because the map is process-wide: without it, a second
@@ -4688,7 +4717,7 @@ impl Channel for WhatsAppWebChannel {
         };
         let PendingApprovalRegistration {
             token,
-            receiver,
+            mut receiver,
             binding,
             mut guard,
         } = register_pending_approval(binding).await;
@@ -4721,52 +4750,32 @@ impl Channel for WhatsAppWebChannel {
             ));
         }
 
-        if let Err(e) = self
-            .send_approval_prompt(&SendMessage::new(text, recipient))
-            .await
+        match zeroclaw_kernel::approval_gate::await_approval_prompt_send(
+            self.send_approval_prompt(&SendMessage::new(text, recipient)),
+            &mut receiver,
+        )
+        .await?
         {
-            // Never leave a token pending for a prompt that was never
-            // delivered; it would sit until the timeout and deny anyway, but
-            // with no operator ever having seen it.
-            //
-            // Removal is generation-checked rather than by token alone. A
-            // resolver can take this entry out while this branch is still in
-            // flight, and a later request can then reserve the same
-            // six-character code, at which point an unconditional remove here
-            // would delete that unrelated request instead of ours.
-            remove_pending_approval_if_matches(&token, guard.registration_id).await;
-            guard.disarm();
-            return Err(e);
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(()) => {}
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
+            }
         }
-
         let timeout = std::time::Duration::from_secs(self.approval_timeout_secs);
         let response = match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(response)) => response,
-            // Timed out, or the sender was dropped. Either way deny, and drop
-            // the token so a later reply cannot resolve a dead request.
-            _ => {
-                // Generation-checked for the same reason as the send-error
-                // branch above: by the time this fires, the entry may already
-                // belong to a different request that reused the code.
+            Ok(Ok(response)) => response?,
+            result => {
                 remove_pending_approval_if_matches(&token, guard.registration_id).await;
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({
-                            "tool": request.tool_name,
-                            "timeout_secs": self.approval_timeout_secs,
-                        })),
-                    "approval request denied: no reply before approval_timeout_secs"
-                );
-                ChannelApprovalResponse::Deny
+                zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    if result.is_err() {
+                        zeroclaw_api::channel::ApprovalSource::TimedOut
+                    } else {
+                        zeroclaw_api::channel::ApprovalSource::Unreachable
+                    },
+                )
             }
         };
-        // Both arms above reached a decision through a normal path and own their
-        // own removal, so the guard has nothing left to clean up. Disarming only
-        // HERE is deliberate: every path that skips this line is a path where
-        // the entry would otherwise be orphaned, which is exactly what the
-        // guard exists to cover.
         guard.disarm();
         Ok(Some(response))
     }
@@ -8307,7 +8316,7 @@ mod tests {
         token: &str,
         chat: &str,
         is_group: bool,
-    ) -> tokio::sync::oneshot::Receiver<ChannelApprovalResponse> {
+    ) -> tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
         park_token_as("default", token, chat, is_group).await
     }
 
@@ -8318,11 +8327,12 @@ mod tests {
         token: &str,
         chat: &str,
         is_group: bool,
-    ) -> tokio::sync::oneshot::Receiver<ChannelApprovalResponse> {
+    ) -> tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
         let (responder, rx) = tokio::sync::oneshot::channel();
         PENDING_APPROVALS.lock().await.insert(
             token.to_string(),
             PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
                 responder,
                 binding: ApprovalBinding {
@@ -8371,6 +8381,7 @@ mod tests {
         PENDING_APPROVALS.lock().await.insert(
             sentinel.to_string(),
             PendingApproval {
+                audit: None,
                 registration_id: sentinel_id,
                 responder,
                 binding: ApprovalBinding {
@@ -8717,7 +8728,9 @@ mod tests {
         let decision = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
             .await
             .expect("the interception must resolve the pending approval")
-            .expect("the approval sender must still be live");
+            .expect("the approval sender must still be live")
+            .expect("reply capture")
+            .response;
         assert_eq!(
             decision,
             ChannelApprovalResponse::Approve,
@@ -8964,6 +8977,7 @@ mod tests {
                 PENDING_APPROVALS.lock().await.insert(
                     token.clone(),
                     PendingApproval {
+                        audit: None,
                         registration_id: reuser_id,
                         responder,
                         binding: ApprovalBinding {
@@ -9049,11 +9063,20 @@ mod tests {
         let out = resolve_approval_reply(
             "aaa012",
             ChannelApprovalResponse::Approve,
-            "alias-a",
-            "1@s.whatsapp.net",
-            true,
+            &ApprovalReplyContext {
+                alias: "alias-a",
+                chat: "1@s.whatsapp.net",
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &Vec::new,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(out, Err(ApprovalRefusal::ReceiverGone));
         assert!(!PENDING_APPROVALS.lock().await.contains_key("aaa012"));
     }
@@ -9067,6 +9090,7 @@ mod tests {
         PENDING_APPROVALS.lock().await.insert(
             "aaa013".to_string(),
             PendingApproval {
+                audit: None,
                 registration_id: current_registration_id,
                 responder,
                 binding: ApprovalBinding {
@@ -9102,39 +9126,50 @@ mod tests {
         let resolver = move || live_groups.read().clone();
 
         *allowed_groups.write() = vec!["other@g.us".to_string()];
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa011",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(refused, Err(ApprovalRefusal::GroupNoLongerAllowed));
         assert!(receiver.try_recv().is_err());
         assert!(PENDING_APPROVALS.lock().await.contains_key("aaa011"));
 
         allowed_groups.write().push(GROUP.to_string());
-        let accepted = resolve_approval_reply_with_group_admission(
+        let accepted = resolve_approval_reply(
             "aaa011",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(accepted, Ok(()));
-        assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            receiver.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     /// Emptying `allowed_groups` entirely is a revocation too, not a reset to
@@ -9150,39 +9185,50 @@ mod tests {
         let resolver = move || live_groups.read().clone();
 
         allowed_groups.write().clear();
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa014",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(refused, Err(ApprovalRefusal::GroupNoLongerAllowed));
         assert!(receiver.try_recv().is_err());
 
         // CONTROL: the same cleared list under `all` still admits, so the refusal
         // above is the policy deciding rather than the clear() alone.
-        let accepted = resolve_approval_reply_with_group_admission(
+        let accepted = resolve_approval_reply(
             "aaa014",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(accepted, Ok(()));
-        assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            receiver.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     /// An approval reply executes a pending tool, so it has to clear the same
@@ -9202,19 +9248,23 @@ mod tests {
 
         // The list MATCHES this group, so the identity gate admits and only the
         // chat-type policy can refuse.
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa015",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &Policy::Ignore,
-            &Policy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::Ignore,
+                dm_policy: &Policy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             refused,
             Err(ApprovalRefusal::GroupNoLongerAllowed),
@@ -9227,25 +9277,32 @@ mod tests {
         // groups must still resolve, so the refusal above is policy selection
         // rather than a gate that now rejects every group approval.
         for policy in [Policy::Allowlist, Policy::All] {
-            let accepted = resolve_approval_reply_with_group_admission(
+            let accepted = resolve_approval_reply(
                 "aaa015",
                 ChannelApprovalResponse::Approve,
-                "default",
-                GROUP,
-                true,
-                true,
-                &resolver,
-                &policy,
-                &Policy::All,
-                SelfChatVerdict::NotSelfChat,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: GROUP,
+                    responder: "fixture_operator",
+                    is_group: true,
+                    responder_allowed: &|| true,
+                    allowed_groups: &resolver,
+                    group_policy: &policy,
+                    dm_policy: &Policy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat,
+                },
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
                 accepted,
                 Ok(()),
                 "{policy:?} answers groups and must resolve"
             );
-            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+            assert_eq!(
+                receiver.await.unwrap().unwrap().response,
+                ChannelApprovalResponse::Approve
+            );
             receiver = park_token("aaa015", GROUP, true).await;
         }
         PENDING_APPROVALS.lock().await.remove("aaa015");
@@ -9262,19 +9319,23 @@ mod tests {
         let mut receiver = park_token("aaa016", DM, false).await;
         let resolver = || Vec::new();
 
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa016",
             ChannelApprovalResponse::Approve,
-            "default",
-            DM,
-            false,
-            true,
-            &resolver,
-            &Policy::All,
-            &Policy::Ignore,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: DM,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::All,
+                dm_policy: &Policy::Ignore,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             refused,
             Err(ApprovalRefusal::DmNoLongerAllowed),
@@ -9287,21 +9348,28 @@ mod tests {
         // must still resolve, so the refusal above is policy selection rather
         // than a gate that now rejects every DM approval.
         for policy in [Policy::Allowlist, Policy::All] {
-            let accepted = resolve_approval_reply_with_group_admission(
+            let accepted = resolve_approval_reply(
                 "aaa016",
                 ChannelApprovalResponse::Approve,
-                "default",
-                DM,
-                false,
-                true,
-                &resolver,
-                &Policy::All,
-                &policy,
-                SelfChatVerdict::NotSelfChat,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: DM,
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &resolver,
+                    group_policy: &Policy::All,
+                    dm_policy: &policy,
+                    self_chat: SelfChatVerdict::NotSelfChat,
+                },
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(accepted, Ok(()), "{policy:?} answers DMs and must resolve");
-            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+            assert_eq!(
+                receiver.await.unwrap().unwrap().response,
+                ChannelApprovalResponse::Approve
+            );
             receiver = park_token("aaa016", DM, false).await;
         }
         PENDING_APPROVALS.lock().await.remove("aaa016");
@@ -9323,61 +9391,76 @@ mod tests {
         // `dm_policy = ignore` throughout: the ONLY difference between the two
         // calls below is the self-chat verdict, so it is the exception being
         // exercised rather than a permissive policy.
-        let accepted = resolve_approval_reply_with_group_admission(
+        let accepted = resolve_approval_reply(
             "aaa017",
             ChannelApprovalResponse::Approve,
-            "default",
-            SELF,
-            false,
-            true,
-            &resolver,
-            &Policy::All,
-            &Policy::Ignore,
-            SelfChatVerdict::Admitted,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: SELF,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::All,
+                dm_policy: &Policy::Ignore,
+                self_chat: SelfChatVerdict::Admitted,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             accepted,
             Ok(()),
             "an enabled personal self-chat must resolve its own approval"
         );
-        assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            receiver.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
 
         // CONTROL: the identical call, same policy, differing only in the
         // verdict, must still refuse. Without this the acceptance above would
         // also pass a gate that admitted every DM.
         let mut receiver = park_token("aaa017", SELF, false).await;
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa017",
             ChannelApprovalResponse::Approve,
-            "default",
-            SELF,
-            false,
-            true,
-            &resolver,
-            &Policy::All,
-            &Policy::Ignore,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: SELF,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::All,
+                dm_policy: &Policy::Ignore,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(refused, Err(ApprovalRefusal::DmNoLongerAllowed));
         assert!(receiver.try_recv().is_err());
 
         // And a self-chat the operator has switched OFF is dropped by the
         // conversation path, so a reply in it must not resolve either.
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa017",
             ChannelApprovalResponse::Approve,
-            "default",
-            SELF,
-            false,
-            true,
-            &resolver,
-            &Policy::All,
-            &Policy::All,
-            SelfChatVerdict::Disabled,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: SELF,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::All,
+                dm_policy: &Policy::All,
+                self_chat: SelfChatVerdict::Disabled,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             refused,
             Err(ApprovalRefusal::DmNoLongerAllowed),
@@ -9576,11 +9659,20 @@ mod tests {
         let out = resolve_approval_reply(
             "aaa010",
             ChannelApprovalResponse::Approve,
-            "alias-b",
-            SHARED_GROUP,
-            true,
+            &ApprovalReplyContext {
+                alias: "alias-b",
+                chat: SHARED_GROUP,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &Vec::new,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             out,
             Err(ApprovalRefusal::ForeignAlias),
@@ -9597,11 +9689,20 @@ mod tests {
         let out = resolve_approval_reply(
             "aaa010",
             ChannelApprovalResponse::Approve,
-            "alias-a",
-            SHARED_GROUP,
-            true,
+            &ApprovalReplyContext {
+                alias: "alias-a",
+                chat: SHARED_GROUP,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &Vec::new,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             out,
             Ok(()),
@@ -9617,13 +9718,25 @@ mod tests {
         let out = resolve_approval_reply(
             "aaa001",
             ChannelApprovalResponse::Approve,
-            "default",
-            "1234@s.whatsapp.net",
-            true,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: "1234@s.whatsapp.net",
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &Vec::new,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert!(out.is_ok());
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[tokio::test]
@@ -9634,14 +9747,26 @@ mod tests {
             resolve_approval_reply(
                 "aaa002",
                 ChannelApprovalResponse::Deny,
-                "default",
-                "1234@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "1234@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
             .await
+            .unwrap()
             .is_ok()
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Deny);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Deny
+        );
     }
 
     #[tokio::test]
@@ -9652,14 +9777,26 @@ mod tests {
             resolve_approval_reply(
                 "aaa003",
                 ChannelApprovalResponse::AlwaysApprove,
-                "default",
-                "1234@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "1234@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
             .await
+            .unwrap()
             .is_ok()
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
     }
 
     /// A reply carrying a VALID token, from the right chat, but from a number
@@ -9673,11 +9810,20 @@ mod tests {
             resolve_approval_reply(
                 "aaa004",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "999@g.us",
-                false,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "999@g.us",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| false,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
-            .await,
+            .await
+            .unwrap(),
             Err(ApprovalRefusal::UnauthorizedResponder)
         );
         // Nothing was decided.
@@ -9688,14 +9834,26 @@ mod tests {
             resolve_approval_reply(
                 "aaa004",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "999@g.us",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "999@g.us",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
             .await
+            .unwrap()
             .is_ok()
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     /// A valid token replayed from a DIFFERENT chat is not this request's
@@ -9708,11 +9866,20 @@ mod tests {
             resolve_approval_reply(
                 "aaa005",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "222@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "222@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
-            .await,
+            .await
+            .unwrap(),
             Err(ApprovalRefusal::ForeignChat)
         );
         assert!(rx.try_recv().is_err());
@@ -9726,11 +9893,20 @@ mod tests {
             resolve_approval_reply(
                 "zzz999",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "1@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "1@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
-            .await,
+            .await
+            .unwrap(),
             Err(ApprovalRefusal::UnknownToken)
         );
     }
@@ -10174,11 +10350,20 @@ mod tests {
             resolve_approval_reply(
                 "aaa006",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "1@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "1@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
-            .await,
+            .await
+            .unwrap(),
             Err(ApprovalRefusal::UnknownToken)
         );
     }
