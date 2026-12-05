@@ -231,12 +231,13 @@ use crate::tools::scoped;
 use crate::tools::{self, Tool};
 use crate::util::truncate_with_ellipsis;
 use anyhow::{Context, Result};
-use regex::Regex;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(test)]
+use std::sync::LazyLock;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroclaw_api::channel::Channel;
@@ -770,21 +771,7 @@ pub fn native_tool_specs_present_for_turn(
     Ok(activated.tool_names().iter().any(|name| !is_excluded(name)))
 }
 
-pub(crate) static IMAGE_DATA_URI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[IMAGE:data:[^\]]*\]").expect("static image data URI regex must compile")
-});
-
-fn elide_image_data(content: &str) -> String {
-    IMAGE_DATA_URI_REGEX
-        .replace_all(content, "[IMAGE:<image data elided>]")
-        .into_owned()
-}
-
-pub(crate) fn scrub_for_export(content: &str) -> String {
-    scrub_credentials(&zeroclaw_providers::scrub_secret_patterns(
-        &elide_image_data(content),
-    ))
-}
+pub(crate) use zeroclaw_infra::redact::{IMAGE_DATA_URI_REGEX, scrub_for_export};
 
 pub(crate) fn capture_llm_messages(
     messages: &[ChatMessage],
@@ -2527,7 +2514,7 @@ async fn run_inner(
                                     suppress: suppress_memory_inject,
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
-                                        crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                                        config.effective_memory_recall_limit(agent_alias),
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -3191,7 +3178,7 @@ async fn run_inner(
                                         suppress: suppress_memory_inject,
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
-                                            crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                                            config.effective_memory_recall_limit(agent_alias),
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -4415,7 +4402,7 @@ async fn process_message_inner(
                         suppress: false,
                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                             &config.memory,
-                            crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                            config.effective_memory_recall_limit(agent_alias),
                         ),
                     }),
                     Some(agent_alias),
@@ -11924,7 +11911,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_tool_call_loop_falls_back_after_repeated_malformed_tool_protocol() {
+    async fn run_tool_call_loop_fails_after_repeated_malformed_tool_protocol() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let provider = ScriptedModelProvider::from_text_responses(vec![
             r#"{"toolcalls":[{"call_id":"call_1","arguments":{"value":"X"}}]}"#,
@@ -12004,13 +11991,9 @@ mod tests {
             turn_id: &turn_id,
         })
         .await
-        .expect("malformed tool protocol should return a safe fallback");
+        .expect_err("malformed tool protocol exhaustion must fail the turn");
 
-        assert_eq!(
-            result,
-            crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output")
-        );
-        assert!(!result.contains("toolcalls"));
+        assert!(result.is::<crate::agent::turn::MalformedToolProtocolExhausted>());
         assert_eq!(
             invocations.load(Ordering::SeqCst),
             0,
@@ -12024,6 +12007,12 @@ mod tests {
 
         let fallback =
             crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output");
+        assert!(!fallback.contains("toolcalls"));
+        assert_eq!(
+            history.last().map(|message| message.content.as_str()),
+            Some(fallback.as_str()),
+            "the safe diagnostic must remain in conversation history"
+        );
         let mut event_chunks = Vec::new();
         while let Some(event) = event_rx.recv().await {
             if let zeroclaw_api::agent::TurnEvent::Chunk { delta } = event {

@@ -45,9 +45,8 @@ pub use detect::{SandboxExtraRoots, SandboxPosture, sandbox_posture};
 pub use domain_matcher::DomainMatcher;
 pub use estop::{EstopLevel, EstopManager, EstopState, ResumeSelector};
 pub use external_content::{
-    ContentSafety, FramingPolicy, OutboundPolicy, ScanOutcome, ScanPolicy, ScreenVerdict,
-    cap_untrusted, frame_untrusted, new_marker_id, sanitize_untrusted, scan_untrusted,
-    scrub_outbound,
+    ContentSafety, FramingPolicy, OutboundPolicy, ScanOutcome, ScanPolicy, cap_untrusted,
+    frame_untrusted, new_marker_id, sanitize_untrusted, scan_untrusted, scrub_outbound,
 };
 // Universal ingress policy front door.
 pub use ingress::{IngressPolicy, ingress_policy};
