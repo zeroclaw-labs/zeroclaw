@@ -14156,7 +14156,7 @@ mod tests {
             envelope["content"],
             "before after\n\n[tool-result image omitted by provider policy]"
         );
-        assert!(envelope.get("attachments").is_none());
+        assert_eq!(envelope["attachments"], serde_json::json!([]));
         assert!(normalized[0].attachments.is_empty());
         assert!(!normalized[0].content.contains("/tmp/secret.png"));
     }
