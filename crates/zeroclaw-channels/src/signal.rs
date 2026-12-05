@@ -93,6 +93,12 @@ pub struct SignalChannel {
     /// Per-message attachment budget in file bytes. Always
     /// [`SIGNAL_MESSAGE_ATTACHMENT_BUDGET`] outside tests.
     attachment_budget: u64,
+    /// Convert the Markdown a model writes into plain text plus Signal text
+    /// styles before sending (see [`crate::signal_style`]). Set from
+    /// `[channels.signal.<alias>].text_styles` through
+    /// [`SignalChannel::with_text_styles`]; off, a message goes out exactly as
+    /// the model wrote it.
+    text_styles: bool,
 }
 
 // ── signal-cli SSE event JSON shapes ────────────────────────────
@@ -214,6 +220,7 @@ impl SignalChannel {
             ))),
             workspace_dir: None,
             attachment_budget: SIGNAL_MESSAGE_ATTACHMENT_BUDGET,
+            text_styles: false,
         }
     }
 
@@ -239,6 +246,103 @@ impl SignalChannel {
     pub fn with_workspace_dir(mut self, dir: PathBuf) -> Self {
         self.workspace_dir = Some(dir);
         self
+    }
+
+    /// Send Markdown as Signal text styles (bold, italic, strikethrough,
+    /// monospace) instead of literal `**` and backticks. Callers pass
+    /// `SignalConfig::text_styles`; off by default.
+    pub fn with_text_styles(mut self, on: bool) -> Self {
+        self.text_styles = on;
+        self
+    }
+
+    /// The converted message when `text_styles` is on and its ranges fit the
+    /// text; `None` sends the text as written. A range that does not fit would
+    /// make signal-cli refuse the whole message, so it is never sent.
+    fn styled_text(&self, text: &str) -> Option<crate::signal_style::Styled> {
+        if !self.text_styles {
+            return None;
+        }
+        let styled = crate::signal_style::markdown_to_signal(text);
+        if crate::signal_style::styles_fit(&styled) {
+            return Some(styled);
+        }
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({ "styles": styled.styles.len() })),
+            "signal: text style ranges do not fit the converted text; sending the text as written"
+        );
+        None
+    }
+
+    /// Send `message`. `styles` is whether Markdown becomes native text styles
+    /// (when `text_styles` is on): an agent reply wants it; a prompt that echoes
+    /// values verbatim (an approval request's tool arguments, a choice's
+    /// options) must reach the reader exactly as written.
+    async fn send_with_styles(&self, message: &SendMessage, styles: bool) -> anyhow::Result<()> {
+        let (text, attachments) = self.prepare_outbound(&message.content).await;
+        let target = Self::parse_recipient_target(&message.recipient);
+        let build = |body: &str| match &target {
+            RecipientTarget::Direct(number) => serde_json::json!({
+                "recipient": [number],
+                "message": body,
+                "account": &self.account,
+            }),
+            RecipientTarget::Group(group_id) => serde_json::json!({
+                "groupId": group_id,
+                "message": body,
+                "account": &self.account,
+            }),
+        };
+        let styled = if styles {
+            self.styled_text(&text)
+        } else {
+            None
+        };
+        let mut params = build(styled.as_ref().map_or(text.as_str(), |s| s.text.as_str()));
+        let styles_sent = styled.as_ref().is_some_and(|s| !s.styles.is_empty());
+        if let Some(styled) = styled.as_ref().filter(|s| !s.styles.is_empty()) {
+            params["textStyle"] = serde_json::Value::from(styled.styles.clone());
+        }
+        if !attachments.is_empty() {
+            params["attachments"] = serde_json::Value::from(attachments);
+        }
+
+        match self.rpc_request("send", params).await {
+            Ok(_) => Ok(()),
+            Err(e) if styles_sent && Self::is_style_rejection(&e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "error": zeroclaw_runtime::security::scrub(&format!("{e}"))
+                        })),
+                    "signal: send refused over text styles; retrying once as written"
+                );
+                // Rebuilt here, not kept from the first attempt: holding a second copy
+                // of the encoded attachments on every styled send would double their
+                // memory for a path that is rarely taken.
+                let (_, attachments) = self.prepare_outbound(&message.content).await;
+                let mut plain = build(&text);
+                if !attachments.is_empty() {
+                    plain["attachments"] = serde_json::Value::from(attachments);
+                }
+                self.rpc_request("send", plain).await.map(|_| ())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether signal-cli refused a `send` over its text styles (invalid
+    /// params, or an error naming a style). It validates before it sends, so
+    /// the message was not delivered and one plain retry cannot duplicate it.
+    fn is_style_rejection(err: &anyhow::Error) -> bool {
+        let msg = err.to_string();
+        msg.starts_with("Signal RPC error ")
+            && (msg.starts_with("Signal RPC error -32602") || msg.to_lowercase().contains("style"))
     }
 
     #[cfg(test)]
@@ -1175,25 +1279,7 @@ impl Channel for SignalChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
-        let (text, attachments) = self.prepare_outbound(&message.content).await;
-        let mut params = match Self::parse_recipient_target(&message.recipient) {
-            RecipientTarget::Direct(number) => serde_json::json!({
-                "recipient": [number],
-                "message": text,
-                "account": &self.account,
-            }),
-            RecipientTarget::Group(group_id) => serde_json::json!({
-                "groupId": group_id,
-                "message": text,
-                "account": &self.account,
-            }),
-        };
-        if !attachments.is_empty() {
-            params["attachments"] = serde_json::Value::from(attachments);
-        }
-
-        self.rpc_request("send", params).await?;
-        Ok(())
+        self.send_with_styles(message, true).await
     }
 
     async fn send_choice(
@@ -1216,7 +1302,7 @@ impl Channel for SignalChannel {
                 return Ok(());
             }
             return self
-                .send(&SendMessage::new(trimmed_prompt, recipient))
+                .send_with_styles(&SendMessage::new(trimmed_prompt, recipient), false)
                 .await;
         }
 
@@ -1242,7 +1328,8 @@ impl Channel for SignalChannel {
             text.push_str(&format!("{}. {}\n", idx + 1, label.trim()));
         }
         let trimmed = text.trim_end().to_string();
-        self.send(&SendMessage::new(trimmed, recipient)).await
+        self.send_with_styles(&SendMessage::new(trimmed, recipient), false)
+            .await
     }
 
     async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
@@ -1549,7 +1636,10 @@ impl Channel for SignalChannel {
             token.clone(),
         );
 
-        if let Err(err) = self.send(&SendMessage::new(text, recipient)).await {
+        if let Err(err) = self
+            .send_with_styles(&SendMessage::new(text, recipient), false)
+            .await
+        {
             guard.remove().await;
             return Err(err);
         }
@@ -1584,7 +1674,7 @@ impl Channel for SignalChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn make_envelope(source_number: Option<&str>, message: Option<&str>) -> Envelope {
@@ -3057,6 +3147,20 @@ mod tests {
             .collect()
     }
 
+    /// Send `msg` and return the newest recorded `send` call, when earlier
+    /// ones are already on record.
+    async fn send_and_capture_again(
+        ch: &SignalChannel,
+        server: &MockServer,
+        msg: SendMessage,
+    ) -> serde_json::Value {
+        ch.send(&msg).await.expect("send succeeds");
+        rpc_params(server, "send")
+            .await
+            .pop()
+            .expect("a send call is recorded")
+    }
+
     async fn send_and_capture(
         ch: &SignalChannel,
         server: &MockServer,
@@ -3091,6 +3195,160 @@ mod tests {
             b64(PNG_BYTES)
         );
         assert_eq!(params["attachments"], serde_json::json!([expected]));
+    }
+
+    // ── text styles ──────────────────────────────────────────────
+
+    fn rpc_error(code: i64, message: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "error": { "code": code, "message": message },
+            "id": "1",
+        }))
+    }
+
+    #[tokio::test]
+    async fn text_styles_on_sends_converted_text_and_ranges() {
+        let server = send_server().await;
+        let ch = media_channel(&server.uri(), false).with_text_styles(true);
+
+        let msg = SendMessage::new("- **Resend** the photo\n*it* ok", "+1111111111");
+        let sent = send_and_capture(&ch, &server, msg).await;
+
+        // "• " is 2 units, "Resend" 6 more; the second line starts at 19
+        assert_eq!(sent["message"], "• Resend the photo\nit ok");
+        assert_eq!(
+            sent["textStyle"],
+            serde_json::json!(["2:6:BOLD", "19:2:ITALIC"])
+        );
+        assert_eq!(sent["recipient"], serde_json::json!(["+1111111111"]));
+        assert_eq!(sent["account"], "+1234567890");
+    }
+
+    #[tokio::test]
+    async fn text_styles_apply_to_group_sends_and_keep_attachments() {
+        let server = send_server().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), PNG_BYTES).unwrap();
+        let ch = media_channel(&server.uri(), false)
+            .with_workspace_dir(workspace.path().into())
+            .with_text_styles(true);
+
+        let msg = SendMessage::new("**Here** it is [IMAGE:photo.png]", "group:abc");
+        let sent = send_and_capture(&ch, &server, msg).await;
+
+        assert_eq!(sent["groupId"], "abc");
+        assert_eq!(sent["message"], "Here it is");
+        assert_eq!(sent["textStyle"], serde_json::json!(["0:4:BOLD"]));
+        assert_eq!(sent["attachments"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn text_styles_off_sends_the_text_exactly_as_written() {
+        let server = send_server().await;
+        let ch = media_channel(&server.uri(), false);
+
+        let msg = SendMessage::new("- **Resend** the photo", "+1111111111");
+        let sent = send_and_capture(&ch, &server, msg).await;
+
+        // the params a Signal send had before text styles existed
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "recipient": ["+1111111111"],
+                "message": "- **Resend** the photo",
+                "account": "+1234567890",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn text_styles_on_without_markdown_has_no_textstyle_key() {
+        let server = send_server().await;
+        let ch = media_channel(&server.uri(), false).with_text_styles(true);
+
+        let sent =
+            send_and_capture(&ch, &server, SendMessage::new("hello there", "+1111111111")).await;
+
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "recipient": ["+1111111111"],
+                "message": "hello there",
+                "account": "+1234567890",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_style_is_retried_once_as_written() {
+        let server = MockServer::start().await;
+        // signal-cli refuses any send that carries textStyle, accepts the plain one
+        rpc_method("send")
+            .and(body_string_contains("textStyle"))
+            .respond_with(rpc_error(-32602, "Invalid params: textStyle"))
+            .mount(&server)
+            .await;
+        rpc_method("send")
+            .respond_with(rpc_result(serde_json::json!({ "timestamp": 1 })))
+            .mount(&server)
+            .await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), PNG_BYTES).unwrap();
+        let ch = media_channel(&server.uri(), false)
+            .with_workspace_dir(workspace.path().into())
+            .with_text_styles(true);
+
+        let msg = SendMessage::new("**Here** it is [IMAGE:photo.png]", "+1111111111");
+        ch.send(&msg).await.expect("the plain retry is delivered");
+
+        let sends = rpc_params(&server, "send").await;
+        assert_eq!(sends.len(), 2, "one styled attempt, one plain retry");
+        assert_eq!(sends[0]["message"], "Here it is");
+        assert!(sends[0].get("textStyle").is_some());
+        assert_eq!(sends[1]["message"], "**Here** it is");
+        assert!(sends[1].get("textStyle").is_none());
+        assert_eq!(sends[1]["attachments"], sends[0]["attachments"]);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_send_error_is_not_retried() {
+        let server = MockServer::start().await;
+        rpc_method("send")
+            .respond_with(rpc_error(-1, "Failed to send message: untrusted identity"))
+            .mount(&server)
+            .await;
+        let ch = media_channel(&server.uri(), false).with_text_styles(true);
+
+        let err = ch
+            .send(&SendMessage::new("**hi**", "+1111111111"))
+            .await
+            .expect_err("signal-cli refused the send");
+
+        assert!(format!("{err:#}").contains("untrusted identity"), "{err:#}");
+        assert_eq!(rpc_params(&server, "send").await.len(), 1, "no retry");
+    }
+
+    #[tokio::test]
+    async fn text_styles_leave_a_choice_prompt_as_written() {
+        let server = send_server().await;
+        let ch = media_channel(&server.uri(), false).with_text_styles(true);
+        // a prompt echoes values verbatim: `*old*` and `**one**` must not become styles
+        let prompt = "Run **one**: rm -rf /srv/*old*";
+
+        ch.send_choice("+1111111111", prompt, &[])
+            .await
+            .expect("the prompt is delivered");
+
+        let sends = rpc_params(&server, "send").await;
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["message"], prompt);
+        assert!(sends[0].get("textStyle").is_none());
+        // the same text as an agent reply is converted
+        let styled =
+            send_and_capture_again(&ch, &server, SendMessage::new(prompt, "+1111111111")).await;
+        assert_eq!(styled["message"], "Run one: rm -rf /srv/old");
+        assert!(styled.get("textStyle").is_some());
     }
 
     #[tokio::test]
