@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TASK_EVENT_NAME"],"fn":["current_plugin_wake_depth","scope_plugin_wake_depth"],"macro":[["spawn",1]]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_TOOLS"],"enum":["BuiltinToolCompilation","ToolTier"],"fn":["builtin_tool","builtin_tools_in","is_builtin_tool_name","is_reserved_builtin_tool_name","reserved_builtin_tool_names"],"struct":["BuiltinToolSpec"]};
