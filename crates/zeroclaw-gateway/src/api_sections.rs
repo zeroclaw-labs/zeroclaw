@@ -3,18 +3,23 @@
 //! raw prop paths. OpenAPI is authoritative for the exact route set.
 
 use axum::{
+    Json,
     extract::{Query, State},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use zeroclaw_api::grants::Verb;
 use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+use zeroclaw_config::schema::Config;
+use zeroclaw_runtime::quickstart::{self, FieldDescriptor, FieldSection};
 use zeroclaw_runtime::rpc::types::{
     CatalogModelProvider, CatalogModelsResult, CatalogResponse, ConfigSectionEntry,
     ConfigSectionsResult, ConfigStatusResult, PickerItem, PickerResponse, SelectItemResponse,
 };
 
 use super::AppState;
-use super::api_config::{persist_and_swap, try_compute_drift};
+use super::api_config::{config_commit_admission_error, persist_and_swap, try_compute_drift};
+use super::principal_gate::{RequestPrincipal, authorize_whole_config_write};
 
 /// `GET /api/config/catalog` — list every model provider the CLI wizard knows
 /// about. The dashboard shows these in the "+ Add model provider" picker so
@@ -67,32 +72,87 @@ pub async fn handle_catalog_models(
     State(state): State<AppState>,
     Query(q): Query<ModelsQuery>,
 ) -> Response {
-    let local = zeroclaw_runtime::quickstart::model_provider_is_local(&q.model_provider);
-    let catalog_provider_ref = q.catalog_provider_ref();
-    // Snapshot config so the catalog resolves the alias credential and can reach
-    // the native /models endpoint (surfacing new native-only models that the
-    // models.dev snapshot may not carry yet) instead of silently falling back.
-    let cfg = state.config.read().clone();
-    let (models, pricing, live) =
-        match zeroclaw_runtime::quickstart::model_catalog_with_config_result(
-            Some(&cfg),
-            &catalog_provider_ref,
-        )
-        .await
-        {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                return error_response(ConfigApiError::new(
-                    ConfigApiCode::ValidationFailed,
-                    error.to_string(),
-                ));
-            }
+    let config = state.config.read().clone();
+    catalog_models(&config, q, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DraftModelsRequest {
+    model_provider: String,
+    alias: Option<String>,
+    uri: String,
+}
+
+pub(crate) fn supports_draft_catalog_uri(provider: &str, fields: &[FieldDescriptor]) -> bool {
+    // Draft discovery is an outbound operation. Limit it to the documented
+    // custom and OpenAI-compatible local-server slots with a URI field.
+    matches!(
+        provider,
+        "custom" | "lmstudio" | "llamacpp" | "sglang" | "vllm" | "osaurus" | "litellm"
+    ) && fields.iter().any(|field| field.key == "uri")
+}
+
+/// Preview the operator's unsaved URI under the same authority as Quickstart
+/// apply. The existing read endpoint only takes a provider reference.
+pub(crate) async fn handle_draft_catalog_models(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    Json(request): Json<DraftModelsRequest>,
+) -> Response {
+    let config = {
+        let commit = match state.begin_config_commit().await {
+            Ok(commit) => commit,
+            Err(error) => return error_response(config_commit_admission_error(error)),
         };
+        if let Err(denied) =
+            authorize_whole_config_write(&principal, &[Verb::Create, Verb::Update], &commit)
+        {
+            return denied.into_response();
+        }
+        commit.current_config()
+    };
+    let query = ModelsQuery {
+        model_provider: request.model_provider,
+        alias: request.alias,
+    };
+    catalog_models(&config, query, Some(&request.uri)).await
+}
+
+async fn catalog_models(config: &Config, query: ModelsQuery, draft_uri: Option<&str>) -> Response {
+    let catalog_provider_ref = query.catalog_provider_ref();
+    let result = if let Some(uri) = draft_uri
+        && config
+            .providers
+            .models
+            .find_by_name(&catalog_provider_ref)
+            .is_none()
+    {
+        let fields = quickstart::field_shape(FieldSection::ModelProvider, &query.model_provider);
+        if !supports_draft_catalog_uri(&query.model_provider, &fields) {
+            return error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                "This provider does not support model discovery from an unsaved URI",
+            ));
+        }
+        quickstart::model_catalog_for_draft_uri(&query.model_provider, uri).await
+    } else {
+        quickstart::model_catalog_with_config_result(Some(config), &catalog_provider_ref).await
+    };
+    let (models, pricing, live) = match result {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            return error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                error.to_string(),
+            ));
+        }
+    };
     axum::Json(CatalogModelsResult {
-        model_provider: q.model_provider,
+        local: quickstart::model_provider_is_local(&query.model_provider),
+        model_provider: query.model_provider,
         models,
         pricing,
-        local,
         live,
     })
     .into_response()
