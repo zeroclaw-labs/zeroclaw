@@ -9,6 +9,8 @@ pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
 pub mod mqtt;
 mod session_history;
+#[cfg(test)]
+mod turn_characterization;
 
 // Channel types imported directly from source crates (no shim files)
 #[cfg(feature = "channel-amqp")]
