@@ -47623,6 +47623,48 @@ mod tests {
     }
 
     #[test]
+    fn codex_search_billing_change_needs_an_explicit_config_grant() {
+        run_on_a_large_stack(|| async move {
+            const BINDING: &str = "web_search.codex_auth_profile";
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = config_write_roster_config(&tmp, 4242, &["web_search.*"]);
+            config.set_prop_persistent(BINDING, "research").unwrap();
+            config.save_dirty().await.unwrap();
+            let ctx = enforcement_ctx(config);
+            let (writer, _rx) = roster_peer(&ctx, 4242).await;
+            let before = std::fs::read(tmp.path().join("config.toml")).unwrap();
+            let change = json!({"prop": BINDING, "value": "other"});
+            assert_eq!(
+                writer.handle_config_set(&change).await.unwrap_err().code,
+                FORBIDDEN
+            );
+            assert_eq!(
+                writer
+                    .handle_config_set_many(&json!({"sets": [
+                        {"prop": "web_search.max_results", "value": 3}, change
+                    ]}))
+                    .await
+                    .unwrap_err()
+                    .code,
+                FORBIDDEN
+            );
+            assert_eq!(
+                ctx.config.read().web_search.codex_auth_profile.as_deref(),
+                Some("research")
+            );
+            assert_eq!(
+                std::fs::read(tmp.path().join("config.toml")).unwrap(),
+                before
+            );
+            writer
+                .handle_config_set(&json!({"prop": "web_search.max_results", "value": 3}))
+                .await
+                .unwrap();
+            assert_eq!(ctx.config.read().web_search.max_results, 3);
+        });
+    }
+
+    #[test]
     fn config_set_revoked_while_queued_on_the_write_lock_is_refused() {
         run_on_a_large_stack(|| async move {
             let tmp = tempfile::TempDir::new().unwrap();

@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebSearchProviderRoute {
     DuckDuckGo,
+    Codex,
     Brave,
     SearXNG,
     Tavily,
@@ -64,6 +65,11 @@ pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProvide
                 used_fallback: false,
             }
         }
+        "codex" => WebSearchProviderResolution {
+            route: WebSearchProviderRoute::Codex,
+            canonical_provider: "codex",
+            used_fallback: false,
+        },
         "brave" | "brave-search" | "brave_search" => WebSearchProviderResolution {
             route: WebSearchProviderRoute::Brave,
             canonical_provider: BRAVE_PROVIDER,
