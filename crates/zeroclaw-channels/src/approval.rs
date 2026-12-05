@@ -231,6 +231,22 @@ pub(crate) struct PendingApprovalReply<'a> {
     feature = "channel-slack",
     feature = "channel-telegram"
 ))]
+impl PendingApprovalReply<'_> {
+    fn rejection_evidence(&self) -> serde_json::Value {
+        serde_json::json!({
+            "request_id": self.token, "destination": self.destination,
+            "actor": self.actor, "response": self.response,
+        })
+    }
+}
+
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
 pub(crate) fn reply_actor(
     channel: &impl zeroclaw_api::attribution::Attributable,
     responder_id: &str,
@@ -268,14 +284,7 @@ async fn record_rejection(
 ) -> anyhow::Result<()> {
     let Some(audit) = audit else { return Ok(()) };
     let result = audit
-        .record_approval_reply_rejected(
-            classification.into(),
-            serde_json::json!({
-                "request_id": reply.token,
-                "destination": reply.destination,
-                "actor": reply.actor,
-            }),
-        )
+        .record_approval_reply_rejected(classification.into(), reply.rejection_evidence())
         .await;
     if let Err(error) = result {
         let (handler_error, waiter_error) =
@@ -349,9 +358,7 @@ pub(crate) async fn resolve_pending_approval(
             audit
                 .record_approval_reply_rejected(
                     "receiver_closed".into(),
-                    serde_json::json!({
-                        "request_id":reply.token, "destination":reply.destination,
-                    }),
+                    reply.rejection_evidence(),
                 )
                 .await?;
         }
@@ -360,7 +367,7 @@ pub(crate) async fn resolve_pending_approval(
     let reply_event_id = if let Some(audit) = &entry.audit {
         match audit
             .record_approval_reply(
-                reply.actor,
+                reply.actor.clone(),
                 reply.response.clone(),
                 serde_json::json!({
                     "request_id":reply.token, "destination":reply.destination,
@@ -384,9 +391,7 @@ pub(crate) async fn resolve_pending_approval(
             && let Err(error) = audit
                 .record_approval_reply_rejected(
                     "unauthorized_responder".into(),
-                    serde_json::json!({
-                        "request_id":reply.token, "destination":reply.destination,
-                    }),
+                    reply.rejection_evidence(),
                 )
                 .await
         {
@@ -400,7 +405,7 @@ pub(crate) async fn resolve_pending_approval(
     if entry
         .sender
         .send(Ok(
-            zeroclaw_api::channel::AttributedApprovalResponse::operator(reply.response)
+            zeroclaw_api::channel::AttributedApprovalResponse::operator(reply.response.clone())
                 .with_reply_event_id(reply_event_id),
         ))
         .is_ok()
@@ -411,9 +416,7 @@ pub(crate) async fn resolve_pending_approval(
             audit
                 .record_approval_reply_rejected(
                     "receiver_closed".into(),
-                    serde_json::json!({
-                        "request_id":reply.token, "destination":reply.destination,
-                    }),
+                    reply.rejection_evidence(),
                 )
                 .await?;
         }
@@ -436,7 +439,7 @@ mod tests {
                 zeroclaw_api::channel::ChannelApprovalResponse,
             )>,
         >,
-        rejections: parking_lot::Mutex<Vec<String>>,
+        rejections: parking_lot::Mutex<Vec<(String, serde_json::Value)>>,
     }
 
     #[async_trait::async_trait]
@@ -487,12 +490,12 @@ mod tests {
         async fn record_approval_reply_rejected(
             &self,
             classification: String,
-            _: serde_json::Value,
+            evidence: serde_json::Value,
         ) -> anyhow::Result<()> {
             if self.fail_rejection {
                 return Err(std::io::Error::other("rejection_observation_failed").into());
             }
-            self.rejections.lock().push(classification);
+            self.rejections.lock().push((classification, evidence));
             Ok(())
         }
     }
@@ -605,10 +608,10 @@ mod tests {
                 if case == "revoked" {
                     assert_eq!(resolution, PendingApprovalResolution::Rejected);
                     assert!(rx.take().unwrap().await.is_err());
-                    assert_eq!(*audit.rejections.lock(), vec!["unauthorized_responder"]);
+                    assert_eq!(audit.rejections.lock()[0].0, "unauthorized_responder");
                 } else if case == "receiver_closed" {
                     assert_eq!(resolution, PendingApprovalResolution::ReceiverClosed);
-                    assert_eq!(*audit.rejections.lock(), vec!["receiver_closed"]);
+                    assert_eq!(audit.rejections.lock()[0].0, "receiver_closed");
                 } else {
                     assert_eq!(resolution, PendingApprovalResolution::Resolved);
                     let reply = rx.take().unwrap().await.unwrap().unwrap();
@@ -678,6 +681,72 @@ mod tests {
             assert!(error.chain().any(|source| source.is::<std::io::Error>()));
         }
         assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_reply_retains_the_original_actor_and_decision() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+        use zeroclaw_api::session_events::EventActor;
+        for closed in [false, true] {
+            let audit = Arc::new(Audit {
+                arrived: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail_reply: false,
+                fail_rejection: false,
+                replies: parking_lot::Mutex::new(Vec::new()),
+                rejections: parking_lot::Mutex::new(Vec::new()),
+            });
+            let pending = tokio::sync::Mutex::new(HashMap::new());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut rx = Some(rx);
+            if closed {
+                drop(rx.take());
+            }
+            pending.lock().await.insert(
+                "token".into(),
+                PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: Some(audit.clone()),
+                    sender: tx,
+                    destination: "room".into(),
+                    tool_name: "tool".into(),
+                },
+            );
+            let actor = EventActor::ChannelResponder {
+                channel: "slack.fixture".into(),
+                responder_id: "fixture-operator".into(),
+            };
+            let resolution = resolve_pending_approval(
+                &pending,
+                PendingApprovalReply {
+                    token: "token",
+                    registration_id: None,
+                    response: ChannelApprovalResponse::AlwaysApprove,
+                    actor: actor.clone(),
+                    destination: "room",
+                },
+                || closed,
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(
+                resolution,
+                if closed {
+                    PendingApprovalResolution::ReceiverClosed
+                } else {
+                    PendingApprovalResolution::Rejected
+                }
+            );
+            let records = audit.rejections.lock();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].1["actor"], serde_json::to_value(actor).unwrap());
+            assert_eq!(
+                records[0].1["response"],
+                serde_json::to_value(ChannelApprovalResponse::AlwaysApprove).unwrap()
+            );
+            assert!(audit.replies.lock().is_empty());
+        }
     }
 
     #[tokio::test]
