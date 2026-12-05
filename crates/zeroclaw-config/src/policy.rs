@@ -824,17 +824,23 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
-    if path == "~"
-        && let Some(home) = home_dir()
-    {
-        return home;
+fn expand_user_path_with_home(path: &str, home: &Path) -> PathBuf {
+    if path == "~" {
+        return home.to_path_buf();
     }
 
-    if let Some(stripped) = path.strip_prefix("~/")
+    if let Some(stripped) = path.strip_prefix("~/") {
+        return home.join(stripped);
+    }
+
+    PathBuf::from(path)
+}
+
+fn expand_user_path(path: &str) -> PathBuf {
+    if (path == "~" || path.starts_with("~/"))
         && let Some(home) = home_dir()
     {
-        return home.join(stripped);
+        return expand_user_path_with_home(path, &home);
     }
 
     PathBuf::from(path)
@@ -8540,12 +8546,22 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn credential_paths_blocked_under_home_allowed_root() {
-        let home = home_dir().expect("HOME must be set for Unix policy tests");
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
         let p = SecurityPolicy {
             workspace_dir: PathBuf::from("/srv/ws"),
             workspace_only: false,
-            allowed_roots: vec![home],
-            forbidden_paths: default_forbidden_paths(),
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
             ..SecurityPolicy::default()
         };
 
@@ -8563,20 +8579,35 @@ mod tests {
             "~/.zsh_history",
             "~/.bash_history",
         ] {
-            assert!(!p.is_path_allowed(path), "{path} should be forbidden");
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
         }
-        assert!(p.is_path_allowed("~/project/src/main.rs"));
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
     }
 
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn macos_library_secret_paths_blocked_under_home_allowed_root() {
-        let home = home_dir().expect("HOME must be set for Unix policy tests");
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
         let p = SecurityPolicy {
             workspace_dir: PathBuf::from("/srv/ws"),
             workspace_only: false,
-            allowed_roots: vec![home],
-            forbidden_paths: default_forbidden_paths(),
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
             ..SecurityPolicy::default()
         };
 
@@ -8591,9 +8622,14 @@ mod tests {
             "~/Library/Mail/V10/MailData/Envelope Index",
             "~/Library/LaunchAgents/com.example.agent.plist",
         ] {
-            assert!(!p.is_path_allowed(path), "{path} should be forbidden");
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
         }
-        assert!(p.is_path_allowed("~/project/src/main.rs"));
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
     }
 
     // ── deny-before-allow with most-specific-match wins ─────────────────
