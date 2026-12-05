@@ -1,4 +1,3 @@
-#![allow(clippy::to_string_in_format_args)]
 //! ModelProvider subsystem for model inference backends.
 
 pub(crate) mod acp_cli;
@@ -400,126 +399,154 @@ fn qwen_oauth_token_expired(credentials: &QwenOauthCredentials) -> bool {
     expiry_millis <= now_millis.saturating_add(30_000)
 }
 
+/// Run a closure that builds and uses a `reqwest::blocking::Client` from code
+/// that may be running on a Tokio runtime thread.
+///
+/// A blocking client waits for its own runtime thread. In debug builds reqwest
+/// first checks that the caller is not inside a runtime, and inside one it
+/// panics with "Cannot drop a runtime in a context where blocking is not
+/// allowed". Release builds skip that check and block the calling worker for
+/// the whole request instead. Inside a runtime this runs the closure on a
+/// scoped OS thread, which removes the debug-build panic (including inside
+/// `spawn_blocking`, where `Handle::try_current()` is still `Ok` and the extra
+/// scoped thread hop is harmless). The caller still waits for the closure, so
+/// async callers keep their workers free only by building providers on
+/// `spawn_blocking`.
+pub(crate) fn run_blocking_http_safely<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(f)
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        })
+    } else {
+        f()
+    }
+}
+
 pub(crate) fn refresh_qwen_oauth_access_token(
     refresh_token: &str,
     client_id: &str,
 ) -> anyhow::Result<QwenOauthCredentials> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+    run_blocking_http_safely(|| {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
 
-    let response = client
-        .post(qwen_oauth_token_endpoint())
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Accept", "application/json")
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", client_id),
-        ])
-        .send()
-        .map_err(|error| {
+        let response = client
+            .post(qwen_oauth_token_endpoint())
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", client_id),
+            ])
+            .send()
+            .map_err(|error| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "oauth_provider": "qwen",
+                            "phase": "refresh_request",
+                            "error": format!("{}", error),
+                        })),
+                    "qwen: OAuth refresh request failed"
+                );
+                anyhow::Error::msg(format!("OAuth refresh request failed: {error}"))
+            })?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .unwrap_or_else(|_| "<failed to read Qwen OAuth response body>".to_string());
+
+        let parsed = serde_json::from_str::<QwenOauthTokenResponse>(&body).ok();
+
+        if !status.is_success() {
+            let detail = parsed
+                .as_ref()
+                .and_then(|payload| payload.error_description.as_deref())
+                .or_else(|| parsed.as_ref().and_then(|payload| payload.error.as_deref()))
+                .filter(|msg| !msg.trim().is_empty())
+                .unwrap_or(body.as_str());
+            anyhow::bail!("OAuth refresh failed (HTTP {status}): {detail}");
+        }
+
+        let payload = parsed.ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                     .with_attrs(::serde_json::json!({
                         "oauth_provider": "qwen",
-                        "phase": "refresh_request",
-                        "error": format!("{}", error),
+                        "phase": "refresh_parse",
                     })),
-                "qwen: OAuth refresh request failed"
+                "qwen: OAuth refresh response is not JSON"
             );
-            anyhow::Error::msg(format!("OAuth refresh request failed: {error}"))
+            anyhow::Error::msg("OAuth refresh response is not JSON")
         })?;
 
-    let status = response.status();
-    let body = response
-        .text()
-        .unwrap_or_else(|_| "<failed to read Qwen OAuth response body>".to_string());
+        if let Some(error_code) = payload
+            .error
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let detail = payload.error_description.as_deref().unwrap_or(error_code);
+            anyhow::bail!("OAuth refresh failed: {detail}");
+        }
 
-    let parsed = serde_json::from_str::<QwenOauthTokenResponse>(&body).ok();
-
-    if !status.is_success() {
-        let detail = parsed
-            .as_ref()
-            .and_then(|payload| payload.error_description.as_deref())
-            .or_else(|| parsed.as_ref().and_then(|payload| payload.error.as_deref()))
-            .filter(|msg| !msg.trim().is_empty())
-            .unwrap_or(body.as_str());
-        anyhow::bail!("OAuth refresh failed (HTTP {status}): {detail}");
-    }
-
-    let payload = parsed.ok_or_else(|| {
-        ::zeroclaw_log::record!(
-            ERROR,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({
-                    "oauth_provider": "qwen",
-                    "phase": "refresh_parse",
-                })),
-            "qwen: OAuth refresh response is not JSON"
-        );
-        anyhow::Error::msg("OAuth refresh response is not JSON")
-    })?;
-
-    if let Some(error_code) = payload
-        .error
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        let detail = payload.error_description.as_deref().unwrap_or(error_code);
-        anyhow::bail!("OAuth refresh failed: {detail}");
-    }
-
-    let access_token = payload
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "oauth_provider": "qwen",
-                        "field": "access_token",
-                    })),
-                "qwen: OAuth refresh response missing access_token"
-            );
-            anyhow::Error::msg("OAuth refresh response missing access_token")
-        })?
-        .to_string();
-
-    let expiry_date = payload.expires_in.and_then(|seconds| {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|duration| i64::try_from(duration.as_secs()).ok())?;
-        now_secs
-            .checked_add(seconds)
-            .and_then(|unix_secs| unix_secs.checked_mul(1000))
-    });
-
-    Ok(QwenOauthCredentials {
-        access_token: Some(access_token),
-        refresh_token: payload
-            .refresh_token
+        let access_token = payload
+            .access_token
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string),
-        resource_url: payload
-            .resource_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string),
-        expiry_date,
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "oauth_provider": "qwen",
+                            "field": "access_token",
+                        })),
+                    "qwen: OAuth refresh response missing access_token"
+                );
+                anyhow::Error::msg("OAuth refresh response missing access_token")
+            })?
+            .to_string();
+
+        let expiry_date = payload.expires_in.and_then(|seconds| {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| i64::try_from(duration.as_secs()).ok())?;
+            now_secs
+                .checked_add(seconds)
+                .and_then(|unix_secs| unix_secs.checked_mul(1000))
+        });
+
+        Ok(QwenOauthCredentials {
+            access_token: Some(access_token),
+            refresh_token: payload
+                .refresh_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
+            resource_url: payload
+                .resource_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
+            expiry_date,
+        })
     })
 }
 
@@ -540,83 +567,85 @@ struct MinimaxOauthBaseResponse {
 }
 
 /// Exchange a long-lived MiniMax `oauth_refresh_token` for a short-lived
-/// access token. Synchronous (`reqwest::blocking`) by design — this runs
-/// during provider construction, before any async runtime is necessarily
-/// available; matches the pre-deletion behavior.
+/// access token. Synchronous by design during provider construction; when
+/// called from an active Tokio runtime thread, offloads the blocking client
+/// onto a scoped OS thread via [`run_blocking_http_safely`].
 pub(crate) fn refresh_minimax_oauth_access_token(
     refresh_token: &str,
     client_id: &str,
     region: zeroclaw_config::schema::MinimaxEndpoint,
 ) -> anyhow::Result<String> {
     let endpoint = region.oauth_token_endpoint();
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+    run_blocking_http_safely(|| {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
 
-    let response = client
-        .post(endpoint)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Accept", "application/json")
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", client_id),
-        ])
-        .send()
-        .map_err(|error| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "oauth_provider": "minimax",
-                        "phase": "refresh_request",
-                        "error": format!("{}", error),
-                    })),
-                "minimax: OAuth refresh request failed"
-            );
-            anyhow::Error::msg(format!("MiniMax OAuth refresh request failed: {error}"))
-        })?;
+        let response = client
+            .post(endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", client_id),
+            ])
+            .send()
+            .map_err(|error| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "oauth_provider": "minimax",
+                            "phase": "refresh_request",
+                            "error": format!("{}", error),
+                        })),
+                    "minimax: OAuth refresh request failed"
+                );
+                anyhow::Error::msg(format!("MiniMax OAuth refresh request failed: {error}"))
+            })?;
 
-    let status = response.status();
-    let body = response
-        .text()
-        .unwrap_or_else(|_| "<failed to read MiniMax OAuth response body>".to_string());
-    let parsed = serde_json::from_str::<MinimaxOauthRefreshResponse>(&body).ok();
+        let status = response.status();
+        let body = response
+            .text()
+            .unwrap_or_else(|_| "<failed to read MiniMax OAuth response body>".to_string());
+        let parsed = serde_json::from_str::<MinimaxOauthRefreshResponse>(&body).ok();
 
-    if !status.is_success() {
-        let detail = parsed
-            .as_ref()
-            .and_then(|payload| payload.base_resp.as_ref())
-            .and_then(|base| base.status_msg.as_deref())
-            .filter(|msg| !msg.trim().is_empty())
-            .unwrap_or(body.as_str());
-        anyhow::bail!("MiniMax OAuth refresh failed (HTTP {status}): {detail}");
-    }
-
-    if let Some(payload) = parsed {
-        if let Some(status_text) = payload.status.as_deref()
-            && !status_text.eq_ignore_ascii_case("success")
-        {
-            let detail = payload
-                .base_resp
+        if !status.is_success() {
+            let detail = parsed
                 .as_ref()
+                .and_then(|payload| payload.base_resp.as_ref())
                 .and_then(|base| base.status_msg.as_deref())
-                .unwrap_or(status_text);
-            anyhow::bail!("MiniMax OAuth refresh failed: {detail}");
+                .filter(|msg| !msg.trim().is_empty())
+                .unwrap_or(body.as_str());
+            anyhow::bail!("MiniMax OAuth refresh failed (HTTP {status}): {detail}");
         }
-        if let Some(token) = payload
-            .access_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-        {
-            return Ok(token.to_string());
+
+        if let Some(payload) = parsed {
+            if let Some(status_text) = payload.status.as_deref()
+                && !status_text.eq_ignore_ascii_case("success")
+            {
+                let detail = payload
+                    .base_resp
+                    .as_ref()
+                    .and_then(|base| base.status_msg.as_deref())
+                    .unwrap_or(status_text);
+                anyhow::bail!("MiniMax OAuth refresh failed: {detail}");
+            }
+            if let Some(token) = payload
+                .access_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+            {
+                return Ok(token.to_string());
+            }
         }
-    }
-    anyhow::bail!("MiniMax OAuth refresh response missing access_token")
+        anyhow::bail!("MiniMax OAuth refresh response missing access_token")
+    })
 }
 
 fn resolve_qwen_oauth_context(credential_override: Option<&str>) -> QwenOauthProviderContext {
@@ -969,125 +998,7 @@ pub fn options_for_provider_ref(
     }
 }
 
-fn is_secret_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
-}
-
-fn token_end(input: &str, from: usize) -> usize {
-    let mut end = from;
-    for (i, c) in input[from..].char_indices() {
-        if is_secret_char(c) {
-            end = from + i + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    end
-}
-
-/// Remove credentials from HTTP(S) URLs embedded in error text.
-///
-/// Query and fragment punctuation cannot safely identify where a credential
-/// ends: commas, apostrophes, and parentheses are all legal data. Treat the
-/// URL's entire non-whitespace query or fragment tail as sensitive instead.
-/// This also covers credential parameter names that the sanitizer does not know
-/// about. URL userinfo is likewise always sensitive and is replaced as one unit
-/// while retaining the host and path needed for an actionable endpoint
-/// diagnostic.
-fn scrub_url_credentials(input: &str) -> String {
-    let lowercase = input.to_ascii_lowercase();
-    let mut scrubbed = String::with_capacity(input.len());
-    let mut cursor = 0;
-
-    while cursor < input.len() {
-        let remaining = &input[cursor..];
-        let remaining_lowercase = &lowercase[cursor..];
-        let next_http = remaining_lowercase.find("http://");
-        let next_https = remaining_lowercase.find("https://");
-        let Some(relative_url_start) = (match (next_http, next_https) {
-            (Some(http), Some(https)) => Some(http.min(https)),
-            (Some(http), None) => Some(http),
-            (None, Some(https)) => Some(https),
-            (None, None) => None,
-        }) else {
-            scrubbed.push_str(remaining);
-            break;
-        };
-        let url_start = cursor + relative_url_start;
-        scrubbed.push_str(&input[cursor..url_start]);
-
-        let url_tail = &input[url_start..];
-        let url_end = url_start + url_tail.find(char::is_whitespace).unwrap_or(url_tail.len());
-        let url_token = &input[url_start..url_end];
-        let sensitive_suffix_start = [url_token.find('?'), url_token.find('#')]
-            .into_iter()
-            .flatten()
-            .min();
-        let without_query_or_fragment =
-            sensitive_suffix_start.map_or(url_token, |suffix_start| &url_token[..suffix_start]);
-        let scheme_end = without_query_or_fragment
-            .find("://")
-            .map_or(0, |separator| separator + 3);
-        let authority_end = without_query_or_fragment[scheme_end..]
-            .find('/')
-            .map_or(without_query_or_fragment.len(), |end| scheme_end + end);
-        let authority = &without_query_or_fragment[scheme_end..authority_end];
-        if let Some(userinfo_end) = authority.rfind('@') {
-            scrubbed.push_str(&without_query_or_fragment[..scheme_end]);
-            scrubbed.push_str("[REDACTED]@");
-            scrubbed.push_str(&without_query_or_fragment[scheme_end + userinfo_end + 1..]);
-        } else {
-            scrubbed.push_str(without_query_or_fragment);
-        }
-        cursor = url_end;
-    }
-
-    scrubbed
-}
-
-/// Scrub known secret-like token prefixes from model_provider error strings.
-/// Provider API-key prefixes come from the same canonical table used for
-/// credential-family validation; non-provider prefixes cover Slack, GitHub,
-/// and Google/Gemini credentials. Complete query strings and fragments are
-/// removed from embedded HTTP(S) URLs because either suffix may carry
-/// credentials under provider-specific names.
-pub fn scrub_secret_patterns(input: &str) -> String {
-    const NON_PROVIDER_SECRET_PREFIXES: &[&str] = &[
-        "xoxb-",
-        "xoxp-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "github_pat_",
-        "AIza",
-    ];
-
-    let mut scrubbed = scrub_url_credentials(input);
-
-    for prefix in KEY_PREFIX_MODEL_PROVIDERS
-        .iter()
-        .map(|(prefix, _)| *prefix)
-        .chain(NON_PROVIDER_SECRET_PREFIXES.iter().copied())
-    {
-        let mut search_from = 0;
-        while let Some(rel) = scrubbed[search_from..].find(prefix) {
-            let start = search_from + rel;
-            let content_start = start + prefix.len();
-            let end = token_end(&scrubbed, content_start);
-
-            // Bare prefixes like "sk-" should not stop future scans.
-            if end == content_start {
-                search_from = content_start;
-                continue;
-            }
-
-            scrubbed.replace_range(start..end, "[REDACTED]");
-            search_from = start + "[REDACTED]".len();
-        }
-    }
-
-    scrubbed
-}
+pub use zeroclaw_infra::redact::scrub_secret_patterns;
 
 pub(crate) fn truncate_api_error(input: &str) -> String {
     if input.chars().count() <= MAX_API_ERROR_CHARS {
@@ -1355,21 +1266,7 @@ fn resolve_model_provider_credential(
         .map(ToString::to_string)
 }
 
-/// Single source of truth for `(key_prefix, canonical_model_provider_family)`
-/// pairs used by `check_api_key_prefix`. Order matters: longer prefixes
-/// must come before shorter ones that share a head (`sk-ant-` and `sk-or-`
-/// must precede `sk-`).
-const KEY_PREFIX_MODEL_PROVIDERS: &[(&str, &str)] = &[
-    ("sk-ant-", "anthropic"),
-    ("sk-or-", "openrouter"),
-    ("sk-", "openai"),
-    ("gsk_", "groq"),
-    ("pplx-", "perplexity"),
-    ("xai-", "xai"),
-    ("nvapi-", "nvidia"),
-    ("KEY-", "telnyx"),
-    ("zcr_", "zerorouter"),
-];
+use zeroclaw_infra::redact::KEY_PREFIX_MODEL_PROVIDERS;
 
 fn check_api_key_prefix(model_provider_name: &str, key: &str) -> Option<&'static str> {
     let likely_model_provider = KEY_PREFIX_MODEL_PROVIDERS
@@ -1578,7 +1475,6 @@ fn apply_factory_leaf_metadata(
 }
 
 /// Factory: create model_provider with optional base URL and runtime options.
-#[allow(clippy::too_many_lines)]
 fn create_model_provider_inner(
     config: Option<&zeroclaw_config::schema::Config>,
     raw_name: &str,
@@ -1625,8 +1521,7 @@ fn create_model_provider_inner(
     }
     let resolved_credential = resolve_model_provider_credential(provider_kind, api_key)
         .map(|v| String::from_utf8(v.into_bytes()).unwrap_or_default());
-    #[allow(clippy::option_as_ref_deref)]
-    let key = resolved_credential.as_ref().map(String::as_str);
+    let key = resolved_credential.as_deref();
 
     // Pre-flight: catch obvious API-key / model_provider mismatches early.
     if let Some(key_value) = key {
@@ -6903,5 +6798,98 @@ mod context_window_discovery_tests {
             "no request may leave the client for a credential that cannot be minted: {seen:?}"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_blocking_http_safely_builds_and_drops_blocking_client_on_current_thread_runtime() {
+        let status = super::run_blocking_http_safely(|| {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(1))
+                .build();
+            client.is_ok()
+        });
+        assert!(status);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_blocking_http_safely_builds_and_drops_blocking_client_on_multithread_runtime() {
+        let status = super::run_blocking_http_safely(|| {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(1))
+                .build();
+            client.is_ok()
+        });
+        assert!(status);
+    }
+
+    /// The Qwen endpoint override is process-wide; these tests take turns.
+    static QWEN_TOKEN_ENDPOINT_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A one-shot token endpoint on its own OS thread, so it answers whatever
+    /// the test runtime is doing. Yields the request it received.
+    fn qwen_token_endpoint_once() -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/oauth2/token", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap();
+                }
+                request.push_str(&line);
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            request.push_str(&String::from_utf8_lossy(&body));
+            let reply = r#"{"access_token":"refreshed-access","refresh_token":"rotated-refresh","expires_in":3600}"#;
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            request
+        });
+        (url, server)
+    }
+
+    /// Calls the real Qwen refresh helper from the test's runtime thread, the
+    /// way a provider factory does when it runs on an async worker.
+    fn refresh_qwen_from_the_runtime_thread() {
+        let _lock = QWEN_TOKEN_ENDPOINT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (url, server) = qwen_token_endpoint_once();
+        let _reset = scopeguard::guard((), |()| super::set_qwen_oauth_endpoint_for_test(None));
+        super::set_qwen_oauth_endpoint_for_test(Some(url));
+
+        let refreshed = super::refresh_qwen_oauth_access_token("old-refresh", "client-id")
+            .expect("the refresh must complete on a runtime thread");
+
+        assert_eq!(refreshed.access_token.as_deref(), Some("refreshed-access"));
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("rotated-refresh"));
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /oauth2/token "), "{request}");
+        assert!(request.contains("grant_type=refresh_token"), "{request}");
+        assert!(request.contains("refresh_token=old-refresh"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn qwen_oauth_refresh_completes_on_a_current_thread_runtime() {
+        refresh_qwen_from_the_runtime_thread();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qwen_oauth_refresh_completes_on_a_multi_thread_runtime() {
+        refresh_qwen_from_the_runtime_thread();
     }
 }

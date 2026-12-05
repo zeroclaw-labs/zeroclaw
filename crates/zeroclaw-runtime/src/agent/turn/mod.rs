@@ -19,7 +19,7 @@ pub(crate) mod post_exec;
 pub(crate) mod progress;
 pub(crate) mod protocol_detect;
 pub(crate) mod provider_call;
-pub(crate) mod redact;
+pub(crate) use zeroclaw_infra::redact;
 pub(crate) mod repetition;
 pub(crate) mod results_collect;
 pub(crate) mod steering;
@@ -4336,7 +4336,11 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
             forwarded_environment: None,
             sop_engine: Some(sop_engine),
             sop_audit,
-            live_config,
+            live_config: live_config.or_else(|| {
+                execution_admission
+                    .as_ref()
+                    .map(|admission| admission.capability().config_handle())
+            }),
             execution_capability: execution_admission
                 .as_ref()
                 .map(AgentExecutionAdmission::capability),
