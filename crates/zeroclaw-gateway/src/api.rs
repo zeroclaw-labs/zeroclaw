@@ -429,17 +429,16 @@ pub async fn handle_api_status(
     let agent_alias = query.agent.as_deref().filter(|s| !s.trim().is_empty());
     let (model_provider, model, temperature, memory_backend) =
         match agent_alias.and_then(|alias| config.agent(alias).map(|a| (alias, a))) {
-            Some((alias, agent)) => {
+            Some((alias, _)) => {
                 let AgentModel {
                     provider_ref,
                     model,
                     temperature,
                 } = agent_model(&config, alias).unwrap_or_default();
-                let backend_kind = agent.memory.backend;
-                let backend = serde_json::to_value(backend_kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_else(|| format!("{backend_kind:?}").to_lowercase());
+                // Report the effective backend, not the per-agent selector:
+                // only markdown and none override the install-wide
+                // `[memory].backend`.
+                let backend = zeroclaw_memory::configured_memory_backend(&config, Some(alias));
                 (provider_ref, model, temperature, backend)
             }
             None => (
@@ -3422,6 +3421,47 @@ pub(crate) mod tests {
             crate::version::detect_restart().mode.as_str()
         );
         assert!(json["restart_hint"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn api_status_reports_the_effective_memory_backend_for_an_agent() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "postgres.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
+        // Only markdown and none override the install-wide backend; every
+        // SQL/vector selector inherits `[memory].backend`.
+        for (selector, expected) in [
+            (MemoryBackendKind::Sqlite, "postgres"),
+            (MemoryBackendKind::Qdrant, "postgres"),
+            (MemoryBackendKind::Markdown, "markdown"),
+            (MemoryBackendKind::None, "none"),
+        ] {
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} must report the effective backend"
+            );
+        }
     }
 
     #[test]
