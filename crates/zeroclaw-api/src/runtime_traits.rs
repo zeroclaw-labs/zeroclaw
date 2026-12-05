@@ -263,6 +263,24 @@ pub trait RuntimeAdapter: Send + Sync {
         None
     }
 
+    /// Does this runtime implement direct executable invocation independently of its shell?
+    fn supports_literal_argv(&self) -> bool {
+        false
+    }
+
+    /// Build, but do not launch, a literal-argv invocation. `program` is the
+    /// absolute target already resolved by the caller's executable-grant policy.
+    /// Use it and `args` unchanged: no PATH lookup, shell or alternate target.
+    /// Adapters must opt in; shell access alone does not imply this capability.
+    fn build_literal_command(
+        &self,
+        _program: &Path,
+        _args: &[String],
+        _workspace: &Path,
+    ) -> anyhow::Result<tokio::process::Command> {
+        anyhow::bail!("runtime does not support direct executable arguments")
+    }
+
     /// Build a shell command process configured for this runtime.
     ///
     /// Constructs a [`tokio::process::Command`] that will execute `command`

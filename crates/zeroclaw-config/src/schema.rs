@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use directories::UserDirs;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -15765,6 +15765,16 @@ pub struct RiskProfileConfig {
     pub workspace_only: bool,
     /// Allowlist of executable names for shell execution.
     pub allowed_commands: Vec<String>,
+    /// Native Unix literal-argv skills only: exact registered tool name to absolute
+    /// operator-owned launcher (e.g. `sample__record = "/opt/skills/bin/recorder"`).
+    /// The manifest must name this exact path or its exact basename. Empty by
+    /// default, independent of shell allowlists; a grant is not command approval.
+    /// Trust the skill registration, launcher, its dependencies, symlinks and all
+    /// parent directories through spawn, including in the sandbox. Do not grant a
+    /// path that the agent or another untrusted user can replace. A pathname grant
+    /// does not attest ownership, contents, or the safety of the program's options.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skill_executable_grants: BTreeMap<String, PathBuf>,
     /// Explicit path denylist.
     pub forbidden_paths: Vec<String>,
     /// Require approval for medium-risk operations.
@@ -15862,6 +15872,7 @@ impl Default for RiskProfileConfig {
             level: AutonomyLevel::Supervised,
             workspace_only: true,
             allowed_commands: crate::policy::default_allowed_commands(),
+            skill_executable_grants: BTreeMap::new(),
             forbidden_paths: crate::policy::default_forbidden_paths(),
             require_approval_for_medium_risk: true,
             block_high_risk_commands: true,
@@ -26019,6 +26030,19 @@ impl Config {
         profile_aliases.sort();
         for profile_alias in profile_aliases {
             let profile = &self.risk_profiles[profile_alias];
+            for (tool, launcher) in &profile.skill_executable_grants {
+                if tool.is_empty()
+                    || !tool
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    || !launcher.is_absolute()
+                    || launcher.file_name().is_none()
+                {
+                    anyhow::bail!(
+                        "risk_profiles.{profile_alias}.skill_executable_grants requires an exact tool name and an absolute launcher path (entry {tool:?})"
+                    );
+                }
+            }
             for (i, env_name) in profile.shell_env_passthrough.iter().enumerate() {
                 if !is_valid_env_var_name(env_name) {
                     anyhow::bail!(
@@ -36847,6 +36871,44 @@ auto_approve = []
             assert!(
                 profile.auto_approve.contains(tool),
                 "default tool '{tool}' must be present"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    async fn skill_executable_grants_are_explicit_profile_local_bindings() {
+        let mut cfg = parse_test_config(
+            r#"
+[risk_profiles.default]
+allowed_commands = ["*"]
+[risk_profiles.recorder.skill_executable_grants]
+sample__record = "/opt/skills/recorder"
+"#,
+        );
+        cfg.validate().unwrap();
+        assert!(
+            cfg.risk_profiles["default"]
+                .skill_executable_grants
+                .is_empty()
+        );
+        assert_eq!(
+            cfg.risk_profiles["recorder"].skill_executable_grants["sample__record"],
+            Path::new("/opt/skills/recorder")
+        );
+        for (key, value) in [
+            ("sample__record", "recorder"),
+            ("*", "/opt/skills/recorder"),
+        ] {
+            cfg.risk_profiles
+                .get_mut("recorder")
+                .unwrap()
+                .skill_executable_grants = BTreeMap::from([(key.into(), value.into())]);
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("risk_profiles.recorder.skill_executable_grants")
             );
         }
     }
