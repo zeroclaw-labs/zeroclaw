@@ -714,25 +714,14 @@ impl Recorder {
         };
         // The provider response body is the canonical source for protocol codes.
         // Retain codes only when the provider actually supplied them.
-        let body = http
-            .map(|http| http.detail.as_str())
-            .or(match stream_error {
-                Some(zeroclaw_api::model_provider::StreamError::HttpStatus { message, .. }) => {
-                    Some(message.as_str())
-                }
-                _ => None,
-            });
         let provider_code = protocol
             .and_then(super::ProviderProtocolFailure::code)
-            .or_else(|| {
-                body.and_then(|body| {
-                    let body: serde_json::Value = serde_json::from_str(body).ok()?;
-                    body.pointer("/error/code")
-                        .or_else(|| body.pointer("/error/type"))
-                        .or_else(|| body.get("code"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
+            .or_else(|| http.and_then(|http| http.provider_error_code.clone()))
+            .or_else(|| match stream_error {
+                Some(zeroclaw_api::model_provider::StreamError::HttpStatus { message, .. }) => {
+                    super::http_error_code(message)
+                }
+                _ => None,
             });
         let context_limit = provider_code.as_deref().is_some_and(|code| {
             matches!(

@@ -1239,7 +1239,9 @@ pub async fn api_error(model_provider: &str, response: reqwest::Response) -> any
         .text()
         .await
         .unwrap_or_else(|_| "<failed to read model_provider error body>".to_string());
-    failure.detail = api_error_from_parts(model_provider, failure.status, &body).detail;
+    let observed = api_error_from_parts(model_provider, failure.status, &body);
+    failure.detail = observed.detail;
+    failure.provider_error_code = observed.provider_error_code;
     failure.into()
 }
 
@@ -1266,6 +1268,7 @@ pub(crate) fn api_error_from_parts(
         provider_ref: model_provider.into(),
         status,
         detail: sanitized,
+        provider_error_code: dispatch::http_error_code(body),
         request_id: None,
         retry_after: None,
     }

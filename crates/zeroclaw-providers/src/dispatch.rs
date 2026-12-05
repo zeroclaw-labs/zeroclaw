@@ -26,6 +26,8 @@ pub struct ProviderHttpFailure {
     // Keep the original typed status so Display also preserves its reason text.
     pub(crate) status: reqwest::StatusCode,
     pub(crate) detail: String,
+    // Observed from the response body before rendering/truncating `detail`.
+    pub(crate) provider_error_code: Option<String>,
     pub(crate) request_id: Option<String>,
     pub(crate) retry_after: Option<String>,
 }
@@ -38,6 +40,7 @@ impl ProviderHttpFailure {
             provider_ref: provider_ref.into(),
             status: response.status(),
             detail: String::new(),
+            provider_error_code: None,
             request_id: ["x-request-id", "request-id", "x-goog-request-id"]
                 .into_iter()
                 .find_map(|key| {
@@ -72,6 +75,16 @@ impl ProviderHttpFailure {
     pub fn retry_after(&self) -> Option<&str> {
         self.retry_after.as_deref()
     }
+}
+
+/// Extract a supplied protocol code from its body, never from display prose.
+pub(crate) fn http_error_code(body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    body.pointer("/error/code")
+        .or_else(|| body.pointer("/error/type"))
+        .or_else(|| body.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 /// A classified service rejection inside a successful protocol envelope.

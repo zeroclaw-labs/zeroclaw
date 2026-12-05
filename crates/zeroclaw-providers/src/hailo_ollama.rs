@@ -1001,8 +1001,6 @@ impl HailoOllamaModelProvider {
         let http_failure = (!status.is_success()).then(|| {
             crate::dispatch::ProviderHttpFailure::from_response("Hailo-Ollama", &response)
         });
-        let body = response.bytes().await?;
-
         if let Some(mut http_failure) = http_failure {
             // New diagnostic fields follow this adapter's existing error
             // policy, including response headers that reflect configured auth.
@@ -1014,7 +1012,13 @@ impl HailoOllamaModelProvider {
                 .retry_after
                 .take()
                 .map(|value| self.sanitize_response_body(&value));
-            let raw = String::from_utf8_lossy(&body);
+            // A response header already proves rejection even if reading the
+            // error body fails; do not turn that into an uncertain invocation.
+            let raw = match response.bytes().await {
+                Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+                Err(error) => format!("Failed to read Hailo-Ollama error body: {error}"),
+            };
+            http_failure.provider_error_code = crate::dispatch::http_error_code(&raw);
             let sanitized = self.sanitize_response_body(&raw);
             ::zeroclaw_log::record!(
                 ERROR,
@@ -1033,6 +1037,7 @@ impl HailoOllamaModelProvider {
             return Err(http_failure.into());
         }
 
+        let body = response.bytes().await?;
         let parsed: ApiChatResponse = serde_json::from_slice(&body).map_err(|error| {
             let raw = String::from_utf8_lossy(&body);
             let sanitized = self.sanitize_response_body(&raw);
