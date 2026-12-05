@@ -1445,6 +1445,10 @@ jobs:
       # tests. The filter is a module path: it selects every test under the
       # handler's and the forwarder's `plugin_webhook` modules, not one test
       # name.
+      - name: Run gateway plugin TLS credential tests
+        if: steps.changed.outputs.run == 'true' && matrix.suite == 'gateway'
+        run: cargo test --locked -p zeroclaw-gateway --features plugins-wasm --lib plugin_tls_credential_api
+
       - name: Run gateway plugin webhook tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'gateway'
         run: cargo test --locked -p zeroclaw-gateway --features plugins-wasm --lib plugin_webhook
@@ -2240,6 +2244,9 @@ jobs:
         run: npm ci
       - name: Typecheck generated dashboard contract
         run: cargo web check
+      - name: Run dashboard logic tests
+        working-directory: web
+        run: npm run test:logic
       - name: Run permission and catalog regressions
         working-directory: web
         run: npm run test:permissions
