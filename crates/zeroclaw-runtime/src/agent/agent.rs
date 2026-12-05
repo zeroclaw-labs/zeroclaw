@@ -1595,6 +1595,17 @@ impl Agent {
         self.channel_name = name;
     }
 
+    /// Attach the host-admitted execution sink after a factory-built agent is
+    /// constructed. The host owns admission and may replace or clear this
+    /// binding when a session is resumed; no authorization decision is cached
+    /// on the agent itself.
+    pub fn set_session_execution(
+        &mut self,
+        port: Option<Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>>,
+    ) {
+        self.session_execution = port;
+    }
+
     /// Set the host-resolved, descriptive interaction context for this live
     /// session. This does not alter tools, policy, routing, memory, or storage.
     pub fn set_interaction_context(&mut self, interaction: Option<InteractionContext>) {
