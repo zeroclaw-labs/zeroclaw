@@ -989,7 +989,8 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
         .route("/api/config/catalog", get(api_sections::handle_catalog))
         .route(
             "/api/config/catalog/models",
-            get(api_sections::handle_catalog_models),
+            get(api_sections::handle_catalog_models)
+                .post(api_sections::handle_draft_catalog_models),
         )
         .route(
             "/api/config/status",
