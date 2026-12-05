@@ -9113,8 +9113,7 @@ impl RpcDispatcher {
                 .with_attrs(::serde_json::json!({
                     "session_id": req.session_id,
                     "principal_id": self
-                        .auth
-                        .as_ref()
+                        .authentication()
                         .map(|auth| auth.principal.id.as_str().to_owned()),
                     "caller_tui_id": self.tui_id.as_deref(),
                     "peer_label": &self.peer_label,
@@ -10854,7 +10853,7 @@ impl RpcDispatcher {
                     );
                     let reply_event_id = match registration.record_reply(actor, response.clone(), serde_json::json!({
                         "transport":"rpc", "request_id":p.request_id,
-                        "identity_unavailable_reason":self.auth.is_none().then_some("rpc_principal_not_bound"),
+                        "identity_unavailable_reason":self.authentication().is_none().then_some("rpc_principal_not_bound"),
                     })).await {
                         Ok(reply_event_id) => reply_event_id,
                         Err(error) => {
@@ -21711,8 +21710,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            local.auth.as_ref().unwrap().principal.id,
-            remote.auth.as_ref().unwrap().principal.id
+            local.authentication().unwrap().principal.id,
+            remote.authentication().unwrap().principal.id
         );
 
         // A held Agent represents the execution lock of an in-flight turn.
@@ -32386,7 +32385,7 @@ mod tests {
                 .authorize(Method::SessionNew, Resource::Sessions, Verb::Create)
                 .expect("alice keeps her session grants");
             assert_eq!(
-                alice.auth.as_ref().map(|auth| auth.generation),
+                alice.authentication().map(|auth| auth.generation),
                 Some(generation + 1)
             );
             alice
