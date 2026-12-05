@@ -128,13 +128,10 @@ struct InlineData {
     data: String,
 }
 
-/// Build Gemini Parts from a message content string.
-/// If the content contains [IMAGE:data:...] markers (already normalized by the
-/// multimodal pipeline), they are extracted as inline_data parts. The remaining
-/// text becomes a text part. Falls back to a single text part if no markers.
-fn build_parts(content: &str) -> Vec<Part> {
-    let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(content);
-    build_parts_from_parts(content, &text, &image_refs)
+/// Convert typed message attachments at the Gemini wire boundary.
+fn build_parts(message: &ChatMessage) -> Vec<Part> {
+    let image_refs = crate::multimodal::message_image_refs(message);
+    build_parts_from_parts(&message.content, &message.content, &image_refs)
 }
 
 fn build_parts_from_parts(original: &str, text: &str, image_refs: &[String]) -> Vec<Part> {
@@ -1104,10 +1101,7 @@ impl GeminiModelProvider {
                 "system" => system_parts.push(&msg.content),
                 "user" => contents.push(Content {
                     role: Some("user".to_string()),
-                    parts: {
-                        let (text, image_refs) = crate::multimodal::parse_user_message(msg);
-                        build_parts_from_parts(&msg.content, &text, &image_refs)
-                    },
+                    parts: build_parts(msg),
                 }),
                 "assistant" => contents.push(Content {
                     role: Some("model".to_string()),

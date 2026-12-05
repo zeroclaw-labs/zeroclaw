@@ -683,7 +683,10 @@ impl GrokCliModelProvider {
         // the advertise bit instead of a local override.
         //
         // Resolve declared attachments before flattening the system prompt.
-        let (text, image_refs) = crate::multimodal::parse_user_message(message);
+        let (text, image_refs) = (
+            message.content.clone(),
+            crate::multimodal::message_image_refs(message),
+        );
         if image_refs.is_empty() {
             return vec![acp::AcpPromptContent::Text(joined_prompt_text(
                 system_text,

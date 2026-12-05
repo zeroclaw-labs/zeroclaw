@@ -223,31 +223,3 @@ pub(super) fn read_trim_breadcrumb(path: &Path) -> std::io::Result<Option<bool>>
         )),
     }
 }
-
-/// Settle the old master's run-state column before its history is migrated.
-/// Does not create a database or initialize/upgrade its schema.
-#[cfg(any(test, feature = "test-util"))]
-pub(crate) fn recover_abandoned_turns_at(data_dir: &Path) -> std::io::Result<usize> {
-    let path = data_dir.join("sessions/sessions.db");
-    if !path.try_exists()? {
-        return Ok(0);
-    }
-    let _file = super::super::filesystem::reader(&path)?;
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(std::io::Error::other)?;
-    let has_state: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_metadata') WHERE name='state')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(std::io::Error::other)?;
-    if !has_state {
-        return Ok(0);
-    }
-    conn.execute(
-        "UPDATE session_metadata SET state='error',turn_started_at=NULL WHERE state='running'",
-        [],
-    )
-    .map_err(std::io::Error::other)
-}

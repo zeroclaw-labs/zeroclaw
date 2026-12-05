@@ -980,42 +980,18 @@ impl BedrockModelProvider {
                     }
                 }
                 "tool" => {
-                    let tool_result_msg =
-                        Self::parse_tool_result_message(msg).unwrap_or_else(|| {
-                            // Fallback: always emit a toolResult block so the
-                            // Bedrock API contract (every toolUse needs a matching
-                            // toolResult) is never violated.
-                            let tool_use_id = Self::extract_tool_call_id(&msg.content)
-                                .or_else(|| Self::last_pending_tool_use_id(&converse_messages))
-                                .unwrap_or_else(|| "unknown".to_string());
-
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                                &format!(
-                                    "Failed to parse tool result message, creating error \
-                                 toolResult for tool_use_id={}",
-                                    tool_use_id
-                                )
-                            );
-
-                            ConverseMessage {
-                                role: "user".to_string(),
-                                content: vec![ContentBlock::ToolResult(ToolResultWrapper {
-                                    tool_result: ToolResultBlock {
-                                        tool_use_id,
-                                        content: vec![ToolResultContent {
-                                            text: msg.content.clone(),
-                                        }],
-                                        status: "error".to_string(),
-                                    },
-                                })],
-                            }
-                        });
+                    let Some(tool_result_msg) = Self::parse_tool_result_message(msg) else {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject,
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                            "bedrock: structured tool result identity is missing; dropping message"
+                        );
+                        continue;
+                    };
 
                     // Merge consecutive tool results into a single user message.
                     // Bedrock requires all toolResult blocks for a multi-tool-call
@@ -1113,82 +1089,6 @@ impl BedrockModelProvider {
             message.content.clone(),
             crate::multimodal::message_image_refs(message),
         );
-
-        while let Some(start) = remaining.find("[IMAGE:") {
-            // Add any text before the marker
-            let text_before = &remaining[..start];
-            if !text_before.trim().is_empty() {
-                blocks.push(ContentBlock::Text(TextBlock {
-                    text: text_before.to_string(),
-                }));
-            }
-
-            let after = &remaining[start + 7..]; // skip "[IMAGE:"
-            if let Some(end) = after.find(']') {
-                let src = &after[..end];
-                remaining = &after[end + 1..];
-
-                // Only handle data URIs (base64 encoded images)
-                if let Some(rest) = src.strip_prefix("data:")
-                    && let Some(semi) = rest.find(';')
-                {
-                    let mime = &rest[..semi];
-                    let after_semi = &rest[semi + 1..];
-                    if let Some(b64) = after_semi.strip_prefix("base64,") {
-                        let format = Self::image_format_for_mime(mime);
-                        blocks.push(ContentBlock::Image(ImageWrapper {
-                            image: ImageBlock {
-                                format: format.to_string(),
-                                source: ImageSource {
-                                    bytes: b64.to_string(),
-                                },
-                            },
-                        }));
-                        continue;
-                    }
-                }
-                // Non-data-uri image: just include as text reference
-                blocks.push(ContentBlock::Text(TextBlock {
-                    text: format!("[image: {}]", src),
-                }));
-            } else {
-                // No closing bracket, treat rest as text
-                blocks.push(ContentBlock::Text(TextBlock {
-                    text: remaining.to_string(),
-                }));
-                break;
-            }
-        }
-
-        // Add any remaining text
-        if !remaining.trim().is_empty() {
-            blocks.push(ContentBlock::Text(TextBlock {
-                text: remaining.to_string(),
-            }));
-        }
-
-        if blocks.is_empty() {
-            let fallback = if content.trim().is_empty() {
-                "(empty)".to_string()
-            } else {
-                content.to_string()
-            };
-            blocks.push(ContentBlock::Text(TextBlock { text: fallback }));
-        }
-
-        blocks
-    }
-
-    /// Build user-role blocks for a prompt-mode tool-result carrier: the
-    /// declared image attachments become image blocks, and the carrier text
-    /// `parse_user_message_image_refs` returns (the rebuilt carrier without
-    /// its image attachment lines) becomes one verbatim text block that is
-    /// never scanned for markers. The Bedrock counterpart of the seam every
-    /// other adapter routes user-role carriers through, so a carrier body
-    /// quoting marker syntax stays text instead of smuggling an image into
-    /// the request.
-    fn parse_prompt_carrier_content_blocks(message: &ChatMessage) -> Vec<ContentBlock> {
-        let (text, image_refs) = crate::multimodal::parse_user_message(message);
         let mut blocks = Vec::new();
 
         for image_ref in &image_refs {
@@ -1347,32 +1247,21 @@ impl BedrockModelProvider {
 
     /// Parse tool result message into a user message with ToolResult block.
     fn parse_tool_result_message(message: &ChatMessage) -> Option<ConverseMessage> {
-        let value = crate::tool_protocol::tool_message_value(message)?;
-        let tool_use_id = value
-            .get("tool_call_id")
-            .or_else(|| value.get("tool_use_id"))
-            .or_else(|| value.get("toolUseId"))
-            .and_then(serde_json::Value::as_str)?
-            .to_string();
-        let result = value
-            .get("content")
-            .map(Self::tool_result_content_text)
-            .unwrap_or_default();
+        let result = message.tool_result.as_ref()?;
         Some(ConverseMessage {
             role: "user".to_string(),
             content: vec![ContentBlock::ToolResult(ToolResultWrapper {
                 tool_result: ToolResultBlock {
-                    tool_use_id,
-                    content: vec![ToolResultContent { text: result }],
-                    status: if message
-                        .tool_result
-                        .as_ref()
-                        .is_some_and(|metadata| metadata.success == Some(false))
-                    {
-                        "error".to_string()
+                    tool_use_id: result.tool_call_id.clone(),
+                    content: vec![ToolResultContent {
+                        text: message.content.clone(),
+                    }],
+                    status: if result.success == Some(false) {
+                        "error"
                     } else {
-                        "success".to_string()
-                    },
+                        "success"
+                    }
+                    .into(),
                 },
             })],
         })
@@ -1524,13 +1413,6 @@ impl BedrockModelProvider {
             }
         }
 
-        if let Some(stop_reason) = response.stop_reason {
-            output_blocks.push(ProviderOutputBlock::ProtocolMetadata {
-                metadata: serde_json::json!({
-                    "kind": "finish", "protocol": "bedrock_converse", "stop_reason": stop_reason,
-                }),
-            });
-        }
         let reasoning_content = if thinking_parts.is_empty() {
             None
         } else {
@@ -1538,7 +1420,6 @@ impl BedrockModelProvider {
         };
 
         ProviderChatResponse {
-            output_blocks,
             text: if text_parts.is_empty() {
                 None
             } else {
@@ -1547,6 +1428,7 @@ impl BedrockModelProvider {
             tool_calls,
             usage,
             reasoning_content,
+            output_blocks,
         }
     }
 
@@ -2961,26 +2843,6 @@ mod tests {
         );
         assert!(matches!(&msgs[2].content[0], ContentBlock::ToolResult(_)));
         assert!(matches!(&msgs[2].content[1], ContentBlock::ToolResult(_)));
-    }
-
-    #[test]
-    fn extract_tool_call_id_tries_multiple_field_names() {
-        assert_eq!(
-            BedrockModelProvider::extract_tool_call_id(r#"{"tool_call_id":"a"}"#),
-            Some("a".to_string())
-        );
-        assert_eq!(
-            BedrockModelProvider::extract_tool_call_id(r#"{"tool_use_id":"b"}"#),
-            Some("b".to_string())
-        );
-        assert_eq!(
-            BedrockModelProvider::extract_tool_call_id(r#"{"toolUseId":"c"}"#),
-            Some("c".to_string())
-        );
-        assert_eq!(
-            BedrockModelProvider::extract_tool_call_id("not json at all"),
-            None
-        );
     }
 
     #[test]

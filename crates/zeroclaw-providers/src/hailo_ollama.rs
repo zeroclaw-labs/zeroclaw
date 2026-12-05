@@ -536,18 +536,6 @@ impl HailoOllamaModelProvider {
         (content, Some(images))
     }
 
-    fn convert_user_message(message: &ChatMessage) -> (Option<String>, Option<Vec<String>>) {
-        if message.attachments.is_empty() {
-            return Self::convert_user_message_content(&message.content);
-        }
-        let (text, refs) = multimodal::parse_user_message(message);
-        let images = refs
-            .iter()
-            .filter_map(|reference| multimodal::extract_ollama_image_payload(reference))
-            .collect::<Vec<_>>();
-        (Some(text), (!images.is_empty()).then_some(images))
-    }
-
     fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<Message> {
         let projected = crate::multimodal::project_attachment_metadata(messages);
         let messages = projected.as_ref();
@@ -620,7 +608,7 @@ impl HailoOllamaModelProvider {
                 }
 
                 if message.role == "user" {
-                    let (content, images) = Self::convert_user_message(message);
+                    let (content, images) = Self::convert_user_message_content(message);
                     return Message {
                         role: "user".to_string(),
                         content,
@@ -1035,7 +1023,6 @@ impl HailoOllamaModelProvider {
             return Err(http_failure.into());
         }
 
-        let body = body?;
         let parsed: ApiChatResponse = serde_json::from_slice(&body).map_err(|error| {
             let raw = String::from_utf8_lossy(&body);
             let sanitized = self.sanitize_response_body(&raw);

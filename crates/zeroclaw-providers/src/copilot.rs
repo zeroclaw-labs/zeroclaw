@@ -334,30 +334,6 @@ impl CopilotModelProvider {
         Some(ApiContent::Parts(parts))
     }
 
-    fn to_api_content_message(message: &ChatMessage) -> Option<ApiContent> {
-        if message.role != "user" || message.attachments.is_empty() {
-            return Self::to_api_content(&message.role, &message.content);
-        }
-        let (text, image_refs) = crate::multimodal::parse_user_message(message);
-        if image_refs.is_empty() {
-            return Some(ApiContent::Text(message.content.clone()));
-        }
-        let mut parts = Vec::with_capacity(image_refs.len() + 1);
-        if !text.trim().is_empty() {
-            parts.push(ContentPart::Text {
-                text: text.trim().to_string(),
-            });
-        }
-        parts.extend(
-            image_refs
-                .into_iter()
-                .map(|image_url| ContentPart::ImageUrl {
-                    image_url: ImageUrlDetail { url: image_url },
-                }),
-        );
-        Some(ApiContent::Parts(parts))
-    }
-
     fn convert_messages(messages: &[ChatMessage]) -> Vec<ApiMessage> {
         let projected = crate::multimodal::project_attachment_metadata(messages);
         let messages = projected.as_ref();
@@ -424,7 +400,7 @@ impl CopilotModelProvider {
 
                 ApiMessage {
                     role: message.role.clone(),
-                    content: Self::to_api_content_message(message),
+                    content: Self::to_api_content(message),
                     tool_call_id: None,
                     tool_calls: None,
                 }

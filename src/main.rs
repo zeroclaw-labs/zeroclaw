@@ -10204,15 +10204,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     // The daemon reload arm calls the same helper against its reloaded config.
     #[cfg(feature = "agent-runtime")]
     warn_verifiable_intent_withheld(&config);
-    // This process has just become the data directory's only owner and has
-    // admitted nothing yet: any session turn still marked running belongs to
-    // a process that is gone. It happens once per process, so a reload does
-    // not repeat it. It follows the trace sink init above so that what it
-    // settles, or fails to, is on record.
-    #[cfg(feature = "agent-runtime")]
-    if let Some((_, ownership)) = daemon_ownership.as_ref() {
-        ownership.recover_abandoned_turns_or_log();
-    }
     #[cfg(feature = "agent-runtime")]
     let standalone_authority = if let Some(expected_data_dir) = standalone_ownership_path.as_ref() {
         anyhow::ensure!(
@@ -10233,7 +10224,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             );
             anyhow::Error::msg("standalone ownership was not acquired")
         })?;
-        ownership.recover_abandoned_turns_or_log();
         Some(zeroclaw_runtime::LiveConfigAuthority::new_with_ownership(
             config.clone(),
             ownership,

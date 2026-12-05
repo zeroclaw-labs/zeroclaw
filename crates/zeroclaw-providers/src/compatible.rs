@@ -3675,38 +3675,24 @@ impl OpenAiCompatibleModelProvider {
         &self,
         messages: &[ChatMessage],
     ) -> anyhow::Result<Vec<ChatMessage>> {
-        // Provider policy may strip image markers from native tool results
-        // before normalization; the normalization itself then runs under the
-        // configured `[multimodal]` policy rather than defaults.
-        let sanitized;
-        let messages = if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
-            sanitized = messages
-                .iter()
-                .map(|message| {
-                    if message.role == "tool" {
-                        if message.tool_result.is_some() {
-                            let mut sanitized = message.clone();
-                            if !sanitized.attachments.is_empty() {
-                                sanitized.append_note(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-                                sanitized.attachments.clear();
-                            }
-                            return sanitized;
-                        }
-                        ChatMessage {
-                            content: Self::sanitize_tool_result_message(&message.content),
-                            ..message.clone()
-                        }
-                    } else {
-                        message.clone()
-                    }
-                })
-                .collect::<Vec<_>>();
-            sanitized.as_slice()
-        } else {
-            messages
-        };
-        let prepared = multimodal::prepare_messages_for_provider(
-            messages,
+        let mut messages = messages.to_vec();
+        if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+            for message in &mut messages {
+                if message.role == "tool"
+                    && message
+                        .attachments
+                        .iter()
+                        .any(|attachment| attachment.kind == AttachmentKind::Image)
+                {
+                    message
+                        .attachments
+                        .retain(|attachment| attachment.kind != AttachmentKind::Image);
+                    message.append_note(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
+                }
+            }
+        }
+        let mut messages = multimodal::prepare_messages_for_provider(
+            &messages,
             multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
         )
         .await?
@@ -3724,17 +3710,8 @@ impl OpenAiCompatibleModelProvider {
         if image_refs.is_empty() {
             return MessageContent::Text(message.content.clone());
         }
-        Self::content_with_image_references(&cleaned_text, image_refs)
-    }
-
-    fn content_with_image_references(text: &str, image_refs: Vec<String>) -> MessageContent {
-        if image_refs.is_empty() {
-            return MessageContent::Text(text.to_string());
-        }
-
         let mut parts = Vec::with_capacity(image_refs.len() + 1);
-        let trimmed_text = text.trim();
-        if !trimmed_text.is_empty() {
+        if !message.content.is_empty() {
             parts.push(MessagePart::Text {
                 text: message.content.clone(),
                 cache_control: None,
@@ -3880,7 +3857,7 @@ impl OpenAiCompatibleModelProvider {
                     last_assistant_tool_call_ids =
                         tool_calls.iter().filter_map(|tc| tc.id.clone()).collect();
 
-                    let content = crate::tool_protocol::non_empty_string_field(&value, "content")
+                    let content = crate::request_payload::non_empty_string_field(&value, "content")
                         .map(MessageContent::Text)
                         .or_else(|| {
                             requires_string_tool_call_content
@@ -3998,7 +3975,7 @@ impl OpenAiCompatibleModelProvider {
                 NativeMessage {
                     role: message.role.clone(),
                     content: Some(self.message_content_for_role(message, allow_user_image_parts)),
-                    tool_call_id: recovered_tool_call_id,
+                    tool_call_id: None,
                     tool_calls: None,
                     reasoning_content: None,
                     reasoning: None,
@@ -4335,13 +4312,6 @@ impl OpenAiCompatibleModelProvider {
             })
             .collect::<Vec<_>>();
 
-        let mut output_blocks = message.output_blocks;
-        output_blocks.extend(
-            tool_calls
-                .iter()
-                .cloned()
-                .map(|call| zeroclaw_api::model_provider::ProviderOutputBlock::ToolCall { call }),
-        );
         ProviderChatResponse {
             output_blocks,
             text,
@@ -13998,23 +13968,6 @@ mod tests {
     }
 
     #[test]
-    fn to_message_content_converts_image_markers_to_openai_parts() {
-        let content = "Describe this\n\n[IMAGE:data:image/png;base64,abcd]";
-        let value = serde_json::to_value(OpenAiCompatibleModelProvider::to_message_content(
-            "user", content, true,
-        ))
-        .unwrap();
-        let parts = value
-            .as_array()
-            .expect("multimodal content should be an array");
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0]["type"], "text");
-        assert_eq!(parts[0]["text"], "Describe this");
-        assert_eq!(parts[1]["type"], "image_url");
-        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,abcd");
-    }
-
-    #[test]
     fn to_message_content_keeps_markers_as_text_when_user_image_parts_disabled() {
         let content = "Policy [IMAGE:data:image/png;base64,abcd]";
         let provider = make_model_provider("test", "https://example.com", None);
@@ -14112,7 +14065,7 @@ mod tests {
                 target: path.to_string_lossy().into_owned(),
             });
         }
-        let msg = ChatMessage::user(markers);
+        let msg = ChatMessage::user("inspect images").with_attachments(attachments);
 
         let configured = zeroclaw_config::schema::MultimodalConfig {
             max_images: 8,

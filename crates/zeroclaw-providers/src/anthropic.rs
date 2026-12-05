@@ -1221,7 +1221,14 @@ impl AnthropicModelProvider {
                         );
                         continue;
                     };
-                    let tool_msg = Self::tool_result_message(tool_use_id, carrier, attachments);
+                    let tool_msg = Self::tool_result_message(
+                        tool_use_id,
+                        carrier,
+                        attachments,
+                        msg.tool_result
+                            .as_ref()
+                            .and_then(|result| result.success.map(|success| !success)),
+                    );
                     // Tool results map to role "user"; merge consecutive ones
                     // into a single message so Anthropic doesn't reject the
                     // request for having adjacent same-role messages. This merge
@@ -1383,6 +1390,7 @@ impl AnthropicModelProvider {
         tool_use_id: String,
         carrier: &str,
         attachments: &[zeroclaw_api::media::AttachmentReference],
+        is_error: Option<bool>,
     ) -> NativeMessage {
         NativeMessage {
             role: "user".to_string(),
@@ -1748,7 +1756,7 @@ impl AnthropicModelProvider {
     fn orphan_tool_result_stub(tool_use_id: String) -> NativeContentOut {
         NativeContentOut::ToolResult {
             tool_use_id,
-            content: ToolResultContent::Text(text.to_string()),
+            content: ToolResultContent::Text(INTERRUPTED_TOOL_RESULT_STUB.to_string()),
             is_error: None,
             cache_control: None,
         }
@@ -4072,6 +4080,16 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
+    /// Every `text` a `tool_result`'s content holds, newline-joined, whether that
+    /// content is a bare JSON string or a block list.
+    fn tool_result_text(tool_result: &serde_json::Value) -> String {
+        let mut texts = Vec::new();
+        match &tool_result["content"] {
+            serde_json::Value::String(text) => texts.push(text.clone()),
+            content => text_fields(content, &mut texts),
+        }
+        texts.join("\n")
+    }
     #[test]
     fn creates_with_key() {
         let p = AnthropicModelProvider::builder("test")

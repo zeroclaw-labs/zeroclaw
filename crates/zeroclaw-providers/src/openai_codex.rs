@@ -493,7 +493,10 @@ pub(crate) fn build_responses_input(
         match msg.role.as_str() {
             "system" => system_parts.push(&msg.content),
             "user" => {
-                let (cleaned_text, image_refs) = multimodal::parse_user_message(msg);
+                let (cleaned_text, image_refs) = (
+                    msg.content.clone(),
+                    crate::multimodal::message_image_refs(msg),
+                );
 
                 let mut content_items = Vec::new();
 
@@ -594,10 +597,10 @@ pub(crate) fn build_responses_input(
                             "output": responses_tool_output(&value),
                         }));
                     } else if !msg.content.trim().is_empty() {
-                        input.push(legacy_tool_output_message(&msg.content));
+                        input.push(serde_json::json!({"role":"user","content":msg.content}));
                     }
                 } else if !msg.content.trim().is_empty() {
-                    input.push(legacy_tool_output_message(&msg.content));
+                    input.push(serde_json::json!({"role":"user","content":msg.content}));
                 }
             }
             _ => {}
@@ -2586,16 +2589,29 @@ mod tests {
         let messages = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("run it"),
-            ChatMessage::assistant_tool_calls("calling", vec![zeroclaw_api::model_provider::ToolCall {
-extra_content: None,
- id: ("call_1").into(), name: ("shell").into(), arguments: ("{}").into() }], Some((encode_responses_history_items (
-                &[
-                    serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": []}),
-                    serde_json::json!({"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"}),
-                ],
-                true,
-            )).into())),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage { tool_call_id: ("call_1").into(), tool_name: ("").into(), success: None, content: ("done").into(), attachments: vec![] }),
+            ChatMessage::assistant_tool_calls(
+                "calling",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    extra_content: None,
+                    id: ("call_1").into(),
+                    name: ("shell").into(),
+                    arguments: ("{}").into(),
+                }],
+                encode_responses_history_items(
+                    &[
+                        serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+                        serde_json::json!({"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"}),
+                    ],
+                    true,
+                ),
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: ("call_1").into(),
+                tool_name: ("").into(),
+                success: None,
+                content: ("done").into(),
+                attachments: vec![],
+            }),
         ];
         let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
         let (instructions, input) = build_responses_input(&messages, "gpt-6.2-sol");
@@ -3838,7 +3854,7 @@ data: [DONE]
             ChatMessage::user("Inspect the tool image."),
             ChatMessage::assistant_tool_calls(
                 "",
-                vec![zeroclaw_api::model_provider::ProviderToolCall {
+                vec![zeroclaw_api::model_provider::ToolCall {
                     id: "call_image".into(),
                     name: "snapshot".into(),
                     arguments: "{}".into(),

@@ -80,7 +80,6 @@ impl LiveConfigAuthority {
     /// Create an authority that exclusively owns this config across processes.
     pub fn new_owned(config: Config) -> Result<Self> {
         let ownership = ConfigOwnershipGuard::acquire(&config.data_dir)?;
-        ownership.recover_abandoned_turns_or_log();
         Ok(Self::new_with_ownership(config, ownership))
     }
 
@@ -563,8 +562,6 @@ impl AgentExecutionAdmission {
 #[derive(Debug)]
 pub struct ConfigOwnershipGuard {
     _file: File,
-    /// The data directory this guard locked.
-    data_dir: PathBuf,
 }
 
 /// The data-directory entry that holds the config lifecycle lock.
@@ -898,10 +895,7 @@ impl ConfigOwnershipGuard {
                         )));
                     }
                 }
-                Ok(Self {
-                    _file: file,
-                    data_dir: data_dir.to_path_buf(),
-                })
+                Ok(Self { _file: file })
             }
             Err(TryLockError::WouldBlock) => Err(ConfigOwnershipError::AlreadyOwned { path }),
             Err(TryLockError::Error(error)) => Err(ConfigOwnershipError::Unavailable(
@@ -912,31 +906,7 @@ impl ConfigOwnershipGuard {
     }
 }
 
-impl ConfigOwnershipGuard {
-    /// Settle the session turns a previous process left marked "running" in
-    /// the data directory this guard locked. Holding the guard is what makes
-    /// that safe; see [`zeroclaw_infra::recover_abandoned_session_turns`],
-    /// which does the work and acts once per process. Call it before the
-    /// process admits a turn of its own.
-    pub fn recover_abandoned_turns(&self) -> std::io::Result<usize> {
-        zeroclaw_infra::recover_abandoned_session_turns(&self.data_dir)
-    }
-
-    /// [`Self::recover_abandoned_turns`] for a startup path: a store that
-    /// cannot be settled is no reason to refuse to start, so the failure is
-    /// logged and startup goes on.
-    pub fn recover_abandoned_turns_or_log(&self) {
-        if let Err(error) = self.recover_abandoned_turns() {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({ "error": error.to_string() })),
-                "could not settle session turns left running by a previous process"
-            );
-        }
-    }
-}
+impl ConfigOwnershipGuard {}
 
 /// Detach retained lifecycle work without exposing it to request
 /// cancellation.

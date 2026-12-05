@@ -685,7 +685,10 @@ impl AntigravityCliModelProvider {
         if !self.vision_enabled {
             return vec![acp::AcpPromptContent::Text(message.content.clone())];
         }
-        let (text, image_refs) = crate::multimodal::parse_user_message(message);
+        let (text, image_refs) = (
+            message.content.clone(),
+            crate::multimodal::message_image_refs(message),
+        );
         if image_refs.is_empty() {
             return vec![acp::AcpPromptContent::Text(message.content.clone())];
         }

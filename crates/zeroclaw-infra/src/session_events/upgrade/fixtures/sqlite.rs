@@ -29,13 +29,6 @@ impl SqliteSessionBackend {
     pub fn db_path(workspace_dir: &Path) -> PathBuf {
         workspace_dir.join("sessions").join("sessions.db")
     }
-
-    /// Settle turns left marked `running` by a previous process. The caller
-    /// must already own the data directory and invoke this before admitting a
-    /// new turn. The transcript remains intact and no turn is restarted.
-    pub fn recover_abandoned_turns_at(workspace_dir: &Path) -> std::io::Result<usize> {
-        crate::session_events::upgrade::readers::recover_abandoned_turns_at(workspace_dir)
-    }
 }
 
 impl SqliteSessionBackend {

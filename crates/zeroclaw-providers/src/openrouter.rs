@@ -357,7 +357,7 @@ impl OpenRouterModelProvider {
 
                 NativeMessage {
                     role: m.role.clone(),
-                    content: Some(Self::message_content(m)),
+                    content: Some(Self::to_message_content(m)),
                     tool_call_id: None,
                     tool_calls: None,
                     reasoning_content: None,
@@ -572,14 +572,6 @@ impl OpenRouterModelProvider {
             return MessageContent::Text(content.to_string());
         }
         Self::content_with_image_references(&cleaned_text, image_refs)
-    }
-
-    fn message_content(message: &ChatMessage) -> MessageContent {
-        if message.role != "user" || message.attachments.is_empty() {
-            return Self::to_message_content(&message.role, &message.content);
-        }
-        let (text, references) = multimodal::parse_user_message(message);
-        Self::content_with_image_references(&text, references)
     }
 
     fn content_with_image_references(text: &str, image_refs: Vec<String>) -> MessageContent {
@@ -2009,6 +2001,7 @@ data: [DONE]
             content: Some("Here you go.".into()),
             reasoning_content: None,
             tool_calls: Some(vec![NativeToolCall {
+                extra_content: None,
                 extensions: Default::default(),
                 id: Some("call_789".into()),
                 kind: Some("function".into()),
@@ -2020,7 +2013,7 @@ data: [DONE]
             }]),
         };
 
-        let response = OpenRouterModelProvider::parse_native_response(message);
+        let response = message.into_response();
 
         assert_eq!(response.text.as_deref(), Some("Here you go."));
         assert_eq!(response.tool_calls.len(), 1);
@@ -2351,6 +2344,7 @@ data: [DONE]
             content: Some("answer".into()),
             reasoning_content: Some("thinking step".into()),
             tool_calls: Some(vec![NativeToolCall {
+                extra_content: None,
                 extensions: Default::default(),
                 id: Some("call_1".into()),
                 kind: Some("function".into()),
@@ -2361,7 +2355,7 @@ data: [DONE]
                 },
             }]),
         };
-        let parsed = OpenRouterModelProvider::parse_native_response(message);
+        let parsed = message.into_response();
         assert_eq!(parsed.reasoning_content.as_deref(), Some("thinking step"));
         assert_eq!(parsed.tool_calls.len(), 1);
     }
@@ -2374,7 +2368,7 @@ data: [DONE]
             reasoning_content: None,
             tool_calls: None,
         };
-        let parsed = OpenRouterModelProvider::parse_native_response(message);
+        let parsed = message.into_response();
         assert!(parsed.reasoning_content.is_none());
     }
 

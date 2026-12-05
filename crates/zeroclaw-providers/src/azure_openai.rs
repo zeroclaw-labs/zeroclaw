@@ -677,10 +677,11 @@ mod tests {
     fn native_plain_reasoning_is_preserved_without_inferring_signed_content() {
         let reasoning =
             r#"{"thinking":"ordinary token=fixture-token","signature":"sk-fixture-signature"}"#;
-        let message: NativeResponseMessage = serde_json::from_value(serde_json::json!({
-            "content":"answer", "reasoning_content":reasoning,
-        }))
-        .expect("native response");
+        let message: crate::output::chat_completions::Message =
+            serde_json::from_value(serde_json::json!({
+                "content":"answer", "reasoning_content":reasoning,
+            }))
+            .expect("native response");
         assert_eq!(message.reasoning_content.as_deref(), Some(reasoning));
         let zeroclaw_api::model_provider::ProviderOutputBlock::Reasoning { bytes, .. } =
             &message.output_blocks[0]
