@@ -70,15 +70,13 @@ is_aggregate() {
   case " $NON_ROW_FEATURES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
-# Expand `default` to the picker rows it implies: walk aggregates
-# (default-channels, etc.) until only real feature names remain. Reads the
-# graph from Cargo.toml — no hardcoded channel list.
-expand_default_features() {
+# Expand selected features into their non-aggregate feature names.
+expand_feature_selection() {
   local toml="$1" queue leaf=" " f members
-  queue=$(printf '%s' "$DEFAULT_FEATURES" | tr ',' ' ')
+  queue=$(printf '%s' "$2" | tr ',' ' ')
   while [ -n "$queue" ]; do
     f=${queue%% *}; queue=${queue#"$f"}; queue=${queue# }
-    case "$f" in dep:* | */*) continue ;; esac
+    case "$f" in '' | dep:* | */*) continue ;; esac
     if is_aggregate "$f"; then
       members=$(feature_members "$toml" "$f" | tr '\n' ' ')
       queue="$queue $members"
@@ -593,7 +591,7 @@ interactive_feature_picker() {
   # `default = [...]` list, expanded transitively so aggregate defaults like
   # `default-channels` pre-check their leaf channel-* rows.
   selected_apps="$DEFAULT_APPS"
-  selected_features=$(expand_default_features "$toml")
+  selected_features=$(expand_feature_selection "$toml" "$DEFAULT_FEATURES")
 
   # Flat entry list, in display order: apps, then features, then channels.
   # Each entry is tagged "app:" or "feat:" so toggling routes to the right
@@ -795,6 +793,9 @@ DRY_RUN=false
 MODIFY_PATH=true # append PATH export to the shell profile; --no-modify-path opts out
 PREFIX="$HOME"
 INSTALL_MODE="" # ""=ask, "prebuilt"=force prebuilt, "source"=force source
+# The prebuilt distribution includes both features. Source installs resolve them below.
+WANT_GATEWAY=true
+WANT_AGENT_RUNTIME=true
 PRESET=""       # ""=unset, "minimal"=alias for --minimal, "full"=default-features, "cli-only"=--cli-only
 CLI_ONLY=false  # true once --cli-only or --preset cli-only is given, even if a later preset replaces it
 WITH_GATEWAY="" # ""=unset (preset/feature default applies), "true"/"false"=explicit toggle
@@ -1225,6 +1226,22 @@ See all available features:
 
   # ── Build and install ─────────────────────────────────────────────
 
+  # Use the Cargo selection for the dashboard build and the setup handoff.
+  feature_roots="$USER_FEATURES"
+  case "$CARGO_FLAGS" in
+  *--no-default-features*) ;;
+  *) feature_roots="${feature_roots:+$feature_roots,}default" ;;
+  esac
+  resolved_features=$(expand_feature_selection "Cargo.toml" "$feature_roots")
+  case "$resolved_features" in
+  *" gateway "*) ;;
+  *) WANT_GATEWAY=false ;;
+  esac
+  case "$resolved_features" in
+  *" agent-runtime "*) ;;
+  *) WANT_AGENT_RUNTIME=false ;;
+  esac
+
   WANT_EMBEDDED_WEB=false
   if [ "$WITH_GATEWAY" != "false" ] && selected_feature_enabled embedded-web; then
     WANT_EMBEDDED_WEB=true
@@ -1260,19 +1277,6 @@ See all available features:
   # >>> end generated:source-cargo-install <<<
 
   # ── Web dashboard (gateway feature only) ──────────────────────────
-  # When the install includes the `gateway` feature, build `web/dist` so
-  # the dashboard route serves something. Skips silently when the build
-  # excluded gateway (`--without-gateway`, `--minimal` without explicit
-  # gateway in --features, etc).
-  WANT_GATEWAY=true
-  case "$CARGO_FLAGS" in
-  *--no-default-features*)
-    case ",$USER_FEATURES," in
-    *,gateway,*) ;;
-    *) WANT_GATEWAY=false ;;
-    esac
-    ;;
-  esac
   if [ "$WANT_GATEWAY" = true ]; then
     if [ "$DRY_RUN" = true ]; then
       if [ "$WANT_EMBEDDED_WEB" = true ]; then
@@ -1437,15 +1441,15 @@ fi
 # ── Quickstart prompt ─────────────────────────────────────────────
 
   # >>> generated:quickstart-handoff by `cargo generate installers` - do not edit <<<
-if [ "$SKIP_QUICKSTART" = false ] && [ "$DRY_RUN" != true ] && [ -f "$BIN" ]; then
+if [ "$SKIP_QUICKSTART" = false ] && [ "$DRY_RUN" != true ] && [ -f "$BIN" ] && [ "$WANT_AGENT_RUNTIME" = true ]; then
   # Skip the prompt entirely when the operator already has a configured
   # ZeroClaw — re-installs should not re-prompt.
   if ! quickstart_needed; then
     info "Existing ZeroClaw config detected at $PREFIX/.zeroclaw/config.toml — skipping setup prompt."
     info "Run '$QUICKSTART_COMMAND' to reconfigure."
-  elif [ "$GUIDED_QUICKSTART_MODE" = "offer" ] && [ -t 0 ] && [ "$PRESET" = "cli-only" ]; then
-    # A CLI-only build has no dashboard to finish setup in, so it offers the
-    # CLI quickstart alone. Bare Enter accepts it.
+  elif [ "$GUIDED_QUICKSTART_MODE" = "offer" ] && [ -t 0 ] && [ "$WANT_GATEWAY" = false ]; then
+    # A build without the gateway offers the CLI quickstart alone.
+    # Bare Enter accepts it.
     echo
     printf "%s" "$(bold "ZeroClaw installed. Run the CLI quickstart ($QUICKSTART_COMMAND) now? [Y/n] ")"
     read -r quickstart_choice
@@ -1501,10 +1505,10 @@ echo
 # fall back to a one-off CLI agent run.
 if [ -f "$CARGO_HOME/bin/$TUI_BIN_NAME" ]; then
   info "Done. Run $(bold "$TUI_BIN_NAME") to launch the terminal UI and start working."
-elif [ "$PRESET" = "cli-only" ] && [ -f "$CARGO_HOME/bin/zeroclaw" ]; then
+elif [ "$WANT_AGENT_RUNTIME" = true ] && [ "$WANT_GATEWAY" = false ] && [ -f "$BIN" ]; then
   info "Done. Run $(bold "zeroclaw daemon") for the always-on daemon (this build has no dashboard),"
   info "or $(bold "zeroclaw agent") for a one-off CLI chat."
-elif [ -f "$CARGO_HOME/bin/zeroclaw" ] && "$CARGO_HOME/bin/zeroclaw" --help 2>/dev/null | grep -q '\bdaemon\b'; then
+elif [ "$WANT_AGENT_RUNTIME" = true ] && [ -f "$BIN" ] && "$BIN" --help 2>/dev/null | grep -q '\bdaemon\b'; then
   info "Done. Run $(bold "zeroclaw daemon") for the always-on daemon + web dashboard,"
   info "or $(bold "zeroclaw agent") for a one-off CLI chat."
 else
