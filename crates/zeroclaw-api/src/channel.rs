@@ -1642,11 +1642,14 @@ mod tests {
     #[tokio::test]
     async fn approval_prompt_observes_a_reply_enqueued_by_the_send_future() {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
         let send = std::future::poll_fn(move |_| {
-            tx.send(Ok(AttributedApprovalResponse::operator(
-                ChannelApprovalResponse::Deny,
-            )))
-            .unwrap();
+            tx.take()
+                .expect("send future is polled once in this fixture")
+                .send(Ok(AttributedApprovalResponse::operator(
+                    ChannelApprovalResponse::Deny,
+                )))
+                .unwrap();
             std::task::Poll::<anyhow::Result<()>>::Pending
         });
 
@@ -1667,7 +1670,9 @@ mod tests {
             drop(tx);
             anyhow::bail!("prompt transport failed")
         };
-        let error = await_approval_prompt_send(send, &mut rx).await.unwrap_err();
+        let error = await_approval_prompt_send::<()>(send, &mut rx)
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), "prompt transport failed");
     }
 
