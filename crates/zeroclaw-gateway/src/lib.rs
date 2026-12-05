@@ -12079,6 +12079,34 @@ data: [DONE]\n\n";
 
     #[tokio::test]
     async fn native_webhook_restores_and_serializes_history_without_crossing_sessions() {
+        async fn turn(state: &AppState, message: &str, id: &str) {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Session-Id", HeaderValue::from_str(id).unwrap());
+            let response = Box::pin(handle_webhook(
+                State(state.clone()),
+                test_connect_info(),
+                Query(WebhookQuery {
+                    agent: Some("web".into()),
+                }),
+                headers,
+                Ok(Json(WebhookBody {
+                    message: message.into(),
+                    stream: false,
+                    continue_on_disconnect: false,
+                })),
+            ))
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("response body")
+                .to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON response");
+            assert_eq!(body["response"], "fixture answer", "{body}");
+        }
+
         async fn context(
             state: &AppState,
             id: &str,
@@ -12101,7 +12129,9 @@ data: [DONE]\n\n";
         }
 
         for backend in ["sqlite", "jsonl"] {
-            let fixture = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
+            let fixture = spawn_chat_completion_fixture(
+                r#"{"choices":[{"message":{"role":"assistant","content":"fixture answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+            ).await;
             let directory = tempfile::tempdir().expect("directory");
             let (mut state, _) = production_sse_state(&directory, &fixture.base_url(), 1.0, false);
             let mut config = state.config.snapshot();
@@ -12110,8 +12140,7 @@ data: [DONE]\n\n";
             state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
                 state.config.clone(),
             )));
-            let first = collect_production_sse(&state, "first turn", "room-one").await;
-            assert!(first.contains("event: done"), "{backend}: {first}");
+            turn(&state, "first turn", "room-one").await;
             let original = context(&state, "room-one").await.chat_projection();
             let original = original
                 .iter()
@@ -12123,15 +12152,11 @@ data: [DONE]\n\n";
             state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
                 state.config.clone(),
             )));
-            let (left, right) = tokio::join!(
-                Box::pin(collect_production_sse(&state, "concurrent A", "room-one")),
-                Box::pin(collect_production_sse(&state, "concurrent B", "room-one")),
+            tokio::join!(
+                Box::pin(turn(&state, "concurrent A", "room-one")),
+                Box::pin(turn(&state, "concurrent B", "room-one")),
             );
-            for reply in [left, right] {
-                assert!(reply.contains("event: done"), "{backend}: {reply}");
-            }
-            let isolated = collect_production_sse(&state, "other room", "room-two").await;
-            assert!(isolated.contains("event: done"), "{backend}: {isolated}");
+            turn(&state, "other room", "room-two").await;
             let restored = context(&state, "room-one").await.chat_projection();
             let users: Vec<_> = restored
                 .iter()
