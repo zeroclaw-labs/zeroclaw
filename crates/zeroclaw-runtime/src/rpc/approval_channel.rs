@@ -172,37 +172,53 @@ impl RpcApprovalChannel {
         timeout: Duration,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let request_id = Uuid::new_v4().to_string();
-        let (tx, rx) = tokio::sync::oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, mut rx) =
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         // Bind the approval to this channel's session so session/approve is
         // authorized against the session's owner.
         let mut pending_request =
             self.pending
                 .register(request_id.clone(), self.session_id.clone(), tx);
 
-        self.rpc
-            .notify(
-                "session/update",
-                json!({
-                    "type": "approval_request",
-                    "session_id": self.session_id,
-                    "request_id": request_id,
-                    "tool_name": request.tool_name,
-                    "arguments_summary": request.arguments_summary,
-                    "timeout_secs": timeout.as_secs(),
-                }),
-            )
-            .await;
+        let response = async {
+            let send_prompt = async {
+                self.rpc
+                    .notify(
+                        "session/update",
+                        json!({
+                            "type": "approval_request",
+                            "session_id": self.session_id,
+                            "request_id": request_id,
+                            "tool_name": request.tool_name,
+                            "arguments_summary": request.arguments_summary,
+                            "timeout_secs": timeout.as_secs(),
+                        }),
+                    )
+                    .await;
+                anyhow::Ok(())
+            };
+            match zeroclaw_api::channel::await_approval_prompt_send(send_prompt, &mut rx).await {
+                Ok(zeroclaw_api::channel::ApprovalPromptOutcome::Sent(())) => {}
+                Ok(zeroclaw_api::channel::ApprovalPromptOutcome::Replied(response)) => {
+                    return Some(Ok(response));
+                }
+                Err(error) => return Some(Err(error)),
+            }
+            tokio::select! {
+                biased;
+                response = &mut rx => response.ok(),
+                () = self.rpc.closed() => rx.try_recv().ok(),
+            }
+        };
 
         // Only the answered arm is an operator decision. The other two deny
         // because the client went away or never answered, and say so.
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(response)) => {
+        match tokio::time::timeout(timeout, response).await {
+            Ok(Some(response)) => {
                 pending_request.disarm();
-                Ok(Some(
-                    zeroclaw_api::channel::AttributedApprovalResponse::operator(response),
-                ))
+                response.map(Some)
             }
-            Ok(Err(_)) => Ok(Some(
+            Ok(None) => Ok(Some(
                 zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     zeroclaw_api::channel::ApprovalSource::Unreachable,

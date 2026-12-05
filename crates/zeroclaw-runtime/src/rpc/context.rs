@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use zeroclaw_api::channel::ChannelApprovalResponse;
+use zeroclaw_api::channel::{ApprovalReplyResult, ChannelApprovalResponse};
 use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_config::cost::tracker::CostTracker;
 use zeroclaw_config::live::LiveConfigHandle;
@@ -32,7 +32,13 @@ pub struct ApprovalPendingMap {
 
 struct PendingApprovalEntry {
     session_id: String,
-    tx: oneshot::Sender<ChannelApprovalResponse>,
+    tx: PendingApprovalSender,
+}
+
+enum PendingApprovalSender {
+    Result(oneshot::Sender<ApprovalReplyResult>),
+    #[cfg(test)]
+    Legacy(oneshot::Sender<ChannelApprovalResponse>),
 }
 
 pub struct PendingApproval {
@@ -60,9 +66,9 @@ impl ApprovalPendingMap {
         self: &Arc<Self>,
         request_id: String,
         session_id: String,
-        tx: oneshot::Sender<ChannelApprovalResponse>,
+        tx: oneshot::Sender<ApprovalReplyResult>,
     ) -> PendingApproval {
-        self.insert(request_id.clone(), session_id, tx);
+        self.insert_result(request_id.clone(), session_id, tx);
         PendingApproval {
             map: Arc::clone(self),
             request_id,
@@ -70,23 +76,42 @@ impl ApprovalPendingMap {
         }
     }
 
+    pub fn insert_result(
+        &self,
+        request_id: String,
+        session_id: String,
+        tx: oneshot::Sender<ApprovalReplyResult>,
+    ) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            request_id,
+            PendingApprovalEntry {
+                session_id,
+                tx: PendingApprovalSender::Result(tx),
+            },
+        );
+    }
+
+    #[cfg(test)]
     pub fn insert(
         &self,
         request_id: String,
         session_id: String,
         tx: oneshot::Sender<ChannelApprovalResponse>,
     ) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(request_id, PendingApprovalEntry { session_id, tx });
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            request_id,
+            PendingApprovalEntry {
+                session_id,
+                tx: PendingApprovalSender::Legacy(tx),
+            },
+        );
     }
 
-    pub fn resolve(
+    pub fn resolve_result(
         &self,
         request_id: &str,
         session_id: &str,
-        response: ChannelApprovalResponse,
+        response: ApprovalReplyResult,
     ) -> bool {
         let mut pending = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if pending
@@ -96,10 +121,34 @@ impl ApprovalPendingMap {
             return false;
         }
         if let Some(entry) = pending.remove(request_id) {
-            let _ = entry.tx.send(response);
+            match entry.tx {
+                PendingApprovalSender::Result(tx) => {
+                    let _ = tx.send(response);
+                }
+                #[cfg(test)]
+                PendingApprovalSender::Legacy(tx) => {
+                    let _ = tx.send(response.map(|attributed| attributed.response));
+                }
+            }
             return true;
         }
         false
+    }
+
+    #[cfg(test)]
+    pub fn resolve(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        response: ChannelApprovalResponse,
+    ) -> bool {
+        self.resolve_result(
+            request_id,
+            session_id,
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                response,
+            )),
+        )
     }
 
     /// The session id an in-flight approval was raised for, if still
@@ -751,7 +800,7 @@ impl RpcContext {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
-    use zeroclaw_api::channel::ChannelApprovalResponse;
+    use zeroclaw_api::channel::{ApprovalReplyResult, ChannelApprovalResponse};
 
     #[test]
     fn context_for_authority_shares_the_publication_domain() {
@@ -802,6 +851,22 @@ mod tests {
         assert!(map.resolve("req-1", "sess-1", ChannelApprovalResponse::Approve));
         assert!(!map.contains("req-1"));
         assert_eq!(rx.try_recv().unwrap(), ChannelApprovalResponse::Approve);
+    }
+
+    #[test]
+    fn pending_map_preserves_capture_failure_in_typed_result() {
+        let map = ApprovalPendingMap::default();
+        let (tx, mut rx) = oneshot::channel::<ApprovalReplyResult>();
+        map.insert_result("req-error".to_string(), "sess-1".to_string(), tx);
+        assert!(map.resolve_result(
+            "req-error",
+            "sess-1",
+            Err(anyhow::anyhow!("approval capture failed")),
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap_err().to_string(),
+            "approval capture failed"
+        );
     }
 
     #[test]

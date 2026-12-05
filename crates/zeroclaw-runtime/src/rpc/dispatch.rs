@@ -9583,10 +9583,13 @@ impl RpcDispatcher {
             }
         };
 
-        let acknowledged =
-            self.ctx
-                .approval_pending
-                .resolve(&p.request_id, &p.session_id, response);
+        let acknowledged = self.ctx.approval_pending.resolve_result(
+            &p.request_id,
+            &p.session_id,
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                response,
+            )),
+        );
 
         to_result(SessionApproveResult {
             session_id: p.session_id,
