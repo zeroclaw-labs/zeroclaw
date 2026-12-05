@@ -13741,7 +13741,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_native_tool_messages_removes_tool_and_tool_calls() {
+    fn strip_native_tool_messages_renders_the_complete_tool_round() {
         let messages = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("search for cats"),
@@ -13773,35 +13773,37 @@ mod tests {
             .merge_system_into_user()
             .build();
         let stripped = p.strip_native_tool_messages(&messages);
-        // tool message dropped; the pre-tool narration and the reply that
-        // follows the tool result are now coalesced into a single assistant
-        // message so the output never contains consecutive assistants.
-        assert_eq!(stripped.len(), 4);
+        // A text-only provider still receives the call and result, rendered
+        // at its protocol boundary without changing the canonical messages.
+        assert_eq!(stripped.len(), 6);
         assert_eq!(stripped[0].role, "system");
         assert_eq!(stripped[1].role, "user");
         assert_eq!(stripped[1].content, "search for cats");
         assert_eq!(stripped[2].role, "assistant");
         assert!(
             stripped[2].content.starts_with("I'll search"),
-            "coalesced assistant must preserve the pre-tool narration; got {:?}",
+            "the call must preserve the pre-tool narration; got {:?}",
             stripped[2].content
         );
         assert!(
-            stripped[2]
-                .content
-                .contains("Here are the results about cats"),
-            "coalesced assistant must preserve the post-tool reply; got {:?}",
-            stripped[2].content
+            stripped[2].content.contains("<tool_call>")
+                && stripped[2].content.contains("chatcmpl-tool-abc"),
+            "the text protocol must retain call identity"
         );
         assert!(
-            !stripped[2].content.contains("tool_calls"),
-            "tool_calls structure must be stripped"
+            stripped[2].tool_calls.is_empty(),
+            "native call fields must be rendered for the text protocol"
         );
         assert_eq!(stripped[3].role, "user");
+        assert!(stripped[3].content.contains("Found 10 results"));
+        assert_eq!(stripped[4].content, "Here are the results about cats");
+        assert_eq!(stripped[5].content, "thanks");
+        assert_eq!(messages[3].role, "tool");
+        assert_eq!(messages[2].tool_calls.len(), 1);
     }
 
     #[test]
-    fn strip_native_tool_messages_drops_empty_assistant_tool_calls() {
+    fn strip_native_tool_messages_keeps_calls_without_narration() {
         let messages = vec![
             ChatMessage::system("sys"),
             ChatMessage::user("do it"),
@@ -13832,12 +13834,16 @@ mod tests {
             .merge_system_into_user()
             .build();
         let stripped = p.strip_native_tool_messages(&messages);
-        // assistant with empty content + tool_calls → dropped; tool → dropped
-        assert_eq!(stripped.len(), 3);
+        assert_eq!(stripped.len(), 5);
         assert_eq!(stripped[0].role, "system");
         assert_eq!(stripped[1].role, "user");
         assert_eq!(stripped[2].role, "assistant");
-        assert_eq!(stripped[2].content, "Done");
+        assert!(stripped[2].content.contains("<tool_call>"));
+        assert!(stripped[2].content.contains("tc1"));
+        assert_eq!(stripped[3].role, "user");
+        assert!(stripped[3].content.contains("<tool_result"));
+        assert!(stripped[3].content.contains("ok"));
+        assert_eq!(stripped[4].content, "Done");
     }
 
     #[test]
@@ -17336,6 +17342,7 @@ mod tests {
                 attachments: Vec::new(),
             }),
             ChatMessage::assistant("Here are the results about cats"),
+            ChatMessage::assistant("More details"),
         ];
         let p = OpenAiCompatibleModelProvider::builder("test")
             .display_name("MiniMax")
@@ -17350,22 +17357,18 @@ mod tests {
             !roles.windows(2).any(|w| w[0] == w[1]),
             "no two consecutive messages should share a role; got {roles:?}"
         );
-        // Sanity: user turn and merged assistant content both survive.
-        assert_eq!(roles, vec!["user", "assistant"]);
+        assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
         assert_eq!(stripped[0].content, "search for cats");
-        assert!(
-            stripped[1].content.contains("I'll search")
-                && stripped[1]
-                    .content
-                    .contains("Here are the results about cats"),
-            "merged assistant should preserve both the pre-tool narration and the final reply; \
-             got {:?}",
-            stripped[1].content
+        assert!(stripped[1].content.starts_with("I'll search"));
+        assert!(stripped[2].content.contains("Found 10 results"));
+        assert_eq!(
+            stripped[3].content,
+            "Here are the results about cats\n\nMore details"
         );
     }
 
     #[test]
-    fn strip_native_tool_messages_coalesces_adjacent_users() {
+    fn strip_native_tool_messages_preserves_result_provenance_before_user() {
         let messages = vec![
             ChatMessage::user("summarize this build output"),
             ChatMessage::assistant_tool_calls(
@@ -17396,13 +17399,13 @@ mod tests {
             .build();
         let stripped = p.strip_native_tool_messages(&messages);
         let roles: Vec<&str> = stripped.iter().map(|m| m.role.as_str()).collect();
-        assert_eq!(roles, vec!["user"]);
-        assert!(
-            stripped[0].content.contains("summarize this build output")
-                && stripped[0].content.contains("go on"),
-            "merged user message should preserve the original prompt and continuation; got {:?}",
-            stripped[0].content
-        );
+        assert_eq!(roles, vec!["user", "assistant", "user", "user"]);
+        assert_eq!(stripped[0].content, "summarize this build output");
+        assert!(stripped[1].content.contains("<tool_call>"));
+        assert!(stripped[2].content.contains("cargo output"));
+        assert_eq!(stripped[2].tool_result.as_ref().unwrap().tool_call_id, "t1");
+        assert_eq!(stripped[3].content, "go on");
+        assert!(stripped[3].tool_result.is_none());
     }
 
     #[test]
@@ -17438,12 +17441,17 @@ mod tests {
             .build();
         let stripped = p.strip_native_tool_messages(&messages);
         let roles: Vec<&str> = stripped.iter().map(|m| m.role.as_str()).collect();
-        assert_eq!(roles, vec!["user"]);
-        assert_eq!(stripped[0].content, "go on");
+        assert_eq!(roles, vec!["assistant", "user", "user"]);
+        assert!(stripped[0].content.contains("<tool_call>"));
+        assert!(stripped[1].content.contains("cargo output"));
+        assert_eq!(stripped[2].content, "go on");
+        assert!(stripped.iter().all(|message| {
+            !message.is_pruned_tool_exchange_summary() && !message.is_pruned_context_separator()
+        }));
     }
 
     #[test]
-    fn strip_native_tool_messages_drops_empty_narration_cleanly() {
+    fn strip_native_tool_messages_preserves_call_only_assistant_before_result() {
         let messages = vec![
             ChatMessage::user("search for cats"),
             ChatMessage::assistant_tool_calls(
@@ -17475,9 +17483,11 @@ mod tests {
         let stripped = p.strip_native_tool_messages(&messages);
         assert_eq!(
             stripped.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(),
-            vec!["user", "assistant"]
+            vec!["user", "assistant", "user", "assistant"]
         );
-        assert_eq!(stripped[1].content, "Here are the results");
+        assert!(stripped[1].content.starts_with("<tool_call>"));
+        assert!(stripped[2].content.contains("Found"));
+        assert_eq!(stripped[3].content, "Here are the results");
     }
 
     /// A streaming request to a closed local port fails at connect on the
