@@ -47,6 +47,8 @@ mod security;
 mod skills_bundle_cli;
 #[cfg(feature = "agent-runtime")]
 mod status_memory_cli;
+#[cfg(all(feature = "agent-runtime", feature = "gateway"))]
+mod turso_service_startup;
 #[cfg(feature = "agent-runtime")]
 mod verifiable_intent_notice_visibility;
 #[cfg(feature = "gateway")]

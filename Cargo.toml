@@ -301,6 +301,7 @@ dist_extra_features = [
     "channel-lark",
     "channel-git",
     "whatsapp-web",
+    "memory-turso",
     "plugins-wasm-cranelift",
     "tools-compat",
 ]
@@ -474,6 +475,7 @@ channel-line = ["zeroclaw-channels/channel-line"]
 channel-feishu = ["channel-lark"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web", "zeroclaw-gateway?/whatsapp-web"]
 voice-wake = ["zeroclaw-channels/voice-wake"]
+memory-turso = ["zeroclaw-memory/memory-turso"]
 memory-postgres = ["zeroclaw-memory/memory-postgres"]
 
 # Backends and platform flags — each forwards to ONE crate
@@ -554,7 +556,7 @@ ci-all = [
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
-    "webauthn", "memory-postgres",
+    "webauthn", "memory-postgres", "memory-turso",
     "tools-saas", "tools-coding-cli", "tools-external",
 ]
 
