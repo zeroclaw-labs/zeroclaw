@@ -324,6 +324,9 @@ pub(crate) async fn call_provider(
         // permitted non-stream recovery therefore shares the same Reliable
         // attempt ledger instead of opening a second scope.
         let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        // The awaited future below is a temporary of its statement, so a
+        // dropped call drops the in-flight attempt before this guard.
+        let mut unsettled = crate::agent::cost::SettleIfDropped::new(&scope);
         let (result, live_deltas, protocol_suppressed, visible_text, recovered_image_request) = scope
             .scope(Box::pin(zeroclaw_providers::reliable::scope_provider_fallback(Box::pin(async {
                     match consume_provider_streaming_response_with_policy(
@@ -574,6 +577,7 @@ pub(crate) async fn call_provider(
                     }
                 }))))
             .await;
+        unsettled.disarm();
         if result.is_ok() {
             scope.mark_logical_success();
         }
@@ -588,6 +592,9 @@ pub(crate) async fn call_provider(
         // pacing config to catch hung model responses.
         let dispatcher = ProviderDispatch::from_ref(active_model_provider);
         let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        // Declared before `chat_future`, so a dropped call drops the in-flight
+        // attempt first and the guard settles the ones that finished.
+        let mut unsettled = crate::agent::cost::SettleIfDropped::new(&scope);
         // Both attempts belong to one inference step: recovery must not
         // outlive cancellation or receive a fresh timeout allowance.
         let chat_future = async {
@@ -678,6 +685,7 @@ pub(crate) async fn call_provider(
                 }
             }
         };
+        unsettled.disarm();
         if result.is_ok() {
             scope.mark_logical_success();
         }
@@ -1425,6 +1433,7 @@ mod streaming_fallback_tests {
 
     struct EmptyThenPendingProvider {
         calls: AtomicUsize,
+        retry_started: Arc<tokio::sync::Notify>,
     }
 
     struct StreamRefusalProvider {
@@ -1689,6 +1698,7 @@ mod streaming_fallback_tests {
                     reasoning_content: None,
                 });
             }
+            self.retry_started.notify_one();
             std::future::pending::<Result<ChatResponse>>().await
         }
     }
@@ -2639,6 +2649,7 @@ mod streaming_fallback_tests {
                 "primary".to_string(),
                 Box::new(EmptyThenPendingProvider {
                     calls: AtomicUsize::new(0),
+                    retry_started: Arc::default(),
                 }) as Box<dyn ModelProvider>,
             )],
             1,
@@ -2722,6 +2733,7 @@ mod streaming_fallback_tests {
                 "primary".to_string(),
                 Box::new(EmptyThenPendingProvider {
                     calls: AtomicUsize::new(0),
+                    retry_started: Arc::default(),
                 }) as Box<dyn ModelProvider>,
             )],
             1,
@@ -2796,6 +2808,211 @@ mod streaming_fallback_tests {
             zeroclaw_providers::dispatch::AttemptUsageOutcome::Complete(usage)
                 if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)
         ));
+    }
+
+    /// Streams a billed empty answer, then hangs in the non-streaming
+    /// recovery that answer triggers.
+    struct EmptyStreamThenPendingProvider {
+        retry_started: Arc<tokio::sync::Notify>,
+    }
+
+    impl Attributable for EmptyStreamThenPendingProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "EmptyStreamThenPendingProvider"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for EmptyStreamThenPendingProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<ChatResponse> {
+            self.retry_started.notify_one();
+            std::future::pending::<Result<ChatResponse>>().await
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                })),
+                Ok(StreamEvent::Final),
+            ]))
+        }
+    }
+
+    /// A billed empty first attempt, then a retry that never returns, under
+    /// a tracker whose ledger is the file the test reads back.
+    struct DroppedCallFixture {
+        provider: ReliableModelProvider,
+        streaming: bool,
+        retry_started: Arc<tokio::sync::Notify>,
+        cost: ToolLoopCostTrackingContext,
+        workspace: tempfile::TempDir,
+    }
+
+    impl DroppedCallFixture {
+        fn new(streaming: bool) -> Self {
+            let retry_started = Arc::new(tokio::sync::Notify::new());
+            let primary: Box<dyn ModelProvider> = if streaming {
+                Box::new(EmptyStreamThenPendingProvider {
+                    retry_started: Arc::clone(&retry_started),
+                })
+            } else {
+                Box::new(EmptyThenPendingProvider {
+                    calls: AtomicUsize::new(0),
+                    retry_started: Arc::clone(&retry_started),
+                })
+            };
+            let provider =
+                ReliableModelProvider::new("test", vec![("primary".to_string(), primary)], 1, 0);
+            let workspace = tempfile::TempDir::new().expect("tempdir");
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig::default(),
+                    workspace.path(),
+                )
+                .expect("cost tracker"),
+            );
+            let cost = ToolLoopCostTrackingContext::new(tracker, Arc::default());
+            Self {
+                provider,
+                streaming,
+                retry_started,
+                cost,
+                workspace,
+            }
+        }
+
+        /// The call under the turn's cost scope, as the orchestrator runs it.
+        async fn call(&self, ctx: &TurnCtx<'_>) -> Result<ProviderCallOutcome> {
+            let messages = [ChatMessage::user("go")];
+            TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(self.cost.clone()),
+                    call_provider(
+                        ctx,
+                        &self.provider,
+                        "requested-provider",
+                        "requested-model",
+                        "requested-model",
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        None,
+                        self.streaming,
+                        ToolRoundPolicy::Batch,
+                        0,
+                        None,
+                    ),
+                )
+                .await
+        }
+
+        /// Asserts the ledger holds exactly the billed first attempt, and
+        /// that it never became the turn's context-window fill.
+        fn assert_only_the_billed_attempt_was_recorded(&self) {
+            let ledger =
+                std::fs::read_to_string(self.workspace.path().join("state").join("costs.jsonl"))
+                    .unwrap_or_default();
+            let records: Vec<serde_json::Value> = ledger
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("ledger record"))
+                .collect();
+            assert_eq!(records.len(), 1, "{ledger}");
+            assert_eq!(records[0]["usage"]["model"], "requested-model", "{ledger}");
+            assert_eq!(records[0]["usage"]["input_tokens"], 10, "{ledger}");
+            assert_eq!(records[0]["usage"]["output_tokens"], 5, "{ledger}");
+            assert_eq!(self.cost.turn_usage.lock().last_input_tokens, 0);
+        }
+    }
+
+    // The channel orchestrator wraps the whole tool loop in a timeout, outside
+    // the cost scope; with no step timeout, it drops `call_provider` mid-call.
+    async fn check_outer_timeout_drop(streaming: bool) {
+        let fixture = DroppedCallFixture::new(streaming);
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = recovery_test_ctx(&observer, &pacing);
+
+        let stopped = tokio::time::timeout(Duration::from_secs(1), fixture.call(&ctx)).await;
+
+        assert!(stopped.is_err(), "the outer timeout must drop the call");
+        // The permit is stored, so this resolves at once only if the billed
+        // attempt returned and the retry started before the timeout fired.
+        tokio::time::timeout(Duration::ZERO, fixture.retry_started.notified())
+            .await
+            .expect("the billed attempt ran before the timeout");
+        fixture.assert_only_the_billed_attempt_was_recorded();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_dropped_by_an_outer_timeout_still_bills_the_retry_it_finished() {
+        check_outer_timeout_drop(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_streamed_call_dropped_by_an_outer_timeout_still_bills_the_stream_it_finished() {
+        check_outer_timeout_drop(true).await;
+    }
+
+    // The orchestrator's cancel select is unbiased, so on an interrupt it can
+    // drop the loop before the inner biased select sees the cancel. Biasing
+    // this one makes that outcome certain.
+    #[tokio::test]
+    async fn a_call_dropped_by_an_outer_cancel_still_bills_the_retry_it_finished() {
+        let fixture = DroppedCallFixture::new(false);
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let ctx = TurnCtx {
+            cancellation_token: Some(&cancellation),
+            ..recovery_test_ctx(&observer, &pacing)
+        };
+
+        tokio::select! {
+            biased;
+            () = async {
+                // Cancel only once the billed attempt has returned.
+                fixture.retry_started.notified().await;
+                cancellation.cancel();
+            } => {}
+            _ = fixture.call(&ctx) => panic!("the outer cancel must drop the call"),
+        }
+
+        fixture.assert_only_the_billed_attempt_was_recorded();
     }
 
     #[derive(Default)]
