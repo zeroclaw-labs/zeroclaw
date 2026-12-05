@@ -82,7 +82,11 @@ impl<V: ApprovalRegistration + Send + 'static> PendingApprovalGuard<V> {
         self.token = None;
     }
 
-    #[cfg(any(feature = "channel-lark", feature = "channel-slack"))]
+    #[cfg(any(
+        feature = "channel-lark",
+        feature = "channel-slack",
+        feature = "channel-discord"
+    ))]
     pub(crate) fn registration_id(&self) -> uuid::Uuid {
         self.registration_id
     }

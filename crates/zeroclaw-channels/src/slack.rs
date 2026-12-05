@@ -9760,7 +9760,9 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(6), approved_rx)
                 .await
                 .expect("polling ingress should resolve the authorized approval")
-                .expect("approval manager sender should stay open"),
+                .expect("approval manager sender should stay open")
+                .expect("approval observation should succeed")
+                .response,
             ChannelApprovalResponse::Approve
         );
         assert!(

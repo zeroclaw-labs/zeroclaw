@@ -905,14 +905,8 @@ impl DiscordChannel {
         channel_id: &str,
         token: &str,
         request: &ChannelApprovalRequest,
+        registration_id: uuid::Uuid,
     ) -> anyhow::Result<()> {
-        let registration_id = self
-            .pending_approvals
-            .lock()
-            .await
-            .get(token)
-            .map(|entry| entry.registration_id)
-            .ok_or_else(|| anyhow::anyhow!("approval_registration_missing"))?;
         let (row, bindings) = approval::build_approval_row(&registration_id.to_string());
         // Register every button's intent first. Single-use is enforced by the
         // registry's `take`; the per-click `interaction_gate` is enforced by the
@@ -4092,7 +4086,7 @@ impl Channel for DiscordChannel {
 
         let send_prompt = async {
             if self.slash_commands {
-                self.send_buttoned_approval(channel_id, &token, request)
+                self.send_buttoned_approval(channel_id, &token, request, guard.registration_id())
                     .await
             } else {
                 self.send_plaintext_approval(channel_id, &token, request)
