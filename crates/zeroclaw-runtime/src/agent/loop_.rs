@@ -19674,10 +19674,7 @@ This is an example, not an invocation."#;
             ChatMessage::system("test"),
             ChatMessage::user("hello"),
             ChatMessage::assistant("..."),
-            ChatMessage {
-                role: "tool".to_string(),
-                content: "ok".to_string(),
-            },
+            ChatMessage::tool("ok".to_string()),
         ]
     }
 
@@ -19970,10 +19967,7 @@ This is an example, not an invocation."#;
             ChatMessage::assistant("a2".to_string()),
             ChatMessage::user(format!("turn3 {big}")),
             ChatMessage::assistant("a3".to_string()),
-            ChatMessage {
-                role: "tool".to_string(),
-                content: "ok".to_string(),
-            },
+            ChatMessage::tool("ok".to_string()),
         ];
 
         // Turn 1: one native tool call against a real review tool, reporting

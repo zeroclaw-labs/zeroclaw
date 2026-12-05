@@ -96,7 +96,7 @@ mod tests {
     fn chat(role: &str, content: String) -> ConversationMessage {
         ConversationMessage::Chat(ChatMessage {
             role: role.to_string(),
-            content,
+            ..ChatMessage::user(content)
         })
     }
 

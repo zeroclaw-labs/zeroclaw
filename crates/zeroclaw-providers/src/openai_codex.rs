@@ -3187,22 +3187,10 @@ data: [DONE]
     #[test]
     fn build_responses_input_maps_content_types_by_role() {
         let messages = vec![
-            ChatMessage {
-                role: "system".into(),
-                content: "You are helpful.".into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "Hi".into(),
-            },
-            ChatMessage {
-                role: "assistant".into(),
-                content: "Hello!".into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "Thanks".into(),
-            },
+            ChatMessage::system("You are helpful."),
+            ChatMessage::user("Hi"),
+            ChatMessage::assistant("Hello!"),
+            ChatMessage::user("Thanks"),
         ];
         let (instructions, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(instructions.as_deref(), Some("You are helpful."));
@@ -3222,10 +3210,7 @@ data: [DONE]
 
     #[test]
     fn build_responses_input_uses_default_instructions_without_system() {
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "Hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("Hello")];
         let (instructions, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
         assert_eq!(input.len(), 1);
@@ -3538,14 +3523,8 @@ data: [DONE]
     #[test]
     fn build_responses_input_maps_tool_outputs() {
         let messages = vec![
-            ChatMessage {
-                role: "tool".into(),
-                content: r#"{"tool_call_id":"call_123","content":"result"}"#.into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "Go".into(),
-            },
+            ChatMessage::tool(r#"{"tool_call_id":"call_123","content":"result"}"#),
+            ChatMessage::user("Go"),
         ];
         let (instructions, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
@@ -3558,10 +3537,7 @@ data: [DONE]
 
     #[test]
     fn build_responses_input_replays_plain_tool_text_without_synthetic_call_id() {
-        let messages = vec![ChatMessage {
-            role: "tool".into(),
-            content: "legacy plain text result".into(),
-        }];
+        let messages = vec![ChatMessage::tool("legacy plain text result")];
 
         let (_, input) = build_responses_input(&messages, "gpt-5");
 
@@ -3578,10 +3554,9 @@ data: [DONE]
 
     #[test]
     fn build_responses_input_replays_tool_json_without_call_id_as_text() {
-        let messages = vec![ChatMessage {
-            role: "tool".into(),
-            content: r#"{"content":"legacy result","status":"ok"}"#.into(),
-        }];
+        let messages = vec![ChatMessage::tool(
+            r#"{"content":"legacy result","status":"ok"}"#,
+        )];
 
         let (_, input) = build_responses_input(&messages, "gpt-5");
 
@@ -3600,14 +3575,13 @@ data: [DONE]
     #[test]
     fn build_responses_input_replays_blank_tool_call_id_as_legacy_text() {
         for raw_id in ["", "   "] {
-            let messages = vec![ChatMessage {
-                role: "tool".into(),
-                content: serde_json::json!({
+            let messages = vec![ChatMessage::tool(
+                serde_json::json!({
                     "tool_call_id": raw_id,
                     "content": "legacy result"
                 })
                 .to_string(),
-            }];
+            )];
 
             let (_, input) = build_responses_input(&messages, "gpt-5");
 
