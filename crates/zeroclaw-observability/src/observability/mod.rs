@@ -400,7 +400,7 @@ fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
                                 ::zeroclaw_log::Action::Fail
                             )
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            .with_attrs(::serde_json::json!({"error": e.to_string()})),
                             "Failed to create OTel observer. Falling back to noop."
                         );
                         Box::new(NoopObserver)

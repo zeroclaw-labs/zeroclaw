@@ -1188,7 +1188,7 @@ fn message_attrs(
 
 #[cfg(test)]
 mod tests {
-    use super::traits::{LlmMessageSnapshot, MessageSnapshot, ToolCallSnapshot};
+    use super::super::traits::{LlmMessageSnapshot, MessageSnapshot, ToolCallSnapshot};
     use super::*;
     use std::time::Duration;
 

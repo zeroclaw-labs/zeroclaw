@@ -14422,18 +14422,22 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "chrono",
  "futures-util",
  "opentelemetry",
  "opentelemetry-otlp",
+ "opentelemetry-proto",
  "opentelemetry_sdk",
  "parking_lot",
  "prometheus",
+ "prost",
  "regex",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
@@ -14441,6 +14445,7 @@ dependencies = [
  "zeroclaw-config",
  "zeroclaw-infra",
  "zeroclaw-log",
+ "zeroclaw-spawn",
 ]
 
 [[package]]

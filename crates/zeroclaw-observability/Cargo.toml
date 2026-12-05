@@ -42,6 +42,13 @@ schema-export = [
     "zeroclaw-config/schema-export",
 ]
 
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs"] }
+prost = { version = "0.14", default-features = false, features = ["derive"] }
+tempfile = "3.26"
+zeroclaw-spawn.workspace = true
+
 [lints.clippy]
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
