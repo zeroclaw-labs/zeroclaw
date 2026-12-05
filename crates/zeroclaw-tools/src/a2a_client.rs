@@ -3243,7 +3243,8 @@ mod tests {
     fn resolve_peer_token_fails_encrypted_without_zeroclaw_dir() {
         // An encrypted token with no zeroclaw dir (no config path) must fail
         // clearly rather than emit ciphertext as the Authorization header.
-        let store = zeroclaw_config::secrets::SecretStore::new(&std::env::temp_dir(), true);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = zeroclaw_config::secrets::SecretStore::new(tmp.path(), true);
         let encrypted = store.encrypt("secret").unwrap();
         let mut config = Config::default();
         config.a2a.client.peers.push(A2aClientPeerConfig {
@@ -3255,7 +3256,8 @@ mod tests {
         let config = LiveConfig::new(config).handle();
         // No zeroclaw dir: encrypted resolution must error.
         let client = A2aHttpClient::new(config, 30, None, true, test_route_cache()).unwrap();
-        assert!(client.resolve_peer("enc-peer").is_err());
+        let error = client.resolve_peer("enc-peer").err().unwrap();
+        assert!(error.to_string().contains("client has no zeroclaw dir"));
     }
 
     #[tokio::test]

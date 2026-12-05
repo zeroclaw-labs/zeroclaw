@@ -14,6 +14,10 @@ use zeroclaw_api::model_provider::{
 
 pub(crate) mod accounting;
 
+fn share_stream_error<T>(result: Poll<Option<StreamResult<T>>>) -> Poll<Option<StreamResult<T>>> {
+    result.map(|item| item.map(|result| result.map_err(crate::traits::share_typed_stream_source)))
+}
+
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidUsageReason {
@@ -27,6 +31,10 @@ pub enum InvalidUsageReason {
 #[derive(Debug, Clone)]
 pub enum AttemptUsageOutcome {
     Complete(crate::traits::TokenUsage),
+    /// The provider proved termination before sending any model request.
+    /// Generation did not occur and accounting is complete, but usage was not
+    /// observed; this is not a fabricated zero-usage measurement.
+    RejectedBeforeGeneration,
     Missing,
     Invalid {
         observed: crate::traits::TokenUsage,
@@ -51,7 +59,7 @@ impl AttemptUsageOutcome {
         match self {
             Self::Complete(usage) => Some(usage.clone()),
             Self::OutcomeUnknown { observed } => observed.clone(),
-            Self::Missing | Self::Invalid { .. } => None,
+            Self::RejectedBeforeGeneration | Self::Missing | Self::Invalid { .. } => None,
         }
     }
 }
@@ -269,7 +277,10 @@ impl AccountedCallReport {
                     }
                     AttemptUsageOutcome::Invalid { .. } => CallAccountingState::Invalid,
                     AttemptUsageOutcome::Missing => CallAccountingState::Missing,
-                    AttemptUsageOutcome::Complete(_) => CallAccountingState::Complete,
+                    AttemptUsageOutcome::Complete(_)
+                    | AttemptUsageOutcome::RejectedBeforeGeneration => {
+                        CallAccountingState::Complete
+                    }
                 };
                 match (state, next) {
                     (CallAccountingState::OutcomeUnknown, _)
@@ -752,7 +763,7 @@ impl ProviderDispatch {
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }
@@ -787,7 +798,7 @@ impl ProviderDispatch {
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }
@@ -819,7 +830,7 @@ impl ProviderDispatch {
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }
@@ -1135,7 +1146,7 @@ impl<'a> ProviderDispatchRef<'a> {
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }
@@ -1168,7 +1179,7 @@ impl<'a> ProviderDispatchRef<'a> {
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }
@@ -1200,7 +1211,7 @@ impl<'a> ProviderDispatchRef<'a> {
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }

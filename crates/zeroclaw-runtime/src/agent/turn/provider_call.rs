@@ -705,9 +705,19 @@ mod payload_capture_tests {
     use crate::observability::NoopObserver;
     use crate::tools::ToolSpec;
     use async_trait::async_trait;
+    use futures_util::stream::BoxStream;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
+    use zeroclaw_api::model_provider::{ModelRefusalError, ToolRoundPolicy};
     use zeroclaw_config::schema::{PacingConfig, StreamReasoningMode};
     use zeroclaw_log::LogConfig;
+    use zeroclaw_providers::reliable::ReliableModelProvider;
+    use zeroclaw_providers::traits::{
+        ChatRequest, StreamError, StreamEvent, StreamOptions, StreamResult, TokenUsage,
+    };
     use zeroclaw_providers::{ChatMessage, ModelProvider};
 
     /// Minimal provider stub. Only `chat_with_system` is required by
@@ -814,6 +824,603 @@ mod payload_capture_tests {
             rx.recv().await,
             Some(StreamDelta::Status(text)) if text == thinking_status_text(3)
         ));
+    }
+
+    #[tokio::test]
+    async fn oauth_identity_rejection_survives_public_factory_and_runtime_stream_recovery() {
+        use zeroclaw_config::schema::{
+            AnthropicAuthMode, AnthropicModelProviderConfig, Config, ModelProviderConfig,
+        };
+
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(state.path().join("auth-profiles.json"), serde_json::to_vec(&serde_json::json!({
+            "profiles":{"anthropic:sub_alias":{
+                "model_provider":"anthropic", "profile_name":"other_name", "kind":"token",
+                "token":"sk-ant-oat01-synthetic-fixture", "metadata":{"auth_kind":"authorization"}
+            }}
+        })).unwrap()).unwrap();
+        let mut config = Config {
+            config_path: state.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.secrets.encrypt = false;
+        config.reliability.provider_retries = 2;
+        config.reliability.provider_backoff_ms = 1;
+        config.providers.models.anthropic.insert(
+            "sub_alias".into(),
+            AnthropicModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("m1".into()),
+                    ..Default::default()
+                },
+                auth_mode: Some(AnthropicAuthMode::OAuth),
+                ..Default::default()
+            },
+        );
+        let provider = zeroclaw_providers::create_resilient_model_provider_from_ref(
+            &config,
+            "anthropic.sub_alias",
+            None,
+            None,
+            &config.reliability,
+            &zeroclaw_providers::ModelProviderRuntimeOptions {
+                zeroclaw_dir: Some(state.path().to_path_buf()),
+                secrets_encrypt: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = test_ctx(&observer, &pacing);
+        let messages = [ChatMessage::user("hello")];
+        let outcome = super::call_provider(
+            &ctx,
+            &*provider,
+            "anthropic.sub_alias",
+            "m1",
+            "m1",
+            zeroclaw_providers::traits::ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            },
+            None,
+            true,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        let error = outcome.chat_result.unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<zeroclaw_providers::traits::NonRetryableProviderError>())
+        );
+        let kind = error
+            .chain()
+            .find_map(|cause| {
+                cause
+                    .downcast_ref::<zeroclaw_providers::reliable::ReliableProviderTerminalFailure>()
+            })
+            .unwrap()
+            .kind();
+        assert_eq!(
+            kind,
+            zeroclaw_providers::reliable::ReliableProviderTerminalFailureKind::CredentialsMissing
+        );
+        assert_eq!(
+            zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+            zeroclaw_api::turn_stop::TurnStopCode::ProviderAuth
+        );
+        assert_eq!(outcome.attempts.len(), 1);
+        assert!(matches!(
+            outcome.attempts[0].outcome(),
+            zeroclaw_providers::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        assert_eq!(
+            crate::agent::cost::billable_provider_attempts(&outcome.attempts).count(),
+            0
+        );
+        assert!(outcome.accepted_route.is_none());
+    }
+
+    #[derive(Debug)]
+    struct GenericStreamNestedCause {
+        code: u8,
+    }
+
+    impl std::fmt::Display for GenericStreamNestedCause {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "synthetic nested cause {}", self.code)
+        }
+    }
+
+    impl std::error::Error for GenericStreamNestedCause {}
+
+    struct FourCaseNestedRefusalProvider {
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+        healthy: bool,
+        transparent: bool,
+    }
+
+    impl Attributable for FourCaseNestedRefusalProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "four-case-nested-refusal"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for FourCaseNestedRefusalProvider {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            if self.healthy {
+                return Ok("rescued".into());
+            }
+            anyhow::bail!("500 unexpected refusal replay")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            !self.healthy
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+            let stream_calls = Arc::clone(&self.stream_calls);
+            let model = model.to_string();
+            let transparent = self.transparent;
+            Box::pin(futures_util::stream::once(async move {
+                stream_calls.fetch_add(1, Ordering::SeqCst);
+                let refusal = ModelRefusalError {
+                    requested_model: model,
+                    category: Some("synthetic".into()),
+                    usage: Some(Box::new(TokenUsage {
+                        input_tokens: Some(5),
+                        output_tokens: Some(1),
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    })),
+                    attempted_candidate: None,
+                    attempted_candidate_index: None,
+                };
+                let cause = if transparent {
+                    zeroclaw_providers::traits::NonRetryableProviderError::with_source(
+                        "synthetic nested refusal",
+                        StreamError::ModelRefusal(Box::new(refusal)),
+                    )
+                } else {
+                    zeroclaw_providers::traits::NonRetryableProviderError::with_source(
+                        "synthetic nested refusal",
+                        refusal,
+                    )
+                };
+                Err(StreamError::ModelProviderSource(Box::new(cause)))
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_nested_refusal_runtime_preserves_original_cause_and_usage() {
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(FourCaseNestedRefusalProvider {
+                    stream_calls: Arc::clone(&stream_calls),
+                    chat_calls: Arc::clone(&chat_calls),
+                    healthy: false,
+                    transparent: false,
+                }),
+            )],
+            2,
+            1,
+        );
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = test_ctx(&observer, &pacing);
+        let messages = [ChatMessage::user("hello")];
+        let outcome = super::call_provider(
+            &ctx,
+            &provider,
+            "primary",
+            "m1",
+            "m1",
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            },
+            None,
+            true,
+            ToolRoundPolicy::Batch,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        let error = outcome.chat_result.unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|c| c.is::<zeroclaw_providers::traits::NonRetryableProviderError>()),
+            "{error:#}"
+        );
+        assert!(zeroclaw_providers::model_refusal_from_error(&error).is_some());
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|c| c
+                    .downcast_ref::<zeroclaw_providers::reliable::ReliableProviderTerminalFailure>(
+                    ))
+                .unwrap()
+                .provider(),
+            Some("primary")
+        );
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.attempts.len(), 1);
+        assert!(
+            matches!(outcome.attempts[0].outcome(), zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) } if usage.input_tokens == Some(5) && usage.output_tokens == Some(1)),
+            "{:#?}",
+            outcome.attempts
+        );
+    }
+
+    struct FourCaseContextOverflowProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Attributable for FourCaseContextOverflowProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "four-case-context"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for FourCaseContextOverflowProvider {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!(
+                "request (8968 tokens) exceeds the available context size (8448 tokens), try increasing it"
+            )
+        }
+    }
+
+    async fn four_case_runtime_refusal_recovery(transparent: bool, overflow: bool) {
+        let streams = Arc::new(AtomicUsize::new(0));
+        let chats = Arc::new(AtomicUsize::new(0));
+        let ctx_calls = Arc::new(AtomicUsize::new(0));
+        let mut entries = vec![(
+            "primary".into(),
+            Box::new(FourCaseNestedRefusalProvider {
+                stream_calls: Arc::clone(&streams),
+                chat_calls: Arc::clone(&chats),
+                healthy: false,
+                transparent,
+            }) as Box<dyn ModelProvider>,
+        )];
+        if overflow {
+            entries.push((
+                "ctx".into(),
+                Box::new(FourCaseContextOverflowProvider {
+                    calls: Arc::clone(&ctx_calls),
+                }),
+            ));
+        }
+        let provider = ReliableModelProvider::new("test", entries, if overflow { 0 } else { 2 }, 1);
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = test_ctx(&observer, &pacing);
+        let messages = [
+            ChatMessage::user("old question"),
+            ChatMessage::assistant("old answer"),
+            ChatMessage::user("current question"),
+        ];
+        let outcome = super::call_provider(
+            &ctx,
+            &provider,
+            "primary",
+            "m1",
+            "m1",
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            },
+            None,
+            true,
+            ToolRoundPolicy::Batch,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        let error = outcome.chat_result.unwrap_err();
+        let marker = error
+            .chain()
+            .any(|c| c.is::<zeroclaw_providers::traits::NonRetryableProviderError>());
+        let terminal = error
+            .chain()
+            .find_map(|c| {
+                c.downcast_ref::<zeroclaw_providers::reliable::ReliableProviderTerminalFailure>()
+            })
+            .unwrap();
+        if overflow {
+            assert_eq!(terminal.provider(), Some("ctx"), "{error:#}");
+            assert!(!marker);
+            assert!(zeroclaw_providers::reliable::is_context_window_exceeded(
+                &error
+            ));
+            assert!(zeroclaw_providers::model_refusal_from_error(&error).is_none());
+            assert_eq!(ctx_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(outcome.attempts.len(), 2);
+        } else {
+            assert!(marker, "{error:#}");
+            assert_eq!(terminal.provider(), Some("primary"));
+            assert!(zeroclaw_providers::model_refusal_from_error(&error).is_some());
+            assert!(error.chain().any(|c| matches!(
+                c.downcast_ref::<StreamError>(),
+                Some(StreamError::ModelRefusal(_))
+            )));
+            assert!(!error.chain().any(|c| c.is::<ModelRefusalError>()));
+            assert_eq!(outcome.attempts.len(), 1);
+        }
+        assert_eq!(streams.load(Ordering::SeqCst), 1);
+        assert_eq!(chats.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(outcome.attempts[0].outcome(), zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) } if usage.input_tokens == Some(5) && usage.output_tokens == Some(1))
+        );
+        assert_eq!(
+            outcome
+                .attempts
+                .iter()
+                .filter(|a| matches!(
+                    a.outcome(),
+                    zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(_)
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn four_case_transparent_refusal_runtime_preserves_original_cause_and_usage() {
+        four_case_runtime_refusal_recovery(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn four_case_context_overflow_runtime_exposes_actual_cause_after_refusal() {
+        for transparent in [false, true] {
+            four_case_runtime_refusal_recovery(transparent, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_nested_refusal_runtime_preserves_healthy_predecessor() {
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let healthy_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "healthy".into(),
+                    Box::new(FourCaseNestedRefusalProvider {
+                        stream_calls: Arc::clone(&stream_calls),
+                        chat_calls: Arc::clone(&healthy_calls),
+                        healthy: true,
+                        transparent: false,
+                    }) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "primary".into(),
+                    Box::new(FourCaseNestedRefusalProvider {
+                        stream_calls: Arc::clone(&stream_calls),
+                        chat_calls: Arc::clone(&chat_calls),
+                        healthy: false,
+                        transparent: false,
+                    }),
+                ),
+            ],
+            0,
+            1,
+        );
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = test_ctx(&observer, &pacing);
+        let messages = [ChatMessage::user("hello")];
+        let outcome = super::call_provider(
+            &ctx,
+            &provider,
+            "primary",
+            "m1",
+            "m1",
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            },
+            None,
+            true,
+            ToolRoundPolicy::Batch,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.chat_result.unwrap().text.as_deref(),
+            Some("rescued")
+        );
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct GenericTerminalStreamProvider {
+        stream_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        chat_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Attributable for GenericTerminalStreamProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "generic"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for GenericTerminalStreamProvider {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.chat_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("500 generic buffered failure")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: zeroclaw_providers::traits::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: zeroclaw_providers::traits::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_providers::traits::StreamResult<zeroclaw_providers::traits::StreamEvent>,
+        > {
+            let stream_calls = std::sync::Arc::clone(&self.stream_calls);
+            Box::pin(futures_util::stream::once(async move {
+                stream_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(
+                    zeroclaw_providers::traits::StreamError::ModelProviderSource(Box::new(
+                        zeroclaw_providers::traits::NonRetryableProviderError::with_source(
+                            "synthetic generic terminal",
+                            GenericStreamNestedCause { code: 7 },
+                        ),
+                    )),
+                )
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_typed_stream_cause_survives_runtime_recovery_without_replay() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(GenericTerminalStreamProvider {
+                    stream_calls: Arc::clone(&stream_calls),
+                    chat_calls: Arc::clone(&chat_calls),
+                }),
+            )],
+            2,
+            1,
+        );
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = test_ctx(&observer, &pacing);
+        let messages = [ChatMessage::user("hello")];
+        let outcome = super::call_provider(
+            &ctx,
+            &provider,
+            "primary",
+            "m1",
+            "m1",
+            zeroclaw_providers::traits::ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            },
+            None,
+            true,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        let error = outcome.chat_result.unwrap_err();
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.attempts.len(), 1);
+        assert!(matches!(
+            outcome.attempts[0].outcome(),
+            zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: None }
+        ));
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<zeroclaw_providers::traits::NonRetryableProviderError>()),
+            "{error:#}"
+        );
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<GenericStreamNestedCause>())
+                .unwrap()
+                .code,
+            7
+        );
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|cause| cause
+                    .downcast_ref::<zeroclaw_providers::reliable::ReliableProviderTerminalFailure>(
+                ))
+                .unwrap()
+                .provider(),
+            Some("primary")
+        );
     }
 
     async fn next_llm_request(

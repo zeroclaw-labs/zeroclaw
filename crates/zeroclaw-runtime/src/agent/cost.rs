@@ -458,8 +458,8 @@ pub(crate) struct BillableProviderAttempt<'a> {
 }
 
 /// Pure, ordered projection for current BestEffort settlement and the future
-/// task-attributed persistence caller. Invalid and missing observations never
-/// appear in this view.
+/// task-attributed persistence caller. Invalid and missing observations, and
+/// provider-proven pre-send rejections, never appear in this view.
 pub(crate) fn billable_provider_attempts(
     attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
 ) -> impl Iterator<Item = BillableProviderAttempt<'_>> {
@@ -471,7 +471,8 @@ pub(crate) fn billable_provider_attempts(
             AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(usage),
             } => Some(usage),
-            AttemptUsageOutcome::Missing
+            AttemptUsageOutcome::RejectedBeforeGeneration
+            | AttemptUsageOutcome::Missing
             | AttemptUsageOutcome::Invalid { .. }
             | AttemptUsageOutcome::OutcomeUnknown { observed: None } => None,
         };
