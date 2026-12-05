@@ -252,14 +252,13 @@ impl RpcApprovalChannel {
             "Phase 1 must not emit URL-mode elicitation"
         );
         let params = serde_json::to_value(&req)?;
-        let call = self.rpc.request("elicitation/create", params);
-        let response_value = match tokio::time::timeout(timeout, call).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(e)) => {
-                anyhow::bail!("RPC elicitation/create failed: {} ({})", e.message, e.code)
-            }
-            Err(_) => anyhow::bail!("RPC elicitation/create timed out after {timeout:?}"),
-        };
+        let response_value = zeroclaw_api::elicitation::observe_elicitation(
+            question,
+            &req.requested_schema,
+            timeout,
+            self.rpc.request("elicitation/create", params),
+        )
+        .await?;
         let parsed: ElicitationResponse = serde_json::from_value(response_value)
             .map_err(|e| anyhow::Error::msg(format!("malformed elicitation response: {e}")))?;
         match parsed {
@@ -288,18 +287,13 @@ impl RpcApprovalChannel {
             requested_schema: multi_select_schema(choices, min_items, max_items),
         };
         let params = serde_json::to_value(&req)?;
-        let call = self.rpc.request("elicitation/create", params);
-        let response_value = match tokio::time::timeout(timeout, call).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(e)) => anyhow::bail!(
-                "RPC elicitation/create (multi) failed: {} ({})",
-                e.message,
-                e.code
-            ),
-            Err(_) => {
-                anyhow::bail!("RPC elicitation/create (multi) timed out after {timeout:?}")
-            }
-        };
+        let response_value = zeroclaw_api::elicitation::observe_elicitation(
+            question,
+            &req.requested_schema,
+            timeout,
+            self.rpc.request("elicitation/create", params),
+        )
+        .await?;
         let parsed: ElicitationResponse = serde_json::from_value(response_value)
             .map_err(|e| anyhow::Error::msg(format!("malformed elicitation response: {e}")))?;
         match parsed {
