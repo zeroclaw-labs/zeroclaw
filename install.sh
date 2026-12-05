@@ -64,7 +64,7 @@ feature_members() {
 # Aggregate/meta features and deprecated aliases: internal groupings, not
 # individual picker rows. The single source of truth for what to skip when
 # rendering rows and what to expand when resolving `default`.
-NON_ROW_FEATURES="default default-channels channels-full ci-all fantoccini landlock metrics embedded-web"
+NON_ROW_FEATURES="default default-channels channels-full ci-all fantoccini landlock metrics embedded-web tool-gemini-cli"
 
 is_aggregate() {
   case " $NON_ROW_FEATURES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
@@ -1089,10 +1089,12 @@ See all available features:
 
   # `--without-gateway` overrides the default-features set: switch to
   # --no-default-features and re-add everything in `default` except gateway.
-  if [ "$WITH_GATEWAY" = "false" ] && [ "$MINIMAL" != true ]; then
-    CARGO_FLAGS="--no-default-features"
+  if [ "$WITH_GATEWAY" = "false" ]; then
     defaults_no_gateway=$(printf '%s' "$DEFAULT_FEATURES" | tr ',' '\n' | grep -vx gateway | paste -sd, -)
-    USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}$defaults_no_gateway"
+    CARGO_FLAGS="--no-default-features"
+    if [ "$MINIMAL" != true ]; then
+      USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}$defaults_no_gateway"
+    fi
   fi
 
   # `--with-gateway` is a no-op when default features are on (gateway is
@@ -1132,6 +1134,16 @@ See all available features:
     fi
     CARGO_FLAGS="--no-default-features"
     USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}$cli_only_features"
+  fi
+
+  # Apply the toggle after the preset and user options have added their features.
+  # An explicitly selected `default` must also be expanded without the gateway.
+  if [ "$WITH_GATEWAY" = "false" ]; then
+    USER_FEATURES=$(printf '%s\n' "$USER_FEATURES" | tr ',[:space:]' '\n' |
+      awk -v defaults="$defaults_no_gateway" '
+        $0 == "default" { print defaults; next }
+        NF && $0 != "gateway"
+      ' | paste -sd, -)
   fi
 
   # Interactive picker — only when the operator did not pin features or
@@ -1214,7 +1226,7 @@ See all available features:
   # ── Build and install ─────────────────────────────────────────────
 
   WANT_EMBEDDED_WEB=false
-  if selected_feature_enabled embedded-web; then
+  if [ "$WITH_GATEWAY" != "false" ] && selected_feature_enabled embedded-web; then
     WANT_EMBEDDED_WEB=true
   fi
 

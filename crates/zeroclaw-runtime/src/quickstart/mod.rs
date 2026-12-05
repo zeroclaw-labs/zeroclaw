@@ -2413,10 +2413,6 @@ pub async fn model_catalog_with_config_result(
     zeroclaw_providers::catalog::model_catalog_with_config_result(config, model_provider).await
 }
 
-pub(crate) fn model_listing_is_unsupported(error: &anyhow::Error) -> bool {
-    zeroclaw_providers::catalog::model_listing_is_unsupported(error)
-}
-
 /// `true` for model_provider families that need no remote credential.
 #[must_use]
 pub fn model_provider_is_local(model_provider: &str) -> bool {
@@ -2504,8 +2500,8 @@ mod tests {
         let cli_shim = snapshot
             .model_provider_types
             .iter()
-            .find(|provider| provider.kind == "gemini_cli")
-            .expect("Gemini CLI should be present in the canonical provider registry");
+            .find(|provider| provider.kind == "grok_cli")
+            .expect("Grok Build CLI should be present in the canonical provider registry");
         assert!(cli_shim.local);
         assert_eq!(
             cli_shim.default_runtime_profile.as_deref(),
@@ -3115,7 +3111,7 @@ mod tests {
 
     #[test]
     fn non_webhook_channel_quickstart_fields_exclude_webhook_requirements() {
-        for channel_type in ["irc", "lark"] {
+        for channel_type in ["email", "lark"] {
             let rows = super::field_shape(super::FieldSection::Channel, channel_type);
             assert!(
                 rows.iter()
@@ -3907,6 +3903,7 @@ mod tests {
 
     #[test]
     fn model_listing_unsupported_classification_preserves_typed_error_chain() {
+        use zeroclaw_providers::catalog::model_listing_is_unsupported;
         let direct = anyhow::Error::new(zeroclaw_api::model_provider::ModelListingUnsupportedError);
         assert!(model_listing_is_unsupported(&direct));
 
@@ -3935,7 +3932,9 @@ mod tests {
             .await
             .expect_err("Bedrock intentionally has no live listing endpoint");
 
-        assert!(model_listing_is_unsupported(&error));
+        assert!(zeroclaw_providers::catalog::model_listing_is_unsupported(
+            &error
+        ));
         let (models_dev, openrouter) = zeroclaw_providers::catalog::catalog_source_for("bedrock")
             .expect("Bedrock must have a canonical family catalog source");
         assert_eq!(models_dev, Some("amazon-bedrock"));

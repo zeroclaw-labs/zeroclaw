@@ -8,6 +8,7 @@ pub mod decision;
 pub mod dispatch;
 pub mod engine;
 pub mod executor;
+pub mod external_content;
 pub mod graph;
 pub mod metrics;
 pub mod procedural_memory;
@@ -24,7 +25,6 @@ pub mod wire;
 
 pub use approval::ApprovalDecision;
 pub use audit::SopAuditLogger;
-#[allow(unused_imports)]
 pub use binding::{
     BindingContext, BindingRef, BindingScope, ExtractedBinding, extract_bindings, remap_step_refs,
     resolve_args,
@@ -32,7 +32,7 @@ pub use binding::{
 pub use capability::{
     CapabilityContext, CapabilityInfo, CapabilityResult, SopCapability, SopCapabilityRegistry,
 };
-pub use decision::{DecisionModel, SopDecision, SopDecisionSpec, SystemOneClient};
+pub use decision::{SopDecision, SopDecisionSpec};
 pub use engine::{
     CancelOutcome, MaintenanceSummary, OrphanedRunSettlement, SopEngine,
     err_is_cancellation_persistence_retained, err_is_resume_at_capacity,
@@ -70,6 +70,7 @@ pub use types::{
     StepToolCall,
 };
 pub use wire::{WireEdit, WireError, WireOp, apply_wire};
+use zeroclaw_api::decision::DecisionModel;
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -116,7 +117,7 @@ pub struct SopEngineAdapters {
     pub llm: Option<Arc<dyn capability::LlmGenerateAdapter>>,
     /// Extra decision models by alias, added to (and overriding) the ones built
     /// from `[decision_models]`. Used by tests and embedders.
-    pub decision: std::collections::HashMap<String, Arc<dyn decision::DecisionModel>>,
+    pub decision: std::collections::HashMap<String, Arc<dyn DecisionModel>>,
 }
 
 /// Build a single shared SopEngine + SopAuditLogger pair.
@@ -196,7 +197,7 @@ pub fn build_sop_engine_with_capability(
         Arc::new(store::InMemoryRunStore::new())
     });
     let (run_tx, _run_rx) = tokio::sync::broadcast::channel(256);
-    // EPIC G: the approval broker (membership + quorum) resolves policies/groups
+    // The approval broker (membership + quorum) resolves policies/groups
     // from the engine's live `[sop.approval]` at use-time. The route adapter
     // delivers approval request/escalation notices to a channel; the daemon injects
     // a real channel-delivering adapter, while CLI/standalone callers pass `None`
@@ -1281,7 +1282,7 @@ pub const SOP_STEP_SYNTAX_CATALOG: &[SopStepSyntaxSpec] = &[
     },
     SopStepSyntaxSpec {
         key: SopStepSyntaxKey::Decide,
-        description: "`- decide:` makes the step a conditional part: a yes/no question the SOP's `[decision]` model answers about the triggering event when the run starts. The step runs only on yes; on no it is recorded as skipped and the run continues. If the model cannot answer, the step runs.",
+        description: "`- decide:` makes the step a conditional part: a yes/no question the SOP's `[decision]` model answers about the triggering event when the run starts. The step runs only on yes; on no it is recorded as skipped and the run continues. If the model cannot answer, or its gate or mode answer is unusable, the step runs.",
     },
     SopStepSyntaxSpec {
         key: SopStepSyntaxKey::UnlessDecided,

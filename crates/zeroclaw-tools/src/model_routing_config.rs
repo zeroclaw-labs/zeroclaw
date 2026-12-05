@@ -968,32 +968,45 @@ impl ModelRoutingConfigTool {
         // alias (such an entry is only usable through routes that carry their
         // own model), so there is nothing to validate and the probe stops
         // before dispatch instead of failing the update.
-        let Some(probe_model_name) = effective
-            .providers
-            .models
-            .find(family, alias)
+        let probe_entry = effective.providers.models.find(family, alias);
+        let Some(probe_model_name) = probe_entry
             .and_then(|e| e.model.clone())
             .filter(|value| !value.trim().is_empty())
         else {
             return Ok(());
         };
+        // The temperature the served turns send for this alias: the configured
+        // one, or none, so the provider's own default applies. A fixed value
+        // here would fail the probe, and revert the change, for a model that
+        // rejects any temperature but serves the alias's turns fine.
+        let probe_temperature = probe_entry.and_then(|e| e.temperature);
 
-        let model_provider =
-            zeroclaw_providers::create_model_provider_from_ref(&effective, provider_name).map_err(
-                |error| ProbeFailure::Construction {
-                    model: Some(probe_model_name.clone()),
-                    error,
-                },
-            )?;
+        let effective_for_build = effective.clone();
+        let provider_name_for_build = provider_name.to_string();
+        let model_provider = tokio::task::spawn_blocking(move || {
+            zeroclaw_providers::create_model_provider_from_ref(
+                &effective_for_build,
+                &provider_name_for_build,
+            )
+        })
+        .await
+        .map_err(|join_error| ProbeFailure::Construction {
+            model: Some(probe_model_name.clone()),
+            error: anyhow::Error::msg(format!(
+                "model provider construction task failed: {join_error}"
+            )),
+        })?
+        .map_err(|error| ProbeFailure::Construction {
+            model: Some(probe_model_name.clone()),
+            error,
+        })?;
 
-        // Greedy sampling: the ping is a liveness check, not a generation task.
-        const PING_TEMPERATURE: f64 = 0.0;
         ProviderDispatch::from_ref(&*model_provider)
             .chat_with_system(
                 Some("Respond with OK."),
                 "ping",
                 &probe_model_name,
-                Some(PING_TEMPERATURE),
+                probe_temperature,
             )
             .await
             .map_err(|error| ProbeFailure::Request {
@@ -3761,6 +3774,65 @@ mod tests {
     /// alias `model` override decides what the post-reload runtime serves.
     /// Probing the saved disk value instead would validate — or roll back
     /// over — a model that is never dispatched.
+    /// The probe sends the alias's configured temperature, or none when it is
+    /// unset, never a fixed value: a model that rejects any temperature must
+    /// pass the same liveness check its own turns would.
+    #[tokio::test]
+    async fn probe_model_sends_only_the_configured_temperature() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _env_guard = env_override_test_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let base = test_config(&tmp).await;
+        const ALIAS: &str = "probe_temperature_case";
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "msg_probe", "type": "message", "role": "assistant",
+                "content": [{ "type": "text", "text": "OK" }],
+                "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                "usage": { "input_tokens": 1, "output_tokens": 1 }
+            })))
+            .mount(&server)
+            .await;
+
+        let tool = ModelRoutingConfigTool::new(Arc::clone(&base), test_security());
+        for configured in [None, Some(0.4)] {
+            let mut saved = (*base).clone();
+            {
+                let entry = saved.providers.models.ensure("anthropic", ALIAS).unwrap();
+                entry.api_key = Some("sk-ant-fixture".to_string());
+                entry.model = Some("claude-opus-5-5".to_string());
+                entry.uri = Some(server.uri());
+                entry.temperature = configured;
+            }
+            let probe = tool
+                .probe_model(&saved, &format!("anthropic.{ALIAS}"))
+                .await;
+            assert!(probe.is_ok(), "the mock accepts the probe: {probe:?}");
+
+            let requests = server
+                .received_requests()
+                .await
+                .expect("the mock server records requests");
+            let body: serde_json::Value = requests
+                .last()
+                .expect("the probe dispatched a request")
+                .body_json()
+                .expect("the probe sends a JSON request");
+            assert_eq!(body["model"], "claude-opus-5-5");
+            assert_eq!(
+                body.get("temperature").cloned(),
+                configured.map(|t| serde_json::json!(t)),
+                "the probe must send the configured temperature ({configured:?}), and none \
+                 when unset: {body}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn probe_model_dispatches_the_env_effective_alias_model_not_the_saved_one() {
         use wiremock::matchers::method;
@@ -4409,5 +4481,114 @@ mod tests {
             .is_fatal(),
             "a non-retryable request failure must still roll back"
         );
+    }
+
+    /// Answers the Qwen token exchange and chat completions as a task on the
+    /// calling runtime, counting token requests. On a current-thread runtime
+    /// the task only runs while that runtime's single worker is free.
+    async fn qwen_endpoint_on_this_runtime()
+    -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&token_requests);
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let counted = Arc::clone(&counted);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.is_err() {
+                        return;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let reply = if request_line.starts_with("POST /oauth2/token ") {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        json!({"access_token": "refreshed-access", "expires_in": 3600})
+                    } else {
+                        json!({
+                            "id": "probe",
+                            "object": "chat.completion",
+                            "model": "qwen-probe",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "OK"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        })
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = reader.get_mut().write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, token_requests)
+    }
+
+    /// Building a Qwen alias that carries a refresh token exchanges it with a
+    /// blocking HTTP client. The probe must build off the async worker: this
+    /// test runtime is current-thread and also serves the token endpoint, so a
+    /// build on the worker would wait out the refresh timeout and fail.
+    #[tokio::test]
+    #[serial_test::serial(qwen_oauth_endpoint)]
+    async fn probe_model_builds_an_oauth_provider_off_the_async_worker() {
+        use zeroclaw_config::schema::{ModelProviderConfig, QwenModelProviderConfig};
+
+        let _env_guard = env_override_test_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let (addr, token_requests) = qwen_endpoint_on_this_runtime().await;
+        let _reset = scopeguard::guard((), |()| {
+            zeroclaw_providers::set_qwen_oauth_endpoint_for_test(None);
+        });
+        zeroclaw_providers::set_qwen_oauth_endpoint_for_test(Some(format!(
+            "http://{addr}/oauth2/token"
+        )));
+        let mut cfg = (*test_config(&tmp).await).clone();
+        cfg.providers.models.qwen.insert(
+            "probe".to_string(),
+            QwenModelProviderConfig {
+                // `uri` keeps the chat request on this loopback server; without
+                // it the alias resolves to the default Qwen endpoint.
+                base: ModelProviderConfig {
+                    api_key: Some("unused-key".to_string()),
+                    uri: Some(format!("http://{addr}/v1")),
+                    model: Some("qwen-probe".to_string()),
+                    ..Default::default()
+                },
+                endpoint: Default::default(),
+                auth_mode: None,
+                oauth_refresh_token: Some("refresh-token".to_string()),
+                oauth_client_id: None,
+                oauth_resource_url: None,
+            },
+        );
+        let tool = ModelRoutingConfigTool::new(Arc::new(cfg.clone()), test_security());
+
+        let result = tool.probe_model(&cfg, "qwen.probe").await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(token_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

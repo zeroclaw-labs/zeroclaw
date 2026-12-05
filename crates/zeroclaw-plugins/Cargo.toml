@@ -59,16 +59,16 @@ thiserror = "2.0"
 tokio = { version = "1.50", default-features = false, features = ["sync", "macros", "net", "rt", "time"] }
 toml = "1.0"
 toml_edit = "0.25"
-wasmtime = { version = "48.0.8", default-features = false, features = [
+wasmtime = { version = "48.0.11", default-features = false, features = [
   "component-model",
   "runtime",
   "std",
   "async",
 ], optional = true }
-wasmtime-wasi = { version = "48.0.8", default-features = false, features = [
+wasmtime-wasi = { version = "48.0.11", default-features = false, features = [
   "p2",
 ], optional = true }
-wasmtime-wasi-http = { version = "48.0.8", default-features = false, features = [
+wasmtime-wasi-http = { version = "48.0.11", default-features = false, features = [
   "p2",
   "default-send-request",
 ], optional = true }
@@ -84,6 +84,8 @@ rustls-native-certs = { version = "0.8", optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+wit-parser = { version = "0.254", default-features = false, features = ["std"] }
+wat = "1"
 rcgen = "0.13"
 tempfile = "3.26"
 tokio = { version = "1.50", default-features = false, features = ["io-util", "net", "test-util"] }
@@ -103,3 +105,7 @@ windows = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 [[example]]
 name = "sign_manifest"
 test = true
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

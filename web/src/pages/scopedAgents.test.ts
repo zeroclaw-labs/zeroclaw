@@ -22,7 +22,8 @@ class FakeWebSocket {
     FakeWebSocket.instances.push(this);
   }
 
-  send(): void {}
+  sent: string[] = [];
+  send(data: string): void { this.sent.push(data); }
 
   close(): void {
     if (this.readyState === 3) return;
@@ -40,6 +41,16 @@ const fakeWindow = Object.assign(new EventTarget(), {
 Object.assign(globalThis, { window: fakeWindow, document: new EventTarget(), WebSocket: FakeWebSocket, React });
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
+
+const storage = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  },
+});
 
 const requested: string[] = [];
 let agentsBody: unknown = { agents: [] };
@@ -60,6 +71,7 @@ const { setOidcSession } = await import("../lib/auth.ts");
 const { default: AgentsList } = await import("./AgentsList.tsx");
 const { default: AgentChat } = await import("./AgentChat.tsx");
 const { default: ChatWorkspace } = await import("./ChatWorkspace.tsx");
+const { STORAGE_KEY } = await import("./chatWorkspace.state.ts");
 const { MemoryRouter, Route, Routes } = await import("react-router-dom");
 
 const scoped: OidcSession = {
@@ -108,6 +120,7 @@ afterEach(async () => {
   });
   renderer = null;
   setOidcSession(null);
+  storage.clear();
   requested.length = 0;
   agentsStatus = 200;
   FakeWebSocket.instances.length = 0;
@@ -236,4 +249,109 @@ test("a failed agents page load shows the error with Retry, not an empty list", 
     marked(r, "data-available-agent").map((n) => n.props["data-available-agent"]),
     ["support"],
   );
+});
+
+
+test("the first scoped voice submission starts a conversation and preserves operator-only uploads", async () => {
+  setOidcSession(scoped);
+  agentsBody = { agents: [{ alias: "support", enabled: true }] };
+  const { default: Voice } = await import("../components/BrowserVoiceControls.tsx");
+  const r = await render("/agent/support", createElement(AgentChat), "/agent/:alias");
+  assert.equal(FakeWebSocket.instances.length, 0);
+  assert.equal(r.root.findAll((n) => n.type === "input" && n.props.type === "file").length, 0);
+  await act(async () => { r.root.findByType(Voice).props.onTranscript("Synthetic voice request"); });
+  await act(async () => { r.root.findByType(Voice).props.onSilence(); });
+  await settle();
+  assert.equal(FakeWebSocket.instances.length, 1);
+  const socket = FakeWebSocket.instances[0]!;
+  await act(async () => {
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.onopen?.();
+    socket.onmessage?.({ data: JSON.stringify({ type: "session_start", session_id: "synthetic-session" }) });
+  });
+  assert.deepEqual(socket.sent.map((data) => JSON.parse(data)).filter((frame) => frame.type === "message"), [
+    { type: "message", content: "Synthetic voice request" },
+  ]);
+});
+
+const chatAliases = ["apricot", "birch", "cedar"];
+
+function seedSplit(active: string, pair: [string, string]) {
+  setOidcSession(scoped);
+  agentsBody = { agents: chatAliases.map((alias) => ({ alias, enabled: true })) };
+  storage.set(STORAGE_KEY, JSON.stringify({
+    version: 2,
+    tabs: chatAliases.map((alias) => ({ key: alias, alias, sessionId: `session-${alias}` })),
+    activeKey: active,
+    layout: "split",
+    splitKeys: pair,
+  }));
+}
+
+function renderChat(alias: string) {
+  return render(`/agent/${alias}`, createElement(AgentChat), "/agent/:alias");
+}
+
+function chatTab(r: ReactTestRenderer, alias: string) {
+  return r.root.find((n) => n.type === "button" && n.props.id === `chat-tab-${alias}`);
+}
+
+async function click(button: ReactTestInstance) {
+  await act(async () => { button.props.onClick(); });
+}
+
+function assertVisibleChats(r: ReactTestRenderer, ...aliases: string[]) {
+  const panels = r.root.findAll((n) => n.type === "div" && n.props.role === "tabpanel");
+  assert.deepEqual(
+    panels.filter((n) => n.props["aria-hidden"] === false).map((n) => n.props.id),
+    aliases.map((alias) => `chat-panel-${alias}`),
+  );
+}
+
+test("selecting a hidden chat replaces the focused left pane and keeps the right pane", async () => {
+  seedSplit("apricot", ["apricot", "birch"]);
+  const r = await renderChat("apricot");
+  assertVisibleChats(r, "apricot", "birch");
+
+  await click(chatTab(r, "cedar"));
+  assert.equal(chatTab(r, "cedar").props["aria-selected"], true);
+  assertVisibleChats(r, "cedar", "birch");
+
+  await click(chatTab(r, "birch"));
+  assert.equal(chatTab(r, "birch").props["aria-selected"], true);
+  assertVisibleChats(r, "cedar", "birch");
+});
+
+test("selecting a hidden chat replaces the focused right pane and keeps the left pane", async () => {
+  seedSplit("birch", ["apricot", "birch"]);
+  const r = await renderChat("birch");
+  assertVisibleChats(r, "apricot", "birch");
+
+  await click(chatTab(r, "cedar"));
+  assert.equal(chatTab(r, "cedar").props["aria-selected"], true);
+  assertVisibleChats(r, "apricot", "cedar");
+});
+
+test("switching from split to tabs and back preserves both chats in order", async () => {
+  seedSplit("cedar", ["birch", "cedar"]);
+  const r = await renderChat("cedar");
+  assertVisibleChats(r, "birch", "cedar");
+
+  await click(r.root.find((n) => n.type === "button" && n.props["aria-label"] === "Tabs view"));
+  assertVisibleChats(r, "cedar");
+
+  await click(r.root.find((n) => n.type === "button" && n.props["aria-label"] === "Split view"));
+  assertVisibleChats(r, "birch", "cedar");
+});
+
+test("opening the selected chat again restores the updated split pair", async () => {
+  seedSplit("birch", ["apricot", "birch"]);
+  const r = await renderChat("birch");
+  await click(chatTab(r, "cedar"));
+  assertVisibleChats(r, "apricot", "cedar");
+  await act(async () => { r.unmount(); });
+
+  const restored = await renderChat("cedar");
+  assert.equal(chatTab(restored, "cedar").props["aria-selected"], true);
+  assertVisibleChats(restored, "apricot", "cedar");
 });
