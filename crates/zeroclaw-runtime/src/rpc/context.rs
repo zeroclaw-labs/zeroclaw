@@ -34,13 +34,7 @@ pub struct ApprovalPendingMap {
 
 struct PendingApprovalEntry {
     session_id: String,
-    tx: PendingApprovalSender,
-}
-
-enum PendingApprovalSender {
-    Result(oneshot::Sender<ApprovalReplyResult>),
-    #[cfg(test)]
-    Legacy(oneshot::Sender<ChannelApprovalResponse>),
+    tx: oneshot::Sender<ApprovalReplyResult>,
 }
 
 pub struct PendingApproval {
@@ -64,26 +58,11 @@ impl Drop for PendingApproval {
 }
 
 impl ApprovalPendingMap {
-    pub fn register_result(
-        self: &Arc<Self>,
-        request_id: String,
-        session_id: String,
-        tx: oneshot::Sender<ApprovalReplyResult>,
-    ) -> PendingApproval {
-        self.insert_result(request_id.clone(), session_id, tx);
-        PendingApproval {
-            map: Arc::clone(self),
-            request_id,
-            active: true,
-        }
-    }
-
-    #[cfg(test)]
     pub fn register(
         self: &Arc<Self>,
         request_id: String,
         session_id: String,
-        tx: oneshot::Sender<ChannelApprovalResponse>,
+        tx: oneshot::Sender<ApprovalReplyResult>,
     ) -> PendingApproval {
         self.insert(request_id.clone(), session_id, tx);
         PendingApproval {
@@ -93,38 +72,19 @@ impl ApprovalPendingMap {
         }
     }
 
-    pub fn insert_result(
+    pub fn insert(
         &self,
         request_id: String,
         session_id: String,
         tx: oneshot::Sender<ApprovalReplyResult>,
     ) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            request_id,
-            PendingApprovalEntry {
-                session_id,
-                tx: PendingApprovalSender::Result(tx),
-            },
-        );
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id, PendingApprovalEntry { session_id, tx });
     }
 
-    #[cfg(test)]
-    pub fn insert(
-        &self,
-        request_id: String,
-        session_id: String,
-        tx: oneshot::Sender<ChannelApprovalResponse>,
-    ) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            request_id,
-            PendingApprovalEntry {
-                session_id,
-                tx: PendingApprovalSender::Legacy(tx),
-            },
-        );
-    }
-
-    pub fn resolve_result(
+    pub fn resolve(
         &self,
         request_id: &str,
         session_id: &str,
@@ -138,36 +98,10 @@ impl ApprovalPendingMap {
             return false;
         }
         if let Some(entry) = pending.remove(request_id) {
-            match entry.tx {
-                PendingApprovalSender::Result(tx) => {
-                    let _ = tx.send(response);
-                }
-                #[cfg(test)]
-                PendingApprovalSender::Legacy(tx) => {
-                    if let Ok(attributed) = response {
-                        let _ = tx.send(attributed.response);
-                    }
-                }
-            }
+            let _ = entry.tx.send(response);
             return true;
         }
         false
-    }
-
-    #[cfg(test)]
-    pub fn resolve(
-        &self,
-        request_id: &str,
-        session_id: &str,
-        response: ChannelApprovalResponse,
-    ) -> bool {
-        self.resolve_result(
-            request_id,
-            session_id,
-            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
-                response,
-            )),
-        )
     }
 
     /// The session id an in-flight approval was raised for, if still
@@ -867,19 +801,28 @@ mod tests {
     #[test]
     fn pending_map_insert_and_resolve() {
         let map = ApprovalPendingMap::default();
-        let (tx, mut rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, mut rx) = oneshot::channel::<ApprovalReplyResult>();
         map.insert("req-1".to_string(), "sess-1".to_string(), tx);
-        assert!(map.resolve("req-1", "sess-1", ChannelApprovalResponse::Approve));
+        assert!(map.resolve(
+            "req-1",
+            "sess-1",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Approve
+            ))
+        ));
         assert!(!map.contains("req-1"));
-        assert_eq!(rx.try_recv().unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[test]
     fn pending_map_preserves_capture_failure_in_typed_result() {
         let map = ApprovalPendingMap::default();
         let (tx, mut rx) = oneshot::channel::<ApprovalReplyResult>();
-        map.insert_result("req-error".to_string(), "sess-1".to_string(), tx);
-        assert!(map.resolve_result(
+        map.insert("req-error".to_string(), "sess-1".to_string(), tx);
+        assert!(map.resolve(
             "req-error",
             "sess-1",
             Err(anyhow::Error::msg("approval capture failed")),
@@ -893,11 +836,17 @@ mod tests {
     #[test]
     fn pending_map_binds_approvals_to_their_session() {
         let map = ApprovalPendingMap::default();
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<ApprovalReplyResult>();
         map.insert("req-9".to_string(), "sess-42".to_string(), tx);
         assert_eq!(map.session_for("req-9").as_deref(), Some("sess-42"));
         assert_eq!(map.session_for("other"), None);
-        assert!(map.resolve("req-9", "sess-42", ChannelApprovalResponse::Deny));
+        assert!(map.resolve(
+            "req-9",
+            "sess-42",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Deny
+            ))
+        ));
         assert_eq!(
             map.session_for("req-9"),
             None,
@@ -908,23 +857,35 @@ mod tests {
     #[test]
     fn pending_map_resolve_unknown_key_is_noop() {
         let map = ApprovalPendingMap::default();
-        assert!(!map.resolve("nonexistent", "sess-1", ChannelApprovalResponse::Deny));
+        assert!(!map.resolve(
+            "nonexistent",
+            "sess-1",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Deny
+            ))
+        ));
     }
 
     #[test]
     fn pending_map_insert_then_drop_is_safe() {
         let map = ApprovalPendingMap::default();
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<ApprovalReplyResult>();
         map.insert("req-2".to_string(), "sess-2".to_string(), tx);
         // _rx is dropped — resolve sends to a closed channel; must not panic
-        assert!(map.resolve("req-2", "sess-2", ChannelApprovalResponse::Approve));
+        assert!(map.resolve(
+            "req-2",
+            "sess-2",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Approve
+            ))
+        ));
         assert!(!map.contains("req-2"));
     }
 
     #[test]
     fn pending_map_remove_drops_stale_request() {
         let map = ApprovalPendingMap::default();
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<ApprovalReplyResult>();
         map.insert("req-3".to_string(), "sess-3".to_string(), tx);
         assert!(map.contains("req-3"));
         assert!(map.remove("req-3"));
@@ -935,7 +896,7 @@ mod tests {
     #[test]
     fn pending_guard_drop_removes_registered_request() {
         let map = Arc::new(ApprovalPendingMap::default());
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<ApprovalReplyResult>();
         let guard = map.register("req-4".to_string(), "sess-4".to_string(), tx);
         assert!(map.contains("req-4"));
         drop(guard);
@@ -945,9 +906,15 @@ mod tests {
     #[test]
     fn pending_guard_can_be_disarmed_after_resolution() {
         let map = Arc::new(ApprovalPendingMap::default());
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<ApprovalReplyResult>();
         let mut guard = map.register("req-5".to_string(), "sess-5".to_string(), tx);
-        assert!(map.resolve("req-5", "sess-5", ChannelApprovalResponse::Approve));
+        assert!(map.resolve(
+            "req-5",
+            "sess-5",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Approve
+            ))
+        ));
         guard.disarm();
         drop(guard);
         assert!(!map.contains("req-5"));
@@ -956,13 +923,28 @@ mod tests {
     #[test]
     fn pending_map_rejects_foreign_session_without_consuming_request() {
         let map = ApprovalPendingMap::default();
-        let (tx, mut rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, mut rx) = oneshot::channel::<ApprovalReplyResult>();
         map.insert("req-6".to_string(), "sess-owner".to_string(), tx);
 
-        assert!(!map.resolve("req-6", "sess-foreign", ChannelApprovalResponse::Approve));
+        assert!(!map.resolve(
+            "req-6",
+            "sess-foreign",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Approve
+            ))
+        ));
         assert!(map.contains("req-6"));
         assert!(rx.try_recv().is_err());
-        assert!(map.resolve("req-6", "sess-owner", ChannelApprovalResponse::Deny));
-        assert_eq!(rx.try_recv().unwrap(), ChannelApprovalResponse::Deny);
+        assert!(map.resolve(
+            "req-6",
+            "sess-owner",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Deny
+            ))
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().response,
+            ChannelApprovalResponse::Deny
+        );
     }
 }

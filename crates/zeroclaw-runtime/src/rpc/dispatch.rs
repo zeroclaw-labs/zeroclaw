@@ -9583,7 +9583,7 @@ impl RpcDispatcher {
             }
         };
 
-        let acknowledged = self.ctx.approval_pending.resolve_result(
+        let acknowledged = self.ctx.approval_pending.resolve(
             &p.request_id,
             &p.session_id,
             Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
@@ -27435,7 +27435,7 @@ mod tests {
             .expect("alice creates her session");
 
         let (tx, mut rx) =
-            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ChannelApprovalResponse>();
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         ctx.approval_pending
             .insert("req-appr".to_string(), "alice-appr".to_string(), tx);
 
@@ -27462,7 +27462,7 @@ mod tests {
             .await
             .expect("the owner resolves her own approval");
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap().unwrap().response,
             zeroclaw_api::channel::ChannelApprovalResponse::Approve
         );
     }
@@ -32037,7 +32037,7 @@ mod tests {
     async fn session_approve_resolves_pending_request() {
         let dispatcher = make_approval_test_dispatcher();
         let (tx, mut rx) =
-            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ChannelApprovalResponse>();
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         dispatcher
             .ctx
             .approval_pending
@@ -32056,7 +32056,7 @@ mod tests {
         assert_eq!(result["request_id"], "req-allow");
         assert_eq!(result["acknowledged"], true);
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap().unwrap().response,
             zeroclaw_api::channel::ChannelApprovalResponse::Approve
         );
         assert!(!dispatcher.ctx.approval_pending.contains("req-allow"));
@@ -32085,7 +32085,7 @@ mod tests {
     async fn session_approve_cannot_resolve_another_sessions_request() {
         let dispatcher = make_approval_test_dispatcher();
         let (tx, mut rx) =
-            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ChannelApprovalResponse>();
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         dispatcher.ctx.approval_pending.insert(
             "req-owner".to_string(),
             "sess-owner".to_string(),
@@ -32115,7 +32115,7 @@ mod tests {
             .unwrap();
         assert_eq!(owner_result["acknowledged"], true);
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap().unwrap().response,
             zeroclaw_api::channel::ChannelApprovalResponse::Deny
         );
     }

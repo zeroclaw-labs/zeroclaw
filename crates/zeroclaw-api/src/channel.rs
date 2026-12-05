@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::{fmt, future::Future, pin::Pin, str::FromStr, task::Poll};
+use std::{fmt, str::FromStr};
 use tokio_util::sync::CancellationToken;
 
 use crate::media::MediaAttachment;
@@ -156,68 +156,6 @@ pub enum ChannelApprovalResponse {
 /// reply is durable work. A caller must not turn a capture failure into a
 /// synthetic operator decision.
 pub type ApprovalReplyResult = anyhow::Result<AttributedApprovalResponse>;
-
-/// Outcome of sending an approval prompt while a reply may arrive concurrently.
-#[derive(Debug)]
-pub enum ApprovalPromptOutcome<T> {
-    /// The prompt was sent; the caller still owns the reply wait.
-    Sent(T),
-    /// A reply arrived before or during prompt delivery.
-    Replied(AttributedApprovalResponse),
-}
-
-/// Deliver one approval prompt and preserve a concurrent reply or capture
-/// failure. The reply receiver is polled before the send future so an answer
-/// that was already authenticated remains authoritative even when transport
-/// delivery fails or the outer timeout expires.
-pub async fn await_approval_prompt_send<T>(
-    send: impl Future<Output = anyhow::Result<T>>,
-    reply: &mut tokio::sync::oneshot::Receiver<ApprovalReplyResult>,
-) -> anyhow::Result<ApprovalPromptOutcome<T>> {
-    tokio::pin!(send);
-
-    std::future::poll_fn(|cx| {
-        if let Poll::Ready(result) = Pin::new(&mut *reply).poll(cx) {
-            return Poll::Ready(match result {
-                Ok(response) => response.map(ApprovalPromptOutcome::Replied),
-                Err(_) => Ok(ApprovalPromptOutcome::Replied(
-                    AttributedApprovalResponse::from_runtime(
-                        ChannelApprovalResponse::Deny,
-                        ApprovalSource::Unreachable,
-                    ),
-                )),
-            });
-        }
-
-        match send.as_mut().poll(cx) {
-            Poll::Ready(result) => Poll::Ready(match reply.try_recv() {
-                Ok(response) => response.map(|response| ApprovalPromptOutcome::Replied(response)),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    result.map(ApprovalPromptOutcome::Sent)
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => result.map(|_| {
-                    ApprovalPromptOutcome::Replied(AttributedApprovalResponse::from_runtime(
-                        ChannelApprovalResponse::Deny,
-                        ApprovalSource::Unreachable,
-                    ))
-                }),
-            }),
-            Poll::Pending => match Pin::new(&mut *reply).poll(cx) {
-                Poll::Ready(result) => Poll::Ready(match result {
-                    Ok(response) => response.map(ApprovalPromptOutcome::Replied),
-                    Err(_) => Ok(ApprovalPromptOutcome::Replied(
-                        AttributedApprovalResponse::from_runtime(
-                            ChannelApprovalResponse::Deny,
-                            ApprovalSource::Unreachable,
-                        ),
-                    )),
-                }),
-                Poll::Pending => Poll::Pending,
-            },
-        }
-    })
-    .await
-}
 
 /// An approval response together with the back-channel that produced it.
 ///
@@ -1617,81 +1555,6 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn approval_prompt_prefers_a_reply_already_in_flight() {
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        tx.send(Ok(AttributedApprovalResponse::operator(
-            ChannelApprovalResponse::Approve,
-        )))
-        .unwrap();
-
-        let outcome =
-            await_approval_prompt_send(std::future::pending::<anyhow::Result<()>>(), &mut rx)
-                .await
-                .unwrap();
-        assert!(matches!(
-            outcome,
-            ApprovalPromptOutcome::Replied(AttributedApprovalResponse {
-                response: ChannelApprovalResponse::Approve,
-                ..
-            })
-        ));
-    }
-
-    #[tokio::test]
-    async fn approval_prompt_observes_a_reply_enqueued_by_the_send_future() {
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut tx = Some(tx);
-        let send = std::future::poll_fn(move |_| {
-            tx.take()
-                .expect("send future is polled once in this fixture")
-                .send(Ok(AttributedApprovalResponse::operator(
-                    ChannelApprovalResponse::Deny,
-                )))
-                .unwrap();
-            std::task::Poll::<anyhow::Result<()>>::Pending
-        });
-
-        let outcome = await_approval_prompt_send(send, &mut rx).await.unwrap();
-        assert!(matches!(
-            outcome,
-            ApprovalPromptOutcome::Replied(AttributedApprovalResponse {
-                response: ChannelApprovalResponse::Deny,
-                ..
-            })
-        ));
-    }
-
-    #[tokio::test]
-    async fn approval_prompt_preserves_send_failure_when_reply_channel_closes_during_send() {
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<ApprovalReplyResult>();
-        let send = async move {
-            drop(tx);
-            anyhow::bail!("prompt transport failed")
-        };
-        let error = await_approval_prompt_send::<()>(send, &mut rx)
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), "prompt transport failed");
-    }
-
-    #[tokio::test]
-    async fn approval_prompt_turns_a_successful_send_with_closed_reply_into_unreachable() {
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<ApprovalReplyResult>();
-        drop(tx);
-        let outcome = await_approval_prompt_send(async { Ok(()) }, &mut rx)
-            .await
-            .unwrap();
-        assert!(matches!(
-            outcome,
-            ApprovalPromptOutcome::Replied(AttributedApprovalResponse {
-                response: ChannelApprovalResponse::Deny,
-                source: ApprovalSource::Unreachable,
-                ..
-            })
-        ));
-    }
 
     #[test]
     fn gate_choice_kind_ids_round_trip_and_reject_unknown() {

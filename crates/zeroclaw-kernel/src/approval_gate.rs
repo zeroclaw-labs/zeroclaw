@@ -1,5 +1,8 @@
 //! Extracted per-call approval owner. Runtime bridges borrow transport and
 //! Fluent renderers; this module owns gate ordering and lifecycle decisions.
+mod prompt;
+pub use prompt::{ApprovalPromptOutcome, await_approval_prompt_send};
+
 use crate::approval::{ApprovalManager, ApprovalRequest, ApprovalRequirement, ApprovalResponse};
 use crate::tool_execution::ToolExecutionOutcome;
 use std::time::Duration;
