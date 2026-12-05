@@ -354,89 +354,91 @@ fn refresh_gemini_cli_token(
     client_id: Option<&str>,
     client_secret: Option<&str>,
 ) -> anyhow::Result<RefreshedToken> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new());
+    crate::run_blocking_http_safely(|| {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
 
-    let form = build_oauth_refresh_form(refresh_token, client_id, client_secret);
+        let form = build_oauth_refresh_form(refresh_token, client_id, client_secret);
 
-    let response = client
-        .post(GOOGLE_TOKEN_ENDPOINT)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Accept", "application/json")
-        .form(&form)
-        .send()
-        .map_err(|error| {
+        let response = client
+            .post(GOOGLE_TOKEN_ENDPOINT)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .form(&form)
+            .send()
+            .map_err(|error| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "oauth_provider": "gemini_cli",
+                            "phase": "refresh_request",
+                            "error": format!("{}", error),
+                        })),
+                    "gemini: CLI OAuth refresh request failed"
+                );
+                anyhow::Error::msg(format!("Gemini CLI OAuth refresh request failed: {error}"))
+            })?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .unwrap_or_else(|_| "<failed to read response body>".to_string());
+
+        if !status.is_success() {
+            anyhow::bail!("Gemini CLI OAuth refresh failed (HTTP {status}): {body}");
+        }
+
+        #[derive(Deserialize)]
+        struct TokenResponse {
+            access_token: Option<String>,
+            expires_in: Option<i64>,
+        }
+
+        let parsed: TokenResponse = serde_json::from_str(&body).map_err(|_| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "oauth_provider": "gemini_cli",
-                        "phase": "refresh_request",
-                        "error": format!("{}", error),
-                    })),
-                "gemini: CLI OAuth refresh request failed"
+                    .with_attrs(::serde_json::json!({"oauth_provider": "gemini_cli"})),
+                "gemini: CLI OAuth refresh response is not valid JSON"
             );
-            anyhow::Error::msg(format!("Gemini CLI OAuth refresh request failed: {error}"))
+            anyhow::Error::msg("Gemini CLI OAuth refresh response is not valid JSON")
         })?;
 
-    let status = response.status();
-    let body = response
-        .text()
-        .unwrap_or_else(|_| "<failed to read response body>".to_string());
+        let access_token = parsed
+            .access_token
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "oauth_provider": "gemini_cli",
+                            "missing": "access_token",
+                        })),
+                    "gemini: CLI OAuth refresh missing access_token"
+                );
+                anyhow::Error::msg("Gemini CLI OAuth refresh response missing access_token")
+            })?;
 
-    if !status.is_success() {
-        anyhow::bail!("Gemini CLI OAuth refresh failed (HTTP {status}): {body}");
-    }
+        let expiry_millis = parsed.expires_in.and_then(|secs| {
+            let now_millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_millis()).ok())?;
+            now_millis.checked_add(secs.checked_mul(1000)?)
+        });
 
-    #[derive(Deserialize)]
-    struct TokenResponse {
-        access_token: Option<String>,
-        expires_in: Option<i64>,
-    }
-
-    let parsed: TokenResponse = serde_json::from_str(&body).map_err(|_| {
-        ::zeroclaw_log::record!(
-            ERROR,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"oauth_provider": "gemini_cli"})),
-            "gemini: CLI OAuth refresh response is not valid JSON"
-        );
-        anyhow::Error::msg("Gemini CLI OAuth refresh response is not valid JSON")
-    })?;
-
-    let access_token = parsed
-        .access_token
-        .filter(|t| !t.trim().is_empty())
-        .ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "oauth_provider": "gemini_cli",
-                        "missing": "access_token",
-                    })),
-                "gemini: CLI OAuth refresh missing access_token"
-            );
-            anyhow::Error::msg("Gemini CLI OAuth refresh response missing access_token")
-        })?;
-
-    let expiry_millis = parsed.expires_in.and_then(|secs| {
-        let now_millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_millis()).ok())?;
-        now_millis.checked_add(secs.checked_mul(1000)?)
-    });
-
-    Ok(RefreshedToken {
-        access_token,
-        expiry_millis,
+        Ok(RefreshedToken {
+            access_token,
+            expiry_millis,
+        })
     })
 }
 
@@ -878,7 +880,7 @@ impl GeminiModelProvider {
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                     &format!(
                         "Gemini OAuth: rotated credential to {}",
-                        self.oauth_cred_paths[next].display().to_string()
+                        self.oauth_cred_paths[next].display()
                     )
                 );
                 return true;

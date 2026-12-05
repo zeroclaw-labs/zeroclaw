@@ -64,6 +64,10 @@
     "zeroclaw-macros": {
       "owner": "crates/zeroclaw-runtime/src/lib.rs",
       "reason": "Existing compile-time attribution/registration helpers used by runtime-owned agent and tools; no concrete adapter selection or runtime policy cache."
+    },
+    "zeroclaw-i18n": {
+      "owner": "crates/zeroclaw-i18n/src/lib.rs",
+      "reason": "Extracted i18n module (Fluent locale table, CLI/tool catalog loading, localization helpers) moved from zeroclaw-runtime; the runtime re-exports it as i18n for backward compatibility and channels/gateway depend on it directly for forward decoupling."
     }
   },
   "build": {}

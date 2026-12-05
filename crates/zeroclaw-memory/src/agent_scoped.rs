@@ -100,9 +100,7 @@ impl AgentScopedMemory {
 
     fn entry_allowed(&self, entry: &MemoryEntry) -> bool {
         let Some(agent_id) = entry.agent_id.as_deref() else {
-            // Backends intentionally surface legacy, unattributed rows from
-            // recall_for_agents; preserve that compatibility behavior.
-            return true;
+            return false;
         };
         let Some(categories) = self.allowed_categories.get(agent_id) else {
             return false;
@@ -445,7 +443,9 @@ impl Memory for AgentScopedMemory {
     }
 
     async fn get(&self, key: &str) -> Result<Option<MemoryEntry>> {
-        if let Some(own) = self.inner.get_for_agent(key, &self.agent_id).await? {
+        if let Some(own) = self.inner.get_for_agent(key, &self.agent_id).await?
+            && self.entry_allowed(&own)
+        {
             return Ok(Some(own));
         }
         for sibling in &self.allowed_agent_ids {
@@ -478,6 +478,15 @@ impl Memory for AgentScopedMemory {
     ) -> Result<Vec<MemoryEntry>> {
         let entries = self.inner.list(category, session_id).await?;
         Ok(self.filter_attributed_entries(entries))
+    }
+
+    async fn supersede(&self, ids: &[String], replacement: &str) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.inner
+            .supersede_for_agent(ids, replacement, &self.agent_id)
+            .await
     }
 
     async fn forget(&self, key: &str) -> Result<bool> {
@@ -678,10 +687,10 @@ impl ::zeroclaw_api::attribution::Attributable for AgentScopedMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embeddings::EmbeddingProvider;
     use crate::sqlite::SqliteMemory;
     use crate::traits::{MemoryKind, SemanticSubtype};
     use tempfile::TempDir;
+    use zeroclaw_api::embedding::EmbeddingProvider;
     use zeroclaw_config::schema::SearchMode;
 
     fn fresh_sqlite() -> (TempDir, Arc<SqliteMemory>) {
@@ -1505,5 +1514,169 @@ mod tests {
             !hits.iter().any(|e| e.key == "rogue-key"),
             "caller allowlist must be intersected, not unioned"
         );
+    }
+
+    #[tokio::test]
+    async fn unattributed_entries_fail_closed_across_recall_get_list_and_count() {
+        struct UnattributedBackend {
+            entries: Vec<MemoryEntry>,
+        }
+
+        impl zeroclaw_api::attribution::Attributable for UnattributedBackend {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Memory(zeroclaw_api::attribution::MemoryKind::None)
+            }
+
+            fn alias(&self) -> &str {
+                "stub-unattributed"
+            }
+        }
+
+        #[async_trait]
+        impl Memory for UnattributedBackend {
+            fn name(&self) -> &str {
+                "stub-unattributed"
+            }
+
+            async fn store(
+                &self,
+                _key: &str,
+                _content: &str,
+                _category: MemoryCategory,
+                _session_id: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn store_with_agent(
+                &self,
+                _key: &str,
+                _content: &str,
+                _category: MemoryCategory,
+                _session_id: Option<&str>,
+                _namespace: Option<&str>,
+                _importance: Option<f64>,
+                _agent_id: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn recall(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _session_id: Option<&str>,
+                _since: Option<&str>,
+                _until: Option<&str>,
+            ) -> Result<Vec<MemoryEntry>> {
+                Ok(self.entries.clone())
+            }
+
+            async fn recall_for_agents(
+                &self,
+                _allowed_agent_ids: &[&str],
+                _query: &str,
+                _limit: usize,
+                _session_id: Option<&str>,
+                _since: Option<&str>,
+                _until: Option<&str>,
+            ) -> Result<Vec<MemoryEntry>> {
+                Ok(self.entries.clone())
+            }
+
+            async fn get(&self, key: &str) -> Result<Option<MemoryEntry>> {
+                Ok(self.entries.iter().find(|e| e.key == key).cloned())
+            }
+
+            async fn get_for_agent(
+                &self,
+                key: &str,
+                _agent_id: &str,
+            ) -> Result<Option<MemoryEntry>> {
+                Ok(self.entries.iter().find(|e| e.key == key).cloned())
+            }
+
+            async fn list(
+                &self,
+                _category: Option<&MemoryCategory>,
+                _session_id: Option<&str>,
+            ) -> Result<Vec<MemoryEntry>> {
+                Ok(self.entries.clone())
+            }
+
+            async fn forget(&self, _key: &str) -> Result<bool> {
+                Ok(false)
+            }
+
+            async fn forget_for_agent(&self, _key: &str, _agent_id: &str) -> Result<bool> {
+                Ok(false)
+            }
+
+            async fn count(&self) -> Result<usize> {
+                Ok(self.entries.len())
+            }
+
+            async fn health_check(&self) -> bool {
+                true
+            }
+        }
+
+        let make_entry = |id: &str, key: &str, agent_id: Option<&str>| MemoryEntry {
+            id: id.to_string(),
+            key: key.to_string(),
+            content: format!("content for {key}"),
+            category: MemoryCategory::Core,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            session_id: None,
+            score: Some(1.0),
+            namespace: "default".to_string(),
+            importance: None,
+            superseded_by: None,
+            kind: None,
+            pinned: false,
+            tenant_id: None,
+            principal_id: None,
+            agent_id: agent_id.map(str::to_string),
+            agent_alias: None,
+        };
+
+        let backend = Arc::new(UnattributedBackend {
+            entries: vec![
+                make_entry("1", "unattributed-secret", None),
+                make_entry("2", "alpha-own", Some("alpha-uuid")),
+                make_entry("3", "other-agent-secret", Some("gamma-uuid")),
+            ],
+        });
+
+        let wrapper = AgentScopedMemory::new(backend, "alpha-uuid", vec![]);
+
+        let recalled = wrapper
+            .recall("content", 10, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].key, "alpha-own");
+
+        let recalled_for = wrapper
+            .recall_for_agents(&["alpha-uuid"], "content", 10, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(recalled_for.len(), 1);
+        assert_eq!(recalled_for[0].key, "alpha-own");
+
+        assert!(
+            wrapper.get("unattributed-secret").await.unwrap().is_none(),
+            "get must not surface unattributed rows"
+        );
+        assert!(
+            wrapper.get("alpha-own").await.unwrap().is_some(),
+            "get must still surface bound agent's attributed row"
+        );
+
+        let listed = wrapper.list(None, None).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, "alpha-own");
+
+        assert_eq!(wrapper.count().await.unwrap(), 1);
     }
 }
