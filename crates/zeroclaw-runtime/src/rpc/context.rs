@@ -8,8 +8,6 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use zeroclaw_api::channel::ApprovalReplyResult;
-#[cfg(test)]
-use zeroclaw_api::channel::ChannelApprovalResponse;
 use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_config::cost::tracker::CostTracker;
 use zeroclaw_config::live::LiveConfigHandle;
