@@ -342,11 +342,13 @@ impl AzureOpenAiModelProvider {
     }
 
     fn convert_messages(messages: &[ChatMessage]) -> Vec<NativeMessage> {
+        let projected = crate::multimodal::project_attachment_metadata(messages);
+        let messages = projected.as_ref();
         messages
             .iter()
             .map(|m| {
                 if m.role == "assistant"
-                    && let Some(value) = crate::request_payload::tool_message_value(m)
+                    && let Some(value) = crate::tool_protocol::tool_message_value(m)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -371,7 +373,7 @@ impl AzureOpenAiModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-                    let content = crate::request_payload::non_empty_string_field(&value, "content");
+                    let content = crate::tool_protocol::non_empty_string_field(&value, "content");
                     let reasoning_content = value
                         .get("reasoning_content")
                         .and_then(serde_json::Value::as_str)
@@ -386,7 +388,7 @@ impl AzureOpenAiModelProvider {
                 }
 
                 if m.role == "tool"
-                    && let Some(value) = crate::request_payload::tool_message_value(m)
+                    && let Some(value) = crate::tool_protocol::tool_message_value(m)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
@@ -670,6 +672,25 @@ impl ::zeroclaw_api::attribution::Attributable for AzureOpenAiModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_plain_reasoning_is_preserved_without_inferring_signed_content() {
+        let reasoning =
+            r#"{"thinking":"ordinary token=fixture-token","signature":"sk-fixture-signature"}"#;
+        let message: NativeResponseMessage = serde_json::from_value(serde_json::json!({
+            "content":"answer", "reasoning_content":reasoning,
+        }))
+        .expect("native response");
+        assert_eq!(message.reasoning_content.as_deref(), Some(reasoning));
+        let zeroclaw_api::model_provider::ProviderOutputBlock::Reasoning { bytes, .. } =
+            &message.output_blocks[0]
+        else {
+            panic!("typed reasoning");
+        };
+        assert_eq!(bytes, reasoning.to_owned().as_bytes());
+        assert!(String::from_utf8_lossy(bytes).contains("fixture-token"));
+        assert!(String::from_utf8_lossy(bytes).contains("sk-fixture-signature"));
+    }
 
     #[test]
     fn url_construction_default_version() {

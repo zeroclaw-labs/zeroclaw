@@ -8,11 +8,10 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use zeroclaw_api::channel::{ApprovalReplyResult, ChannelApprovalResponse};
-use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_config::cost::tracker::CostTracker;
 use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::schema::Config;
-use zeroclaw_infra::acp_session_store::AcpSessionStore;
+use zeroclaw_infra::session_repository::SessionRepository;
 
 use super::session::SessionStore;
 use super::tui_identity::TuiRegistry;
@@ -263,14 +262,9 @@ pub struct RpcContext {
     /// In-memory session store for active RPC sessions.
     pub sessions: Arc<SessionStore>,
 
-    /// Generation-owned native session composition, supplied by the daemon.
-    /// RPC consumes the source contract; backend selection and ownership stay
-    /// with session-host. Injection alone does not open or migrate storage.
+    /// Injected application composition; this transport cannot construct a
+    /// session writer or select an independent backend.
     pub native_sessions: Option<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>>,
-
-    /// Persistent session backend (SQLite / JSONL) for history and
-    /// session metadata. `None` when persistence is disabled.
-    pub session_backend: Option<Arc<dyn SessionBackend>>,
 
     /// Memory subsystem (`dyn Memory` from `zeroclaw-api`).
     pub memory: Option<Arc<dyn zeroclaw_api::memory_traits::Memory>>,
@@ -305,11 +299,9 @@ pub struct RpcContext {
     /// **Source of truth** for "which TUIs are connected right now."
     pub tui_registry: Arc<TuiRegistry>,
 
-    /// ACP session persistence. Opened (and the DB file created) at
-    /// daemon boot under `<data_dir>/sessions/acp-sessions.db`. `None`
-    /// when the store could not be opened (read-only FS, bad perms) —
-    /// callers must treat persistence as best-effort.
-    pub acp_session_store: Option<Arc<AcpSessionStore>>,
+    /// Metadata view over the standard session catalog, shared by entrances.
+    /// `None` when unavailable; required metadata operations fail closed.
+    pub session_repository: Option<Arc<SessionRepository>>,
 
     /// Shared SOP engine from the daemon (for RPC/TUI agent sessions).
     /// `None` when standalone — sessions build their own.
@@ -390,7 +382,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -400,7 +391,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -423,6 +414,7 @@ impl RpcContext {
             data_dir.clone(),
         )
         .ok();
+        let session_repository = SessionRepository::new(&data_dir).ok().map(Arc::new);
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
         let authority = LiveConfigAuthority::new(config);
         Arc::new(Self {
@@ -432,7 +424,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -442,7 +433,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry,
-            acp_session_store: AcpSessionStore::new(data_dir.as_path()).ok().map(Arc::new),
+            session_repository,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -465,7 +456,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -475,7 +465,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -507,7 +497,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -517,7 +506,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -590,7 +579,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: None,
             event_tx: Some(event_tx),
@@ -600,7 +588,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -627,7 +615,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -637,7 +624,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: Some(sop_engine),
             sop_driver_handles: Some(crate::sop::SopDriverHandles::default()),
             sop_audit: None,
@@ -670,7 +657,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -680,7 +666,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: Some(sop_engine),
             sop_driver_handles,
             sop_audit: Some(sop_audit),
@@ -706,7 +692,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: Some(memory),
             cost_tracker: None,
             event_tx: None,
@@ -716,7 +701,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -743,7 +728,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: Some(cost_tracker),
             event_tx: None,
@@ -753,7 +737,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -769,8 +753,7 @@ impl RpcContext {
     pub fn for_persistence_tests(
         config: Config,
         sessions: Arc<SessionStore>,
-        session_backend: Option<Arc<dyn SessionBackend>>,
-        acp_session_store: Option<Arc<AcpSessionStore>>,
+        session_repository: Option<Arc<SessionRepository>>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
         let authority = LiveConfigAuthority::for_tests(config);
@@ -781,7 +764,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -791,7 +773,7 @@ impl RpcContext {
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store,
+            session_repository,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -819,7 +801,6 @@ impl RpcContext {
             channel_generation_control: None,
             sessions,
             native_sessions: None,
-            session_backend: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -829,7 +810,7 @@ impl RpcContext {
             gateway_shutdown_tx,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
-            acp_session_store: None,
+            session_repository: None,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -879,7 +860,7 @@ mod tests {
             ))
         };
         let first = RpcContext::minimal(Config::default(), sessions());
-        let second = RpcContext::for_persistence_tests(Config::default(), sessions(), None, None);
+        let second = RpcContext::for_persistence_tests(Config::default(), sessions(), None);
 
         let _held = first
             .begin_config_commit()
@@ -971,6 +952,34 @@ mod tests {
             ))
         ));
         assert!(!map.contains("req-2"));
+    }
+
+    #[test]
+    fn replaced_registration_rejects_stale_resolution_and_guard_cleanup() {
+        let map = Arc::new(ApprovalPendingMap::default());
+        let (old_tx, old_rx) = oneshot::channel();
+        let old_guard = map.register("reused".into(), "owner".into(), old_tx);
+        let old = map.registration_for("reused").expect("old registration");
+        let (new_tx, mut new_rx) = oneshot::channel();
+        let new_guard = map.register("reused".into(), "owner".into(), new_tx);
+        assert_eq!(
+            map.resolve_registered("reused", "owner", &old, ChannelApprovalResponse::Approve),
+            ApprovalResolution::StaleRegistration
+        );
+        drop(old_guard);
+        drop(old_rx);
+        assert!(map.contains("reused"));
+        assert!(new_rx.try_recv().is_err());
+        assert!(map.resolve("reused", "owner", ChannelApprovalResponse::Deny));
+        assert_eq!(
+            new_rx
+                .try_recv()
+                .expect("new response")
+                .expect("approval reply")
+                .response,
+            ChannelApprovalResponse::Deny
+        );
+        drop(new_guard);
     }
 
     #[test]

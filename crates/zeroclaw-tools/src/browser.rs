@@ -4342,69 +4342,6 @@ mod tests {
         bin
     }
 
-    /// Negative control for the producer: a non-screenshot agent-browser
-    /// result whose text names a real, permitted PNG inside the workspace
-    /// declares nothing. The path reaches the model as text, and neither
-    /// carrier shape yields an image ref from it. Only the screenshot
-    /// producer declares images; no text is scanned.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn agent_browser_text_result_naming_a_png_declares_nothing() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ws = tmp.path().join("ws");
-        tokio::fs::create_dir_all(&ws).await.unwrap();
-        let png_path = std::fs::canonicalize(&ws).unwrap().join("real.png");
-        std::fs::write(&png_path, MINIMAL_PNG).unwrap();
-        let png_str = png_path.to_str().expect("tempdir path is UTF-8");
-        assert!(
-            png_path.is_file(),
-            "precondition: a real PNG exists at {png_str}"
-        );
-
-        let bin = write_fake_agent_browser_title(tmp.path(), png_str);
-        let mut tool = screenshot_tool_with_workspace(&ws);
-        tool.set_agent_browser_bin_for_tests(bin);
-
-        let result = tool
-            .execute_action(BrowserAction::GetTitle, ResolvedBackend::AgentBrowser)
-            .await
-            .expect("the fake get-title call must succeed");
-
-        assert!(result.success);
-        let attachments = result.output.attachments();
-        assert!(
-            attachments.is_empty(),
-            "a text result naming a PNG must declare nothing, got: {attachments:?}"
-        );
-        let text = result.output.as_str();
-        assert!(
-            text.contains(png_str),
-            "the PNG path must reach the model as text verbatim, got: {text}"
-        );
-
-        let native_envelope = json!({
-            "tool_call_id": "call-1",
-            "content": text,
-            "attachments": zeroclaw_api::tool_carrier::render_native_attachments(attachments),
-        })
-        .to_string();
-        let native_classified = zeroclaw_api::tool_carrier::classify("tool", &native_envelope)
-            .expect("a tool-role message must classify");
-        assert!(
-            zeroclaw_api::tool_carrier::image_refs(&native_classified).is_empty(),
-            "the native carrier must not turn the quoted path into an image ref"
-        );
-
-        let prompt_carrier =
-            zeroclaw_api::tool_carrier::render_prompt_tool_carrier(text, attachments);
-        let prompt_parts = zeroclaw_api::tool_carrier::classify("user", &prompt_carrier)
-            .expect("the prompt carrier must classify");
-        assert!(
-            zeroclaw_api::tool_carrier::image_refs(&prompt_parts).is_empty(),
-            "the prompt carrier must not turn the quoted path into an image ref"
-        );
-    }
-
     /// `Tool::execute` raw-input boundary: a present non-string `path` must be
     /// rejected up front — the same contract the ComputerUse path enforces —
     /// rather than silently coerced to `None` (which would make the local
@@ -5126,5 +5063,133 @@ mod tests {
             "Expected success, got error: {:?}",
             result.error
         );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_browser_text_result_naming_a_png_declares_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
+        let png_path = std::fs::canonicalize(&ws).unwrap().join("real.png");
+        std::fs::write(&png_path, MINIMAL_PNG).unwrap();
+        let png_str = png_path.to_str().expect("tempdir path is UTF-8");
+        assert!(
+            png_path.is_file(),
+            "precondition: a real PNG exists at {png_str}"
+        );
+
+        let bin = write_fake_agent_browser_title(tmp.path(), png_str);
+        let mut tool = screenshot_tool_with_workspace(&ws);
+        tool.set_agent_browser_bin_for_tests(bin);
+
+        let result = tool
+            .execute_action(BrowserAction::GetTitle, ResolvedBackend::AgentBrowser)
+            .await
+            .expect("the fake get-title call must succeed");
+
+        assert!(result.success);
+        let attachments = result.output.attachments();
+        assert!(
+            attachments.is_empty(),
+            "a text result naming a PNG must declare nothing, got: {attachments:?}"
+        );
+        let text = result.output.as_str();
+        assert!(
+            text.contains(png_str),
+            "the PNG path must reach the model as text verbatim, got: {text}"
+        );
+
+        let message = zeroclaw_api::model_provider::ChatMessage::tool_result(
+            zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-browser".into(),
+                tool_name: "browser".into(),
+                success: Some(true),
+                content: text.to_owned(),
+                attachments: Vec::new(),
+            },
+        );
+        assert!(message.attachments.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_browser_pathless_screenshot_declares_the_allocated_workspace_image() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
+        let bin = write_fake_agent_browser(tmp.path());
+        let mut tool = screenshot_tool_with_workspace(&ws);
+        tool.set_agent_browser_bin_for_tests(bin);
+
+        let result = tool
+            .execute_action(
+                BrowserAction::Screenshot {
+                    path: None,
+                    full_page: false,
+                },
+                ResolvedBackend::AgentBrowser,
+            )
+            .await
+            .expect("a pathless agent-browser screenshot must succeed");
+
+        assert!(result.success);
+        let attachments = result.output.attachments();
+        assert_eq!(
+            attachments.len(),
+            1,
+            "the allocated workspace target must be declared as exactly one attachment"
+        );
+        assert_eq!(attachments[0].kind, AttachmentKind::Image);
+        let target = attachments[0].target.as_str();
+        let target_path = std::path::Path::new(target);
+        assert!(
+            target_path.is_absolute(),
+            "the declared target must be the canonical absolute path, got: {target}"
+        );
+        let ws_canonical = std::fs::canonicalize(&ws).unwrap();
+        assert_eq!(
+            target_path.parent(),
+            Some(ws_canonical.as_path()),
+            "the target's parent must canonicalize to the workspace tempdir, got: {target}"
+        );
+        let filename = target_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the allocated filename must be valid UTF-8");
+        assert!(
+            filename.starts_with("browser_screenshot_") && filename.ends_with(".png"),
+            "the allocated name must carry the browser_screenshot_ prefix and .png suffix, got: {filename}"
+        );
+
+        let written = std::fs::read(target_path).expect("the backend must write the target");
+        let png_signature: &[u8] = &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        assert!(
+            written.starts_with(png_signature),
+            "the file at the allocated target must be a real PNG"
+        );
+
+        let text = result.output.as_str();
+        assert!(
+            text.contains(target),
+            "the text must carry agent-browser's own path echo, got: {text}"
+        );
+        assert!(
+            !text.contains("(media attachment omitted)"),
+            "the marker must ride the attachment declaration, never the tool text: {text}"
+        );
+
+        let message = zeroclaw_api::model_provider::ChatMessage::tool_result(
+            zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-browser".into(),
+                tool_name: "browser".into(),
+                success: Some(true),
+                content: text.to_owned(),
+                attachments: attachments.to_vec(),
+            },
+        );
+        let restored: zeroclaw_api::model_provider::ChatMessage =
+            serde_json::from_value(serde_json::to_value(&message).unwrap()).unwrap();
+        assert_eq!(restored.attachments, attachments);
+        assert_eq!(restored.content, text);
     }
 }

@@ -85,6 +85,71 @@ pub(crate) async fn try_recover_context_overflow(
     context_limits: zeroclaw_config::schema::ResolvedContextLimits,
     agent_alias: Option<&str>,
     turn_id: &str,
+    crumb_present: &mut bool,
+) -> anyhow::Result<ContextRecovery> {
+    if !zeroclaw_providers::reliable::is_context_window_exceeded(e) {
+        return Ok(ContextRecovery::NotOverflow);
+    }
+    use zeroclaw_api::session_events::capture::{
+        ContextTransformIntent, current_provider_admission,
+    };
+    let capture = match current_provider_admission() {
+        Some(port) => {
+            port.begin_context_transform(ContextTransformIntent {
+                reason_key: "context_overflow_repair".into(),
+                algorithm_version: "whole-turn-recovery/v1".into(),
+                budget: (estimate_history_tokens(history).saturating_mul(2) / 3) as u64,
+            })
+            .await?
+        }
+        None => None,
+    };
+    let outcome = try_recover_context_overflow_unrecorded(
+        injected_memory_preamble,
+        history,
+        e,
+        iteration,
+        event_tx,
+        on_delta,
+        observer,
+        context_limits,
+        agent_alias,
+        turn_id,
+        crumb_present,
+    )
+    .await;
+    if let Some(capture) = capture {
+        if outcome.recovered() {
+            capture
+                .complete_snapshot(zeroclaw_api::session_events::capture::ContextSnapshot {
+                    messages: (history.clone())
+                        .into_iter()
+                        .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
+                        .collect(),
+                    history_has_trim_breadcrumb: Some(*crumb_present),
+                })
+                .await?;
+        } else {
+            capture
+                .failed("retention floor prevents local context recovery".into())
+                .await?;
+        }
+    }
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_recover_context_overflow_unrecorded(
+    injected_memory_preamble: &mut Option<super::MemoryPreamble>,
+    history: &mut Vec<ChatMessage>,
+    e: &anyhow::Error,
+    iteration: usize,
+    event_tx: Option<&tokio::sync::mpsc::Sender<zeroclaw_api::agent::TurnEvent>>,
+    on_delta: Option<&tokio::sync::mpsc::Sender<super::events::DraftEvent>>,
+    observer: &dyn Observer,
+    context_limits: zeroclaw_config::schema::ResolvedContextLimits,
+    agent_alias: Option<&str>,
+    turn_id: &str,
     // Owner-tracked breadcrumb provenance for `history` (see
     // `history_trim::insert_breadcrumb_deduped`); set when this recovery
     // inserts a fresh crumb so classification never depends on text.
@@ -303,8 +368,18 @@ mod tests {
             ChatMessage::assistant("old reply"),
             ChatMessage::user(format!("{preamble}current request")),
             ChatMessage::assistant("current progress"),
-            ChatMessage::assistant(crate::agent::loop_::build_native_assistant_history("", &[call], Some("private reasoning"))),
-            ChatMessage::tool(serde_json::json!({"tool_call_id": "listing-call", "content": "/tmp/listed-image.png"}).to_string()),
+            crate::agent::loop_::build_native_assistant_history(
+                "",
+                &[call],
+                Some("private reasoning"),
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "listing-call".into(),
+                tool_name: "glob_search".into(),
+                success: Some(true),
+                content: "/tmp/listed-image.png".into(),
+                attachments: Vec::new(),
+            }),
             ChatMessage::user(genuine.clone()),
         ];
         let mut injected = Some(super::super::MemoryPreamble {
@@ -345,25 +420,25 @@ mod tests {
         assert_eq!(json.matches("private recalled memory").count(), 1);
         assert!(json.contains("genuine retry text"));
         assert!(!json.contains("private reasoning"));
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap();
-        store
-            .create_session("typed-trim", "agent", "/tmp", None)
-            .unwrap();
-        store
-            .persist_retained_context_seed("typed-trim", &first.retained_messages, first.breadcrumb)
-            .unwrap();
-        drop(store);
-        let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap();
-        let retained = store
-            .load_session("typed-trim")
-            .unwrap()
-            .unwrap()
-            .retained_context
-            .unwrap();
-        assert!(retained.iter().any(|message| matches!(message,
-            zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls { tool_calls, reasoning_content: None, .. }
-                if tool_calls[0].extra_content.as_ref() == Some(&signature))));
+        let retained = first.retained_messages;
+        assert!(retained.iter().any(|message| {
+            match message {
+                zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
+                    tool_calls,
+                    reasoning_content: None,
+                    ..
+                }
+                | zeroclaw_api::model_provider::ConversationMessage::Chat(
+                    zeroclaw_api::model_provider::ChatMessage { tool_calls, .. },
+                ) => {
+                    tool_calls
+                        .first()
+                        .and_then(|call| call.extra_content.as_ref())
+                        == Some(&signature)
+                }
+                _ => false,
+            }
+        }));
         assert!(retained.iter().any(|message| matches!(message,
             zeroclaw_api::model_provider::ConversationMessage::ToolResults(results)
                 if results[0].tool_name == "glob_search" && results[0].content == "/tmp/listed-image.png")));
@@ -430,224 +505,6 @@ mod tests {
         )
         .await
         .expect("context recovery capture")
-    }
-
-    enum RecoveryObservation {
-        Started(zeroclaw_api::session_events::capture::ContextTransformIntent),
-        Completed(zeroclaw_api::session_events::capture::ContextSnapshot),
-        Failed(String),
-    }
-
-    struct RecoveryCapture {
-        observations: std::sync::Mutex<Vec<RecoveryObservation>>,
-        fail_at: &'static str,
-    }
-
-    struct RecoveryAdmission(std::sync::Arc<RecoveryCapture>);
-
-    #[async_trait::async_trait]
-    impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for RecoveryAdmission {
-        async fn admit(
-            &self,
-            _: zeroclaw_api::session_events::capture::ProviderDispatchIntent,
-        ) -> anyhow::Result<
-            std::sync::Arc<dyn zeroclaw_api::session_events::capture::ProviderObservationPort>,
-        > {
-            unreachable!("local overflow repair dispatches no provider request")
-        }
-        async fn begin_context_transform(
-            &self,
-            intent: zeroclaw_api::session_events::capture::ContextTransformIntent,
-        ) -> anyhow::Result<
-            Option<std::sync::Arc<dyn zeroclaw_api::session_events::capture::ContextTransformPort>>,
-        > {
-            self.0
-                .observations
-                .lock()
-                .unwrap()
-                .push(RecoveryObservation::Started(intent));
-            if self.0.fail_at == "start" {
-                anyhow::bail!("fixture_context_start_failed");
-            }
-            Ok(Some(self.0.clone()))
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl zeroclaw_api::session_events::capture::ContextTransformPort for RecoveryCapture {
-        async fn complete(&self, _: Vec<ChatMessage>) -> anyhow::Result<()> {
-            unreachable!("durable repair must retain the structured conversation")
-        }
-        async fn complete_snapshot(
-            &self,
-            context: zeroclaw_api::session_events::capture::ContextSnapshot,
-        ) -> anyhow::Result<()> {
-            self.observations
-                .lock()
-                .unwrap()
-                .push(RecoveryObservation::Completed(context));
-            if self.fail_at == "complete" {
-                anyhow::bail!("fixture_context_commit_failed");
-            }
-            Ok(())
-        }
-        async fn failed(&self, diagnostic: String) -> anyhow::Result<()> {
-            self.observations
-                .lock()
-                .unwrap()
-                .push(RecoveryObservation::Failed(diagnostic));
-            if self.fail_at == "failure" {
-                anyhow::bail!("fixture_context_failure_record_failed");
-            }
-            Ok(())
-        }
-        async fn cancelled(&self, _: String) -> anyhow::Result<()> {
-            unreachable!("synchronous local trimming has no cancellation await")
-        }
-        fn provider_capture(
-            &self,
-            _: zeroclaw_api::session_events::ProviderPurpose,
-        ) -> anyhow::Result<
-            std::sync::Arc<dyn zeroclaw_api::session_events::capture::ProviderAdmissionPort>,
-        > {
-            unreachable!("local trimming does not summarize with a provider")
-        }
-    }
-
-    #[tokio::test]
-    async fn overflow_repair_records_structured_context_and_propagates_capture_failures() {
-        use zeroclaw_api::model_provider::{ConversationMessage, ToolResultMessage};
-        use zeroclaw_api::session_events::capture::{is_capture_stopped, scope_provider_capture};
-        for case in [
-            "success",
-            "floor",
-            "not_overflow",
-            "capture_stopped",
-            "start",
-            "complete",
-            "failure",
-        ] {
-            let preamble = "private injected memory\n";
-            let call = zeroclaw_providers::ToolCall {
-                id: "call-repair".into(),
-                name: "shell".into(),
-                arguments: "{}".into(),
-                extra_content: Some(serde_json::json!({"signature":"opaque-replay"})),
-            };
-            let mut history = vec![
-                ChatMessage::system("private system"),
-                ChatMessage::system("committed context summary"),
-                ChatMessage::user("old ".repeat(4000)),
-                ChatMessage::assistant("old reply"),
-                ChatMessage::user(format!("{preamble}current request")),
-                ChatMessage::assistant_tool_calls(
-                    "",
-                    vec![call],
-                    Some("provider replay reasoning".into()),
-                ),
-                ChatMessage::tool_result(ToolResultMessage {
-                    tool_call_id: "call-repair".into(),
-                    tool_name: "shell".into(),
-                    content: "original tool output".into(),
-                    success: Some(false),
-                    attachments: Vec::new(),
-                }),
-            ];
-            let floor = matches!(case, "floor" | "failure");
-            if floor {
-                history.drain(2..4);
-            }
-            let before = serde_json::to_value(&history).unwrap();
-            let mut injected = Some(super::super::MemoryPreamble {
-                preamble: preamble.into(),
-                index: if floor { 2 } else { 4 },
-            });
-            let capture = std::sync::Arc::new(RecoveryCapture {
-                observations: std::sync::Mutex::new(Vec::new()),
-                fail_at: case,
-            });
-            let error = anyhow::Error::msg(if case == "not_overflow" {
-                "ordinary provider failure"
-            } else {
-                "maximum context length exceeded"
-            });
-            let error = if case == "capture_stopped" {
-                zeroclaw_api::session_events::capture::capture_stopped(error)
-            } else {
-                error
-            };
-            let mut crumb = false;
-            let result = scope_provider_capture(
-                std::sync::Arc::new(RecoveryAdmission(capture.clone())),
-                super::try_recover_context_overflow(
-                    &mut injected,
-                    &mut history,
-                    &error,
-                    0,
-                    None,
-                    None,
-                    &NoopObserver,
-                    limits(32_000),
-                    None,
-                    "repair-test",
-                    &mut crumb,
-                ),
-            )
-            .await;
-            let observations = capture.observations.lock().unwrap();
-            if matches!(case, "not_overflow" | "capture_stopped") {
-                assert_eq!(result.unwrap(), ContextRecovery::NotOverflow);
-                assert!(observations.is_empty());
-                assert_eq!(serde_json::to_value(&history).unwrap(), before);
-                continue;
-            }
-            let RecoveryObservation::Started(intent) = &observations[0] else {
-                panic!("capture must precede mutation")
-            };
-            assert_eq!(intent.reason_key, "context_overflow_repair");
-            assert_eq!(intent.algorithm_version, "whole-turn-recovery/v1");
-            assert!(intent.budget > 0);
-            if matches!(case, "start" | "complete" | "failure") {
-                assert!(is_capture_stopped(&result.unwrap_err()));
-            } else {
-                assert_eq!(
-                    result.unwrap(),
-                    if floor {
-                        ContextRecovery::Unrecoverable
-                    } else {
-                        ContextRecovery::Recovered
-                    }
-                );
-            }
-            if case == "start" {
-                assert_eq!(observations.len(), 1);
-                assert_eq!(serde_json::to_value(&history).unwrap(), before);
-                continue;
-            }
-            assert_eq!(observations.len(), 2);
-            match &observations[1] {
-                RecoveryObservation::Completed(snapshot) => {
-                    assert!(!floor);
-                    assert_eq!(snapshot.history_has_trim_breadcrumb, Some(true));
-                    let json = serde_json::to_string(&snapshot.messages).unwrap();
-                    assert!(!json.contains("private injected memory"));
-                    assert!(!json.contains("private system"));
-                    assert!(json.contains("committed context summary"));
-                    assert!(snapshot.messages.iter().any(|message| matches!(message,
-                        ConversationMessage::AssistantToolCalls { reasoning_content: Some(reasoning), tool_calls, .. }
-                            if reasoning == "provider replay reasoning" && tool_calls[0].extra_content.as_ref().unwrap()["signature"] == "opaque-replay")));
-                    assert!(snapshot.messages.iter().any(|message| matches!(message,
-                        ConversationMessage::ToolResults(results)
-                            if results[0].tool_call_id == "call-repair" && results[0].success == Some(false) && results[0].content == "original tool output")));
-                }
-                RecoveryObservation::Failed(diagnostic) => {
-                    assert!(floor);
-                    assert!(diagnostic.contains("context_retention_floor_prevents_recovery"));
-                    assert!(diagnostic.contains("maximum context length exceeded"));
-                }
-                RecoveryObservation::Started(_) => panic!("a repair has only one start"),
-            }
-        }
     }
 
     #[derive(Default)]

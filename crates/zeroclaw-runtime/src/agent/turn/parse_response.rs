@@ -28,44 +28,12 @@ pub(crate) fn build_native_assistant_history(
     text: &str,
     tool_calls: &[ToolCall],
     reasoning_content: Option<&str>,
-) -> String {
-    let calls_json: Vec<serde_json::Value> = tool_calls
-        .iter()
-        .map(|tc| {
-            let mut call = serde_json::Map::from_iter([
-                ("id".to_string(), serde_json::json!(tc.id)),
-                ("name".to_string(), serde_json::json!(tc.name)),
-                ("arguments".to_string(), serde_json::json!(tc.arguments)),
-            ]);
-            if let Some(extra_content) = &tc.extra_content {
-                call.insert("extra_content".to_string(), extra_content.clone());
-            }
-            serde_json::Value::Object(call)
-        })
-        .collect();
-
-    let content = if text.trim().is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(text.trim().to_string())
-    };
-
-    let mut obj = serde_json::Map::from_iter([
-        ("content".to_string(), content),
-        (
-            "tool_calls".to_string(),
-            serde_json::Value::Array(calls_json),
-        ),
-    ]);
-
-    if let Some(rc) = reasoning_content {
-        obj.insert(
-            "reasoning_content".to_string(),
-            serde_json::Value::String(rc.to_string()),
-        );
-    }
-
-    serde_json::Value::Object(obj).to_string()
+) -> ChatMessage {
+    ChatMessage::assistant_tool_calls(
+        text.trim(),
+        tool_calls.to_vec(),
+        reasoning_content.map(str::to_owned),
+    )
 }
 
 pub(crate) fn resolve_display_text(
@@ -509,7 +477,7 @@ mod tests {
             None,
         );
 
-        let value = serde_json::from_str::<serde_json::Value>(&history).unwrap();
+        let value = serde_json::to_value(&history).unwrap();
         assert_eq!(
             value["tool_calls"][0]["extra_content"],
             serde_json::json!({"google": {"thought_signature": "sig_1"}})
@@ -647,6 +615,7 @@ mod argument_preservation_tests {
         };
         let resp = if native {
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: String::new(),
@@ -660,6 +629,7 @@ mod argument_preservation_tests {
             }
         } else {
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(format!(
                     "<tool_call>{}</tool_call>",
                     json!({"name": name, "arguments": arguments})
@@ -1028,6 +998,7 @@ mod cost_usd_regression_tests {
             crate::cost::CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 tmpdir.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -1083,6 +1054,7 @@ mod cost_usd_regression_tests {
         };
 
         let resp = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("hello".to_string()),
             tool_calls: vec![],
             usage: Some(TokenUsage {
@@ -1242,6 +1214,7 @@ mod cost_usd_regression_tests {
             "served.provider",
             "served-model",
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(
                     "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}</tool_call>"
                         .to_string(),

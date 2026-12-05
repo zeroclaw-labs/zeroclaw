@@ -1,0 +1,184 @@
+//! Local CLI composition. The CLI is the authenticated shared operator;
+//! remote/channel identities must enter through their own admission owner.
+use super::{AppendError, Arc, Path, SessionCoordinator, SessionEventStore, open_event_store};
+use zeroclaw_api::principal::PrincipalId;
+use zeroclaw_api::session_events::capture::SessionExecutionPort;
+use zeroclaw_api::session_events::{
+    AppendRequest, BranchId, CaptureMode, Digest, EventActor, EventCursor, EventData, EventKind,
+    PayloadRecord, SessionEvent, SessionStreamId, StoredPayloadRef,
+};
+use zeroclaw_infra::session_events::installation::{
+    InstallationGuard, NativeBackend, creation_source,
+};
+use zeroclaw_kernel::session::SessionError;
+use zeroclaw_kernel::session::engine::EngineSession;
+use zeroclaw_runtime::live_config_authority::AgentExecutionCapability;
+
+use zeroclaw_runtime::live_config_authority::AgentHistoryAuthority as CliAuthority;
+
+struct CliSession {
+    owner: Arc<SessionCoordinator>,
+    authority: Arc<CliAuthority>,
+    branch: BranchId,
+}
+
+/// Create one native family for an unpersisted CLI conversation. Creation is
+/// fenced before publication; no legacy message writer is enabled for it.
+pub async fn new_cli_session(
+    data_dir: &Path,
+    backend: &str,
+    alias: &str,
+    capability: AgentExecutionCapability,
+) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
+    open_cli_session(data_dir, backend, alias, capability, None).await
+}
+
+pub async fn open_cli_session(
+    data_dir: &Path,
+    backend: &str,
+    alias: &str,
+    capability: AgentExecutionCapability,
+    state_file: Option<&Path>,
+) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
+    use zeroclaw_infra::session_events::cli_state::{CliStateBinding, CliStateGuard};
+    use zeroclaw_infra::session_events::import::{
+        LegacyImport, LegacySnapshot, import_legacy_snapshot,
+    };
+    use zeroclaw_infra::session_events::scoped::ScopedEventStore;
+    let data_dir = data_dir.to_owned();
+    let alias = alias.to_owned();
+    let persistent = state_file.is_some();
+    let state_file = state_file.map(Path::to_owned);
+    let backend = match backend {
+        "sqlite" => NativeBackend::Sqlite,
+        "jsonl" => NativeBackend::Jsonl,
+        _ => anyhow::bail!("unsupported native session backend"),
+    };
+    capability.admit(&alias)?.revalidate()?;
+    let session = tokio::task::spawn_blocking(move || -> anyhow::Result<CliSession> {
+        std::fs::create_dir_all(&data_dir)?;
+        let data_dir = std::fs::canonicalize(&data_dir)?;
+        let mut lease = state_file.as_deref().map(CliStateGuard::acquire).transpose()?;
+        let identity = if let Some(lease) = &lease {
+            format!("cli-state-{}", Digest::from_bytes(&zeroclaw_api::session_events::canonical_json(
+                &serde_json::json!({"path":lease.path(),"agent":alias}),
+            )?).as_str())
+        } else { SessionStreamId::new().to_string() };
+        let family = format!("cli-{alias}-{identity}");
+        let stream = SessionStreamId::from_key(family.clone())?;
+        let branch = BranchId::parse(format!("branch-{stream}"))?;
+        let session_id = zeroclaw_api::session_events::SessionId::parse(family.clone())?;
+        zeroclaw_infra::session_events::upgrade::upgrade_installation(&data_dir, backend, |channel| {
+            zeroclaw_session_host::legacy_session_owner(&capability.config_handle().read(), channel)
+        })?;
+        let published = {
+            let installation = InstallationGuard::acquire(&data_dir.join("sessions"))?;
+            anyhow::ensure!(installation.active()?.0 == backend, "CLI session backend changed");
+            {
+                let store = open_event_store(&data_dir, backend.name())?;
+                store.head(&stream)?.sequence != 0
+            }
+        };
+        if let Some(lease) = &mut lease {
+            anyhow::ensure!(published || !lease.has_backup()?, "CLI backup has no matching family in this installation");
+            lease.bind(CliStateBinding {version:1, data_dir:data_dir.clone(), session_id:family.clone()})?;
+        }
+        let legacy = !published && lease.as_ref().is_some_and(|lease| lease.path().exists());
+        if legacy {
+            let state_path = lease.as_ref().ok_or_else(|| anyhow::Error::msg("CLI legacy import lease missing"))?.path().to_owned();
+            let imported = import_legacy_snapshot(&data_dir, LegacyImport {
+                family:&family, creation_source:"cli", owning_agent:&alias, target:backend, stream, branch:branch.clone(),
+                session:session_id.clone(), source_kind:"cli-state-json",
+            }, || {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)] {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let file = options.open(&state_path).map_err(|error| AppendError::StorageUnavailable(error.to_string()))?;
+                if !file.metadata().map_err(|error| AppendError::StorageUnavailable(error.to_string()))?.is_file() {
+                    return Err(AppendError::StorageUnavailable("CLI source is not a regular file".into()));
+                }
+                let state: zeroclaw_runtime::agent::history::InteractiveSessionState = serde_json::from_reader(std::io::BufReader::new(file))
+                    .map_err(|error| AppendError::Corrupt(error.to_string()))?;
+                let crumb = if state.version >= 2 {Some(state.history_has_trim_breadcrumb)} else {
+                    state.history.iter().find(|message| message.role != "system")
+                        .map(|message| zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&message.content))
+                };
+                Ok(LegacySnapshot {messages:state.history.into_iter().map(|message| zeroclaw_infra::session_events::import::TimestampedMessage { message, created_at: None }).collect(), history_has_trim_breadcrumb:crumb, metadata:vec![]})
+            })?;
+            anyhow::ensure!(imported == stream, "CLI import identity differs from path binding");
+        } else if !published {
+            let installation = InstallationGuard::acquire(&data_dir.join("sessions"))?;
+            anyhow::ensure!(installation.active()?.0 == backend, "CLI session backend changed");
+            let store = open_event_store(&data_dir, match backend {NativeBackend::Sqlite=>"sqlite", NativeBackend::Jsonl=>"jsonl"})?;
+            let key = format!("native-family-create:{stream}");
+            if store.lookup_receipt(&stream, &key)?.is_none() {
+                let mut root = SessionEvent::typed(stream, EventData::SessionStarted {
+                    session_id:session_id.clone(),
+                    owning_agent:alias.clone(), capture_mode:CaptureMode::Native,
+                    owner_principal_id:Some(PrincipalId::shared_operator()),
+                }, EventActor::Principal {principal_id:PrincipalId::shared_operator().0})?;
+                root.branch_id=Some(branch.clone());
+                let context_payload=PayloadRecord::json("session.context/v1", &serde_json::json!({"messages":[],"history_has_trim_breadcrumb":false}))?;
+                let mut context=SessionEvent::typed(stream, EventData::ContextProjectionCreated {
+                    source_ranges:vec![], summary_ref:None, budget:0, reason_key:"initial_context".into(),
+                    algorithm_version:"native-cli/v1".into(), result_ref:StoredPayloadRef::from(&context_payload),
+                    summary_source_refs:vec![], transform_started_event_id:None,
+                }, EventActor::default())?;
+                context.branch_id=Some(branch.clone());
+                let (source, source_payload) = creation_source(stream, "cli")?;
+                SessionCoordinator::new(Arc::clone(&store)).append(AppendRequest {
+                    stream_id: stream, expected_head:EventCursor::beginning(stream), idempotency_key:key.clone(),
+                    events:vec![root,source,context], payloads:vec![context_payload,source_payload], erasure_reference_commitment:None,
+                })?;
+            }
+            drop(installation);
+        }
+        if let Some(lease) = &lease {
+            zeroclaw_infra::session_events::upgrade::archive_path(lease.path(), "backup")?;
+            lease.finish_archive()?;
+        }
+        let store: Arc<dyn SessionEventStore> = match lease {
+            Some(lease) => Arc::new(ScopedEventStore::open_with_cli_lease(&data_dir, &family, Arc::new(lease))?),
+            None => Arc::new(ScopedEventStore::open_with_execution_lease(&data_dir, &family, Arc::new(zeroclaw_infra::session_events::ownership::SessionExecutionLease::acquire(&data_dir,&family)?))?),
+        };
+        let page=store.read_page(&stream,&EventCursor::beginning(stream),None,4)?;
+        anyhow::ensure!(matches!(page.events.first().map(|event|&event.body.data),Some(EventData::SessionStarted {owning_agent,..}) if owning_agent==&alias),"CLI persisted owning agent differs");
+        anyhow::ensure!(store.read_latest_event(&stream, &branch, None, &EventKind::ContextProjectionCreated)?.is_some(),"CLI initial context missing");
+        Ok(CliSession {owner:Arc::new(SessionCoordinator::new(store).with_search(Arc::new(zeroclaw_infra::session_events::search::FullTextSearch))),authority:Arc::new(CliAuthority {admission:capability.admit(&alias)?.into(),actor:EventActor::Principal {principal_id:PrincipalId::shared_operator().0},stream,origin:zeroclaw_api::ingress::TurnOrigin::Interactive,parent_alias:None}),branch})
+    }).await??;
+    // The exclusive path lease is retained by the store itself. Acquisition
+    // proves every prior coordinator/commit worker/observer has released it.
+    if persistent {
+        session
+            .owner
+            .recover_session(session.authority.stream, Arc::new(CliOwnershipRecovery))
+            .await?;
+    }
+    Ok(Arc::new(EngineSession::new(
+        session.owner,
+        session.authority.stream,
+        session.branch,
+        PrincipalId::shared_operator(),
+        session.authority,
+    )))
+}
+struct CliOwnershipRecovery;
+impl zeroclaw_kernel::session::recovery::StreamExecutionLossVerifier for CliOwnershipRecovery {
+    fn verify_stream_loss(
+        &self,
+        stream: &SessionStreamId,
+        through: &EventCursor,
+    ) -> Result<PayloadRecord, SessionError> {
+        Ok(PayloadRecord::json(
+            "session.evidence/v1",
+            &serde_json::json!({
+                "source":"exclusive_cli_path_lease","stream":stream,"through":through,
+                "reason_key":"prior_cli_writer_handles_released","owner_exit_cause":"unknown",
+            }),
+        )
+        .map_err(AppendError::from)?)
+    }
+}

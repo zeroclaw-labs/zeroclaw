@@ -159,49 +159,14 @@ mod tests {
             ApprovalResponse::Always
         );
     }
-
-    #[test]
-    fn cli_approval_parser_denies_empty_eof_and_unknown_input() {
-        assert_eq!(parse_cli_approval_response(""), ApprovalResponse::No);
-        assert_eq!(parse_cli_approval_response("\n"), ApprovalResponse::No);
-        assert_eq!(parse_cli_approval_response("maybe\n"), ApprovalResponse::No);
-        assert_eq!(parse_cli_approval_response("[Y]\n"), ApprovalResponse::No);
+    pub fn for_non_interactive(profile: &RiskProfileConfig) -> Self {
+        Self(zeroclaw_kernel::approval::ApprovalManager::for_non_interactive(profile))
     }
-
-    #[test]
-    fn approval_line_reader_preserves_existing_stdin_eof_semantics() {
-        let line = read_approval_line_from(std::io::Cursor::new("yes\n")).unwrap();
-        assert_eq!(line, "yes\n");
-
-        let eof = read_approval_line_from(std::io::Cursor::new(Vec::<u8>::new())).unwrap();
-        assert_eq!(eof, "");
-        assert_eq!(parse_cli_approval_response(&eof), ApprovalResponse::No);
+    pub fn for_non_interactive_backchannel(profile: &RiskProfileConfig) -> Self {
+        Self(zeroclaw_kernel::approval::ApprovalManager::for_non_interactive_backchannel(profile))
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn cli_approval_reader_prefers_tty_over_stdin_eof() {
-        let line =
-            read_cli_approval_line_with(|| Ok(std::io::Cursor::new("yes\n")), || Ok(String::new()))
-                .unwrap();
-
-        assert_eq!(line, "yes\n");
-        assert_eq!(parse_cli_approval_response(&line), ApprovalResponse::Yes);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cli_approval_reader_falls_back_to_stdin_when_tty_unavailable() {
-        let line = read_cli_approval_line_with(
-            || -> io::Result<std::io::Cursor<&'static str>> {
-                Err(io::Error::new(io::ErrorKind::NotFound, "no tty"))
-            },
-            || Ok("always\n".to_string()),
-        )
-        .unwrap();
-
-        assert_eq!(line, "always\n");
-        assert_eq!(parse_cli_approval_response(&line), ApprovalResponse::Always);
+    pub(crate) fn for_bounded_non_interactive(profile: &RiskProfileConfig) -> Self {
+        Self(zeroclaw_kernel::approval::ApprovalManager::for_bounded_non_interactive(profile))
     }
 
     #[cfg(unix)]

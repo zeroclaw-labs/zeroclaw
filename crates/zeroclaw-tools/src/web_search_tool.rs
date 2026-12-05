@@ -4248,7 +4248,8 @@ mod tests {
         ] {
             assert!(rendering.contains(ANYSEARCH_CONFIG_PARSE_ERROR));
             assert!(!rendering.contains(secret));
-            assert!(!rendering.contains("anysearch_api_key"));
+            // Debug backtraces may name resolve_anysearch_api_key, but never the source line.
+            assert!(!rendering.contains("anysearch_api_key ="));
         }
 
         let end_to_end_error = tool

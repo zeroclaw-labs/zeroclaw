@@ -25,7 +25,7 @@ thiserror = "2.0"
 tokio = { version = "1.50", default-features = false, features = ["sync", "process", "macros", "rt", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-uuid = { version = "1.22", default-features = false, features = ["serde", "v4"] }
+uuid = { version = "1.22", default-features = false, features = ["serde", "v4", "std"] }
 
 [features]
 default = ["schema-export"]

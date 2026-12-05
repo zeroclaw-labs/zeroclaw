@@ -58,6 +58,7 @@ impl ModelProvider for ScriptedModelProvider {
         let mut guard = self.responses.lock().unwrap();
         if guard.is_empty() {
             return Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -390,6 +391,7 @@ fn build_agent_with_config(
 /// Helper: create a ChatResponse with tool calls (native format).
 fn tool_response(calls: Vec<ToolCall>) -> ChatResponse {
     ChatResponse {
+        output_blocks: Vec::new(),
         text: Some(String::new()),
         tool_calls: calls,
         usage: None,
@@ -401,6 +403,7 @@ fn tool_response(calls: Vec<ToolCall>) -> ChatResponse {
 /// Helper: create a plain text ChatResponse.
 fn text_response(text: &str) -> ChatResponse {
     ChatResponse {
+        output_blocks: Vec::new(),
         text: Some(text.into()),
         tool_calls: vec![],
         usage: None,
@@ -412,6 +415,7 @@ fn text_response(text: &str) -> ChatResponse {
 /// Helper: create an XML-style tool call response.
 fn xml_tool_response(name: &str, args: &str) -> ChatResponse {
     ChatResponse {
+        output_blocks: Vec::new(),
         text: Some(format!(
             "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>"
         )),
@@ -892,6 +896,7 @@ async fn xml_dispatcher_does_not_send_tool_specs() {
 #[tokio::test]
 async fn turn_rejects_empty_text_response() {
     let model_provider = Box::new(ScriptedModelProvider::new(vec![ChatResponse {
+        output_blocks: Vec::new(),
         text: Some(String::new()),
         tool_calls: vec![],
         usage: None,
@@ -914,6 +919,7 @@ async fn turn_rejects_empty_text_response() {
 #[tokio::test]
 async fn turn_rejects_none_text_response() {
     let model_provider = Box::new(ScriptedModelProvider::new(vec![ChatResponse {
+        output_blocks: Vec::new(),
         text: None,
         tool_calls: vec![],
         usage: None,
@@ -941,6 +947,7 @@ async fn turn_rejects_think_tag_only_response_and_records_usage() {
     };
 
     let model_provider = Box::new(ScriptedModelProvider::new(vec![ChatResponse {
+        output_blocks: Vec::new(),
         text: Some("<think>internal reasoning</think>".to_string()),
         tool_calls: vec![],
         usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -981,6 +988,7 @@ async fn turn_rejects_think_tag_only_response_and_records_usage() {
 async fn turn_preserves_text_alongside_tool_calls() {
     let model_provider = Box::new(ScriptedModelProvider::new(vec![
         ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("Let me check...".into()),
             tool_calls: vec![ToolCall {
                 id: "tc1".into(),
@@ -1420,6 +1428,8 @@ fn conversation_message_serialization_roundtrip() {
             reasoning_content: None,
         },
         ConversationMessage::ToolResults(vec![ToolResultMessage {
+            success: None,
+            attachments: Vec::new(),
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
@@ -1484,6 +1494,8 @@ fn xml_dispatcher_converts_history_to_provider_messages() {
             reasoning_content: None,
         },
         ConversationMessage::ToolResults(vec![ToolResultMessage {
+            success: None,
+            attachments: Vec::new(),
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
@@ -1515,6 +1527,8 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
     let dispatcher = NativeToolDispatcher;
     let history = vec![ConversationMessage::ToolResults(vec![
         ToolResultMessage {
+            success: None,
+            attachments: Vec::new(),
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {}", image_path.display().to_string()),
             tool_name: String::new(),
@@ -1523,6 +1537,8 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
             attachments: Vec::new(),
         },
         ToolResultMessage {
+            success: None,
+            attachments: Vec::new(),
             tool_call_id: "tc2".into(),
             content: "output2".into(),
             tool_name: String::new(),

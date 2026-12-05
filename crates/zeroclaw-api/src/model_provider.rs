@@ -358,6 +358,48 @@ impl ChatMessage {
         self
     }
 
+    pub fn append_note(&mut self, note: &str) {
+        if !self.content.is_empty() {
+            self.content.push_str("\n\n");
+        }
+        self.content.push_str(note);
+    }
+
+    /// Text population used by context budgeting, including typed tool fields.
+    pub fn context_text_bytes(&self) -> usize {
+        self.content.len()
+            // Reserve an approximate provider-rendered date envelope while
+            // keeping its text out of durable context.
+            + if self.role == "user" && self.timestamp.is_some() { 64 } else { 0 }
+            + self.reasoning_content.as_ref().map_or(0, String::len)
+            + self
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    call.id.len()
+                        + call.name.len()
+                        + call.arguments.len()
+                        + call
+                            .extra_content
+                            .as_ref()
+                            .map_or(0, |value| value.to_string().len())
+                })
+                .sum::<usize>()
+            + self.tool_result.as_ref().map_or(0, |result| {
+                result.tool_call_id.len() + result.tool_name.len()
+            })
+    }
+
+    pub fn with_attachments(mut self, attachments: Vec<crate::media::AttachmentReference>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+
+    pub fn with_timestamp(mut self, timestamp: i64) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
+
     pub fn pruned_tool_exchange_summary(tool_count: usize) -> String {
         format!(
             "{PRUNED_TOOL_EXCHANGE_SUMMARY_PREFIX} {tool_count} tool call(s) — {PRUNED_TOOL_EXCHANGE_SUMMARY_SUFFIX}"
@@ -413,18 +455,6 @@ impl ChatMessage {
         }
         if drop_to > first_non_system {
             messages.drain(first_non_system..drop_to);
-        }
-    }
-
-    pub fn tool(content: impl Into<String>) -> Self {
-        Self {
-            role: "tool".into(),
-            content: content.into(),
-            timestamp: None,
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_result: None,
-            reasoning_content: None,
         }
     }
 }
@@ -1025,6 +1055,13 @@ pub enum StreamEvent {
     Final,
 }
 
+/// Native protocol coordinates, distinct from final response array indices.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProviderContentPosition {
+    pub output_index: u64,
+    pub content_index: Option<u64>,
+}
+
 impl StreamEvent {
     pub fn from_chunk(chunk: StreamChunk) -> Self {
         if chunk.is_final {
@@ -1614,6 +1651,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
                 .chat_with_history(&modified_messages, model, temperature)
                 .await?;
             let response = ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1629,6 +1667,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
             .chat_with_history(request.messages, model, temperature)
             .await?;
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(text),
             tool_calls: Vec::new(),
             usage: None,
@@ -1666,6 +1705,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
     ) -> anyhow::Result<ChatResponse> {
         let text = self.chat_with_history(messages, model, temperature).await?;
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(text),
             tool_calls: Vec::new(),
             usage: None,
@@ -1806,6 +1846,14 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
             options,
             policy,
         )
+    }
+
+    fn dispatch_reference(&self) -> &str {
+        self.as_ref().dispatch_reference()
+    }
+
+    fn is_dispatch_composite(&self) -> bool {
+        self.as_ref().is_dispatch_composite()
     }
 
     async fn chat_with_system_with_sampling(
@@ -2181,6 +2229,8 @@ mod sampling_input_tests {
             sampling: CallSampling,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
+
                 text: Some(format!("{:?}", sampling.resolve_for(Some("backup")))),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -2250,11 +2300,46 @@ mod sampling_input_tests {
 
 #[cfg(test)]
 mod turn_order_tests {
-    use super::{ChatMessage, ChatResponse, ToolCall};
+    use super::{
+        ChatMessage, ChatResponse, ProviderMediaSource, ProviderOutputBlock, ToolCall,
+        ToolResultMessage,
+    };
+
+    #[test]
+    fn structured_output_obeys_terminal_content_semantics() {
+        let mut response = ChatResponse {
+            text: None,
+            output_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        };
+        for text in [
+            " \n\t",
+            "<think>private reasoning</think> ",
+            "<think>unfinished",
+        ] {
+            response.output_blocks = vec![ProviderOutputBlock::Text { text: text.into() }];
+            assert!(response.is_semantically_empty_terminal(), "{text}");
+        }
+        response.output_blocks = vec![ProviderOutputBlock::Text {
+            text: "answer".into(),
+        }];
+        assert!(!response.is_semantically_empty_terminal());
+        response.output_blocks = vec![ProviderOutputBlock::Media {
+            media_type: "image".into(),
+            format: Some("image/png".into()),
+            source: ProviderMediaSource::Bytes {
+                bytes: vec![1, 2, 3],
+            },
+        }];
+        assert!(!response.is_semantically_empty_terminal());
+    }
 
     #[test]
     fn semantic_empty_terminal_ignores_reasoning_content() {
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("  \n".to_string()),
             tool_calls: Vec::new(),
             usage: None,
@@ -2268,6 +2353,7 @@ mod turn_order_tests {
     #[test]
     fn semantic_empty_terminal_uses_display_text_after_think_tag_stripping() {
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("<think>internal reasoning</think>".to_string()),
             tool_calls: Vec::new(),
             usage: None,
@@ -2281,6 +2367,7 @@ mod turn_order_tests {
     #[test]
     fn semantic_empty_terminal_keeps_tool_only_response_valid() {
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls: vec![ToolCall {
                 id: "call_1".to_string(),
@@ -2299,6 +2386,7 @@ mod turn_order_tests {
     #[test]
     fn text_response_is_not_semantically_empty() {
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("done".to_string()),
             tool_calls: Vec::new(),
             usage: None,
@@ -2312,6 +2400,7 @@ mod turn_order_tests {
     #[test]
     fn tool_only_response_is_not_semantically_empty() {
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls: vec![ToolCall {
                 id: "call_1".to_string(),
@@ -2332,7 +2421,13 @@ mod turn_order_tests {
         let mut msgs = vec![
             ChatMessage::system("sys"),
             ChatMessage::assistant("[tool_call] fire"),
-            ChatMessage::tool("result"),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "orphan".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                content: "result".into(),
+                attachments: Vec::new(),
+            }),
             ChatMessage::user("actual user"),
         ];
         ChatMessage::sanitize_leading_turn_order(&mut msgs);
@@ -2343,7 +2438,16 @@ mod turn_order_tests {
 
     #[test]
     fn drops_leading_orphan_tool_turn() {
-        let mut msgs = vec![ChatMessage::tool("orphan result"), ChatMessage::user("hi")];
+        let mut msgs = vec![
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "orphan".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                content: "orphan result".into(),
+                attachments: Vec::new(),
+            }),
+            ChatMessage::user("hi"),
+        ];
         ChatMessage::sanitize_leading_turn_order(&mut msgs);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, "user");
@@ -2355,7 +2459,13 @@ mod turn_order_tests {
             ChatMessage::system("sys"),
             ChatMessage::user("q"),
             ChatMessage::assistant("[tool_call] x"),
-            ChatMessage::tool("r"),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "call".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                content: "r".into(),
+                attachments: Vec::new(),
+            }),
             ChatMessage::assistant("done"),
         ];
         let before = msgs.clone();
@@ -2369,7 +2479,13 @@ mod turn_order_tests {
         let mut msgs = vec![
             ChatMessage::system("sys"),
             ChatMessage::assistant("[tool_call] x"),
-            ChatMessage::tool("r"),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "call".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                content: "r".into(),
+                attachments: Vec::new(),
+            }),
         ];
         ChatMessage::sanitize_leading_turn_order(&mut msgs);
         assert_eq!(msgs.len(), 1);
@@ -2400,6 +2516,7 @@ mod projected_entry_count_tests {
 
     fn result(id: &str) -> ToolResultMessage {
         ToolResultMessage {
+            success: None,
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),

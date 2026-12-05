@@ -64,6 +64,11 @@ impl PendingComponents {
         (entry.created.elapsed() < COMPONENT_TTL).then_some(entry.intent)
     }
 
+    pub(crate) fn get(&mut self, custom_id: &str) -> Option<&ComponentIntent> {
+        self.sweep();
+        self.entries.get(custom_id).map(|entry| &entry.intent)
+    }
+
     /// Consume a live intent only when the caller's synchronous predicate
     /// matches. This preserves a registered component when an async
     /// destination check rejects the click.

@@ -47,8 +47,9 @@ struct ApprovalBinding {
 struct PendingApproval {
     registration_id: uuid::Uuid,
     responder: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
-    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
+
     binding: ApprovalBinding,
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -152,10 +153,10 @@ async fn register_pending_approval(binding: ApprovalBinding) -> PendingApprovalR
             let registration_id = uuid::Uuid::new_v4();
             let (responder, receiver) = tokio::sync::oneshot::channel();
             slot.insert(PendingApproval {
-                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 registration_id,
                 responder,
                 binding: binding.clone(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
             });
             drop(pending);
 
@@ -871,15 +872,16 @@ impl WhatsAppWebChannel {
         event: &wacore::types::events::Event,
         client: &whatsapp_rust::Client,
         context: &WhatsAppInboundContext,
-    ) {
+    ) -> Result<()> {
         let wacore::types::events::Event::Messages(batch) = event else {
-            return;
+            return Ok(());
         };
 
         for inbound in batch.messages.iter() {
             Self::handle_one_inbound_message(&inbound.message, &inbound.info, client, context)
-                .await;
+                .await?;
         }
+        Ok(())
     }
 
     #[cfg(feature = "whatsapp-web")]
@@ -1703,7 +1705,7 @@ impl WhatsAppWebChannel {
             file_name,
             data,
             mime_type,
-            marker: None,
+            reference: None,
         });
     }
 
@@ -1812,6 +1814,21 @@ impl WhatsAppWebChannel {
     }
 
     #[cfg(feature = "whatsapp-web")]
+    async fn collect_inbound_attachments(
+        client: &whatsapp_rust::Client,
+        msg: &waproto::whatsapp::Message,
+        include_audio: bool,
+    ) -> Vec<MediaAttachment> {
+        let mut attachments = Vec::new();
+        Self::collect_media_attachments(client, msg, "", include_audio, &mut attachments).await;
+        if let Some(quoted) = Self::extract_quoted_message(msg) {
+            Self::collect_media_attachments(client, quoted, "quoted-", true, &mut attachments)
+                .await;
+        }
+        attachments
+    }
+
+    #[cfg(feature = "whatsapp-web")]
     fn media_fallback_content(content: String, msg: &waproto::whatsapp::Message) -> String {
         if !content.is_empty() {
             return content;
@@ -1820,17 +1837,12 @@ impl WhatsAppWebChannel {
         use wacore::proto_helpers::MessageExt;
         let base = msg.get_base_message();
 
-        if base.sticker_message.is_set() {
-            return "[Sticker]".to_string();
-        }
-        if base.image_message.is_set() {
-            return "[Image]".to_string();
-        }
-        if base.video_message.is_set() {
-            return "[Video]".to_string();
-        }
-        if base.document_message.is_set() {
-            return "[Document]".to_string();
+        if base.sticker_message.is_set()
+            || base.image_message.is_set()
+            || base.video_message.is_set()
+            || base.document_message.is_set()
+        {
+            return String::new();
         }
         if let Some(loc) = base.location_message.as_option() {
             // Live locations are silently ignored — they stream
@@ -2155,10 +2167,10 @@ impl WhatsAppWebChannel {
     }
 
     #[cfg(feature = "whatsapp-web")]
-    async fn send_media_marker(
+    async fn send_media_attachment(
         client: &whatsapp_rust::Client,
         to: &wacore_binary::jid::Jid,
-        marker: &WhatsAppMediaMarker,
+        marker: &WhatsAppMediaAttachment,
         path: &Path,
         document_thumbnails: bool,
     ) -> Result<()> {
@@ -3119,17 +3131,6 @@ fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(feature = "whatsapp-web")]
 impl WhatsAppMediaKind {
-    fn from_marker(kind: &str) -> Option<Self> {
-        match kind {
-            "IMAGE" | "PHOTO" => Some(Self::Image),
-            "DOCUMENT" | "FILE" => Some(Self::Document),
-            "VIDEO" => Some(Self::Video),
-            "AUDIO" => Some(Self::Audio),
-            "VOICE" => Some(Self::Voice),
-            _ => None,
-        }
-    }
-
     fn media_type(self) -> wacore::download::MediaType {
         match self {
             Self::Image => wacore::download::MediaType::Image,
@@ -3181,7 +3182,7 @@ impl WhatsAppMediaKind {
 
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WhatsAppMediaMarker {
+struct WhatsAppMediaAttachment {
     kind: WhatsAppMediaKind,
     /// Path-like target resolved against the workspace before upload.
     target: String,
@@ -3192,21 +3193,13 @@ use crate::util::WhatsAppLocation;
 
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, PartialEq)]
-enum WhatsAppMarker {
-    Media(WhatsAppMediaMarker),
-    Location(String),
+enum WhatsAppOutboundAttachment {
+    Media(WhatsAppMediaAttachment),
+    Location(WhatsAppLocation),
 }
 
 #[cfg(feature = "whatsapp-web")]
-impl WhatsAppMarker {
-    fn from_shared_marker(kind: String, target: String) -> Option<Self> {
-        if kind.eq_ignore_ascii_case("LOCATION") {
-            return Some(Self::Location(target));
-        }
-        let kind = WhatsAppMediaKind::from_marker(&kind)?;
-        Some(Self::Media(WhatsAppMediaMarker { kind, target }))
-    }
-
+impl WhatsAppOutboundAttachment {
     /// Short label for structured logs.
     fn kind_label(&self) -> String {
         match self {
@@ -3218,20 +3211,20 @@ impl WhatsAppMarker {
 
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WhatsAppMarkerFailure {
+enum WhatsAppAttachmentFailure {
     Refused,
     Failed,
 }
 
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug)]
-enum WhatsAppMarkerError {
+enum WhatsAppAttachmentError {
     Refused(anyhow::Error),
     Failed(anyhow::Error),
 }
 
 #[cfg(feature = "whatsapp-web")]
-impl std::fmt::Display for WhatsAppMarkerError {
+impl std::fmt::Display for WhatsAppAttachmentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(err) | Self::Failed(err) => write!(f, "{err}"),
@@ -3240,23 +3233,23 @@ impl std::fmt::Display for WhatsAppMarkerError {
 }
 
 #[cfg(feature = "whatsapp-web")]
-impl WhatsAppMarkerError {
-    fn kind(&self) -> WhatsAppMarkerFailure {
+impl WhatsAppAttachmentError {
+    fn kind(&self) -> WhatsAppAttachmentFailure {
         match self {
-            Self::Refused(_) => WhatsAppMarkerFailure::Refused,
-            Self::Failed(_) => WhatsAppMarkerFailure::Failed,
+            Self::Refused(_) => WhatsAppAttachmentFailure::Refused,
+            Self::Failed(_) => WhatsAppAttachmentFailure::Failed,
         }
     }
 }
 
 #[cfg(feature = "whatsapp-web")]
-fn validate_whatsapp_marker_target(
+fn validate_whatsapp_attachment_target(
     target: &str,
     workspace_dir: Option<&Path>,
-) -> std::result::Result<PathBuf, WhatsAppMarkerError> {
+) -> std::result::Result<PathBuf, WhatsAppAttachmentError> {
     if target.starts_with("http://") || target.starts_with("https://") {
-        return Err(WhatsAppMarkerError::Refused(anyhow::Error::msg(
-            "WhatsApp Web media markers currently accept local workspace files only",
+        return Err(WhatsAppAttachmentError::Refused(anyhow::Error::msg(
+            "WhatsApp Web media references currently accept local workspace files only",
         )));
     }
     let disallowed_scheme = if target.starts_with("data:") {
@@ -3276,7 +3269,7 @@ fn validate_whatsapp_marker_target(
                 .with_attrs(::serde_json::json!({"scheme": scheme})),
             "whatsapp-web: marker target uses disallowed scheme"
         );
-        return Err(WhatsAppMarkerError::Refused(anyhow::Error::msg(
+        return Err(WhatsAppAttachmentError::Refused(anyhow::Error::msg(
             "WhatsApp Web marker target uses a disallowed scheme",
         )));
     }
@@ -3289,13 +3282,13 @@ fn validate_whatsapp_marker_target(
                 .with_attrs(::serde_json::json!({"reason": "no_workspace_dir"})),
             "whatsapp-web: local marker target has no workspace_dir"
         );
-        WhatsAppMarkerError::Refused(anyhow::Error::msg(
+        WhatsAppAttachmentError::Refused(anyhow::Error::msg(
             "WhatsApp Web channel was started without a workspace_dir",
         ))
     })?;
     let workspace_canon = std::fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))
-        .map_err(WhatsAppMarkerError::Refused)?;
+        .map_err(WhatsAppAttachmentError::Refused)?;
     let target_path = Path::new(target);
     let absolute = if target_path.is_absolute() {
         target_path.to_path_buf()
@@ -3312,12 +3305,12 @@ fn validate_whatsapp_marker_target(
                     .with_attrs(::serde_json::json!({"reason": "not_found"})),
                 "whatsapp-web: marker target not found on disk"
             );
-            return Err(WhatsAppMarkerError::Failed(anyhow::Error::msg(
+            return Err(WhatsAppAttachmentError::Failed(anyhow::Error::msg(
                 "WhatsApp Web marker target not found on disk",
             )));
         }
         Err(err) => {
-            return Err(WhatsAppMarkerError::Refused(
+            return Err(WhatsAppAttachmentError::Refused(
                 anyhow::Error::from(err).context("canonicalize WhatsApp marker target"),
             ));
         }
@@ -3331,7 +3324,7 @@ fn validate_whatsapp_marker_target(
                 .with_attrs(::serde_json::json!({"reason": "outside_workspace"})),
             "whatsapp-web: marker target escapes workspace_dir"
         );
-        return Err(WhatsAppMarkerError::Refused(anyhow::Error::msg(
+        return Err(WhatsAppAttachmentError::Refused(anyhow::Error::msg(
             "WhatsApp Web marker target resolves outside workspace_dir",
         )));
     }
@@ -3340,20 +3333,15 @@ fn validate_whatsapp_marker_target(
 
 #[cfg(feature = "whatsapp-web")]
 fn validate_whatsapp_location_target(
-    target: &str,
-) -> std::result::Result<WhatsAppLocation, WhatsAppMarkerError> {
-    WhatsAppLocation::parse(target).ok_or_else(|| {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"reason": "invalid_location"})),
-            "whatsapp-web: location marker target is malformed or outside WGS84 range"
-        );
-        WhatsAppMarkerError::Refused(anyhow::Error::msg(
-            "WhatsApp Web location marker must be `lat,lng[,name[,address]]` with in-range WGS84 coordinates",
-        ))
-    })
+    location: &WhatsAppLocation,
+) -> std::result::Result<WhatsAppLocation, WhatsAppAttachmentError> {
+    if location.is_valid() {
+        Ok(location.clone())
+    } else {
+        Err(WhatsAppAttachmentError::Refused(anyhow::Error::msg(
+            "invalid_location",
+        )))
+    }
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -3883,22 +3871,35 @@ impl Channel for WhatsAppWebChannel {
         } else {
             message.content.clone()
         };
-        let (mut text_content, raw_markers) = if raw_content.contains('[')
-            && raw_content.contains(':')
-            && raw_content.contains(']')
-        {
-            let (cleaned, raw_markers) = super::util::parse_attachment_markers(&raw_content);
-            if raw_markers.is_empty() {
-                (raw_content, raw_markers)
-            } else {
-                (cleaned, raw_markers)
-            }
-        } else {
-            (raw_content, Vec::new())
-        };
-        let markers = raw_markers
-            .into_iter()
-            .filter_map(|(kind, target)| WhatsAppMarker::from_shared_marker(kind, target))
+        let mut text_content = raw_content;
+        let markers = message
+            .attachments
+            .iter()
+            .filter_map(|attachment| {
+                let reference = attachment.reference.as_ref()?;
+                let kind = match reference.kind {
+                    zeroclaw_api::media::AttachmentKind::Image => WhatsAppMediaKind::Image,
+                    zeroclaw_api::media::AttachmentKind::Audio
+                        if message.force_voice && !message.suppress_voice =>
+                    {
+                        WhatsAppMediaKind::Voice
+                    }
+                    zeroclaw_api::media::AttachmentKind::Audio => WhatsAppMediaKind::Audio,
+                    zeroclaw_api::media::AttachmentKind::Video => WhatsAppMediaKind::Video,
+                    zeroclaw_api::media::AttachmentKind::Document => WhatsAppMediaKind::Document,
+                };
+                Some(WhatsAppOutboundAttachment::Media(WhatsAppMediaAttachment {
+                    kind,
+                    target: reference.target.clone(),
+                }))
+            })
+            .chain(
+                message
+                    .locations
+                    .iter()
+                    .cloned()
+                    .map(WhatsAppOutboundAttachment::Location),
+            )
             .collect::<Vec<_>>();
 
         // Voice chat mode: send text normally AND queue a voice note of the
@@ -3994,15 +3995,15 @@ impl Channel for WhatsAppWebChannel {
             // Fall through to send text normally (voice chat gets BOTH)
         }
 
-        let mut delivered_markers = 0usize;
-        let mut failed_marker_count = 0usize;
+        let mut delivered_attachments = 0usize;
+        let mut failed_attachment_count = 0usize;
         for marker in &markers {
             // Location markers carry inline data (lat,lng,...) and skip the
             // workspace file validator, but the coordinates must still parse
-            // and land in WGS84 range; media markers must resolve to a real
+            // and land in WGS84 range; media references must resolve to a real
             // file inside the workspace before upload.
             let result = match marker {
-                WhatsAppMarker::Location(target) => {
+                WhatsAppOutboundAttachment::Location(target) => {
                     match validate_whatsapp_location_target(target) {
                         Ok(loc) => Self::send_location(&client, &to, &loc).await,
                         Err(err) => {
@@ -4018,23 +4019,23 @@ impl Channel for WhatsAppWebChannel {
                                     "reason": "invalid coordinates",
                                     "error": err.to_string(),
                                 })),
-                                "whatsapp-web: dropping unresolved outbound attachment marker"
+                                "whatsapp-web: dropping unresolved outbound attachment reference"
                             );
-                            failed_marker_count += 1;
+                            failed_attachment_count += 1;
                             continue;
                         }
                     }
                 }
-                WhatsAppMarker::Media(media) => {
-                    let target = match validate_whatsapp_marker_target(
+                WhatsAppOutboundAttachment::Media(media) => {
+                    let target = match validate_whatsapp_attachment_target(
                         &media.target,
                         self.workspace_dir.as_deref(),
                     ) {
                         Ok(path) => path,
                         Err(err) => {
                             let reason = match err.kind() {
-                                WhatsAppMarkerFailure::Refused => "trust boundary",
-                                WhatsAppMarkerFailure::Failed => "not found",
+                                WhatsAppAttachmentFailure::Refused => "trust boundary",
+                                WhatsAppAttachmentFailure::Failed => "not found",
                             };
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -4048,18 +4049,24 @@ impl Channel for WhatsAppWebChannel {
                                     "reason": reason,
                                     "error": err.to_string(),
                                 })),
-                                "whatsapp-web: dropping unresolved outbound attachment marker"
+                                "whatsapp-web: dropping unresolved outbound attachment reference"
                             );
-                            failed_marker_count += 1;
+                            failed_attachment_count += 1;
                             continue;
                         }
                     };
-                    Self::send_media_marker(&client, &to, media, &target, self.document_thumbnails)
-                        .await
+                    Self::send_media_attachment(
+                        &client,
+                        &to,
+                        media,
+                        &target,
+                        self.document_thumbnails,
+                    )
+                    .await
                 }
             };
             match result {
-                Ok(()) => delivered_markers += 1,
+                Ok(()) => delivered_attachments += 1,
                 Err(err) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4071,12 +4078,12 @@ impl Channel for WhatsAppWebChannel {
                             })),
                         "whatsapp-web: marker delivery failed"
                     );
-                    failed_marker_count += 1;
+                    failed_attachment_count += 1;
                 }
             }
         }
 
-        if let Some(note) = whatsapp_delivery_failure_note(failed_marker_count) {
+        if let Some(note) = whatsapp_delivery_failure_note(failed_attachment_count) {
             if text_content.is_empty() {
                 text_content = note;
             } else {
@@ -4085,7 +4092,7 @@ impl Channel for WhatsAppWebChannel {
             }
         }
 
-        if !markers.is_empty() && text_content.is_empty() && delivered_markers > 0 {
+        if !markers.is_empty() && text_content.is_empty() && delivered_attachments > 0 {
             return Ok(());
         }
 
@@ -4196,6 +4203,7 @@ impl Channel for WhatsAppWebChannel {
 
             // Channel to signal logout from the event handler back to the listen loop.
             let (logout_tx, mut logout_rx) = tokio::sync::broadcast::channel::<()>(1);
+            let (inbound_error_tx, mut inbound_error_rx) = tokio::sync::mpsc::channel(1);
 
             // Tracks whether Event::LoggedOut actually fired (vs task crash).
             let session_revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4249,6 +4257,7 @@ impl Channel for WhatsAppWebChannel {
                     let alias = Arc::clone(&alias);
                     let inbound_context = inbound_context.clone();
                     move |event, client| {
+                    let inbound_error_tx = inbound_error_tx.clone();
                     let logout_tx = logout_tx_clone.clone();
                     let retry_count = retry_count_clone.clone();
                     let session_revoked = session_revoked_clone.clone();
@@ -4265,12 +4274,15 @@ impl Channel for WhatsAppWebChannel {
                         // by reference.
                         match &*event {
                             Event::Messages(_) => {
-                                Self::handle_inbound_message_event(
+                                if let Err(error) = Self::handle_inbound_message_event(
                                     event.as_ref(),
                                     &client,
                                     &inbound_context,
                                 )
-                                .await;
+                                .await {
+                                    // A closed receiver means the listener already exited.
+                                    let _ = inbound_error_tx.send(error).await;
+                                }
                             }
                             Event::Connected(_) => {
                                 crate::login_events::LoginEvent::Connected.emit(
@@ -4441,17 +4453,20 @@ impl Channel for WhatsAppWebChannel {
             // injected via set_cancel_token — a bridge task notifies
             // so the single SIGINT consumer in main.rs deterministically
             // reaches this listener.
-            let should_reconnect = select! {
+            let (should_reconnect, inbound_error) = select! {
+                biased;
+                Some(error) = inbound_error_rx.recv() => (false, Some(error)),
                 res = logout_rx.recv() => {
                     // Both Ok(()) and Err (sender dropped) mean the session ended.
                     let _ = res;
-                    true
+                    (true, None)
                 }
                 () = self.cancel_notify.notified() => {
                     ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "channel received shutdown signal");
-                    false
+                    (false, None)
                 }
             };
+            inbound_error_rx.close();
 
             // Stop admitting pairing writes before shutdown or reconnect awaits.
             drop(persistence_guard);
@@ -4478,6 +4493,10 @@ impl Channel for WhatsAppWebChannel {
             // Drop the separate device reference before removing SQLite
             // session files after a confirmed logout.
             drop(device);
+
+            if let Some(error) = inbound_error.or_else(|| inbound_error_rx.try_recv().ok()) {
+                return Err(error.context("WhatsApp inbound message handling failed"));
+            }
 
             if should_reconnect {
                 let (attempts, exceeded) = Self::record_retry(&retry_count);
@@ -5655,63 +5674,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn media_markers_reuse_shared_parser_kinds() {
-        let (cleaned, raw) = super::super::util::parse_attachment_markers(
-            "send [IMAGE:photo.png] [DOCUMENT:report.pdf] [VOICE:voice.ogg]",
-        );
-        let markers = raw
-            .into_iter()
-            .filter_map(|(kind, target)| WhatsAppMarker::from_shared_marker(kind, target))
-            .collect::<Vec<_>>();
-
-        assert_eq!(cleaned, "send");
-        assert_eq!(
-            markers
-                .iter()
-                .map(|marker| match marker {
-                    WhatsAppMarker::Media(m) => m.kind,
-                    WhatsAppMarker::Location(_) => panic!("expected media markers"),
-                })
-                .collect::<Vec<_>>(),
-            vec![
-                WhatsAppMediaKind::Image,
-                WhatsAppMediaKind::Document,
-                WhatsAppMediaKind::Voice
-            ]
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn from_shared_marker_routes_location_kind() {
-        let marker = WhatsAppMarker::from_shared_marker(
-            "LOCATION".to_string(),
-            "40.7128,-74.0060".to_string(),
-        );
-        assert!(matches!(marker, Some(WhatsAppMarker::Location(_))));
-        // An invalid target still routes to the Location variant: validation
-        // is deferred to the send path so the marker counts as a failed
-        // delivery instead of being stripped silently.
-        assert_eq!(
-            WhatsAppMarker::from_shared_marker("LOCATION".to_string(), "999,999".to_string()),
-            Some(WhatsAppMarker::Location("999,999".to_string()))
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn validate_location_target_refuses_invalid_coordinates() {
-        // Out-of-range and malformed targets are refused — the send loop
-        // counts these as failed deliveries rather than sending a bogus pin.
-        for target in ["999,999", "not-a-number,0.0", "40.7128", ""] {
-            let err = validate_whatsapp_location_target(target)
-                .expect_err("out-of-range or malformed target must be refused");
-            assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused, "{target}");
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
     fn allowed_groups_empty_admits_only_under_policy_all() {
         // An empty list is NOT permission. It admits only when the operator
         // asked for open groups by name.
@@ -5794,8 +5756,8 @@ mod tests {
         let file = workspace.path().join("photo.png");
         std::fs::write(&file, b"png").expect("write fixture");
 
-        let resolved =
-            validate_whatsapp_marker_target("photo.png", Some(workspace.path())).expect("inside");
+        let resolved = validate_whatsapp_attachment_target("photo.png", Some(workspace.path()))
+            .expect("inside");
 
         assert_eq!(resolved, file.canonicalize().expect("canonical fixture"));
     }
@@ -5949,13 +5911,13 @@ mod tests {
         let workspace = tempfile::tempdir().expect("tempdir");
         let outside = tempfile::NamedTempFile::new().expect("outside file");
 
-        let err = validate_whatsapp_marker_target(
+        let err = validate_whatsapp_attachment_target(
             outside.path().to_str().expect("utf8 path"),
             Some(workspace.path()),
         )
         .expect_err("outside workspace must be refused");
 
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+        assert_eq!(err.kind(), WhatsAppAttachmentFailure::Refused);
     }
 
     #[test]
@@ -5972,10 +5934,10 @@ mod tests {
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn validate_marker_target_rejects_without_workspace() {
-        let err = validate_whatsapp_marker_target("photo.png", None)
+        let err = validate_whatsapp_attachment_target("photo.png", None)
             .expect_err("workspace is required for local marker reads");
 
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+        assert_eq!(err.kind(), WhatsAppAttachmentFailure::Refused);
     }
 
     #[test]
@@ -6012,10 +5974,10 @@ mod tests {
     fn validate_marker_target_marks_missing_as_failed() {
         let workspace = tempfile::tempdir().expect("tempdir");
 
-        let err = validate_whatsapp_marker_target("missing.png", Some(workspace.path()))
+        let err = validate_whatsapp_attachment_target("missing.png", Some(workspace.path()))
             .expect_err("missing file should fail delivery");
 
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Failed);
+        assert_eq!(err.kind(), WhatsAppAttachmentFailure::Failed);
     }
 
     #[test]
@@ -6042,7 +6004,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn voice_marker_uses_opus_mime_for_ogg_family() {
+    fn voice_attachment_uses_opus_mime_for_ogg_family() {
         assert_eq!(
             WhatsAppMediaKind::Voice.mime_for_path(Path::new("voice.ogg")),
             "audio/ogg; codecs=opus"
@@ -6800,7 +6762,9 @@ mod tests {
         };
 
         let accepted_event = message_event(ALLOWED_LID);
-        WhatsAppWebChannel::handle_inbound_message_event(&accepted_event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&accepted_event, &client, &context)
+            .await
+            .unwrap();
         let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .expect("allowed mapped sender must reach shared dispatch")
@@ -6810,7 +6774,9 @@ mod tests {
         assert!(cache.contains(LID_NAMESPACE, ALLOWED_LID).await);
 
         let wrong_event = message_event(WRONG_LID);
-        WhatsAppWebChannel::handle_inbound_message_event(&wrong_event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&wrong_event, &client, &context)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
@@ -6819,7 +6785,9 @@ mod tests {
         );
 
         let missing_event = message_event(MISSING_LID);
-        WhatsAppWebChannel::handle_inbound_message_event(&missing_event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&missing_event, &client, &context)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
@@ -6932,7 +6900,8 @@ mod tests {
 
                 let unlisted = event(UNKNOWN, is_group);
                 WhatsAppWebChannel::handle_inbound_message_event(&unlisted, &client, &context)
-                    .await;
+                    .await
+                    .unwrap();
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                         .await
@@ -6945,7 +6914,9 @@ mod tests {
                 // empty channel is a policy decision rather than a probe that
                 // could never have dispatched anything.
                 let listed = event(ALLOWED, is_group);
-                WhatsAppWebChannel::handle_inbound_message_event(&listed, &client, &context).await;
+                WhatsAppWebChannel::handle_inbound_message_event(&listed, &client, &context)
+                    .await
+                    .unwrap();
                 let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
                     .await
                     .unwrap_or_else(|_| {
@@ -6961,7 +6932,9 @@ mod tests {
                 let (tx, mut rx) = tokio::sync::mpsc::channel(4);
                 let context = context_for(&mode, &Policy::Ignore, tx);
                 let listed = event(ALLOWED, is_group);
-                WhatsAppWebChannel::handle_inbound_message_event(&listed, &client, &context).await;
+                WhatsAppWebChannel::handle_inbound_message_event(&listed, &client, &context)
+                    .await
+                    .unwrap();
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                         .await
@@ -7091,7 +7064,9 @@ mod tests {
             voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         };
 
-        WhatsAppWebChannel::handle_inbound_message_event(&batch, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&batch, &client, &context)
+            .await
+            .unwrap();
 
         let second = rx
             .recv()
@@ -7196,7 +7171,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = context_for(Mode::Personal, tx);
         let event = self_chat_event();
-        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context)
+            .await
+            .unwrap();
         let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .expect("personal self-chat must reach dispatch")
@@ -7208,7 +7185,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = context_for(Mode::Business, tx);
         let event = self_chat_event();
-        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
@@ -7288,7 +7267,9 @@ mod tests {
         };
 
         let outbound_echo = event(OPERATOR, true, "outbound delivery mirror");
-        WhatsAppWebChannel::handle_inbound_message_event(&outbound_echo, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&outbound_echo, &client, &context)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
@@ -7298,7 +7279,8 @@ mod tests {
 
         let customer_message = event(CUSTOMER, false, "genuine customer message");
         WhatsAppWebChannel::handle_inbound_message_event(&customer_message, &client, &context)
-            .await;
+            .await
+            .unwrap();
         let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .expect("a genuine business DM must reach channel dispatch")
@@ -7793,7 +7775,7 @@ mod tests {
         let msg = sticker_reply("200@lid", None);
         assert!(WhatsAppWebChannel::is_message_addressed_to_bot(
             &msg,
-            "[Sticker]",
+            "Sticker attachment",
             "100",
             Some("200"),
         ));
@@ -7818,11 +7800,11 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn media_fallback_content_keeps_sticker_messages_addressable() {
+    fn media_fallback_content_does_not_encode_media_as_text() {
         let msg = sticker_reply("200@lid", None);
         assert_eq!(
             WhatsAppWebChannel::media_fallback_content(String::new(), &msg),
-            "[Sticker]"
+            ""
         );
         assert_eq!(
             WhatsAppWebChannel::media_fallback_content("hello".to_string(), &msg),
@@ -7969,7 +7951,7 @@ mod tests {
         };
         assert_eq!(
             WhatsAppWebChannel::media_fallback_content(String::new(), &msg),
-            "[Location: 40.712800, -74.006000 — NYC]"
+            "Location: 40.712800, -74.006000 — NYC"
         );
     }
 
@@ -8723,7 +8705,9 @@ mod tests {
             }),
         );
 
-        WhatsAppWebChannel::handle_inbound_message_event(&reply_event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&reply_event, &client, &context)
+            .await
+            .unwrap();
 
         let decision = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
             .await
@@ -8732,7 +8716,7 @@ mod tests {
             .expect("reply capture")
             .response;
         assert_eq!(
-            decision,
+            decision.response,
             ChannelApprovalResponse::Approve,
             "a `<token> yes` reply must approve the pending request"
         );
@@ -9630,7 +9614,8 @@ mod tests {
             &client,
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             receiver.try_recv().is_err(),
             "self_chat_mode=false is ignored by the channel, so the reply must not resolve"
@@ -10216,13 +10201,18 @@ mod tests {
         };
 
         let decision = channel
-            .request_approval("1@s.whatsapp.net", &request)
+            .request_approval_attributed("1@s.whatsapp.net", &request)
             .await
-            .expect("a timeout must resolve to a decision, not an error");
+            .expect("a timeout must resolve to a decision, not an error")
+            .expect("the channel supports approval prompts");
         assert_eq!(
-            decision,
-            Some(ChannelApprovalResponse::Deny),
+            decision.response,
+            ChannelApprovalResponse::Deny,
             "a request nobody answered must deny, never approve"
+        );
+        assert_eq!(
+            decision.source,
+            zeroclaw_api::channel::ApprovalSource::TimedOut
         );
 
         let token = seen_token
@@ -10235,6 +10225,81 @@ mod tests {
             "the timeout arm must remove its own token, or a late reply can \
              resolve a request whose receiver is already gone"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn dropped_approval_sender_is_unreachable_and_preserves_replacement() {
+        for replace in [false, true] {
+            let seen_token = Arc::new(Mutex::new(None::<String>));
+            let recorded_token = Arc::clone(&seen_token);
+            let replacement_id = uuid::Uuid::new_v4();
+            let (replacement_sender, _replacement_receiver) =
+                tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
+            let replacement_sender = Arc::new(Mutex::new(Some(replacement_sender)));
+            let channel = WhatsAppWebChannel::new(
+                &zeroclaw_config::schema::WhatsAppConfig::default(),
+                "approval-unreachable-test",
+                Arc::new(Vec::new),
+                Arc::new(Vec::new),
+            )
+            .with_approval_send_hook(Arc::new(move |message: SendMessage| {
+                let recorded_token = Arc::clone(&recorded_token);
+                let replacement_sender = Arc::clone(&replacement_sender);
+                Box::pin(async move {
+                    let token = message
+                        .content
+                        .split_once('[')
+                        .and_then(|(_, rest)| rest.split_once(']'))
+                        .map(|(token, _)| token.to_string())
+                        .expect("the approval prompt carries its registered token");
+                    *recorded_token.lock() = Some(token.clone());
+                    let mut pending = PENDING_APPROVALS.lock().await;
+                    let original = pending.remove(&token).expect("request was registered");
+                    let binding = original.binding.clone();
+                    drop(original);
+                    if replace {
+                        pending.insert(
+                            token,
+                            PendingApproval {
+                                registration_id: replacement_id,
+                                responder: replacement_sender.lock().take().unwrap(),
+                                binding,
+                                audit: None,
+                            },
+                        );
+                    }
+                    Ok(())
+                })
+            }));
+            let request = ChannelApprovalRequest {
+                tool_name: "shell".into(),
+                arguments_summary: "echo unreachable".into(),
+                raw_arguments: None,
+                position: None,
+            };
+            let decision = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                channel.request_approval_attributed("1@s.whatsapp.net", &request),
+            )
+            .await
+            .expect("a closed sender must resolve before the approval deadline")
+            .unwrap()
+            .expect("the channel supports approval prompts");
+            assert_eq!(decision.response, ChannelApprovalResponse::Deny);
+            assert_eq!(
+                decision.source,
+                zeroclaw_api::channel::ApprovalSource::Unreachable
+            );
+            let token = seen_token.lock().clone().expect("the prompt was sent");
+            let mut pending = PENDING_APPROVALS.lock().await;
+            if replace {
+                assert_eq!(pending.get(&token).unwrap().registration_id, replacement_id);
+                pending.remove(&token);
+            } else {
+                assert!(!pending.contains_key(&token));
+            }
+        }
     }
 
     /// A POSITIVE `approval_timeout_secs` is waited out in full, then denies.

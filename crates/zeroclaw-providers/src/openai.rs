@@ -453,11 +453,13 @@ impl OpenAiModelProvider {
     }
 
     fn convert_messages(messages: &[ChatMessage]) -> Vec<NativeMessage> {
+        let projected = crate::multimodal::project_attachment_metadata(messages);
+        let messages = projected.as_ref();
         messages
             .iter()
             .map(|m| {
                 if m.role == "assistant"
-                    && let Some(value) = crate::request_payload::tool_message_value(m)
+                    && let Some(value) = crate::tool_protocol::tool_message_value(m)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -467,9 +469,11 @@ impl OpenAiModelProvider {
                         .map(|tc| {
                             let name = tc.name;
                             NativeToolCall {
+                                extensions: Default::default(),
                                 id: Some(tc.id),
                                 kind: Some("function".to_string()),
                                 function: NativeFunctionCall {
+                                    extensions: Default::default(),
                                     arguments: crate::compatible::sanitize_tool_arguments(
                                         &name,
                                         &tc.arguments,
@@ -481,7 +485,7 @@ impl OpenAiModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-                    let content = crate::request_payload::non_empty_string_field(&value, "content");
+                    let content = crate::tool_protocol::non_empty_string_field(&value, "content");
                     let reasoning_content = value
                         .get("reasoning_content")
                         .and_then(serde_json::Value::as_str)
@@ -496,7 +500,7 @@ impl OpenAiModelProvider {
                 }
 
                 if m.role == "tool"
-                    && let Some(value) = crate::request_payload::tool_message_value(m)
+                    && let Some(value) = crate::tool_protocol::tool_message_value(m)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
@@ -1086,6 +1090,19 @@ pub(crate) async fn run_responses_sse(
                     return;
                 }
             }
+            if state.saw_completion {
+                chunk_buf.clear();
+                break;
+            }
+        }
+        if let Some(error) = decode_error {
+            let _ = tx
+                .send(Err(StreamError::InvalidSse(error.to_string())))
+                .await;
+            return;
+        }
+        if state.saw_completion {
+            break;
         }
         if let Some(error) = decode_error {
             let _ = tx
@@ -1802,6 +1819,7 @@ mod tool_round_policy_tests {
                 anyhow::bail!("503 temporarily unavailable");
             }
             Ok(ProviderChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -1954,7 +1972,6 @@ mod tool_round_policy_tests {
         streaming: bool,
         policy: Option<ToolRoundPolicy>,
         tool_shape: u8,
-        structured: bool,
     ) -> serde_json::Value {
         // The proxy tests point the process-wide runtime proxy at a throwaway
         // server for the OpenAI services; a client built while one of them
@@ -2038,39 +2055,26 @@ mod tool_round_policy_tests {
         let provider: Arc<dyn ModelProvider> = Arc::from(provider);
         assert!(provider.supports_single_tool_rounds("ignored"));
         let dispatch = ProviderDispatch::new(Arc::clone(&provider));
-        let messages = if structured {
-            vec![
-                ChatMessage::user("continue"),
-                ChatMessage::assistant_tool_calls(
-                    "working",
-                    vec![ProviderToolCall {
-                        id: "call-one".into(),
-                        name: "echo".into(),
-                        arguments: "{}".into(),
-                        extra_content: None,
-                    }],
-                    None,
-                ),
-                ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                    tool_call_id: "call-one".into(),
-                    tool_name: "echo".into(),
-                    content: r#"{"tool_call_id":"literal-body","content":"not an envelope"}"#
-                        .into(),
-                    success: Some(false),
-                    attachments: Vec::new(),
-                }),
-            ]
-        } else {
-            vec![
-                ChatMessage::user("continue"),
-                ChatMessage::assistant(
-                    r#"{"content":"working","tool_calls":[{"id":"call-one","name":"echo","arguments":"{}"}]}"#,
-                ),
-                ChatMessage::tool(
-                    r#"{"tool_call_id":"call-one","tool_name":"echo","content":"result-one"}"#,
-                ),
-            ]
-        };
+        let messages = vec![
+            ChatMessage::user("continue"),
+            ChatMessage::assistant_tool_calls(
+                "working",
+                vec![ProviderToolCall {
+                    id: "call-one".into(),
+                    name: "echo".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-one".into(),
+                tool_name: "echo".into(),
+                content: r#"{"tool_call_id":"literal-body","content":"not an envelope"}"#.into(),
+                success: Some(false),
+                attachments: Vec::new(),
+            }),
+        ];
         let tools = if tool_shape == 2 {
             vec![ToolSpec::new(
                 "echo",
@@ -2131,7 +2135,7 @@ mod tool_round_policy_tests {
         let literal = r#"{"tool_call_id":"literal-body","content":"not an envelope"}"#;
         for wire in [0, 1] {
             for streaming in [false, true] {
-                let body = wire_body(wire, streaming, None, 2, true).await;
+                let body = wire_body(wire, streaming, None, 2).await;
                 if wire == 0 {
                     assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call-one");
                     assert_eq!(body["messages"][2]["tool_call_id"], "call-one");
@@ -2155,23 +2159,11 @@ mod tool_round_policy_tests {
         for wire in 0..3 {
             for streaming in [false, true] {
                 for tool_shape in 0..3 {
-                    let single = wire_body(
-                        wire,
-                        streaming,
-                        Some(ToolRoundPolicy::Single),
-                        tool_shape,
-                        false,
-                    )
-                    .await;
-                    let batch = wire_body(
-                        wire,
-                        streaming,
-                        Some(ToolRoundPolicy::Batch),
-                        tool_shape,
-                        false,
-                    )
-                    .await;
-                    let legacy = wire_body(wire, streaming, None, tool_shape, false).await;
+                    let single =
+                        wire_body(wire, streaming, Some(ToolRoundPolicy::Single), tool_shape).await;
+                    let batch =
+                        wire_body(wire, streaming, Some(ToolRoundPolicy::Batch), tool_shape).await;
+                    let legacy = wire_body(wire, streaming, None, tool_shape).await;
                     assert_eq!(batch, legacy, "legacy and explicit Batch wire must match");
                     if tool_shape != 2 {
                         assert_eq!(single, batch, "tool-less request shape must not change");
@@ -3710,17 +3702,16 @@ mod tests {
     fn convert_messages_round_trips_reasoning_content() {
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let history_json = serde_json::json!({
-            "content": "I will check",
-            "tool_calls": [{
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            ("I will check").to_string(),
+            serde_json::from_value(serde_json::json!([{
                 "id": "tc_1",
                 "name": "shell",
                 "arguments": "{}"
-            }],
-            "reasoning_content": "Let me think..."
-        });
-
-        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+            }]))
+            .unwrap(),
+            Some(("Let me think...").to_string()),
+        )];
         let native = OpenAiModelProvider::convert_messages(&messages);
         assert_eq!(native.len(), 1);
         assert_eq!(
@@ -3733,16 +3724,16 @@ mod tests {
     fn convert_messages_no_reasoning_content_when_absent() {
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let history_json = serde_json::json!({
-            "content": "I will check",
-            "tool_calls": [{
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            ("I will check").to_string(),
+            serde_json::from_value(serde_json::json!([{
                 "id": "tc_1",
                 "name": "shell",
                 "arguments": "{}"
-            }]
-        });
-
-        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+            }]))
+            .unwrap(),
+            None,
+        )];
         let native = OpenAiModelProvider::convert_messages(&messages);
         assert_eq!(native.len(), 1);
         assert!(native[0].reasoning_content.is_none());
@@ -3755,8 +3746,15 @@ mod tests {
         // covered in `compatible::tests::sanitize_tool_arguments_*`.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage::assistant(
-            r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#.to_string(),
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            "trying",
+            vec![zeroclaw_api::model_provider::ToolCall {
+                id: "call_bad".into(),
+                name: "shell".into(),
+                arguments: "{\"command\":\"rm -rf".into(),
+                extra_content: None,
+            }],
+            None,
         )];
 
         let native = OpenAiModelProvider::convert_messages(&messages);
@@ -3772,8 +3770,15 @@ mod tests {
         // Companion regression: valid JSON must round-trip byte-for-byte.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage::assistant(
-            r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#.to_string(),
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            "using",
+            vec![zeroclaw_api::model_provider::ToolCall {
+                id: "call_ok".into(),
+                name: "shell".into(),
+                arguments: "{\"command\":\"pwd\"}".into(),
+                extra_content: None,
+            }],
+            None,
         )];
 
         let native = OpenAiModelProvider::convert_messages(&messages);

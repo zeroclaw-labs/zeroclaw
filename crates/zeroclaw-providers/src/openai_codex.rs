@@ -39,7 +39,7 @@ pub struct OpenAiCodexModelProvider {
     reasoning_effort: Option<String>,
     /// The configured `[multimodal]` policy.
     ///
-    /// This provider normalizes image markers on its own boundary, and that
+    /// This provider normalizes image references on its own boundary, and that
     /// normalization decodes pixels and applies `max_images` /
     /// `max_image_size_mb`. Holding the configured policy keeps the boundary
     /// pass on the same rules the runtime already applied instead of silently
@@ -325,16 +325,6 @@ fn response_message_item(role: &str, content: Vec<Value>) -> Value {
     })
 }
 
-fn legacy_tool_output_message(content: &str) -> Value {
-    response_message_item(
-        "user",
-        vec![serde_json::json!({
-            "type": "input_text",
-            "text": format!("Legacy tool output without call_id:\n{content}"),
-        })],
-    )
-}
-
 fn response_item_type(item: &Value) -> Option<&str> {
     item.get("type").and_then(Value::as_str)
 }
@@ -411,18 +401,22 @@ fn responses_tool_output(value: &Value) -> Value {
     let Some(text) = value.get("content").and_then(Value::as_str) else {
         return Value::String(String::new());
     };
-    let mut images: Vec<Value> =
-        zeroclaw_api::tool_carrier::native_attachments(value.get("attachments"))
-            .into_iter()
-            .flatten()
-            .filter(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
-            .map(|marker| {
-                serde_json::json!({
-                    "type": "input_image",
-                    "image_url": marker.target,
-                })
+    let mut images: Vec<Value> = value
+        .get("attachments")
+        .and_then(|value| {
+            serde_json::from_value::<Vec<zeroclaw_api::media::AttachmentReference>>(value.clone())
+                .ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
+        .map(|marker| {
+            serde_json::json!({
+                "type": "input_image",
+                "image_url": marker.target,
             })
-            .collect();
+        })
+        .collect();
     if images.is_empty() {
         return Value::String(text.to_string());
     }
@@ -490,6 +484,8 @@ pub(crate) fn build_responses_input(
     messages: &[ChatMessage],
     model: &str,
 ) -> (Option<String>, Vec<Value>) {
+    let projected = crate::multimodal::project_attachment_metadata(messages);
+    let messages = projected.as_ref();
     let mut system_parts: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
 
@@ -525,7 +521,7 @@ pub(crate) fn build_responses_input(
                 input.push(response_message_item("user", content_items));
             }
             "assistant" => {
-                if let Some(value) = crate::request_payload::tool_message_value(msg)
+                if let Some(value) = crate::tool_protocol::tool_message_value(msg)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -586,7 +582,7 @@ pub(crate) fn build_responses_input(
                 }
             }
             "tool" => {
-                if let Some(value) = crate::request_payload::tool_message_value(msg) {
+                if let Some(value) = crate::tool_protocol::tool_message_value(msg) {
                     if let Some(call_id) = value
                         .get("tool_call_id")
                         .and_then(Value::as_str)
@@ -2572,7 +2568,12 @@ mod tests {
     fn build_responses_input_gpt62_image_suffix_matches_legacy() {
         let messages = vec![
             ChatMessage::system("sys"),
-            ChatMessage::user("look [IMAGE:data:image/png;base64,abc]"),
+            ChatMessage::user("look").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,abc".into(),
+                },
+            ]),
         ];
         let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
         let (_, input) = build_responses_input(&messages, "gpt-6.2-sol");
@@ -2582,23 +2583,19 @@ mod tests {
 
     #[test]
     fn build_responses_input_gpt62_keeps_tool_and_reasoning_replay_order() {
-        let assistant = serde_json::json!({
-            "content": "calling",
-            "tool_calls": [{"id": "call_1", "name": "shell", "arguments": "{}"}],
-            "reasoning_content": encode_responses_history_items(
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("run it"),
+            ChatMessage::assistant_tool_calls("calling", vec![zeroclaw_api::model_provider::ToolCall {
+extra_content: None,
+ id: ("call_1").into(), name: ("shell").into(), arguments: ("{}").into() }], Some((encode_responses_history_items (
                 &[
                     serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": []}),
                     serde_json::json!({"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"}),
                 ],
                 true,
-            ),
-        });
-        let tool = serde_json::json!({"tool_call_id": "call_1", "content": "done"});
-        let messages = vec![
-            ChatMessage::system("sys"),
-            ChatMessage::user("run it"),
-            ChatMessage::assistant(assistant.to_string()),
-            ChatMessage::tool(tool.to_string()),
+            )).into())),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage { tool_call_id: ("call_1").into(), tool_name: ("").into(), success: None, content: ("done").into(), attachments: vec![] }),
         ];
         let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
         let (instructions, input) = build_responses_input(&messages, "gpt-6.2-sol");
@@ -3776,44 +3773,6 @@ data: [DONE]
     }
 
     #[test]
-    fn build_responses_input_preserves_declared_tool_images() {
-        let image = TOOL_IMAGE;
-        let messages = vec![ChatMessage::tool(
-            serde_json::json!({
-                "tool_call_id": "call_image",
-                "content": "Tool caption",
-                "attachments": [{"kind": "image", "target": image}],
-            })
-            .to_string(),
-        )];
-
-        for model in ["gpt-5", "gpt-6.2-sol"] {
-            let (instructions, input) = build_responses_input(&messages, model);
-            let tool_index = if model == "gpt-6.2-sol" {
-                assert!(instructions.is_none());
-                assert_eq!(input[0]["role"], "developer");
-                1
-            } else {
-                assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
-                0
-            };
-
-            assert_eq!(input.len(), tool_index + 1);
-            assert_eq!(
-                input[tool_index],
-                serde_json::json!({
-                    "type": "function_call_output",
-                    "call_id": "call_image",
-                    "output": [
-                        {"type": "input_text", "text": "Tool caption"},
-                        {"type": "input_image", "image_url": image},
-                    ],
-                })
-            );
-        }
-    }
-
-    #[test]
     fn tool_image_output_preserves_text_and_attachment_order() {
         for text in ["", " \ncaption [IMAGE:quoted.png]\n "] {
             let output = responses_tool_output(&serde_json::json!({
@@ -3877,135 +3836,27 @@ data: [DONE]
     fn image_tool_history(target: &str) -> Vec<ChatMessage> {
         vec![
             ChatMessage::user("Inspect the tool image."),
-            ChatMessage::assistant(
-                r#"{"tool_calls":[{"id":"call_image","name":"snapshot","arguments":"{}"}]}"#,
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ProviderToolCall {
+                    id: "call_image".into(),
+                    name: "snapshot".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             ),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id": "call_image",
-                    "content": "Tool caption [IMAGE:quoted.png]",
-                    "attachments": [{"kind": "image", "target": target}],
-                })
-                .to_string(),
-            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call_image".into(),
+                tool_name: "snapshot".into(),
+                content: "Tool caption [IMAGE:quoted.png]".into(),
+                success: Some(true),
+                attachments: vec![zeroclaw_api::media::AttachmentReference {
+                    target: target.into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                }],
+            }),
         ]
-    }
-
-    #[tokio::test]
-    async fn tool_images_reach_both_responses_adapters_and_streaming() {
-        use base64::Engine as _;
-        for codex in [true, false] {
-            for streaming in [false, true] {
-                for stale in [false, true] {
-                    let reply = if codex || streaming {
-                        MockCodexReply::Sse(concat!(
-                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
-                            "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
-                            "{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
-                        ))
-                    } else {
-                        MockCodexReply::Json(serde_json::json!({
-                            "output": [{"type": "message", "role": "assistant", "content": [
-                                {"type": "output_text", "text": "ok"},
-                            ]}],
-                        }))
-                    };
-                    let (codex_provider, captured, server, dir, _proxy_guard) =
-                        mock_codex_provider(vec![reply]).await;
-                    let _server = scopeguard::guard(server, |server| server.abort());
-                    let path = dir.path().join("image.png");
-                    std::fs::write(
-                        &path,
-                        base64::engine::general_purpose::STANDARD
-                            .decode(TOOL_IMAGE.split_once(',').unwrap().1)
-                            .unwrap(),
-                    )
-                    .unwrap();
-                    let mut messages = image_tool_history(path.to_str().unwrap());
-                    messages.push(ChatMessage::assistant(
-                        r#"{"tool_calls":[{"id":"call_text","name":"echo","arguments":"{}"}]}"#,
-                    ));
-                    messages.push(ChatMessage::tool(
-                        r#"{"tool_call_id":"call_text","content":"later text","attachments":[]}"#,
-                    ));
-                    if stale {
-                        messages.push(ChatMessage::user("Next turn."));
-                    }
-                    let provider: Box<dyn ModelProvider> = if codex {
-                        Box::new(codex_provider)
-                    } else {
-                        // The runtime prepares images before the API-key Responses boundary.
-                        messages = multimodal::prepare_messages_for_provider(
-                            &messages,
-                            &Default::default(),
-                        )
-                        .await
-                        .unwrap()
-                        .messages;
-                        Box::new(
-                            crate::openai::OpenAiResponsesModelProvider::builder("test")
-                                .api_url(&codex_provider.responses_url)
-                                .credential(Some("test-key"))
-                                .build(),
-                        )
-                    };
-                    let request = ProviderChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking: None,
-                    };
-                    if streaming {
-                        let mut events = provider.stream_chat(
-                            request,
-                            "test-model",
-                            None,
-                            StreamOptions::new(true),
-                        );
-                        let mut final_seen = false;
-                        while let Some(event) = events.next().await {
-                            final_seen |= matches!(event.unwrap(), StreamEvent::Final);
-                        }
-                        assert!(final_seen);
-                    } else {
-                        assert_eq!(
-                            provider
-                                .chat(request, "test-model", None)
-                                .await
-                                .unwrap()
-                                .text
-                                .as_deref(),
-                            Some("ok")
-                        );
-                    }
-                    let bodies = captured.lock().unwrap();
-                    assert_eq!(bodies.len(), 1);
-                    let input = bodies[0]["input"].as_array().unwrap();
-                    assert_eq!(input.len(), if stale { 6 } else { 5 });
-                    assert_eq!(input[2]["call_id"], "call_image");
-                    assert_eq!(input[4]["output"], "later text");
-                    if stale {
-                        assert_eq!(input[2]["output"], "Tool caption [IMAGE:quoted.png]");
-                        continue;
-                    }
-                    assert_eq!(
-                        input[2]["output"][0],
-                        serde_json::json!({
-                            "type": "input_text", "text": "Tool caption [IMAGE:quoted.png]",
-                        })
-                    );
-                    let image = &input[2]["output"][1];
-                    assert_eq!(image["type"], "input_image");
-                    let data_uri = image["image_url"].as_str().unwrap();
-                    assert!(data_uri.starts_with("data:image/png;base64,"));
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(data_uri.split_once(',').unwrap().1)
-                        .unwrap();
-                    let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
-                    assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
-                    assert_eq!(input[2]["output"].as_array().unwrap().len(), 2);
-                }
-            }
-        }
     }
 
     #[tokio::test]
@@ -4082,8 +3933,22 @@ data: [DONE]
     #[test]
     fn build_responses_input_maps_tool_outputs() {
         let messages = vec![
-            ChatMessage::tool(r#"{"tool_call_id":"call_123","content":"result"}"#),
-            ChatMessage::user("Go"),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call_123".into(),
+                tool_name: "".into(),
+                success: None,
+                content: "result".into(),
+                attachments: Vec::new(),
+            }),
+            ChatMessage {
+                timestamp: None,
+                tool_calls: Vec::new(),
+                tool_result: None,
+                reasoning_content: None,
+                attachments: Vec::new(),
+                role: "user".into(),
+                content: "Go".into(),
+            },
         ];
         let (instructions, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
@@ -4095,73 +3960,16 @@ data: [DONE]
     }
 
     #[test]
-    fn build_responses_input_replays_plain_tool_text_without_synthetic_call_id() {
-        let messages = vec![ChatMessage::tool("legacy plain text result")];
-
-        let (_, input) = build_responses_input(&messages, "gpt-5");
-
-        assert_eq!(input.len(), 1);
-        assert_eq!(input[0]["type"], "message");
-        assert_eq!(input[0]["role"], "user");
-        assert_eq!(input[0]["content"][0]["type"], "input_text");
-        assert_eq!(
-            input[0]["content"][0]["text"],
-            "Legacy tool output without call_id:\nlegacy plain text result"
-        );
-        assert!(input[0].get("call_id").is_none());
-    }
-
-    #[test]
-    fn build_responses_input_replays_tool_json_without_call_id_as_text() {
-        let messages = vec![ChatMessage::tool(
-            r#"{"content":"legacy result","status":"ok"}"#,
-        )];
-
-        let (_, input) = build_responses_input(&messages, "gpt-5");
-
-        assert_eq!(input.len(), 1);
-        assert_eq!(input[0]["type"], "message");
-        assert_eq!(input[0]["role"], "user");
-        assert_eq!(input[0]["content"][0]["type"], "input_text");
-        assert_eq!(
-            input[0]["content"][0]["text"],
-            r#"Legacy tool output without call_id:
-{"content":"legacy result","status":"ok"}"#
-        );
-        assert!(input[0].get("call_id").is_none());
-    }
-
-    #[test]
-    fn build_responses_input_replays_blank_tool_call_id_as_legacy_text() {
-        for raw_id in ["", "   "] {
-            let messages = vec![ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id": raw_id,
-                    "content": "legacy result"
-                })
-                .to_string(),
-            )];
-
-            let (_, input) = build_responses_input(&messages, "gpt-5");
-
-            assert_eq!(input.len(), 1);
-            assert_eq!(input[0]["type"], "message");
-            assert_eq!(input[0]["role"], "user");
-            assert_eq!(input[0]["content"][0]["type"], "input_text");
-            assert!(input[0].get("call_id").is_none());
-            assert!(
-                input[0]["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("\"legacy result\"")
-            );
-        }
-    }
-
-    #[test]
     fn build_responses_input_maps_native_assistant_tool_calls() {
-        let messages = vec![ChatMessage::assistant(
-            r#"{"content":"Using shell","tool_calls":[{"id":"call_abc","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            "Using shell",
+            vec![zeroclaw_api::model_provider::ToolCall {
+                id: "call_abc".into(),
+                name: "shell".into(),
+                arguments: "{\"command\":\"pwd\"}".into(),
+                extra_content: None,
+            }],
+            None,
         )];
         let (_, input) = build_responses_input(&messages, "gpt-5");
 
@@ -4194,27 +4002,25 @@ data: [DONE]
             encode_responses_history_items(&[reasoning_item, function_call_item], true)
                 .expect("history envelope should encode");
         let messages = vec![
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": null,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "name": "shell",
-                            "arguments": "{\"command\":\"pwd\"}"
-                        }
-                    ],
-                    "reasoning_content": reasoning_content
-                })
-                .to_string(),
+            ChatMessage::assistant_tool_calls(
+                String::new(),
+                serde_json::from_value(serde_json::json!([
+                    {
+                        "id": "call_1",
+                        "name": "shell",
+                        "arguments": "{\"command\":\"pwd\"}"
+                    }
+                ]))
+                .unwrap(),
+                Some((reasoning_content).to_string()),
             ),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id": "call_1",
-                    "content": "ok"
-                })
-                .to_string(),
-            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: ("call_1").to_string(),
+                tool_name: String::new(),
+                content: ("ok").to_string(),
+                success: None,
+                attachments: Vec::new(),
+            }),
         ];
 
         let (_, input) = build_responses_input(&messages, "gpt-5");
@@ -4269,12 +4075,14 @@ data: [DONE]
     }
 
     #[test]
-    fn build_responses_input_handles_image_markers() {
-        let messages = vec![ChatMessage::user(
-            "Describe this\n\n[IMAGE:data:image/png;base64,abc]",
-        )];
+    fn build_responses_input_handles_structured_images() {
+        let messages = vec![ChatMessage::user("Describe this").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "data:image/png;base64,abc".to_string(),
+            },
+        ])];
         let (_, input) = build_responses_input(&messages, "gpt-5");
-
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["role"], "user");
         assert_eq!(input[0]["content"].as_array().unwrap().len(), 2);
@@ -4321,9 +4129,18 @@ data: [DONE]
 
     #[test]
     fn build_responses_input_handles_multiple_images() {
-        let messages = vec![ChatMessage::user(
-            "Compare these: [IMAGE:data:image/png;base64,img1] and [IMAGE:data:image/jpeg;base64,img2]",
-        )];
+        let messages = vec![
+            ChatMessage::user("Compare these:  and").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,img1".to_string(),
+                },
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/jpeg;base64,img2".to_string(),
+                },
+            ]),
+        ];
         let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);

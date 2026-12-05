@@ -15,6 +15,75 @@ pub(super) struct NativeTurnBinding {
 }
 
 impl NativeTurnBinding {
+    /// Restore the committed projection and drain only verified effect-free
+    /// accepted inputs. Completed tools and external effects are never replayed.
+    pub(super) async fn restore_agent(
+        &mut self,
+        agent: &mut super::Agent,
+        request: &mut super::TurnRequest,
+    ) -> anyhow::Result<()> {
+        if let Some(admit) = request.admission.as_mut() {
+            admit(agent)?;
+        }
+        let pending = self
+            .session
+            .pending_inputs(
+                request.attribution.model_provider.clone(),
+                request.attribution.model.clone(),
+            )
+            .await?;
+        for mut input in pending {
+            self.restore_projection(agent).await?;
+            let (_, provider, model) = agent.attribution_fields();
+            input.provider_ref = provider;
+            input.model = model;
+            let materialize = request
+                .recovery
+                .as_ref()
+                .ok_or_else(|| anyhow::Error::msg("native_rpc_recovery_materializer_missing"))?;
+            let accepted = input.clone();
+            let cancel = request.cancel.clone();
+            let session_key = request.attribution.session_key.clone();
+            let cost_context = request.cost_context.clone();
+            let admission = &mut request.admission;
+            let engine = async {
+                let prompt = materialize(accepted).await?;
+                if let Some(admit) = admission.as_mut() {
+                    admit(agent)?;
+                }
+                let (events, mut receiver) = tokio::sync::mpsc::channel(64);
+                let turn =
+                    agent.turn_streamed_with_steering_state(&prompt, events, Some(cancel), None);
+                let (result, ()) =
+                    tokio::join!(turn, async { while receiver.recv().await.is_some() {} });
+                result
+                    .map(|value| value.response)
+                    .map_err(|value| value.error)
+            };
+            scope_session_execution(
+                self.session.clone(),
+                crate::agent::loop_::scope_session_key(
+                    session_key,
+                    super::TOOL_LOOP_COST_TRACKING_CONTEXT
+                        .scope(cost_context, self.session.execute(input, Box::pin(engine))),
+                ),
+            )
+            .await?;
+        }
+        self.restore_projection(agent).await?;
+        let (_, provider, model) = agent.attribution_fields();
+        self.input.provider_ref = provider.clone();
+        self.input.model = model.clone();
+        request.attribution.model_provider = provider;
+        request.attribution.model = model;
+        Ok(())
+    }
+
+    async fn restore_projection(&self, agent: &mut super::Agent) -> anyhow::Result<()> {
+        agent.restore_session_model_selection(self.session.restore_model_override().await?)?;
+        agent.restore_session_context(self.session.restore_context().await?)
+    }
+
     /// Capture a pending host command, before its execution task is spawned.
     /// An already-admitted engine cannot acquire the same foreground lane again.
     pub(super) fn current() -> anyhow::Result<Option<Self>> {

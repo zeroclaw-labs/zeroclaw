@@ -54,8 +54,16 @@ fn base64url_encode_bytes(data: &[u8]) -> String {
     let mut i = 0;
     while i < data.len() {
         let b0 = data[i] as u32;
-        let b1 = if i + 1 < data.len() { data[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < data.len() { data[i + 2] as u32 } else { 0 };
+        let b1 = if i + 1 < data.len() {
+            data[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < data.len() {
+            data[i + 2] as u32
+        } else {
+            0
+        };
         let triple = (b0 << 16) | (b1 << 8) | b2;
 
         result.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
@@ -102,9 +110,7 @@ impl GlmModelProvider {
             );
         }
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_millis() as u64;
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
 
         // Check cache (valid for 3 minutes, token expires at 3.5 min)
         if let Ok(cache) = self.token_cache.lock() {
@@ -146,7 +152,11 @@ impl GlmModelProvider {
     }
 
     fn http_client(&self) -> Client {
-        zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts("model_provider.glm", 120, 10)
+        zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
+            "model_provider.glm",
+            120,
+            10,
+        )
     }
 }
 
@@ -222,7 +232,10 @@ impl ModelProvider for GlmModelProvider {
     ) -> anyhow::Result<String> {
         let token = self.generate_token()?;
 
-        let api_messages: Vec<Message> = messages
+        let mut messages = messages.to_vec();
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
+        let projected = crate::multimodal::project_attachment_metadata(&messages);
+        let api_messages: Vec<Message> = projected
             .iter()
             .map(|m| Message {
                 role: m.role.clone(),
@@ -357,9 +370,7 @@ mod tests {
             ChatMessage::assistant("Hi there!"),
             ChatMessage::user("What did I say?"),
         ];
-        let result = p
-            .chat_with_history(&messages, "glm-4.7", Some(0.7))
-            .await;
+        let result = p.chat_with_history(&messages, "glm-4.7", Some(0.7)).await;
         assert!(result.is_err());
     }
 

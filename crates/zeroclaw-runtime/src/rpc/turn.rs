@@ -58,7 +58,21 @@ impl std::error::Error for TurnRefusal {}
 /// Judges a turn's caller on the Agent guard the turn runs under, after the
 /// last wait before the turn, and applies the caller's tool posture to that
 /// Agent. A refusal stops the turn before it touches the Agent.
-pub type TurnAdmission = Box<dyn FnOnce(&mut Agent) -> Result<(), TurnRefusal> + Send>;
+pub type TurnAdmission = Box<dyn FnMut(&mut Agent) -> Result<(), TurnRefusal> + Send>;
+
+/// Materialize an accepted, effect-free input under the entrance's live policy.
+pub type TurnRecovery = Box<
+    dyn Fn(
+            zeroclaw_api::session_events::capture::EngineTurnInput,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = anyhow::Result<zeroclaw_api::model_provider::ChatMessage>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
 
 impl std::fmt::Display for TurnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,15 +113,30 @@ pub struct TurnAttribution {
 
 /// The entrance-owned command transferred to the turn task. These fields are
 /// the inputs to that execution, not a second source of live authorization.
-#[derive(Default)]
 pub struct TurnRequest {
-    pub prompt: String,
+    pub prompt: zeroclaw_api::model_provider::ChatMessage,
     pub cancel: CancellationToken,
     pub attribution: TurnAttribution,
     pub cost_context: Option<ToolLoopCostTrackingContext>,
     pub connection_activity: Option<crate::rpc::ConnectionActivity>,
     pub steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
     pub admission: Option<TurnAdmission>,
+    pub recovery: Option<TurnRecovery>,
+}
+
+impl Default for TurnRequest {
+    fn default() -> Self {
+        Self {
+            prompt: zeroclaw_api::model_provider::ChatMessage::user(""),
+            cancel: CancellationToken::new(),
+            attribution: TurnAttribution::default(),
+            cost_context: None,
+            connection_activity: None,
+            steering_rx: None,
+            admission: None,
+            recovery: None,
+        }
+    }
 }
 
 pub async fn execute_turn<F, Fut>(
@@ -134,39 +163,49 @@ where
     Prep: std::future::Future<Output = Result<tokio::sync::OwnedMutexGuard<Agent>, StreamedTurnError>>
         + Send,
 {
-    let TurnRequest {
-        prompt,
-        cancel,
-        attribution,
-        cost_context,
-        connection_activity,
-        steering_rx,
-        admission,
-    } = request;
     let (prepare, on_event) = callbacks;
     // Transfer the host's pending command before spawning. Tokio task locals
     // do not propagate; the spawned owner must retain native admission through
     // engine cleanup and terminal persistence.
-    let native = native::NativeTurnBinding::current()
+    let mut native = native::NativeTurnBinding::current()
         .map_err(|error| TurnError::AgentError(error.to_string()))?;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
+    let cancel = request.cancel.clone();
     let cancel_clone = cancel.clone();
-    let session_key = attribution.session_key.clone();
+    let session_key = request.attribution.session_key.clone();
 
     let turn_handle = zeroclaw_spawn::spawn!(async move {
         // Held inside the task body so the connection stays counted until this
         // task's future is actually dropped. An abort requested by the caller
         // only schedules that drop; provider and tool cleanup still runs after
         // it, and the reload drain must not read zero while it does.
-        let _connection_activity = connection_activity;
-        let mut steering_rx = steering_rx;
+        let mut request = request;
+        let _connection_activity = request.connection_activity.take();
         let guard = agent.lock_owned().await;
         let mut guard = prepare(guard).await?;
+        if let Some(binding) = native.as_mut() {
+            binding
+                .restore_agent(&mut guard, &mut request)
+                .await
+                .map_err(|error| StreamedTurnError {
+                    error,
+                    committed_response: String::new(),
+                    new_messages: Vec::new(),
+                })?;
+        }
+        let TurnRequest {
+            prompt,
+            attribution,
+            cost_context,
+            mut steering_rx,
+            mut admission,
+            ..
+        } = request;
         let sk = attribution.session_key.clone();
         let engine = crate::agent::loop_::scope_session_key(attribution.session_key, async move {
             // Native durable admission may wait too. Judge on the Agent guard
             // when the admitted engine is actually polled, after that wait.
-            if let Some(admit) = admission
+            if let Some(admit) = admission.as_mut()
                 && let Err(refusal) = admit(&mut guard)
             {
                 return Err(StreamedTurnError {

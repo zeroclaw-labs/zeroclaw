@@ -838,6 +838,8 @@ impl ModelProvider for GrokCliModelProvider {
             .chat_with_history(request.messages, model, temperature)
             .await?;
         Ok(ChatResponse {
+            output_blocks: Vec::new(),
+
             text: Some(text),
             tool_calls: Vec::new(),
             // ACP one-shot path does not surface reliable token accounting.
@@ -2197,66 +2199,6 @@ while IFS= read -r line; do :; done
             assert_eq!(blocks[1]["type"], "image");
             assert_eq!(blocks[1]["data"], "cG5n");
             assert_eq!(blocks[1]["mimeType"], "image/png");
-        }
-
-        #[tokio::test]
-        async fn fake_child_chat_parses_carrier_before_system_prefix() {
-            // B3: the default history -> string adapter used to
-            // flatten "{system}\n\n{message}" before ACP prompt assembly, so
-            // a prompt carrier lost its prefix and the carrier-aware helper
-            // fell back to whole-string marker scanning. With vision enabled
-            // and a nonempty system prompt, a count-zero carrier whose body
-            // quotes a structurally valid data URI must be delivered as one
-            // text block, byte for byte, with zero image parts.
-            let temp = TempDir::new().expect("tempdir");
-            let model_provider = fake_provider_with_vision(&temp, SUCCESS_BODY, 5);
-            let marker = zeroclaw_api::tool_carrier::marker_line(
-                &zeroclaw_api::media::AttachmentReference {
-                    target: "data:image/png;base64,QUJD".to_string(),
-                    kind: zeroclaw_api::media::AttachmentKind::Image,
-                },
-            );
-            let body = format!("source example: {marker} quoted in prose");
-            let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]);
-            let messages = vec![
-                zeroclaw_api::model_provider::ChatMessage::system("You are terse."),
-                zeroclaw_api::model_provider::ChatMessage::user(carrier.clone()),
-            ];
-            let request = ChatRequest {
-                messages: &messages,
-                tools: None,
-                thinking: None,
-            };
-            let reply = model_provider
-                .chat(request, "default", None)
-                .await
-                .expect("fake ACP reply");
-            assert_eq!(reply.text.as_deref(), Some("FAKE_ACP_OK"));
-
-            let requests = std::fs::read_to_string(temp.path().join("requests.ndjson"))
-                .expect("captured requests");
-            let prompt_request: serde_json::Value = serde_json::from_str(
-                requests
-                    .lines()
-                    .nth(3)
-                    .expect("session/prompt request must be captured"),
-            )
-            .expect("session/prompt request is JSON");
-            assert_eq!(prompt_request["method"], "session/prompt");
-            let blocks = prompt_request["params"]["prompt"]
-                .as_array()
-                .expect("session prompt carries blocks");
-            assert_eq!(
-                blocks.len(),
-                1,
-                "zero image parts and one text part: {blocks:?}"
-            );
-            assert_eq!(blocks[0]["type"], "text");
-            assert_eq!(
-                blocks[0]["text"].as_str(),
-                Some(format!("You are terse.\n\n{carrier}").as_str()),
-                "system plus carrier body, byte for byte"
-            );
         }
 
         #[tokio::test]

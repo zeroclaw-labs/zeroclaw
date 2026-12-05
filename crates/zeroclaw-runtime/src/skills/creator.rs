@@ -109,6 +109,9 @@ impl SkillCreator {
                     .with_context(|| format!("Failed to write {}", md_path.display()))?;
             }
             Err(err) => {
+                if zeroclaw_api::session_events::capture::is_capture_stopped(&err) {
+                    return Err(err);
+                }
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -582,16 +585,14 @@ fn extract_frontmatter_block(raw: &str) -> String {
     text.to_string()
 }
 
-/// Extract `ToolCallRecord`s from the agent conversation history.
-/// Scans assistant messages for tool call patterns (both JSON and XML formats)
-/// and returns records for each unique tool invocation.
+/// Extract typed `ToolCallRecord`s from the agent conversation history.
+/// Visible assistant text is never parsed as a tool protocol.
 pub fn extract_tool_calls_from_history(
     history: &[zeroclaw_providers::ChatMessage],
 ) -> Vec<ToolCallRecord> {
     let mut records = Vec::new();
-
-    for msg in history {
-        if msg.role != "assistant" {
+    for message in history {
+        if message.role != "assistant" {
             continue;
         }
 
@@ -678,7 +679,6 @@ pub fn extract_tool_calls_from_history(
             }
         }
     }
-
     records
 }
 
@@ -1223,6 +1223,31 @@ tags = ["auto-generated"]
         assert!(records.is_empty());
     }
 
+    #[test]
+    fn extract_uses_typed_calls_and_keeps_protocol_examples_inert() {
+        use zeroclaw_providers::{ChatMessage, ToolCall};
+        let history = vec![
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"function":{"name":"fake","arguments":"{}"}}]}"#,
+            ),
+            ChatMessage::assistant(r#"<shell>{"command":"example"}</shell>"#),
+            ChatMessage::assistant_tool_calls(
+                "visible narration",
+                vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "shell".into(),
+                    arguments: r#"{"command":"pwd"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+        ];
+        let records = extract_tool_calls_from_history(&history);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, "shell");
+        assert_eq!(records[0].args, serde_json::json!({"command":"pwd"}));
+    }
+
     // ── Fuzz-like tests for slug ─────────────────────────────────
 
     #[test]
@@ -1485,7 +1510,7 @@ tags = ["auto-generated"]
             daily_limit_usd: 0.001, // very low limit
             ..zeroclaw_config::schema::CostConfig::default()
         };
-        let tracker = Arc::new(CostTracker::new(cost_config, cost_dir.path()).unwrap());
+        let tracker = Arc::new(CostTracker::new(cost_config, cost_dir.path(), "jsonl").unwrap());
         // Pre-record usage that already exceeds the daily limit.
         tracker
             .record_usage(crate::cost::types::TokenUsage::new(

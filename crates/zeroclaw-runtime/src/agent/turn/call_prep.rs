@@ -33,6 +33,15 @@ pub(crate) struct PreparationAborted {
     pub(crate) ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
 }
 
+impl From<anyhow::Error> for PreparationAborted {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            ordered_results: Vec::new(),
+        }
+    }
+}
+
 impl std::fmt::Debug for PreparationAborted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparationAborted")
@@ -180,17 +189,59 @@ pub(crate) async fn abandon_unexecuted_prepared_contexts(
     executable_indices: &[usize],
     executable_calls: &[ParsedToolCall],
     completed: &[usize],
-) {
-    let Some(hooks) = ctx.hooks else {
-        return;
-    };
+    capture_handles: &[(
+        String,
+        Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>,
+    )],
+) -> Result<()> {
     for (call_idx, call) in executable_indices.iter().zip(executable_calls.iter()) {
         if completed.contains(call_idx) {
             continue;
         }
+        let id = super::events::resolve_tool_call_id(call);
+        if let Some((_, port)) = capture_handles.iter().find(|(key, _)| key == &id) {
+            port.invalidate("tool_batch_abandoned_before_execution")
+                .await?;
+        }
         let context = crate::hooks::tool_call_hook_context(ctx.turn_id, iteration, *call_idx);
-        hooks.fire_tool_call_abandoned(&context, &call.name).await;
+        abandon_prepared_context(ctx, &context, &call.name).await;
     }
+    Ok(())
+}
+
+async fn invalidate_prepared_batch(
+    handles: &[(
+        String,
+        Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>,
+    )],
+    reason: &str,
+) -> Result<()> {
+    for (_, port) in handles {
+        port.invalidate(reason).await?;
+    }
+    Ok(())
+}
+
+/// Suppression happens before an executable preparation exists. Preserve the
+/// model proposal and the host's rejection without fabricating a tool start.
+async fn record_suppressed_proposal(
+    ctx: &TurnCtx<'_>,
+    call: &ParsedToolCall,
+    name: &str,
+    arguments: &serde_json::Value,
+    reason_key: &str,
+) -> Result<()> {
+    if let Some(port) = zeroclaw_api::session_events::capture::current_tool_admission() {
+        port.prepare(zeroclaw_api::session_events::capture::ToolPreparationIntent {
+            proposed_name: call.name.clone(),
+            provider_call_id: call.tool_call_id.clone(),
+            name: name.into(),
+            arguments: arguments.clone(),
+            approval_requirement: reason_key.into(),
+            trusted_route: serde_json::json!({"channel":ctx.channel_name,"recipient":ctx.channel_reply_target}),
+        }).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn invalidate_prepared_tools(
@@ -1487,8 +1538,9 @@ mod tests {
             parsed_call("kept", serde_json::json!({"k": 1}), "call-1"),
             parsed_call("lost", serde_json::json!({"l": 1}), "call-3"),
         ];
-        super::abandon_unexecuted_prepared_contexts(&ctx, 0, &[0, 2], &executable_calls, &[2])
-            .await;
+        super::abandon_unexecuted_prepared_contexts(&ctx, 0, &[0, 2], &executable_calls, &[2], &[])
+            .await
+            .expect("abandon contexts");
 
         assert_eq!(
             *events.lock().unwrap(),
@@ -1514,7 +1566,9 @@ mod tests {
             parsed_call("first", serde_json::json!({"n": 1}), "call-1"),
             parsed_call("second", serde_json::json!({"n": 2}), "call-2"),
         ];
-        super::abandon_unexecuted_prepared_contexts(&ctx, 3, &[0, 1], &executable_calls, &[]).await;
+        super::abandon_unexecuted_prepared_contexts(&ctx, 3, &[0, 1], &executable_calls, &[], &[])
+            .await
+            .expect("abandon contexts");
 
         assert_eq!(
             *events.lock().unwrap(),

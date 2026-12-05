@@ -9,7 +9,10 @@ use tokio::sync::OnceCell;
 use tokio::{io::AsyncRead, io::AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use zeroclaw_api::channel::{Channel, ChannelApprovalResponse, ChannelMessage, SendMessage};
+use zeroclaw_api::channel::{
+    ApprovalPromptOutcome, Channel, ChannelApprovalResponse, ChannelMessage, SendMessage,
+    await_approval_prompt_send,
+};
 pub(crate) use zeroclaw_config::schema::MattermostListenMode;
 
 const MAX_MATTERMOST_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
@@ -29,6 +32,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// room. Without the destination an authorized user could answer a prompt from a
 /// channel it was never posted to.
 struct PendingApproval {
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
     /// Distinguishes this registration from any later one that happens to draw
     /// the same token. `new_approval_token` is random but only six characters,
     /// so token equality alone is not registration identity — without this, an
@@ -37,7 +41,6 @@ struct PendingApproval {
     /// Mattermost channel ID the prompt was posted into.
     channel_id: String,
     sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
-    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
 }
 
 /// How many retired tokens to remember. A token only needs to outlive the
@@ -1008,7 +1011,7 @@ impl MattermostChannel {
                     );
                     None
                 } else {
-                    Some(format!("[Voice] {trimmed}"))
+                    Some(trimmed.to_string())
                 }
             }
             Err(e) => {
@@ -1295,10 +1298,10 @@ impl Channel for MattermostChannel {
             state.pending.insert(
                 token.clone(),
                 PendingApproval {
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     generation,
                     channel_id: recipient_channel_id(recipient).to_string(),
                     sender: tx,
-                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 },
             );
             (token, generation)
@@ -3641,7 +3644,7 @@ mod tests {
             });
 
             let result = ch.try_transcribe_audio_attachment(&post).await;
-            assert_eq!(result.as_deref(), Some("[Voice] test transcript"));
+            assert_eq!(result.as_deref(), Some("test transcript"));
         }
 
         #[tokio::test]

@@ -14,7 +14,7 @@ but "which surface owns this data, and how long does it live?"
 | --- | --- | --- | --- |
 | Long-term memory | `zeroclaw-memory` behind `Arc<dyn Memory>` | Backend-specific: SQLite/Postgres/Lucid/Qdrant/shared stores, or per-agent Markdown files | Stores and recalls must stay agent-scoped. A tool result, log line, or session row is not long-term memory unless a memory write happened. |
 | Relationship memory | `knowledge` tool and knowledge graph | Graph backend, when enabled | Capture is explicit. Enabling the graph does not automatically ingest conversations, files, or channel data. |
-| Session history | `zeroclaw-infra` session backends, ACP store, and live RPC/session maps | Chat/ACP history can persist; live RPC handles are process-local | History preserves conversation continuity. It is not the canonical store for user preferences, config, or files. |
+| Session history | Standard event store and live RPC/session maps | Chat/ACP history can persist in the configured SQLite or JSONL event store; live RPC handles are process-local | History preserves conversation continuity. It is not the canonical store for user preferences, config, or files. |
 | Current prompt context | Agent loop prompt assembly | Ephemeral provider request | Recalled memory, hardware RAG, current input, system prompt, skills, and tool results may be sent to the provider. This does not make them durable. |
 | History trimming | `agent::history` and `agent::history_trim` | Lossy change to the request/session history shape | Trimming must be visible, preserve tool-call/tool-result pairing, and avoid pretending old context is still available. |
 | Tool result payloads | `ToolResult`, `ToolResultMessage`, and the tool dispatcher | Current turn and any persisted session history that records the turn | Bound size and provenance. Large outputs should be capped or summarized intentionally; nothing in a tool's output text is promoted to an attachment unless the tool declared it. A producing tool declares an `AttachmentReference`, the same target/kind type used by structured conversation messages and channel metadata. The current tool-result carrier still places these declarations at a fixed position (`attachments` array native, `[Tool attachments: N]` count line plus marker lines in prompt mode); it never recovers attachments by scanning the result text. The runtime infers no attachments from tool text, so a bare image path in any tool's output stays text. |
@@ -89,7 +89,7 @@ call, while streaming clients can receive correlated `ToolCall` and
 Tool result payloads are easy to over-preserve. Reviewers should check:
 
 - maximum result size, including `max_tool_result_chars`;
-- whether truncation preserves structured envelopes and image markers;
+- whether truncation preserves structured envelopes and attachment fields;
 - whether search/listing tools avoid turning incidental image paths into media
   payloads;
 - whether receipts, logs, and observer events carry bounded, scrubbed evidence

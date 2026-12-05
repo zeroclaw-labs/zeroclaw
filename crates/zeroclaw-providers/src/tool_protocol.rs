@@ -255,3 +255,43 @@ mod tests {
         );
     }
 }
+
+/// Request-local wire values derived solely from structured history fields.
+/// Literal JSON in visible content never creates tool identity or reasoning.
+pub(crate) fn tool_message_value(message: &crate::ChatMessage) -> Option<serde_json::Value> {
+    if message.role == "tool" {
+        if let Some(result) = &message.tool_result {
+            return Some(serde_json::json!({
+                "tool_call_id": result.tool_call_id,
+                "name": result.tool_name,
+                "success": result.success,
+                "content": message.content,
+                "attachments": message.attachments,
+            }));
+        }
+    } else if message.role == "assistant" {
+        if !message.tool_calls.is_empty() || message.reasoning_content.is_some() {
+            let mut value = serde_json::json!({
+                "content": if message.content.is_empty() { None } else { Some(&message.content) },
+            });
+            if !message.tool_calls.is_empty() {
+                value["tool_calls"] = serde_json::json!(message.tool_calls);
+            }
+            if let Some(reasoning) = &message.reasoning_content {
+                value["reasoning_content"] = reasoning.clone().into();
+            }
+            return Some(value);
+        }
+    } else {
+        return None;
+    }
+
+    None
+}
+pub(crate) fn non_empty_string_field(value: &serde_json::Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .filter(|content| !content.trim().is_empty())
+        .map(ToString::to_string)
+}

@@ -260,7 +260,22 @@ impl ModelProvider for TelnyxModelProvider {
             )
         })?;
 
-        let request = ChatRequest::from_history(messages, model, temperature);
+        let mut messages = messages.to_vec();
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
+        let projected = crate::multimodal::project_attachment_metadata(&messages);
+        let api_messages: Vec<Message> = projected
+            .iter()
+            .map(|m| Message {
+                role: m.role.clone(),
+                content: m.content.clone(),
+            })
+            .collect();
+
+        let request = ChatRequest {
+            model: model.to_string(),
+            messages: api_messages,
+            temperature,
+        };
 
         let response = self
             .client

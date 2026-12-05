@@ -378,8 +378,15 @@ impl OllamaModelProvider {
         }
     }
 
-    fn convert_user_message_content(&self, content: &str) -> (Option<String>, Option<Vec<String>>) {
-        let (cleaned, image_refs) = multimodal::parse_user_message_image_refs(content);
+    fn convert_user_message_content(
+        &self,
+        message: &ChatMessage,
+    ) -> (Option<String>, Option<Vec<String>>) {
+        let content = message.content.as_str();
+        let (cleaned, image_refs) = (
+            message.content.clone(),
+            multimodal::message_image_refs(message),
+        );
         if image_refs.is_empty() {
             return (Some(content.to_string()), None);
         }
@@ -416,13 +423,15 @@ impl OllamaModelProvider {
     }
 
     fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<Message> {
+        let projected = crate::multimodal::project_attachment_metadata(messages);
+        let messages = projected.as_ref();
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
 
         messages
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Some(value) = crate::request_payload::tool_message_value(message)
+                    && let Some(value) = crate::tool_protocol::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ToolCall>>(tool_calls_value.clone())
@@ -454,7 +463,7 @@ impl OllamaModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Some(value) = crate::request_payload::tool_message_value(message)
+                    && let Some(value) = crate::tool_protocol::tool_message_value(message)
                 {
                     let tool_name = value
                         .get("name")
@@ -570,6 +579,7 @@ impl OllamaModelProvider {
             let output_blocks = response.output_blocks(&tool_calls);
             let text = Self::normalize_response_text(response.message.content);
             return ChatResponse {
+                output_blocks,
                 text,
                 tool_calls,
                 usage,
@@ -588,6 +598,7 @@ impl OllamaModelProvider {
 
         let output_blocks = response.output_blocks(&[]);
         ChatResponse {
+            output_blocks,
             text: Some(text),
             tool_calls: vec![],
             usage,
@@ -863,7 +874,8 @@ impl ModelProvider for OllamaModelProvider {
             });
         }
 
-        let (user_content, user_images) = self.convert_user_message_content(message);
+        let (user_content, user_images) =
+            self.convert_user_message_content(&ChatMessage::user(message));
         messages.push(Message {
             role: "user".to_string(),
             content: user_content,
@@ -911,7 +923,8 @@ impl ModelProvider for OllamaModelProvider {
     ) -> anyhow::Result<String> {
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
 
-        let messages = crate::tool_protocol::render_text_tool_protocol(messages);
+        let mut messages = messages.to_vec();
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
         let api_messages = self.convert_messages(&messages);
 
         let response = self
@@ -960,7 +973,9 @@ impl ModelProvider for OllamaModelProvider {
     ) -> anyhow::Result<ChatResponse> {
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
 
-        let api_messages = self.convert_messages(messages);
+        let mut messages = messages.to_vec();
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
+        let api_messages = self.convert_messages(&messages);
 
         // Tools arrive pre-formatted in OpenAI/Ollama-compatible JSON from
         // tools_to_openai_format() in loop_.rs — pass them through directly.
@@ -991,9 +1006,9 @@ impl ModelProvider for OllamaModelProvider {
     ) -> anyhow::Result<ChatResponse> {
         let temperature = temperature.unwrap_or(self.default_temperature());
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
-        let messages =
+        let mut messages =
             self.with_prompt_guided_tool_instructions(request.messages, request.tools)?;
-        let messages = crate::tool_protocol::render_text_tool_protocol(&messages);
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
         let api_messages = self.convert_messages(&messages);
         let response = self
             .send_request(
@@ -1843,7 +1858,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_messages_extracts_images_from_user_marker() {
+    fn convert_messages_extracts_images_from_user_attachment() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let messages = vec![ChatMessage::user(
             "Inspect this screenshot [IMAGE:data:image/png;base64,abcd==]",

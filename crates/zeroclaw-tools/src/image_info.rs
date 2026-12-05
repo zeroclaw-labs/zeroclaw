@@ -345,7 +345,7 @@ mod tests {
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["path"].is_object());
         // `include_base64` was removed: the image now reaches vision models via
-        // an inline `[IMAGE:]` marker, not a bare base64 blob
+        // a structured attachment reference, not a bare base64 blob
         assert!(schema["properties"]["include_base64"].is_null());
         let required = schema["required"].as_array().unwrap();
         assert!(required.contains(&json!("path")));

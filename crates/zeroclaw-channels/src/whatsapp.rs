@@ -5,15 +5,17 @@ use std::sync::{Arc, LazyLock};
 use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 use zeroclaw_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
+    ApprovalPromptOutcome, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
+    ChannelMessage, SendMessage, await_approval_prompt_send,
 };
 
 struct PendingApproval {
     sender: oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
     registration_id: uuid::Uuid,
-    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
+
     alias: String,
     destination: String,
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
 }
 
 type PendingApprovalsMap = Mutex<HashMap<String, PendingApproval>>;
@@ -78,7 +80,7 @@ where
         PendingApproval {
             sender: tx_approval,
             registration_id: uuid::Uuid::new_v4(),
-            audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+
             alias: alias.to_string(),
             destination: WhatsAppChannel::canonical_approval_destination(destination),
         },
@@ -832,9 +834,6 @@ impl WhatsAppChannel {
     }
 }
 
-/// The marker kinds the Cloud API backend extracts from outgoing text.
-const LOCATION_MARKER_KIND: &[&str] = &["LOCATION"];
-
 fn text_message_body(to: &str, content: &str) -> serde_json::Value {
     serde_json::json!({
         "messaging_product": "whatsapp",
@@ -895,42 +894,14 @@ impl Channel for WhatsAppChannel {
             None => &message.recipient,
         };
 
-        // Native location pins ([LOCATION:...]) are the only marker kind this
-        // backend can deliver; markers of any other kind stay in the text.
-        let (text, location_markers) =
-            crate::util::parse_attachment_markers_of_kinds(&message.content, LOCATION_MARKER_KIND);
-
-        if location_markers.is_empty() {
-            // No pins: send the content untouched (extraction trims the text).
-            return self
-                .post_message(text_message_body(to, &message.content))
-                .await;
+        if !message.content.is_empty() || message.locations.is_empty() {
+            self.post_message(text_message_body(to, &message.content))
+                .await?;
         }
-
-        if !text.is_empty() {
-            self.post_message(text_message_body(to, &text)).await?;
-        }
-
-        let mut failed_markers = 0usize;
-        for (_, target) in &location_markers {
-            match crate::util::WhatsAppLocation::parse(target) {
-                Some(loc) => self.post_message(location_message_body(to, &loc)).await?,
-                None => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"reason": "invalid_location"})),
-                        "whatsapp: location marker target is malformed or outside WGS84 range"
-                    );
-                    failed_markers += 1;
-                }
-            }
-        }
-        if failed_markers == location_markers.len() && text.is_empty() {
-            anyhow::bail!(
-                "WhatsApp location marker must be `lat,lng[,name[,address]]` with in-range WGS84 coordinates"
-            );
+        for location in &message.locations {
+            anyhow::ensure!(location.is_valid(), "invalid_location");
+            self.post_message(location_message_body(to, location))
+                .await?;
         }
 
         Ok(())
@@ -1390,7 +1361,7 @@ mod tests {
 
         let msgs = ch.parse_webhook_payload(&payload);
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].content, "[Location: 40.712800, -74.006000 — NYC]");
+        assert_eq!(msgs[0].content, "Location: 40.712800, -74.006000 — NYC");
     }
 
     #[test]
@@ -2125,7 +2096,7 @@ mod tests {
         });
         let msgs = ch.parse_webhook_payload(&payload);
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].content, "[Location: 40.712800, -74.006000]");
+        assert_eq!(msgs[0].content, "Location: 40.712800, -74.006000");
     }
 
     #[test]
@@ -3158,6 +3129,62 @@ mod tests {
 
         assert!(result.is_err(), "a failing send must propagate");
         assert_token_cleared(token).await;
+    }
+
+    #[tokio::test]
+    async fn approval_reply_during_send_preserves_receipt_and_capture_error() {
+        use zeroclaw_api::channel::AttributedApprovalResponse;
+        use zeroclaw_api::session_events::capture::{capture_stopped, is_capture_stopped};
+
+        for capture_fails in [false, true] {
+            for send_pending in [false, true] {
+                let token = format!("early-{capture_fails}-{send_pending}");
+                let reply_id = zeroclaw_api::session_events::EventId::new();
+                let mut reply =
+                    AttributedApprovalResponse::operator(ChannelApprovalResponse::AlwaysApprove)
+                        .with_decider("whatsapp.ops");
+                reply.reply_event_id = Some(reply_id);
+                let expected = reply.clone();
+                let result = tokio::time::timeout(
+                    APPROVAL_CLEANUP_HANG_GUARD,
+                    run_test_approval_lifecycle(token.clone(), 300, || async {
+                        let registration = PENDING_APPROVALS
+                            .lock()
+                            .await
+                            .remove(&token)
+                            .expect("registered before send");
+                        let response = if capture_fails {
+                            Err(capture_stopped(anyhow::Error::new(std::io::Error::other(
+                                "fixture durable reply failure",
+                            ))))
+                        } else {
+                            Ok(reply)
+                        };
+                        registration.sender.send(response).expect("original waiter");
+                        if send_pending {
+                            std::future::pending::<anyhow::Result<()>>().await
+                        } else {
+                            anyhow::bail!("fixture prompt send failure")
+                        }
+                    }),
+                )
+                .await
+                .expect("queued reply ends prompt send");
+                if capture_fails {
+                    let error = result.expect_err("capture failure wins over transport");
+                    assert!(is_capture_stopped(&error));
+                    assert!(
+                        error
+                            .chain()
+                            .any(|source| source.downcast_ref::<std::io::Error>().is_some())
+                    );
+                    assert!(format!("{error:#}").contains("fixture durable reply failure"));
+                } else {
+                    assert_eq!(result.expect("exact operator reply returned"), expected);
+                }
+                assert_token_cleared(&token).await;
+            }
+        }
     }
 
     /// Cancellation is the exit no in-body cleanup can cover, because none of
