@@ -15,6 +15,10 @@ The runtime approval bridge preserves the existing entry points. Terminal
 input and Fluent prompt rendering stay in that bridge, while policy and
 mutable decision state have a single owner in the kernel.
 
+The gateway uses the kernel approval gate's shared prompt/reply ordering
+helper. Transport authentication and protocol rendering remain in the
+gateway; the dependency adds no storage writer or separate approval policy.
+
 ### `zeroclaw-runtime`
 
 The agent loop, security-policy enforcement, SOP engine, cron scheduler, SubAgent lifecycle, and RPC layer for zerocode. Depends on every other core and edge crate.

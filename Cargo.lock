@@ -14256,6 +14256,7 @@ dependencies = [
  "zeroclaw-channels",
  "zeroclaw-config",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-memory",
  "zeroclaw-plugins",

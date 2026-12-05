@@ -8,7 +8,10 @@ use super::{
     AppState, GW_SESSION_PREFIX, gateway_cancel_key, register_cancel_token,
     remove_cancel_token_if_current,
 };
-use crate::ws_approval::{PendingApprovals, WsApprovalChannel, new_pending_approvals};
+use crate::ws_approval::{
+    PendingApprovals, WsApprovalChannel, WsApprovalReply, new_pending_approvals,
+    resolve_approval_reply,
+};
 use axum::{
     Extension,
     extract::{
@@ -331,6 +334,52 @@ pub(crate) fn websocket_ping_interval(
     let mut interval = tokio::time::interval_at(start, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     Some(interval)
+}
+
+fn ws_approval_actor(
+    session: Option<&crate::dashboard_session::SessionWatch>,
+    paired_subject: Option<&str>,
+) -> zeroclaw_api::session_events::EventActor {
+    use zeroclaw_api::session_events::EventActor;
+    if let Some(session) = session {
+        EventActor::Principal {
+            principal_id: session.principal_id().to_owned(),
+        }
+    } else if let Some(subject) = paired_subject {
+        EventActor::ChannelResponder {
+            channel: WS_CHANNEL_KEY.to_owned(),
+            responder_id: subject.to_owned(),
+        }
+    } else {
+        EventActor::System {
+            component: "approval_identity_unavailable".into(),
+        }
+    }
+}
+
+async fn fail_ws_approval<S>(sender: &mut S, request_id: &str, error: &anyhow::Error)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    ::zeroclaw_log::record!(
+        ERROR,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(
+                ::serde_json::json!({"request_id":request_id, "error":format!("{error:#}")})
+            ),
+        "WebSocket approval reply failed"
+    );
+    // The typed waiter receives the capture failure. End the transport without
+    // exposing a storage diagnostic, and bound the close if the peer stalls.
+    let _ = tokio::time::timeout(
+        WS_CLOSE_HANDSHAKE_GRACE,
+        sender.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: 1011,
+            reason: Default::default(),
+        }))),
+    )
+    .await;
 }
 
 /// Close code for "this endpoint is going away" (RFC 6455, 1001): the peer
@@ -1172,10 +1221,18 @@ async fn handle_socket(
                         let _ = sender.send(Message::Text(err.to_string().into())).await;
                         continue;
                     }
-                    if let Some(tx) = pending_approvals.lock().remove(request_id) {
-                        let _ = tx.send(decision.expect("checked above"));
-                    } else {
-                        ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"request_id": request_id})), "approval_response with no matching pending request");
+                    let actor = ws_approval_actor(session_watch.as_ref(), auth_subject.as_deref());
+                    if let Err(error) = resolve_approval_reply(
+                        &pending_approvals,
+                        None,
+                        WsApprovalReply { request_id, decision: decision.expect("checked above"), actor },
+                        async {
+                            crate::dashboard_session::session_admits_now(&mut session_watch, &state)
+                                .await.map_err(|code| anyhow::Error::msg(format!("websocket_approval_admission_denied:{code}")))
+                        },
+                    ).await {
+                        fail_ws_approval(&mut sender, request_id, &error).await;
+                        break;
                     }
                     continue;
                 }
@@ -2179,10 +2236,20 @@ async fn process_chat_message(
                                         if request_id.is_empty() || decision.is_none() {
                                             continue;
                                         }
-                                        if let Some(tx) = pending_approvals.lock().remove(request_id) {
-                                            let _ = tx.send(decision.expect("checked above"));
-                                        } else {
-                                            ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"request_id": request_id})), "approval_response with no matching pending request (mid-turn)");
+                                        let actor = ws_approval_actor(session.as_ref(), auth_subject);
+                                        if let Err(error) = resolve_approval_reply(
+                                            pending_approvals,
+                                            None,
+                                            WsApprovalReply { request_id, decision: decision.expect("checked above"), actor },
+                                            async {
+                                                crate::dashboard_session::session_admits_now(&mut *session, state)
+                                                    .await.map_err(|code| anyhow::Error::msg(format!("websocket_approval_admission_denied:{code}")))
+                                            },
+                                        ).await {
+                                            fail_ws_approval(&mut *sender, request_id, &error).await;
+                                            detach_mid_turn(session_key, &turn_id, pending_approvals);
+                                            *session = None;
+                                            client_gone = true;
                                         }
                                     }
                                     Some("message") => {
@@ -6289,10 +6356,35 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     #[test]
+    fn approval_actor_uses_transport_identity_without_inventing_a_principal() {
+        use zeroclaw_api::session_events::EventActor;
+        assert_eq!(
+            ws_approval_actor(None, Some("fixture-paired-subject")),
+            EventActor::ChannelResponder {
+                channel: WS_CHANNEL_KEY.to_owned(),
+                responder_id: "fixture-paired-subject".into(),
+            }
+        );
+        assert_eq!(
+            ws_approval_actor(None, None),
+            EventActor::System {
+                component: "approval_identity_unavailable".into(),
+            }
+        );
+    }
+
+    #[test]
     fn detach_mid_turn_drops_parked_approvals_so_they_fail_closed() {
         let pending = new_pending_approvals();
-        let (tx, rx) = tokio::sync::oneshot::channel::<ChannelApprovalResponse>();
-        pending.lock().insert("req-1".to_string(), tx);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.lock().insert(
+            "req-1".to_string(),
+            crate::ws_approval::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                sender: tx,
+                audit: None,
+            },
+        );
 
         detach_mid_turn("gw_detached", "turn-1", &pending);
 
