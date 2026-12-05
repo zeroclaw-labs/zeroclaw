@@ -9555,16 +9555,70 @@ impl RpcDispatcher {
         })
     }
 
+    async fn record_session_approval_rejection(
+        &self,
+        registration: Option<&Arc<super::context::ApprovalRegistration>>,
+        session_id: &str,
+        request_id: Option<&str>,
+        classification: &str,
+    ) -> Result<(), JsonRpcError> {
+        if let Some(registration) = registration {
+            registration
+                .record_rejection(
+                    classification,
+                    serde_json::json!({
+                        "transport": "rpc",
+                        "request_id": request_id,
+                        "claimed_session_id": session_id,
+                        "classification": classification,
+                    }),
+                )
+                .await
+                .map_err(|error| rpc_err(INTERNAL_ERROR, format!("{error:#}")))?;
+        }
+        Ok(())
+    }
+
     async fn handle_session_approve(&self, params: &Value) -> RpcResult {
-        let p: SessionApproveParams = parse_params(params)?;
+        use super::context::ApprovalResolution;
+        let p: SessionApproveParams = match parse_params(params) {
+            Ok(params) => params,
+            Err(error) => {
+                let request_id = params.get("request_id").and_then(Value::as_str);
+                let registration =
+                    request_id.and_then(|id| self.ctx.approval_pending.registration_for(id));
+                self.record_session_approval_rejection(
+                    registration.as_ref(),
+                    params
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    request_id,
+                    "malformed_reply",
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+        let registration = self.ctx.approval_pending.registration_for(&p.request_id);
 
         // Authorize against the session the approval was RAISED for (the
         // registered binding), never the client-supplied session_id. An
         // unknown request_id falls through to the no-op resolve below,
         // identically for every caller.
-        if let Some(bound_session) = self.ctx.approval_pending.session_for(&p.request_id) {
-            self.authorize_session_owner(&bound_session, Method::SessionApprove)
-                .await?;
+        if let Some(registration) = &registration
+            && let Err(error) = self
+                .authorize_session_owner(registration.session_id(), Method::SessionApprove)
+                .await
+        {
+            self.record_session_approval_rejection(
+                Some(registration),
+                &p.session_id,
+                Some(&p.request_id),
+                "unauthorized_responder",
+            )
+            .await?;
+            return Err(error);
         }
 
         let response = match p.decision.as_str() {
@@ -9576,6 +9630,13 @@ impl RpcDispatcher {
                 zeroclaw_api::channel::ChannelApprovalResponse::DenyWithEdit { replacement }
             }
             other => {
+                self.record_session_approval_rejection(
+                    registration.as_ref(),
+                    &p.session_id,
+                    Some(&p.request_id),
+                    "invalid_decision",
+                )
+                .await?;
                 return Err(rpc_err(
                     INVALID_PARAMS,
                     format!("unknown decision: {other}"),
@@ -9583,13 +9644,91 @@ impl RpcDispatcher {
             }
         };
 
-        let acknowledged = self.ctx.approval_pending.resolve(
-            &p.request_id,
-            &p.session_id,
-            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
-                response,
-            )),
-        );
+        let resolution = if let Some(registration) = &registration {
+            match self.ctx.approval_pending.take_registered(
+                &p.request_id,
+                &p.session_id,
+                registration,
+            ) {
+                Ok(tx) if tx.is_closed() => ApprovalResolution::ReceiverClosed,
+                Ok(tx) => {
+                    let actor = self.auth.as_ref().map_or_else(
+                        || zeroclaw_api::session_events::EventActor::System {
+                            component: "approval_identity_unavailable".into(),
+                        },
+                        |auth| zeroclaw_api::session_events::EventActor::Principal {
+                            principal_id: auth.principal.id.0.clone(),
+                        },
+                    );
+                    let reply_event_id = match registration.record_reply(actor, response.clone(), serde_json::json!({
+                        "transport":"rpc", "request_id":p.request_id,
+                        "identity_unavailable_reason":self.auth.is_none().then_some("rpc_principal_not_bound"),
+                    })).await {
+                        Ok(reply_event_id) => reply_event_id,
+                        Err(error) => {
+                            let (handler_error, waiter_error) = zeroclaw_api::session_events::capture::share_capture_failure(error);
+                            let _ = tx.send(Err(waiter_error));
+                            return Err(rpc_err(INTERNAL_ERROR, format!("{handler_error:#}")));
+                        }
+                    };
+                    if tx.is_closed() {
+                        ApprovalResolution::ReceiverClosed
+                    } else {
+                        let record = self
+                            .authorize_session_owner(
+                                registration.session_id(),
+                                Method::SessionApprove,
+                            )
+                            .await?;
+                        let lease = self.ctx.auth.hold_authority();
+                        let grants = self
+                            .auth
+                            .as_ref()
+                            .map(|auth| {
+                                current_authority_under(&lease, auth, Method::SessionApprove)
+                                    .map_err(|denied| {
+                                        self.audit_auth_denial(Method::SessionApprove, &denied);
+                                        rpc_err(denied.code, denied.message)
+                                    })
+                            })
+                            .transpose()?;
+                        self.require_ownership_under(grants.as_ref(), record.as_ref())?;
+                        if tx
+                            .send(Ok(
+                                zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                                    response,
+                                )
+                                .with_reply_event_id(reply_event_id),
+                            ))
+                            .is_ok()
+                        {
+                            ApprovalResolution::Resolved
+                        } else {
+                            ApprovalResolution::ReceiverClosed
+                        }
+                    }
+                }
+                Err(resolution) => resolution,
+            }
+        } else {
+            ApprovalResolution::StaleRegistration
+        };
+        let classification = match resolution {
+            ApprovalResolution::Resolved => None,
+            ApprovalResolution::StaleRegistration => Some("unknown_or_expired_request"),
+            ApprovalResolution::WrongSession => Some("wrong_session"),
+            ApprovalResolution::ReceiverClosed => Some("receiver_closed"),
+        };
+        if let Some(classification) = classification {
+            self.record_session_approval_rejection(
+                registration.as_ref(),
+                &p.session_id,
+                Some(&p.request_id),
+                classification,
+            )
+            .await?;
+        }
+        let acknowledged = resolution == ApprovalResolution::Resolved;
 
         to_result(SessionApproveResult {
             session_id: p.session_id,
@@ -32030,6 +32169,338 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for (_, wire) in Method::ALL {
             assert!(seen.insert(*wire), "duplicate wire name: {wire}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_approve_audits_rejected_replies_through_the_registered_request() {
+        use zeroclaw_api::session_events::capture::{
+            PreparedToolPort, ToolObservationPort, scope_tool_preparation,
+        };
+        #[derive(Default)]
+        struct Audit {
+            records: std::sync::Mutex<Vec<(String, Value)>>,
+            fail: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl PreparedToolPort for Audit {
+            async fn verify_action(&self, _: &str, _: &Value) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn request_approval(
+                &self,
+                _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn resolve_approval(
+                &self,
+                _: zeroclaw_api::channel::ChannelApprovalResponse,
+                _: &str,
+                _: Option<zeroclaw_api::session_events::EventId>,
+                _: Value,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn start(&self) -> anyhow::Result<Arc<dyn ToolObservationPort>> {
+                unreachable!()
+            }
+            async fn record_approval_reply_rejected(
+                &self,
+                classification: String,
+                evidence: Value,
+            ) -> anyhow::Result<()> {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    anyhow::bail!("fixture_rejection_append_failed");
+                }
+                self.records
+                    .lock()
+                    .expect("records")
+                    .push((classification, evidence));
+                Ok(())
+            }
+        }
+        let dispatcher = make_approval_test_dispatcher();
+        let audit = Arc::new(Audit::default());
+        let capture: Arc<dyn PreparedToolPort> = audit.clone();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let guard = scope_tool_preparation(capture, async {
+            dispatcher
+                .ctx
+                .approval_pending
+                .register("captured".into(), "owner".into(), tx)
+        })
+        .await;
+        for (decision, session, classification) in [
+            (json!(true), "owner", "malformed_reply"),
+            (json!("invalid"), "owner", "invalid_decision"),
+            (json!("allow_once"), "foreign", "wrong_session"),
+        ] {
+            let result = dispatcher
+                .handle_session_approve(&json!({
+                    "request_id":"captured", "session_id":session, "decision":decision,
+                }))
+                .await;
+            if classification == "wrong_session" {
+                assert_eq!(result.expect("refused reply")["acknowledged"], false);
+            } else {
+                assert_eq!(result.expect_err("invalid reply").code, INVALID_PARAMS);
+            }
+            let records = audit.records.lock().expect("records");
+            let (actual, evidence) = records.last().expect("captured rejection");
+            assert_eq!(actual, classification);
+            assert_eq!(evidence["request_id"], "captured");
+            assert_eq!(evidence["claimed_session_id"], session);
+            assert!(dispatcher.ctx.approval_pending.contains("captured"));
+            assert!(rx.try_recv().is_err());
+        }
+        audit.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = dispatcher
+            .handle_session_approve(&json!({
+                "request_id":"captured", "session_id":"owner", "decision":"invalid",
+            }))
+            .await
+            .expect_err("audit failure must propagate");
+        assert_eq!(failed.code, INTERNAL_ERROR);
+        assert!(failed.message.contains("fixture_rejection_append_failed"));
+        assert!(dispatcher.ctx.approval_pending.contains("captured"));
+        audit.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(rx);
+        let result = dispatcher
+            .handle_session_approve(&json!({
+                "request_id":"captured", "session_id":"owner", "decision":"allow_once",
+            }))
+            .await
+            .expect("closed receiver is a refused reply");
+        assert_eq!(result["acknowledged"], false);
+        assert_eq!(
+            audit
+                .records
+                .lock()
+                .expect("records")
+                .last()
+                .expect("rejection")
+                .0,
+            "receiver_closed"
+        );
+        assert!(!dispatcher.ctx.approval_pending.contains("captured"));
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn session_approve_persists_original_authenticated_reply_before_delivery() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+        use zeroclaw_api::session_events::EventActor;
+        use zeroclaw_api::session_events::capture::{
+            PreparedToolPort, ToolObservationPort, scope_tool_preparation,
+        };
+
+        struct Audit {
+            arrived: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            fail: bool,
+            replies: std::sync::Mutex<Vec<(EventActor, ChannelApprovalResponse, Value)>>,
+            rejections: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl PreparedToolPort for Audit {
+            async fn verify_action(&self, _: &str, _: &Value) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn request_approval(
+                &self,
+                _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn resolve_approval(
+                &self,
+                _: zeroclaw_api::channel::ChannelApprovalResponse,
+                _: &str,
+                _: Option<zeroclaw_api::session_events::EventId>,
+                _: Value,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn start(&self) -> anyhow::Result<Arc<dyn ToolObservationPort>> {
+                unreachable!()
+            }
+            async fn record_approval_reply(
+                &self,
+                actor: EventActor,
+                response: ChannelApprovalResponse,
+                evidence: Value,
+            ) -> anyhow::Result<zeroclaw_api::session_events::EventId> {
+                self.arrived.notify_one();
+                self.release.notified().await;
+                if self.fail {
+                    return Err(anyhow::Error::new(std::io::Error::other(
+                        "reply_observation_failed",
+                    )));
+                }
+                self.replies
+                    .lock()
+                    .expect("replies")
+                    .push((actor, response, evidence));
+                Ok(zeroclaw_api::session_events::EventId::parse(
+                    "fixture-recorded-reply",
+                )?)
+            }
+            async fn record_approval_reply_rejected(
+                &self,
+                classification: String,
+                _: Value,
+            ) -> anyhow::Result<()> {
+                self.rejections
+                    .lock()
+                    .expect("rejections")
+                    .push(classification);
+                Ok(())
+            }
+        }
+        for case in [
+            "delivered",
+            "failed",
+            "receiver_closed",
+            "replacement",
+            "revoked",
+        ] {
+            let directory = tempfile::TempDir::new().expect("directory");
+            let (dispatcher, _) = make_acp_test_dispatcher(make_acp_test_config(&directory));
+            let pending = dispatcher.ctx.approval_pending.clone();
+            let context = Arc::clone(&dispatcher.ctx);
+            let audit = Arc::new(Audit {
+                arrived: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail: case == "failed",
+                replies: Default::default(),
+                rejections: Default::default(),
+            });
+            let capture: Arc<dyn PreparedToolPort> = audit.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut rx = Some(rx);
+            let guard = scope_tool_preparation(capture, async {
+                pending.register("observed-reply".into(), "owner".into(), tx)
+            })
+            .await;
+            let task = zeroclaw_spawn::spawn!(async move {
+                dispatcher.handle_session_approve(&json!({
+                    "request_id":"observed-reply", "session_id":"owner", "decision":"allow_once",
+                })).await
+            });
+            tokio::time::timeout(RPC_TEST_DEADLOCK_GUARD, audit.arrived.notified())
+                .await
+                .expect("audit reached");
+            assert!(matches!(
+                rx.as_mut().expect("receiver").try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(!pending.contains("observed-reply"));
+            let replacement = if case == "replacement" {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                Some((
+                    pending.register("observed-reply".into(), "owner".into(), tx),
+                    rx,
+                ))
+            } else {
+                None
+            };
+            if case == "receiver_closed" {
+                drop(rx.take());
+            }
+            if case == "revoked" {
+                // An invalid published roster installs deny-all, including for
+                // the shared operator admitted before the capture wait.
+                let mut revoked = context.config.read().clone();
+                revoked.users.insert(
+                    "fixture-revoked".into(),
+                    zeroclaw_config::schema::UserConfig {
+                        principal_id: None,
+                        uid: Some(4242),
+                        permission_profiles: vec!["fixture-missing-profile".into()],
+                    },
+                );
+                context
+                    .auth
+                    .refresh_from_config(&revoked)
+                    .expect("install deny-all authority");
+            }
+            audit.release.notify_one();
+            let result = tokio::time::timeout(RPC_TEST_DEADLOCK_GUARD, task)
+                .await
+                .expect("reply completed")
+                .expect("task");
+            if case == "failed" {
+                assert_eq!(result.expect_err("audit error").code, INTERNAL_ERROR);
+                let error = rx
+                    .take()
+                    .expect("receiver")
+                    .await
+                    .expect("typed failure delivered")
+                    .expect_err("audit failure");
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &error
+                ));
+                assert!(error.chain().any(|source| {
+                    source
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.to_string() == "reply_observation_failed")
+                }));
+                assert!(audit.replies.lock().expect("replies").is_empty());
+            } else if case == "revoked" {
+                let error = result.expect_err("revoked authority cannot deliver an approval");
+                assert!(matches!(error.code, FORBIDDEN | AUTH_REQUIRED));
+                assert!(rx.take().expect("receiver").await.is_err());
+                assert_eq!(audit.replies.lock().expect("replies").len(), 1);
+            } else {
+                assert_eq!(
+                    result.expect("response")["acknowledged"],
+                    case != "receiver_closed"
+                );
+                if let Some(rx) = rx.take() {
+                    let delivered = rx.await.expect("delivered").expect("approval reply");
+                    assert_eq!(delivered.response, ChannelApprovalResponse::Approve);
+                    assert_eq!(
+                        delivered.reply_event_id.as_ref().map(|id| id.as_str()),
+                        Some("fixture-recorded-reply")
+                    );
+                }
+                let replies = audit.replies.lock().expect("replies");
+                assert_eq!(replies.len(), 1);
+                assert_eq!(
+                    replies[0].0,
+                    EventActor::Principal {
+                        principal_id: zeroclaw_api::principal::PrincipalId::shared_operator().0
+                    }
+                );
+                assert_eq!(replies[0].1, ChannelApprovalResponse::Approve);
+                assert_eq!(replies[0].2["transport"], "rpc");
+                let expected_rejections = if case == "receiver_closed" {
+                    vec!["receiver_closed".to_owned()]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    audit.rejections.lock().expect("rejections").as_slice(),
+                    expected_rejections.as_slice()
+                );
+            }
+            drop(guard);
+            if let Some((replacement, mut rx)) = replacement {
+                assert!(pending.contains("observed-reply"));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                drop(replacement);
+            }
+            assert!(!pending.contains("observed-reply"));
         }
     }
 
