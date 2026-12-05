@@ -25,6 +25,9 @@ mod seed;
 type SessionOwner = Arc<tokio::sync::Mutex<Option<Arc<SessionCoordinator>>>>;
 type SessionOwners = HashMap<(std::path::PathBuf, String), SessionOwner>;
 
+/// Erased generation-owned source passed to detached ingress workers.
+pub type SessionSource = dyn EngineSessionSource;
+
 fn owner_is_idle(slot: &SessionOwner) -> bool {
     Arc::strong_count(slot) == 1
         && slot.try_lock().is_ok_and(|owner| {
@@ -65,6 +68,24 @@ pub struct NativeSessionHub {
 /// only the source handle; it does not admit a session or open storage.
 pub async fn scope_native_session_source<F: std::future::Future>(
     source: Arc<NativeSessionHub>,
+    future: F,
+) -> F::Output {
+    zeroclaw_kernel::session::engine::scope_engine_session_source(source, future).await
+}
+
+/// Return the generation source currently scoped by the daemon. Spawned
+/// channel workers must capture this handle before they leave the scoped
+/// supervisor task; task-local values are deliberately not inherited by
+/// detached workers.
+pub fn current_session_source() -> Option<Arc<SessionSource>> {
+    zeroclaw_kernel::session::engine::current_engine_session_source()
+}
+
+/// Scope an already-erased source handle for a detached worker. Keeping this
+/// helper here prevents channel and gateway crates from depending directly on
+/// the kernel task-local implementation.
+pub async fn scope_session_source<F: std::future::Future>(
+    source: Arc<SessionSource>,
     future: F,
 ) -> F::Output {
     zeroclaw_kernel::session::engine::scope_engine_session_source(source, future).await

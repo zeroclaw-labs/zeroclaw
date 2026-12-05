@@ -1126,6 +1126,10 @@ struct ConversationLaneRegistry {
     agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
     cancel: CancellationToken,
     tasks: Arc<IngressTaskTracker>,
+    /// Captured from the daemon generation before this registry starts
+    /// detached lane workers. Tokio task-local values do not cross spawn
+    /// boundaries, so every turn must explicitly re-scope this handle.
+    session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
 }
 
 /// Maximum queued turns per conversation lane, excluding the one being
@@ -1202,6 +1206,7 @@ impl ConversationLaneRegistry {
         semaphore: Arc<tokio::sync::Semaphore>,
         agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
         cancel: CancellationToken,
+        session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             lanes: std::sync::Mutex::new(HashMap::new()),
@@ -1210,6 +1215,7 @@ impl ConversationLaneRegistry {
             agent_lifecycle,
             cancel,
             tasks: IngressTaskTracker::new(),
+            session_source,
         })
     }
 
@@ -1363,7 +1369,12 @@ impl ConversationLaneRegistry {
         else {
             return;
         };
-        run_conversation_turn(*turn, permit, self.cancel.clone(), Arc::new(turn_lease)).await;
+        let turn = run_conversation_turn(*turn, permit, self.cancel.clone(), Arc::new(turn_lease));
+        if let Some(source) = self.session_source.as_ref() {
+            zeroclaw_session_host::scope_session_source(Arc::clone(source), turn).await;
+        } else {
+            turn.await;
+        }
     }
 
     fn reserve_turn(
@@ -12525,6 +12536,7 @@ async fn run_message_dispatch_loop(
         router,
         max_in_flight_messages,
         CancellationToken::new(),
+        None,
     )
     .await;
 }
@@ -12534,6 +12546,7 @@ async fn run_message_dispatch_loop_until_cancelled(
     router: AgentRouter,
     max_in_flight_messages: usize,
     cancel: CancellationToken,
+    session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_in_flight_messages));
     let pending_budget = Arc::new(tokio::sync::Semaphore::new(GLOBAL_PENDING_TURN_LIMIT));
@@ -12553,6 +12566,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         Arc::clone(&semaphore),
         router.agent_lifecycle.clone(),
         cancel.clone(),
+        session_source,
     );
     // Open debounce buckets, keyed by debounce key: the channel that feeds the
     // lane position reserved by the bucket's first message.
@@ -18038,7 +18052,15 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     // picker ack registrations are reclaimed.
     #[cfg(feature = "channel-telegram")]
     let _picker_ack_cleanup = ModelPickerAckCleanupGuard;
-    run_message_dispatch_loop_until_cancelled(rx, router, max_in_flight, cancel.clone()).await;
+    let session_source = zeroclaw_session_host::current_session_source();
+    run_message_dispatch_loop_until_cancelled(
+        rx,
+        router,
+        max_in_flight,
+        cancel.clone(),
+        session_source,
+    )
+    .await;
 
     for h in listener_handles {
         let _ = h.await;
@@ -36700,6 +36722,7 @@ api_key = "other-key"
                 router,
                 2,
                 dispatch_cancel,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(1), async {
                 while peak_in_flight.load(Ordering::SeqCst) < 2 {
@@ -52010,6 +52033,7 @@ This is an example JSON object for profile settings."#;
             AgentRouter::single(ctx),
             1,
             dispatch_cancel,
+            None,
         ));
 
         // Keep the sender alive exactly as a listener/router does. Generation
