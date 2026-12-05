@@ -41806,6 +41806,7 @@ api_key = "other-key"
             Arc::new(tokio::sync::Semaphore::new(4)),
             Default::default(),
             CancellationToken::new(),
+            None,
         );
         let budget = Arc::new(tokio::sync::Semaphore::new(4));
         let pending_work = Arc::clone(&budget).try_acquire_owned().unwrap();
@@ -41878,6 +41879,7 @@ api_key = "other-key"
             Arc::clone(&execution),
             lifecycle.clone(),
             CancellationToken::new(),
+            None,
         );
         let budget = Arc::new(tokio::sync::Semaphore::new(1));
         let msg = shared_topic_message("alice", "stale", "must not run");
@@ -46413,6 +46415,7 @@ api_key = "other-key"
             Arc::new(tokio::sync::Semaphore::new(1)),
             zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator::default(),
             CancellationToken::new(),
+            None,
         );
         let worker = zeroclaw_spawn::spawn!(Arc::clone(&lanes).process_turn(turn));
 
