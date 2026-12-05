@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
+import { createJiti } from "jiti";
 import type { OidcSession } from "./auth.ts";
 
 // apiFetch in both auth modes: the pairing bearer (unchanged), and a signed-in
@@ -399,7 +400,7 @@ test("a 503 with another reason is not tried again", async () => {
   assert.equal(requests.length, 1);
 });
 
-test("pairing: the pair, pair-code and new-code requests wait out a reload too", async () => {
+test("pairing: the pair and pair-code requests wait out a reload too", async () => {
   // A stopped gateway refuses every request, bearer or not, with the same 503.
   const refused = new Set<string>();
   responder = (url) => {
@@ -414,11 +415,33 @@ test("pairing: the pair, pair-code and new-code requests wait out a reload too",
   assert.deepEqual(await api.pair("123456"), { token: "tok-new" });
   assert.equal(auth.getToken(), "tok-new");
   assert.equal((await api.getAdminPairCode()).pairing_code, "123456");
-  assert.equal((await api.generatePairCode()).pairing_code, "123456");
   const paths = requests.map((r) => new URL(r.url, "https://zc.example").pathname);
   assert.deepEqual(paths, [
     "/api/pair", "/api/pair",
     "/pair/code", "/pair/code",
-    "/admin/paircode/new", "/admin/paircode/new",
   ]);
+});
+
+test("the legacy admin pairing-code fallback honours a gateway path prefix", async () => {
+  Object.assign(fakeWindow, { __ZEROCLAW_BASE__: "/zc/" });
+  try {
+    const fresh = createJiti(import.meta.url, { moduleCache: false, fsCache: false });
+    const freshApi = await fresh.import<typeof import("./api.ts")>("./api.ts");
+    const calls: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith("/pair/code")) return json(404, { error: "missing" });
+      return json(200, { pairing_code: "123456", pairing_required: true });
+    };
+    try {
+      assert.equal((await freshApi.getAdminPairCode()).pairing_code, "123456");
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assert.deepEqual(calls, ["/zc/pair/code", "/zc/admin/paircode"]);
+  } finally {
+    delete (fakeWindow as { __ZEROCLAW_BASE__?: string }).__ZEROCLAW_BASE__;
+  }
 });

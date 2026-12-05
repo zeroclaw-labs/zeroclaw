@@ -26,7 +26,7 @@ Before testing message flow:
 
 1. The bot account is joined to the target room (see [Adding the bot to a room](#adding-the-bot-to-a-room)).
 2. Credentials authenticate the bot account: either `user_id` + `password` (recommended, see [§2](#2-configuration)) or an `access_token` (token path, [§3](#3-token-path-alternative-obtaining-access_token-and-device_id)).
-3. `allowed_rooms` includes the target room (or is empty to allow all rooms the bot has joined). Entries are matched literally against the canonical room ID (`!room:server`) of each incoming message, so list canonical room IDs here: ZeroClaw does **not** resolve a `#alias:server` entry for this allowlist. (Aliases are resolved only for outbound delivery targets such as cron `delivery.to`.) Find a room's canonical ID in its client (in Element: Room settings → Advanced → Internal room ID).
+3. `allowed_rooms` includes the target room (or is empty to allow all rooms the bot has joined). Entries are matched literally against the canonical room ID (`!room:server`) of each incoming message, so list canonical room IDs here: ZeroClaw does **not** resolve a `#alias:server` entry for this allowlist. (Aliases are resolved only for outbound delivery targets such as cron `delivery.to`.) Find a room's canonical ID in its client (in Element: Room settings → Advanced → Internal room ID). Note the comparison is literal (ASCII case-insensitive), and a room created through the Admin/Client API with a custom room ID may have **no server part at all** (`!customname`): the entry must match the ID exactly as the homeserver reports it, suffix included or absent. At startup the channel logs one WARN per `allowed_rooms` entry that matches no joined room, and a one-line INFO summary of the effective gates.
 4. A peer group authorizes the sender (`external_peers = ["*"]` for open testing, see [§6](#b-sender-allowlist-peer-groups)).
 5. For E2EE rooms, the bot can decrypt: a `recovery_key` (recommended) restores keys automatically, or keys are shared to the bot device manually.
 
@@ -182,7 +182,8 @@ Work through in order.
 ### A. Room and membership
 
 - Confirm the bot account has joined the room. If the bot's invite is still pending, ZeroClaw declined it: the inviter is not in the peer set, the room is not in a non-empty `allowed_rooms`, or the inviter is admitted only by `*` while `allowed_rooms` is empty. Declined invites are not retried. Fix the config, restart the daemon, then cancel the pending invite and invite the bot again. With debug logging on ([§6](#6-debug-logging)), each declined invite logs `matrix: decline invite from non-allowed sender or room` with the inviter and room ID. An invite declined because only `*` admits the inviter logs `matrix: decline invite admitted only by wildcard peer grant` at the default (info) level.
-- If you put a room in `allowed_rooms`, it must be the **canonical** room ID (`!room:server`), not a `#alias:server`. Aliases are not resolved for the allowlist, so an alias entry silently matches nothing. Find the canonical ID in Element via Room settings → Advanced → Internal room ID.
+- If you put a room in `allowed_rooms`, it must be the **canonical** room ID (`!room:server`), not a `#alias:server`. Aliases are not resolved for the allowlist, so an alias entry silently matches nothing. Find the canonical ID in Element via Room settings → Advanced → Internal room ID. If the room was created through the Admin/Client API with a custom room ID, it may have no `:server` part: copy the ID exactly. On startup, any `allowed_rooms` entry that matches no joined room is logged as `matrix: allowed_rooms entry matches no joined room` at the default (warn) level, together with a one-line `matrix: effective gates` summary.
+- A message that passes login but never reaches the agent hits an isolation gate. Gate drops are visible at the default log level: `matrix: drop message from non-allowed sender` (warn), `matrix: drop message from non-allowed room` (info), `matrix: drop unmentioned message from` (info), and the E2EE key-gap marker `matrix: reacting ❓ to undecryptable event …` (info). A silent channel with none of these markers means the sync loop itself is down, not the gates.
 
 ### B. Sender allowlist (peer groups)
 
@@ -502,6 +503,52 @@ The matrix-rust-sdk default SQLite store is single-device and assumes the local 
 When **`recover()` itself fails** (typically `MAC check for the secret storage key failed`), the channel logs the homeserver's default secret-storage key id, whether the key event has passphrase info, the whitespace-stripped input length, and the full error chain: these point at *which* layer rejected the recovery key without leaking the value. Recovery failures are **non-fatal** (they don't trigger auto-wipe); the bot continues, the new device just won't be cross-signed.
 
 If `password` + `user_id` aren't configured, auto-recovery can't run: the channel bails with an actionable error pointing at the two choices: configure them, or `rm -rf ~/.zeroclaw/state/matrix/` manually.
+
+## Tool approval over chat (`approval_timeout_secs`, `approval_typed_instructions`)
+
+When a tool requires approval, the bot posts its name, argument summary, and an
+8-character token into the requesting room. It adds ✅, 🔁 and ❌ reactions to
+the prompt. Tap ✅ to approve that call once, 🔁 to approve it and allow the tool
+for the rest of the session, or ❌ to deny it. The Matrix sync
+listener handles reactions in plain and encrypted rooms, provided the bot can
+decrypt the event. If its own identity is unavailable, it refuses reaction
+decisions and offers only the typed path.
+
+While reactions are available, the prompt shows the reaction instruction and,
+under it, the typed commands. Without them it shows only the typed commands. To
+show only the reaction instruction, set `approval_typed_instructions = false` on
+the alias; the default is `true`. Typed replies work either way; reply with the
+token from the prompt's heading, for example:
+
+```text
+ABCD2345 approve
+ABCD2345 deny
+ABCD2345 always
+```
+
+`always` and 🔁 grant a session-scoped allowance rather than permission for one
+call.
+
+Both paths require the sender to belong to the alias's peer group and the answer
+to arrive in the prompt's room, which must pass `allowed_rooms`. The token is a
+correlator, not a secret. Everyone in the room can read the tool arguments, so
+choose room membership accordingly. The bot ignores its own seeded reactions.
+
+A reaction added before the bot's own reactions appear also counts. After binding the
+prompt's event ID, the bot checks its existing annotation relations using the
+same authorization rules as live reactions. This catch-up is best-effort; a
+homeserver failure logs a warning, and typed replies remain available.
+
+The first valid decision wins. Removing a reaction does not retract a decision.
+Resolution, timeout, and cancellation remove the prompt binding, so late taps do
+nothing. `approval_timeout_secs` defaults to 300 seconds; values below 1 use a
+one-second timeout. A timeout denies the request on the runtime's authority.
+
+If placing a reaction fails, the bot logs `matrix: failed to seed approval
+reaction` at `WARN`; typed replies continue to work. When
+`approval_typed_instructions = false`, the bot also posts the typed commands in
+a follow-up message. To roll back, run the previous build; typed approvals
+retain the same commands.
 
 ## See also
 

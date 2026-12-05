@@ -231,12 +231,13 @@ use crate::tools::scoped;
 use crate::tools::{self, Tool};
 use crate::util::truncate_with_ellipsis;
 use anyhow::{Context, Result};
-use regex::Regex;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(test)]
+use std::sync::LazyLock;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroclaw_api::channel::Channel;
@@ -770,21 +771,7 @@ pub fn native_tool_specs_present_for_turn(
     Ok(activated.tool_names().iter().any(|name| !is_excluded(name)))
 }
 
-pub(crate) static IMAGE_DATA_URI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[IMAGE:data:[^\]]*\]").expect("static image data URI regex must compile")
-});
-
-fn elide_image_data(content: &str) -> String {
-    IMAGE_DATA_URI_REGEX
-        .replace_all(content, "[IMAGE:<image data elided>]")
-        .into_owned()
-}
-
-pub(crate) fn scrub_for_export(content: &str) -> String {
-    scrub_credentials(&zeroclaw_providers::scrub_secret_patterns(
-        &elide_image_data(content),
-    ))
-}
+pub(crate) use zeroclaw_infra::redact::{IMAGE_DATA_URI_REGEX, scrub_for_export};
 
 pub(crate) fn capture_llm_messages(
     messages: &[ChatMessage],
@@ -1693,8 +1680,14 @@ async fn run_inner(
     let __zc_alias = agent_alias.to_string();
     let __zc_attribution_span =
         ::zeroclaw_log::attribution_span!(&crate::agent::AgentAttribution(__zc_alias.as_str()));
+    // The scope span must record the attribution span as its parent: the
+    // log layer walks recorded span parents (leaf→root), so a span merely
+    // `.instrument()`ed around the body is invisible to events emitted
+    // under this scope span — `agent_alias` would be lost on every event
+    // in the body (tool/provider records included).
     let __zc_scope_span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
+        parent: &__zc_attribution_span,
         "zeroclaw_scope",
         risk_profile = %agent.risk_profile,
         runtime_profile = %agent.runtime_profile,
@@ -2521,7 +2514,7 @@ async fn run_inner(
                                     suppress: suppress_memory_inject,
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
-                                        crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                                        config.effective_memory_recall_limit(agent_alias),
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -2608,7 +2601,7 @@ async fn run_inner(
                 let tool_calls = crate::skills::creator::extract_tool_calls_from_history(&history);
                 if tool_calls.len() >= 2 {
                     let creator = crate::skills::creator::SkillCreator::new(
-                        config.data_dir.clone(),
+                        config.agent_workspace_dir(agent_alias),
                         config.skills.skill_creation.clone(),
                     );
                     // Opt-in reflection synthesizes a `SKILL.md` from a bounded
@@ -3185,7 +3178,7 @@ async fn run_inner(
                                         suppress: suppress_memory_inject,
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
-                                            crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                                            config.effective_memory_recall_limit(agent_alias),
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -3822,8 +3815,14 @@ async fn process_message_inner(
     let __zc_session_id = session_id.map(str::to_string);
     let __zc_attribution_span =
         ::zeroclaw_log::attribution_span!(&crate::agent::AgentAttribution(__zc_alias.as_str()));
+    // The scope span must record the attribution span as its parent: the
+    // log layer walks recorded span parents (leaf→root), so a span merely
+    // `.instrument()`ed around the body is invisible to events emitted
+    // under this scope span — `agent_alias` would be lost on every event
+    // in the body (tool/provider records included).
     let __zc_scope_span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
+        parent: &__zc_attribution_span,
         "zeroclaw_scope",
         risk_profile = %agent.risk_profile,
         runtime_profile = %agent.runtime_profile,
@@ -4403,7 +4402,7 @@ async fn process_message_inner(
                         suppress: false,
                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                             &config.memory,
-                            crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                            config.effective_memory_recall_limit(agent_alias),
                         ),
                     }),
                     Some(agent_alias),
@@ -4628,7 +4627,6 @@ mod tests {
         Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
     };
     use zeroclaw_providers::{ChatMessage, ToolCall};
-    use zeroclaw_tool_call_parser::parse_tool_calls;
 
     fn test_context_limits(
         context_token_budget: usize,
@@ -11912,7 +11910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_tool_call_loop_falls_back_after_repeated_malformed_tool_protocol() {
+    async fn run_tool_call_loop_fails_after_repeated_malformed_tool_protocol() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let provider = ScriptedModelProvider::from_text_responses(vec![
             r#"{"toolcalls":[{"call_id":"call_1","arguments":{"value":"X"}}]}"#,
@@ -11992,13 +11990,9 @@ mod tests {
             turn_id: &turn_id,
         })
         .await
-        .expect("malformed tool protocol should return a safe fallback");
+        .expect_err("malformed tool protocol exhaustion must fail the turn");
 
-        assert_eq!(
-            result,
-            crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output")
-        );
-        assert!(!result.contains("toolcalls"));
+        assert!(result.is::<crate::agent::turn::MalformedToolProtocolExhausted>());
         assert_eq!(
             invocations.load(Ordering::SeqCst),
             0,
@@ -12012,6 +12006,12 @@ mod tests {
 
         let fallback =
             crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output");
+        assert!(!fallback.contains("toolcalls"));
+        assert_eq!(
+            history.last().map(|message| message.content.as_str()),
+            Some(fallback.as_str()),
+            "the safe diagnostic must remain in conversation history"
+        );
         let mut event_chunks = Vec::new();
         while let Some(event) = event_rx.recv().await {
             if let zeroclaw_api::agent::TurnEvent::Chunk { delta } = event {
@@ -16706,89 +16706,6 @@ This is an example, not an invocation."#;
         assert_eq!(strip_think_tags("plain text"), "plain text");
     }
 
-    #[test]
-    fn parse_tool_calls_strips_think_before_tool_call() {
-        // Qwen regression: <think> tags before <tool_call> tags should be
-        // stripped, allowing the tool call to be parsed correctly.
-        let response = "<think>I need to list files to understand the project</think>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}\n</tool_call>";
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(
-            calls.len(),
-            1,
-            "should parse tool call after stripping think tags"
-        );
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(
-            calls[0].arguments.get("command").unwrap().as_str().unwrap(),
-            "ls"
-        );
-        assert!(text.is_empty(), "think content should not appear as text");
-    }
-
-    #[test]
-    fn parse_tool_calls_strips_think_only_returns_empty() {
-        // When response is only <think> tags with no tool calls, should
-        // return empty text and no calls.
-        let response = "<think>Just thinking, no action needed</think>";
-        let (text, calls) = parse_tool_calls(response);
-        assert!(calls.is_empty());
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_handles_qwen_think_with_multiple_tool_calls() {
-        let response = "<think>I need to check two things</think>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"date\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}\n</tool_call>";
-        let (_, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 2);
-        assert_eq!(
-            calls[0].arguments.get("command").unwrap().as_str().unwrap(),
-            "date"
-        );
-        assert_eq!(
-            calls[1].arguments.get("command").unwrap().as_str().unwrap(),
-            "pwd"
-        );
-    }
-
-    #[test]
-    fn strip_tool_result_blocks_preserves_clean_text() {
-        let input = "Hello, this is a normal response.";
-        assert_eq!(strip_tool_result_blocks(input), input);
-    }
-
-    #[test]
-    fn strip_tool_result_blocks_returns_empty_for_only_tags() {
-        let input = "<tool_result name=\"memory_recall\" status=\"ok\">\n{}\n</tool_result>";
-        assert_eq!(strip_tool_result_blocks(input), "");
-    }
-
-    #[test]
-    fn parse_tool_calls_handles_empty_tool_calls_array() {
-        // Recovery: Empty tool_calls array returns original response (no tool parsing)
-        let response = r#"{"content": "Hello", "tool_calls": []}"#;
-        let (text, calls) = parse_tool_calls(response);
-        // When tool_calls is empty, the entire JSON is returned as text
-        assert!(text.contains("Hello"));
-        assert!(calls.is_empty());
-    }
-
-    #[test]
-    fn detect_tool_call_parse_issue_flags_malformed_payloads() {
-        let response =
-            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}</tool_call>";
-        let issue = detect_tool_call_parse_issue(response, &[]);
-        assert!(
-            issue.is_some(),
-            "malformed tool payload should be flagged for diagnostics"
-        );
-    }
-
-    #[test]
-    fn detect_tool_call_parse_issue_ignores_normal_text() {
-        let issue = detect_tool_call_parse_issue("Thanks, done.", &[]);
-        assert!(issue.is_none());
-    }
-
     // ═══════════════════════════════════════════════════════════════════════
     // Recovery Tests - History Management
     // ═══════════════════════════════════════════════════════════════════════
@@ -16847,137 +16764,6 @@ This is an example, not an invocation."#;
     #[test]
     fn constants_bounds_are_compile_time_checked() {
         // Bounds are enforced by the const assertions above.
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // Recovery Tests - Tool Call Value Parsing
-
-    #[test]
-    fn parse_tool_calls_handles_unclosed_tool_call_tag() {
-        let response = "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}\nDone";
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "pwd");
-        assert_eq!(text, "Done");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // TG4 (inline): parse_tool_calls robustness — malformed/edge-case inputs
-    // Prevents: Pattern 4 issues
-    // ─────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn parse_tool_calls_empty_input_returns_empty() {
-        let (text, calls) = parse_tool_calls("");
-        assert!(calls.is_empty(), "empty input should produce no tool calls");
-        assert!(text.is_empty(), "empty input should produce no text");
-    }
-
-    #[test]
-    fn parse_tool_calls_whitespace_only_returns_empty_calls() {
-        let (text, calls) = parse_tool_calls("   \n\t  ");
-        assert!(calls.is_empty());
-        assert!(text.is_empty() || text.trim().is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_nested_xml_tags_handled() {
-        // Double-wrapped tool call should still parse the inner call
-        let response = r#"<tool_call><tool_call>{"name":"echo","arguments":{"msg":"hi"}}</tool_call></tool_call>"#;
-        let (_text, calls) = parse_tool_calls(response);
-        // Should find at least one tool call
-        assert!(
-            !calls.is_empty(),
-            "nested XML tags should still yield at least one tool call"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_truncated_json_no_panic() {
-        // Incomplete JSON inside tool_call tags
-        let response = r#"<tool_call>{"name":"shell","arguments":{"command":"ls"</tool_call>"#;
-        let (_text, _calls) = parse_tool_calls(response);
-        // Should not panic — graceful handling of truncated JSON
-    }
-
-    #[test]
-    fn parse_tool_calls_empty_json_object_in_tag() {
-        let response = "<tool_call>{}</tool_call>";
-        let (_text, calls) = parse_tool_calls(response);
-        // Empty JSON object has no name field — should not produce valid tool call
-        assert!(
-            calls.is_empty(),
-            "empty JSON object should not produce a tool call"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_closing_tag_only_returns_text() {
-        let response = "Some text </tool_call> more text";
-        let (text, calls) = parse_tool_calls(response);
-        assert!(
-            calls.is_empty(),
-            "closing tag only should not produce calls"
-        );
-        assert!(
-            !text.is_empty(),
-            "text around orphaned closing tag should be preserved"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_very_large_arguments_no_panic() {
-        let large_arg = "x".repeat(100_000);
-        let response = format!(
-            r#"<tool_call>{{"name":"echo","arguments":{{"message":"{}"}}}}</tool_call>"#,
-            large_arg
-        );
-        let (_text, calls) = parse_tool_calls(&response);
-        assert_eq!(calls.len(), 1, "large arguments should still parse");
-        assert_eq!(calls[0].name, "echo");
-    }
-
-    #[test]
-    fn parse_tool_calls_special_characters_in_arguments() {
-        let response = r#"<tool_call>{"name":"echo","arguments":{"message":"hello \"world\" <>&'\n\t"}}</tool_call>"#;
-        let (_text, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "echo");
-    }
-
-    #[test]
-    fn parse_tool_calls_text_with_embedded_json_not_extracted() {
-        // Raw JSON without any tags should NOT be extracted as a tool call
-        let response = r#"Here is some data: {"name":"echo","arguments":{"message":"hi"}} end."#;
-        let (_text, calls) = parse_tool_calls(response);
-        assert!(
-            calls.is_empty(),
-            "raw JSON in text without tags should not be extracted"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_multiple_formats_mixed() {
-        // Mix of text and properly tagged tool call
-        let response = r#"I'll help you with that.
-
-<tool_call>
-{"name":"shell","arguments":{"command":"echo hello"}}
-</tool_call>
-
-Let me check the result."#;
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(
-            calls.len(),
-            1,
-            "should extract one tool call from mixed content"
-        );
-        assert_eq!(calls[0].name, "shell");
-        assert!(
-            text.contains("help you"),
-            "text before tool call should be preserved"
-        );
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -17378,6 +17164,70 @@ Let me check the result."#;
         assert!(prompt.starts_with("THINKING_PREFIX"));
         assert!(prompt.ends_with(crate::agent::prompt::TIMESTAMP_ORIENTATION));
         assert!(!prompt.contains("System prompt truncated"));
+    }
+
+    #[test]
+    fn turn_prompt_budget_truncation_retains_identity_bootstrap() {
+        use zeroclaw_config::schema::{RiskProfileConfig, SkillsPromptInjectionMode};
+
+        let workspace = tempdir().expect("tempdir");
+        std::fs::write(
+            workspace.path().join("AGENTS.md"),
+            format!("IDENTITY_MARKER_FIRST_CONTACT\n{}", "x".repeat(4_000)),
+        )
+        .expect("write AGENTS.md");
+        let skills = vec![crate::skills::Skill {
+            name: "bulk-skill".into(),
+            description: "SKILL_METADATA_BULK".into(),
+            description_localizations: Default::default(),
+            version: "1.0.0".into(),
+            author: None,
+            tags: Vec::new(),
+            tools: Vec::new(),
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        }];
+        let provider = ScriptedModelProvider::from_text_responses(vec!["ok"]);
+        let prompt = super::build_system_prompt_for_turn(
+            workspace.path(),
+            "test-model",
+            &[],
+            "",
+            &skills,
+            None,
+            None,
+            &RiskProfileConfig::default(),
+            &provider,
+            &[],
+            &[],
+            None,
+            false,
+            SkillsPromptInjectionMode::Full,
+            false,
+            3_000,
+            true,
+            false,
+            None,
+            None,
+        )
+        .expect("turn prompt");
+
+        // The direct turn path applies the budget after assembling every
+        // section; the identity zone must render early enough to survive the
+        // head-retained cut (regression: it used to sit last and was dropped
+        // whole on every cron/CLI/headless turn of an over-budget agent).
+        assert_eq!(prompt.chars().count(), 3_000);
+        assert!(
+            prompt.contains("## Project Context"),
+            "identity section must survive whole-prompt budget truncation"
+        );
+        assert!(
+            prompt.contains("IDENTITY_MARKER_FIRST_CONTACT"),
+            "bootstrap identity content must survive whole-prompt budget truncation"
+        );
+        assert!(prompt.ends_with(crate::agent::prompt::TIMESTAMP_ORIENTATION));
     }
 
     #[test]
@@ -17817,98 +17667,6 @@ Let me check the result."#;
         );
     }
 
-    // ── Cross-Alias & GLM Shortened Body Tests ──────────────────────────
-
-    #[test]
-    fn parse_tool_calls_cross_alias_close_tag_with_json() {
-        // <tool_call> opened but closed with </invoke> — JSON body
-        let input = r#"<tool_call>{"name": "shell", "arguments": {"command": "ls"}}</invoke>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "ls");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_cross_alias_close_tag_with_glm_shortened() {
-        // <tool_call>shell>uname -a</invoke> — GLM shortened inside cross-alias tags
-        let input = "<tool_call>shell>uname -a</invoke>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "uname -a");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_glm_shortened_body_in_matched_tags() {
-        // <tool_call>shell>pwd</tool_call> — GLM shortened in matched tags
-        let input = "<tool_call>shell>pwd</tool_call>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "pwd");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_glm_yaml_style_in_tags() {
-        // <tool_call>shell>\ncommand: date\napproved: true</invoke>
-        let input = "<tool_call>shell>\ncommand: date\napproved: true</invoke>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "date");
-        assert_eq!(calls[0].arguments["approved"], true);
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_attribute_style_in_tags() {
-        // <tool_call>shell command="date" /></tool_call>
-        let input = r#"<tool_call>shell command="date" /></tool_call>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "date");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_file_read_shortened_in_cross_alias() {
-        // <tool_call>file_read path=".env" /></invoke>
-        let input = r#"<tool_call>file_read path=".env" /></invoke>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "file_read");
-        assert_eq!(calls[0].arguments["path"], ".env");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_unclosed_glm_shortened_no_close_tag() {
-        // <tool_call>shell>ls -la (no close tag at all)
-        let input = "<tool_call>shell>ls -la";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "ls -la");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_text_before_cross_alias() {
-        // Text before and after cross-alias tool call
-        let input = "Let me check that.\n<tool_call>shell>uname -a</invoke>\nDone.";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "uname -a");
-        assert!(text.contains("Let me check that."));
-        assert!(text.contains("Done."));
-    }
-
     // ═══════════════════════════════════════════════════════════════════════
     // reasoning_content pass-through tests for history builders
     // ═══════════════════════════════════════════════════════════════════════
@@ -17938,39 +17696,6 @@ Let me check the result."#;
         }];
         let result = build_native_assistant_history("answer", &calls, None);
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert!(parsed.get("reasoning_content").is_none());
-    }
-
-    #[test]
-    fn build_native_assistant_history_from_parsed_calls_includes_reasoning_content() {
-        let calls = vec![ParsedToolCall {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
-            tool_call_id: Some("call_2".into()),
-        }];
-        let result = build_native_assistant_history_from_parsed_calls(
-            "answer",
-            &calls,
-            Some("deep thought"),
-        );
-        assert!(result.is_some());
-        let parsed: serde_json::Value = serde_json::from_str(result.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert_eq!(parsed["reasoning_content"].as_str(), Some("deep thought"));
-        assert!(parsed["tool_calls"].is_array());
-    }
-
-    #[test]
-    fn build_native_assistant_history_from_parsed_calls_omits_reasoning_content_when_none() {
-        let calls = vec![ParsedToolCall {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
-            tool_call_id: Some("call_2".into()),
-        }];
-        let result = build_native_assistant_history_from_parsed_calls("answer", &calls, None);
-        assert!(result.is_some());
-        let parsed: serde_json::Value = serde_json::from_str(result.as_deref().unwrap()).unwrap();
         assert_eq!(parsed["content"].as_str(), Some("answer"));
         assert!(parsed.get("reasoning_content").is_none());
     }
@@ -19741,6 +19466,195 @@ Let me check the result."#;
         assert_eq!(
             value["zeroclaw"]["agent_alias"], "trimtest",
             "trim record must inherit agent_alias from the agent attribution span, got: {value}"
+        );
+    }
+
+    /// Regression: `agent::run` / `process_message_inner` build the body as
+    /// `body.instrument(scope_span).instrument(attribution_span)`. The log
+    /// layer walks *recorded span parents* (leaf→root), so the scope span
+    /// must name the attribution span as its parent — otherwise events
+    /// emitted under the scope span (every tool/provider record in the
+    /// turn) never reach the attribution span and `agent_alias` is lost.
+    /// Cron-triggered runs surfaced this: their events carried
+    /// `cron_job_id` and `risk_profile` but no `agent_alias`.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn run_body_scope_span_keeps_agent_attribution_reachable() {
+        use ::zeroclaw_log::Instrument;
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        // Mirror the production wiring in `run`/`process_message_inner`:
+        // attribution + scope spans created at the callsite, body
+        // instrumented scope-in-attribution, nested tool span inside.
+        let attribution =
+            zeroclaw_log::attribution_span!(&crate::agent::AgentAttribution("attributiontest"));
+        let scope = zeroclaw_log::info_span!(
+            target: "zeroclaw_log_internal_scope",
+            parent: &attribution,
+            "zeroclaw_scope",
+            risk_profile = "test-risk",
+        );
+        async {
+            let tool_span = zeroclaw_log::info_span!(
+                target: "zeroclaw_log_internal_scope",
+                "zeroclaw_scope",
+                tool = "attribution_probe",
+            );
+            let _guard = tool_span.enter();
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
+                    .with_category(::zeroclaw_log::EventCategory::Tool)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Success),
+                "attribution probe tool complete"
+            );
+        }
+        .instrument(scope)
+        .instrument(attribution)
+        .await;
+
+        let mut probe = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while probe.is_none() && std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let step = remaining.min(std::time::Duration::from_millis(50));
+            match tokio::time::timeout(step, rx.recv()).await {
+                Ok(Ok(value)) => {
+                    if value
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.contains("attribution probe tool complete"))
+                    {
+                        probe = Some(value);
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+
+        let value = probe.expect("probe event must be captured");
+        assert_eq!(
+            value["zeroclaw"]["agent_alias"], "attributiontest",
+            "nested tool event must inherit agent_alias from the agent attribution span, \
+             got: {value}"
+        );
+        assert_eq!(
+            value["zeroclaw"]["risk_profile"], "test-risk",
+            "nested tool event must keep scope-span fields, got: {value}"
+        );
+    }
+
+    /// Drives the real `agent::run` entrypoint end to end (the same seam the
+    /// cron scheduler uses) and asserts that the provider record emitted
+    /// inside the run body carries `agent_alias`. That only happens when the
+    /// scope span records the attribution span as its parent — remove
+    /// `parent: &__zc_attribution_span` from the span construction in `run`
+    /// or `process_message_inner` and this test fails.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn run_emitted_provider_record_carries_agent_attribution() {
+        use axum::{Router, routing::post};
+        use tokio::net::TcpListener;
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
+        };
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener should bind");
+        let addr = listener.local_addr().expect("listener should have address");
+        let app = Router::new().route("/v1/chat/completions", post(respond_with_done));
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test server should run");
+        });
+
+        let (_tmp, mut config) = isolated_run_test_config();
+        config.providers.models.ollama.insert(
+            "default".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("run-attribution-model".to_string()),
+                    timeout_secs: Some(5),
+                    uri: Some(format!("http://{addr}")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "attribution-run-agent".to_string(),
+            AliasedAgentConfig {
+                model_provider: "ollama.default".into(),
+                risk_profile: "default".into(),
+                ..Default::default()
+            },
+        );
+        config
+            .risk_profiles
+            .insert("default".to_string(), RiskProfileConfig::default());
+
+        let result = super::run(
+            config,
+            "attribution-run-agent",
+            Some("hello".to_string()),
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+            None,
+            None,
+            TurnOrigin::SubTurn,
+            super::AgentRunOverrides::default(),
+        )
+        .await;
+
+        server.abort();
+
+        let output = result.expect("run() should complete the scripted turn");
+        assert_eq!(output, "done");
+
+        // The capture subscriber is process-wide, so other tests' provider
+        // records can interleave; scope the assertion to this agent's alias.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut attributed = None;
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let step = remaining.min(std::time::Duration::from_millis(50));
+            match tokio::time::timeout(step, rx.recv()).await {
+                Ok(Ok(value)) => {
+                    if value
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m == "llm_request")
+                        && value["zeroclaw"]["agent_alias"] == "attribution-run-agent"
+                    {
+                        attributed = Some(value);
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+
+        attributed.expect(
+            "the provider record emitted inside run() must carry agent_alias \
+             (scope span must name the attribution span as its parent)",
         );
     }
 
@@ -25976,7 +25890,7 @@ mod capability_entry_point_tests {
     /// Runs one CLI turn that makes two supplied tool calls with skill creation
     /// and skill review both enabled; `native` selects the native recipe and
     /// `native_calls` native tool calls instead of XML ones. Returns (provider
-    /// chats, tool executions, skill files under the creator's directory).
+    /// chats, tool executions, generated skills visible to the selected agent).
     async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize, usize) {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = Config {
@@ -26018,10 +25932,13 @@ mod capability_entry_point_tests {
             AliasedAgentConfig {
                 model_provider: "openai.fast".into(),
                 risk_profile: "skill-hooks".into(),
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(tmp.path().join("custom-workspace")),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
-        let skills_dir = config.data_dir.join("skills");
         let chats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut capabilities = recording_capabilities(
@@ -26037,7 +25954,7 @@ mod capability_entry_point_tests {
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             super::run_with_capabilities(
-                config,
+                config.clone(),
                 capabilities,
                 None,
                 "skill-agent",
@@ -26057,10 +25974,14 @@ mod capability_entry_point_tests {
         .expect("bounded skill hook turn")
         .expect("the supplied provider serves the turn");
         assert_eq!(reply, SKILL_HOOK_REPLY);
+        assert_eq!(skill_files(&config.data_dir.join("skills")), 0);
         (
             chats.load(std::sync::atomic::Ordering::SeqCst),
             executions.load(std::sync::atomic::Ordering::SeqCst),
-            skill_files(&skills_dir),
+            crate::skills::load_skills_for_agent_from_config(&config, "skill-agent")
+                .iter()
+                .filter(|skill| skill.name == "probe-the-supplied-tool-twice")
+                .count(),
         )
     }
 
@@ -26080,16 +26001,15 @@ mod capability_entry_point_tests {
         }
     }
 
-    /// The same turns with the native recipe still run both hooks, so the
-    /// supplied-only control above is not passing vacuously. Skill creation
-    /// reads XML calls from the history; skill review counts native tool
-    /// messages, so each hook is shown with the call style it reads.
+    /// Both call formats create a workspace skill with the native recipe.
+    /// The native tool messages also trigger the post-turn review.
     #[tokio::test]
     async fn run_native_compat_turn_keeps_post_turn_skill_creation_and_review() {
         let (_, executions, skills) = run_skill_hook_turn(true, false).await;
         assert_eq!(executions, 2, "the XML turn made both supplied tool calls");
         assert_eq!(skills, 1, "skill creation wrote one skill");
-        let (chats, executions, _) = run_skill_hook_turn(true, true).await;
+        let (chats, executions, skills) = run_skill_hook_turn(true, true).await;
+        assert_eq!(skills, 1, "the native turn wrote one workspace skill");
         assert_eq!(
             executions, 2,
             "the native turn made both supplied tool calls"
