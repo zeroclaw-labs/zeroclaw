@@ -3280,6 +3280,19 @@ fn apply_model_issued_route_switch(
     route.api_key = api_key;
 }
 
+/// Commands resolve hints before storing a selection. Execution and recovery
+/// only reuse credentials for that exact provider and model, never a hint.
+fn selected_route_api_key<'a>(
+    routes: &'a [zeroclaw_config::schema::ModelRouteConfig],
+    provider: &str,
+    model: &str,
+) -> Option<&'a str> {
+    routes
+        .iter()
+        .find(|route| route.model_provider == provider && route.model == model)
+        .and_then(|route| route.api_key.as_deref())
+}
+
 fn shadow_note(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
@@ -9256,16 +9269,12 @@ async fn process_channel_message_body_inner(
                         route_mode,
                     } => {
                         let snapshot = runtime_defaults_snapshot(ctx.as_ref());
-                        let api_key = snapshot
-                            .config
-                            .model_routes
-                            .iter()
-                            .find(|route| {
-                                route.model_provider.eq_ignore_ascii_case(&provider_ref)
-                                    && (route.model.eq_ignore_ascii_case(&model)
-                                        || route.hint.eq_ignore_ascii_case(&model))
-                            })
-                            .and_then(|route| route.api_key.clone());
+                        let api_key = selected_route_api_key(
+                            &snapshot.config.model_routes,
+                            &provider_ref,
+                            &model,
+                        )
+                        .map(str::to_owned);
                         ctx.route_overrides
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
@@ -10692,12 +10701,12 @@ async fn process_channel_message_body_inner(
                     }
                 };
 
-                let resolved_api_key = runtime_defaults
-                    .config
-                    .model_routes
-                    .iter()
-                    .find(|r| r.model_provider == resolved_model_provider && r.model == new_model)
-                    .and_then(|r| r.api_key.clone());
+                let resolved_api_key = selected_route_api_key(
+                    &runtime_defaults.config.model_routes,
+                    &resolved_model_provider,
+                    &new_model,
+                )
+                .map(str::to_owned);
 
                 match get_or_create_provider(
                     ctx.as_ref(),
@@ -31609,8 +31618,8 @@ api_key = "other-key"
         }
     }
 
-    // `custom.other` pins `other-model`, so every request to it asks for that
-    // model whatever was selected; these tests are about the credential.
+    // Explicit selections override the profile's default model. Verify the
+    // dispatched model together with its route or profile credential.
 
     #[tokio::test]
     async fn channel_keyed_route_selected_by_hint_carries_route_credential() {
@@ -31621,7 +31630,7 @@ api_key = "other-key"
 
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "route-key", 2)
+            wire_calls("other", "fast-model", "route-key", 2)
         );
     }
 
@@ -31637,8 +31646,8 @@ api_key = "other-key"
         assert_eq!(
             fixture.calls().await,
             [
-                wire_calls("other", "other-model", "route-key", 2),
-                wire_calls("other", "other-model", "other-key", 2),
+                wire_calls("other", "fast-model", "route-key", 2),
+                wire_calls("other", "literal-model", "other-key", 2),
             ]
             .concat()
         );
@@ -31654,7 +31663,7 @@ api_key = "other-key"
 
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "other-key", 2)
+            wire_calls("other", "fast-model", "other-key", 2)
         );
     }
 
@@ -31668,7 +31677,7 @@ api_key = "other-key"
 
         assert_eq!(
             fixture.calls().await,
-            wire_calls("caller", "caller-model", "caller-key", 2)
+            wire_calls("caller", "fast-model", "caller-key", 2)
         );
     }
 
@@ -31684,7 +31693,7 @@ api_key = "other-key"
         // The retry of the switched turn, then both requests of the next one.
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "other-key", 3)
+            wire_calls("other", "fast", "other-key", 3)
         );
     }
 
@@ -31699,7 +31708,7 @@ api_key = "other-key"
 
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "route-key", 3)
+            wire_calls("other", "fast-model", "route-key", 3)
         );
     }
 
@@ -31729,7 +31738,7 @@ api_key = "other-key"
 
         assert_eq!(
             fixture.calls().await,
-            wire_calls("other", "other-model", "other-key", 3)
+            wire_calls("other", "fast-model", "other-key", 3)
         );
     }
 
@@ -32004,6 +32013,33 @@ api_key = "other-key"
                     thinking: Some("high".into()),
                     route_mode: ModelRouteMode::Automatic,
                 };
+                for literal_model in ["pinned", "TEST-MODEL"] {
+                    port.observe_model_change(
+                        ModelOverrideSelection::Set {
+                            model: literal_model.into(),
+                            ..explicit.clone()
+                        },
+                        ModelChangeDisposition::Applied,
+                    )
+                    .await
+                    .expect("persist literal model selection");
+                    msg.id = format!("restore-literal-{literal_model}");
+                    msg.content = "/model".into();
+                    process_channel_message(ctx.clone(), msg.clone(), CancellationToken::new())
+                        .await;
+                    let restored = ctx
+                        .route_overrides
+                        .lock()
+                        .unwrap()
+                        .get(&family)
+                        .cloned()
+                        .unwrap();
+                    assert_eq!(restored.model, literal_model);
+                    assert_eq!(
+                        restored.api_key, None,
+                        "hints and case variants carry no route key"
+                    );
+                }
                 port.observe_model_change(explicit.clone(), ModelChangeDisposition::Applied)
                     .await
                     .expect("explicit automatic base");
