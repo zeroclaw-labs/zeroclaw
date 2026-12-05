@@ -240,13 +240,8 @@ fn parse_snapshot(input: &str) -> Vec<(String, String)> {
 
         // Match: ### 🔑 `key_name`
         if trimmed.starts_with("### 🔑 `") && trimmed.ends_with('`') {
-            // Save previous entry
-            if let Some(key) = current_key.take() {
-                let content = current_content.trim().to_string();
-                if !content.is_empty() {
-                    entries.push((key, content));
-                }
-            }
+            push_snapshot_entry(&mut entries, current_key.take(), &current_content);
+            current_content.clear();
 
             // Extract new key
             let key = trimmed
@@ -257,32 +252,38 @@ fn parse_snapshot(input: &str) -> Vec<(String, String)> {
 
             if !key.is_empty() {
                 current_key = Some(key);
-                current_content = String::new();
             }
         } else if current_key.is_some() {
-            // Skip metadata lines and separators
-            if trimmed.starts_with("*Created:") || trimmed == "---" {
-                continue;
-            }
-            // Accumulate content
-            if !current_content.is_empty() || !trimmed.is_empty() {
-                if !current_content.is_empty() {
-                    current_content.push('\n');
-                }
-                current_content.push_str(line);
-            }
+            current_content.push_str(line);
+            current_content.push('\n');
         }
     }
 
-    // Don't forget the last entry
-    if let Some(key) = current_key {
-        let content = current_content.trim().to_string();
-        if !content.is_empty() {
-            entries.push((key, content));
-        }
-    }
-
+    push_snapshot_entry(&mut entries, current_key, &current_content);
     entries
+}
+
+fn push_snapshot_entry(entries: &mut Vec<(String, String)>, key: Option<String>, content: &str) {
+    let Some(key) = key else { return };
+    let content = content.trim_end();
+    // Only consume the exporter metadata when it sits next to the final
+    // separator. The note itself can contain horizontal rules and dates.
+    let body = content
+        .strip_suffix("\n---")
+        .map(|before_rule| {
+            let before_rule = before_rule.trim_end();
+            before_rule.rsplit_once('\n').unwrap_or(("", before_rule))
+        })
+        .filter(|(_, metadata)| {
+            metadata.starts_with("*Created: ")
+                && metadata.contains(" | Updated: ")
+                && metadata.ends_with('*')
+        })
+        .map_or(content, |(body, _)| body)
+        .trim();
+    if !body.is_empty() {
+        entries.push((key, body.to_owned()));
+    }
 }
 
 #[cfg(test)]
