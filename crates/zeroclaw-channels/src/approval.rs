@@ -2,6 +2,7 @@
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -13,6 +14,7 @@ use std::collections::HashMap;
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     feature = "channel-mattermost",
     test,
     feature = "channel-discord",
@@ -26,6 +28,7 @@ use std::sync::Arc;
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -51,6 +54,7 @@ impl ApprovalRegistration for uuid::Uuid {
 /// cannot leave a stale token behind.
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -66,6 +70,7 @@ pub(crate) struct PendingApprovalGuard<V: ApprovalRegistration + Send + 'static>
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -126,6 +131,7 @@ impl<V: ApprovalRegistration + Send + 'static> PendingApprovalGuard<V> {
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -196,6 +202,7 @@ impl ApprovalRegistration for PendingApproval {
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     feature = "channel-mattermost",
     feature = "channel-discord",
     feature = "channel-matrix",
@@ -243,6 +250,7 @@ impl PendingApprovalResolution {
 /// operation supplied by the receiving adapter, rather than stored policy.
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
@@ -262,6 +270,7 @@ pub(crate) struct PendingApprovalReply<'a> {
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
@@ -282,6 +291,7 @@ impl PendingApprovalReply<'_> {
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     feature = "channel-mattermost",
     test,
     feature = "channel-lark",
@@ -414,6 +424,7 @@ pub(crate) async fn resolve_pending_approval(
 
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
@@ -432,6 +443,7 @@ pub(crate) struct ApprovalReplySink {
 /// authorization. Each adapter retains ownership of its registry and UI state.
 #[cfg(any(
     feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
     feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
