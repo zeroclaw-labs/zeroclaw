@@ -546,6 +546,21 @@ async fn forward_history_trim_notice(
     }
 }
 
+/// Borrowed inputs to model selection on this Agent, not a prediction of the
+/// route that will serve the next turn.
+pub struct InstalledModelRoute<'a> {
+    pub agent_alias: &'a str,
+    pub model_provider: &'a str,
+    pub model: &'a str,
+    /// Provider-switch generation, if one was installed.
+    pub config: Option<&'a Config>,
+    /// Runtime settings retained at construction (distinct from the switch generation).
+    pub runtime: &'a zeroclaw_config::schema::ResolvedRuntime,
+    pub automatic_model_routing: bool,
+    pub query_classification_enabled: bool,
+    pub has_supplied_capabilities: bool,
+}
+
 pub struct Agent {
     model_provider: Box<dyn ModelProvider>,
     /// Shared with the shell tool and RPC session admission; this is the
@@ -1796,6 +1811,21 @@ impl Agent {
             self.model_provider_name.clone(),
             self.model_name.clone(),
         )
+    }
+
+    /// Observe the currently installed selection without resolving a prompt or
+    /// falling back to the agent's configured provider.
+    pub fn installed_model_route(&self) -> InstalledModelRoute<'_> {
+        InstalledModelRoute {
+            agent_alias: &self.agent_alias,
+            model_provider: &self.model_provider_name,
+            model: &self.model_name,
+            config: self.full_config(),
+            runtime: &self.config.resolved,
+            automatic_model_routing: self.automatic_model_routing,
+            query_classification_enabled: self.classification_config.enabled,
+            has_supplied_capabilities: self.supplied_capabilities.is_some(),
+        }
     }
 
     /// Capacity and proactive-trim budget for the currently selected route.
@@ -22292,10 +22322,9 @@ model_provider = "custom.only"
 
     #[test]
     fn try_apply_model_switch_succeeds_with_switch_config() {
+        let config = Arc::new(Config::default());
         let switch_cfg = ProviderSwitchConfig {
-            config: Some(std::sync::Arc::new(
-                zeroclaw_config::schema::Config::default(),
-            )),
+            config: Some(Arc::clone(&config)),
             live_config: None,
             live: None,
         };
@@ -22313,16 +22342,14 @@ model_provider = "custom.only"
             Some("llama3"),
             "successful switch must return the new effective model"
         );
+        let installed = agent.installed_model_route();
+        assert!(std::ptr::eq(installed.config.unwrap(), config.as_ref()));
         assert_eq!(
-            agent.model_provider_name, "ollama",
-            "provider_name must reflect the switched provider after success"
-        );
-        assert_eq!(
-            agent.model_name, "llama3",
-            "model_name must reflect the switched model after success"
+            (installed.model_provider, installed.model),
+            ("ollama", "llama3")
         );
         assert!(
-            agent.automatic_model_routing,
+            installed.automatic_model_routing,
             "a model-issued switch must preserve automatic routing for the next turn"
         );
     }
