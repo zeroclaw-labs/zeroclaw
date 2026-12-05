@@ -30,7 +30,7 @@ move it). The current layout is:
 │   ├── sop/runs.db             # optional durable SOP run state
 │   ├── control_plane.db        # task supervision records
 │   ├── state/
-│   │   ├── runtime-trace.jsonl # persisted logs
+│   │   └── runtime-trace.jsonl # persisted logs
 │   ├── devices.db              # paired-device metadata
 │   ├── plugin-state.db          # encrypted exact-instance plugin state
 │   └── memory/                 # shared instance memory stores
@@ -55,7 +55,7 @@ new runtime state should be described in terms of `<install>/data/`,
 | Conversation memory | `zeroclaw-memory` backend selected per agent | SQLite/Postgres/Lucid/Qdrant/Markdown backend locations; SQLite shared store lives under `data/memory/` | `Arc<dyn Memory>` wrapped in agent-scoping adapters | Backend choice is locked once an agent has written data; same-backend cross-agent recall is opt-in | Memory rows are agent-scoped. Do not replace memory ownership with copied prompt/session caches. |
 | Native session history | Committed session events; installation manifest selects the backend | `data/sessions/session-events.db` or `data/sessions/session-events-jsonl/`; `session-format.json` fences upgrades and backend changes | kernel `SessionCoordinator`, injected through `NativeSessionHub` | Foreground execution lane, short stream commit gate, atomic backend append; current authority is resolved again at effect and read boundaries | Message/context/model-selection/search views derive from events. A disconnected viewer does not own or terminate execution. See [Append-only session events](./session-events.md). |
 | Legacy transcripts | Upgrade sources, retained as backups after verification | Old SQLite, JSONL and ACP files are renamed with `.backup` | installation importer | The installation fence rejects old writers throughout upgrade and after Ready | No per-session locator or dual writing remains after migration. |
-| ACP sessions | Standard session events and the same `Session` projection as RPC and CLI | Configured native session store; `acp_<id>` is only a family namespace | `SessionRepository` and the shared native execution source | Execution metadata uses the coordinator commit lock; queries resolve the fixed event prefix | Ownership, workspace, plans, usage, lifecycle and context have no separate ACP database or metadata table. |
+| ACP sessions | Standard session events and the same `Session` projection as RPC and CLI | Configured native session store; opaque session ID with `source` recording the creation protocol | `SessionRepository` and the shared native execution source | Execution metadata uses the coordinator commit lock; queries resolve the fixed event prefix | Ownership, workspace, plans, usage, lifecycle and context have no separate ACP database or metadata table. |
 | Live RPC/TUI sessions | Runtime execution handles; durable model selection derives from native events | none for handles | `crates/zeroclaw-runtime/src/rpc/session.rs` in-memory map | Session incarnation guards stale work; uploads, cancel tokens and connected-client state are ephemeral | The live agent/provider box implements the committed selection; its map is not a second durable history owner. |
 | Cron jobs | Declarative config membership plus cron SQLite store | `data/cron/jobs.db` | `zeroclaw-runtime::cron` scheduler/store | Read paths do not create `jobs.db`; scheduler owns due/lock state | Declarative jobs are reconciled from config, while run metadata and locks live in the cron DB. |
 | SOP runs | `SopEngine` plus `SopRunStore` | None by default; `data/sop/runs.db` when durable SQLite initialization succeeds | SOP engine active/finished run caches | The durable store owns admission claims and persisted revisions; the engine restores active and terminal state on startup | Store initialization failure logs a warning and falls back to memory. Memory-backed audit records are not the run-lifecycle source of truth. |
@@ -85,27 +85,27 @@ A full process restart also rotates process-local state such as live RPC
 sessions, health snapshots, actor queues, and any ephemeral tool-receipt key.
 Durable stores survive restart according to the table above.
 
-A session's run state (`idle`, `running`, `error`) is one of those durable
-values, and a process that is killed mid-turn cannot clear it. The next
-process to take ownership of the data directory therefore settles it at
-startup, before it admits any turn: every session still marked `running` is
-recorded as `error`, with its turn id and its messages kept. The turn is not
-restarted. This happens once per process. A reload stays in the same process,
-so it leaves the run state of turns still in progress alone, and merely
-opening the session store never changes it. If the store cannot be written at
-that moment, the attempt is logged and not repeated until the next process
-start. Only the SQLite backend tracks run state, and its store is settled
-whenever it exists, whichever backend is configured.
+With session persistence enabled, committed events preserve turn state across
+process loss in either backend. Before discovery or continuation, the native
+host acquires exclusive execution ownership and the kernel settles abandoned
+executions, including children. Live execution leases prevent another reader
+from settling work that is still running. Recovery preserves interrupted or
+unknown tool outcomes and never retries an uncertain effect. Accepted input
+that is verified to have no effects can resume only after current routing and
+authorization are resolved again. Recovery and storage failures propagate;
+opening a repository handle alone does not settle executions. A gateway TTL
+expiry releases the idle execution window; the next request for the same session
+restores its persisted context. Disabling persistence retains the existing
+in-memory behavior and cannot provide durable restart recovery.
 
 ## Native event contract and storage foundations
 
-`zeroclaw-api::session_events` defines the additive contract for the replacement
-history store. Native storage, catalog, lifecycle, and migration implementations
-now use this contract. Existing runtime entry points still use the message
-backend described above until the coordinator and host wiring switch them
-together. These foundations do not activate full-trace capture on their own.
+`zeroclaw-api::session_events` defines the contract used by native storage,
+catalog, lifecycle, migration, and application execution. CLI, RPC/ACP, gateway,
+and channel entry points use the shared native host and coordinator; legacy
+storage readers are limited to installation migration.
 
-The proposed canonical record is an immutable `SessionEvent` envelope with an
+The canonical record is an immutable `SessionEvent` envelope with an
 event ID, stream-scoped sequence, branch/turn/invocation references, observed and
 committed timestamps, actor attribution, and an outer `kind` tag. Typed bodies
 cover content, provider attempts and reasoning, context transforms, tools,
@@ -148,7 +148,9 @@ IDs, owner, creation source, title, timestamps, first-user message ID/preview,
 cwd/Git information, provider/model, category/project, parent stream/agent,
 owning agent, lifecycle state, head sequence, message count, and extension
 metadata. Protocol source is metadata only. The record is a read model of
-events, not an independently writable session identity. The catalog rebuilds this disposable read model from committed events and synchronizes it to the configured backend. It is not an independently writable session identity and does not replace the legacy entry points until the wiring layer is switched.
+events, not an independently writable session identity. The catalog rebuilds
+this read model from committed events and synchronizes it to the configured
+backend. Ordinary discovery uses the index rather than replaying every history.
 Backend-independent lifecycle and authorized-window search ports let callers
 use this model without choosing concrete files or databases.
 
@@ -160,15 +162,15 @@ order. Queries use case-insensitive literal substring semantics, including a
 scan for terms shorter than three characters. This adds no retained search
 database or independent history writer. Building the index costs time and
 memory proportional to the supplied window; it is not an incremental index
-over the entire installation. The search port remains an explicit caller capability; it builds a temporary index over an authorized window and is not a second history store.
+over the entire installation.
 
-The coordinator below supplies recovery capabilities; live caller wiring and
-final legacy-writer removal remain follow-up layers. Native capture and migration must
-preserve current session isolation and erasure contracts and remain subject to
-the #10526 plaintext-first amendment and Core boundary decisions tracked in
-issue #12712. This contract alone does not establish crash recovery or enable replay.
+Native capture and migration preserve current session isolation and erasure
+contracts, subject to the #10526 plaintext-first amendment and Core boundary
+decisions tracked in issue #12712. The coordinator and host below supply
+execution ownership and recovery; the storage contract alone does not enable
+effect replay.
 
-## Session coordinator (entrance wiring pending)
+## Session coordinator
 
 `zeroclaw-kernel::session::SessionCoordinator` owns admission, per-stream
 serialization, effect handles, and recovery decisions. It depends on the API
@@ -177,9 +179,8 @@ channel, and tool implementations are supplied through API capabilities rather
 than linked into the coordinator. Its additional support dependencies provide
 canonical logging, blocking-task scheduling, and tool-call parsing; the consumer
 dependency contract continues to reject concrete implementation crates.
-Existing runtime entrances are switched by
-the dependent host/wiring layer, so these capabilities alone do not enable
-native capture in every entrance.
+Application entrances reach the coordinator through the shared native host and
+API execution ports.
 
 Current authorization is resolved at admission and dispatch. Long-lived handles
 carry identity and resolver capabilities, not copied live configuration or
@@ -202,7 +203,7 @@ before it becomes the continuation context. The caller supplies model-request
 execution through an API callback; retention and context policy stay in the
 coordinator.
 
-## Native application composition (entrance switch pending)
+## Native application composition
 
 `zeroclaw-session-host::NativeSessionHub` combines the API execution source,
 kernel coordinator, and infra installation/catalog/store implementations.
@@ -219,13 +220,13 @@ is not recovered by another reader. Backend changes require drained owners.
 Common discovery and history use the catalog; creation source remains metadata,
 independent of the logical session ID and stream-scoped cursor.
 
-This package is not selected by existing runtime entrances yet. Direct host
-consumers must stop the installation's legacy writers before native upgrade;
-they must not run the old and new writers concurrently against one data root.
-The dependent entrance switch establishes that startup ownership boundary and
-then removes the old normal-operation writers.
+Application startup establishes installation ownership before migration and
+execution. The host selects the configured backend and completes any legacy
+import before serving discovery or history. Old transcript writers are removed
+from normal operation; migration readers must not run concurrently with an old
+binary writing the same data root.
 
-## Structured message contract (consumer transition pending)
+## Structured message contract
 
 `ChatMessage` keeps its literal text in `content`. Explicit fields hold the
 observed `timestamp`, attachment references, assistant tool calls, tool-result
@@ -238,15 +239,20 @@ provider adapter can render it at the request boundary.
 
 Missing optional fields default to empty values, and serializing a plain message
 still emits only `role` and `content`. Rust struct-literal callers must initialize
-the new fields or use the message constructors. Existing flat tool-carrier and
-media-marker consumers still run in this layer; the dependent integration
-replaces those consumers and removes their compatibility paths. These field
-declarations alone do not enable full-trace persistence or native attachments.
+the new fields or use the message constructors. Internal consumers pass typed
+tool, reasoning, and attachment fields. Provider and channel adapters perform
+the final wire conversion; marker-looking text does not create media or tool
+identity. Only legacy migration interprets the old media markers. Persisting
+original attachment bytes for every ingress remains the separate #9488 scope.
 
 ## Native SQLite and JSONL implementations
 
 `zeroclaw-infra::session_events::SqliteEventStore` implements the event port in
-`<data-dir>/sessions/session-events.db`. The installation manifest selects one backend and generation under an installation lock. The existing runtime factory is still switched in a later wiring layer; native handles do not contain protocol-specific adapters or permissions. JSONL, catalog/index projections, installation ownership, and master-to-native migration share the same event contract.
+`<data-dir>/sessions/session-events.db`. The installation manifest selects one
+backend and generation under an installation lock. Native handles do not contain
+protocol-specific adapters or permissions. JSONL, catalog/index projections,
+installation ownership, and master-to-native migration share the same event
+contract.
 
 The native database has three canonical tables: `session_events` stores ordered
 envelopes, `event_payloads` stores codec-tagged bytes and erasure state, and
@@ -301,15 +307,11 @@ and lineage before publishing the new generation.
 
 The raw cost ledger uses a table in native SQLite or a JSONL file in the native
 backend directory. Installation migration owns transfer and backup ordering.
-The existing `CostTracker` is connected in the later consumer-switch layer.
+`CostTracker` writes through the native ledger port rather than owning a separate
+history backend. Session usage events and the discovery index expose their
+respective event and summary views; the raw ledger supports cost queries.
 
-These APIs must be invoked with exclusive ownership of the installation's
-legacy writers. Existing runtime entry points have not yet adopted that
-startup boundary in this layer, so selecting the old factory still follows
-the legacy migration below. End-to-end recovery and native entrance behavior
-are validated after the host/coordinator switch.
-
-## Legacy session backend migration (until entrance switch)
+## Legacy session backend migration
 
 Session startup upgrades the whole installation into the configured SQLite or
 JSONL event format before opening execution. The installation manifest records
@@ -332,11 +334,10 @@ At minimum, include:
 - `config.toml`
 - `.secret_key` if encrypted secrets are used
 - `data/memory/`
-- `data/sessions/`
+- `data/sessions/` for session and cost history, manifest, and migration backups
 - `data/cron/jobs.db` if cron jobs are configured through runtime surfaces
 - `data/sop/runs.db` if durable SOP runs are enabled
 - `data/control_plane.db` if supervised task history matters
-- `data/sessions/` if session and cost history matters
 - `data/state/runtime-trace.jsonl` if logs are needed for incident review
 - `data/devices.db` for paired-device metadata
 - `data/plugin-state.db` together with `.secret_key` for plugin-owned durable state
