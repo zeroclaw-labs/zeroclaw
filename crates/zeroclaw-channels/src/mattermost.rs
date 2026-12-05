@@ -36,7 +36,8 @@ struct PendingApproval {
     generation: u64,
     /// Mattermost channel ID the prompt was posted into.
     channel_id: String,
-    sender: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
+    sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
 }
 
 /// How many retired tokens to remember. A token only needs to outlive the
@@ -1276,7 +1277,7 @@ impl Channel for MattermostChannel {
         recipient: &str,
         request: &zeroclaw_api::channel::ChannelApprovalRequest,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
         // Allocation and registration are one critical section, and the token is
         // drawn so it collides with neither a live prompt nor one still inside
         // the retired window. Six random characters are not an identity: a
@@ -1297,6 +1298,7 @@ impl Channel for MattermostChannel {
                     generation,
                     channel_id: recipient_channel_id(recipient).to_string(),
                     sender: tx,
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 },
             );
             (token, generation)
@@ -1314,7 +1316,18 @@ impl Channel for MattermostChannel {
         // one that drew the same token.
         let mut guard = ApprovalGuard::new(Arc::clone(&self.approvals), token.clone(), generation);
 
-        let post_id = self.create_post(&SendMessage::new(text, recipient)).await?;
+        let message = SendMessage::new(text, recipient);
+        let post_id = match zeroclaw_kernel::approval_gate::await_approval_prompt_send(
+            self.create_post(&message),
+            &mut rx,
+        )
+        .await?
+        {
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(post_id) => post_id,
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
+            }
+        };
 
         // Offer the one-tap path only when we would actually see the tap.
         // Reactions reach us as `reaction_added` WebSocket events; the polling
@@ -1345,9 +1358,7 @@ impl Channel for MattermostChannel {
 
         let attributed =
             match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
-                Ok(Ok(response)) => {
-                    zeroclaw_api::channel::AttributedApprovalResponse::operator(response)
-                }
+                Ok(Ok(response)) => response?,
                 Ok(Err(_)) => zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     zeroclaw_api::channel::ApprovalSource::Unreachable,
@@ -1501,7 +1512,7 @@ impl MattermostChannel {
                         &mut last_create_at_by_channel,
                         &tx,
                     )
-                    .await
+                    .await?
                 {
                     return Ok(());
                 }
@@ -1700,7 +1711,7 @@ impl MattermostChannel {
                         // One-tap approvals. Reactions are never routed to the
                         // model, so this arm is terminal either way.
                         Some("reaction_added") => {
-                            self.try_resolve_approval_reaction(&event).await;
+                            self.try_resolve_approval_reaction(&event).await?;
                             continue;
                         }
                         // Channel metadata changed. Only the cached purpose is
@@ -1744,7 +1755,7 @@ impl MattermostChannel {
                             is_direct,
                             &tx,
                         )
-                        .await
+                        .await?
                     {
                         return Ok(());
                     }
@@ -1771,7 +1782,7 @@ impl MattermostChannel {
         channel_id: &str,
         is_direct: bool,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
-    ) -> bool {
+    ) -> Result<bool> {
         let effective_text = if post
             .get("message")
             .and_then(|message| message.as_str())
@@ -1797,10 +1808,10 @@ impl MattermostChannel {
         // other outcome — resolved, rejected, or arriving after the prompt was
         // already retired — is approval-protocol traffic, so a decision the
         // operator typed can never surface as a chat message.
-        if self.try_resolve_approval_reply(post, bot_user_id).await
+        if self.try_resolve_approval_reply(post, bot_user_id).await?
             == ApprovalReplyOutcome::Consumed
         {
-            return false;
+            return Ok(false);
         }
 
         let Some(message) = self.parse_mattermost_post(
@@ -1812,10 +1823,10 @@ impl MattermostChannel {
             effective_text.as_deref(),
             is_direct,
         ) else {
-            return false;
+            return Ok(false);
         };
 
-        tx.send(message).await.is_err()
+        Ok(tx.send(message).await.is_err())
     }
 
     /// Put the two decision emoji on the prompt post so the operator can tap
@@ -1904,22 +1915,97 @@ impl MattermostChannel {
         }
     }
 
-    /// Resolve a pending approval from a reaction on its prompt post.
-    ///
-    /// Returns `true` when the reaction was consumed as a decision. Unlike the
-    /// reply path there is nothing to keep away from the model — a reaction is
-    /// never routed as a message — so the return value exists for tests and
-    /// logging rather than for control flow.
-    async fn try_resolve_approval_reaction(&self, event: &serde_json::Value) -> bool {
+    /// Registry identity and transport authorization remain channel-owned.
+    /// The shared sink records a reply before waking the requesting tool.
+    async fn deliver_approval_reply(
+        &self,
+        generation: u64,
+        reply: crate::approval::PendingApprovalReply<'_>,
+        identity_verified: bool,
+    ) -> Result<crate::approval::PendingApprovalResolution> {
+        use crate::approval::{ApprovalReplySink, PendingApprovalResolution};
+        let user_id = match &reply.actor {
+            zeroclaw_api::session_events::EventActor::ChannelResponder { responder_id, .. } => {
+                responder_id.clone()
+            }
+            _ => String::new(),
+        };
+        let authorize =
+            || identity_verified && !user_id.is_empty() && self.is_user_allowed(&user_id);
+        let allowed = authorize();
+        let (entry, rejected) = {
+            let mut state = self.approvals.lock();
+            let Some(pending) = state.pending.get(reply.token) else {
+                return Ok(if state.was_retired(reply.token) {
+                    PendingApprovalResolution::ReceiverClosed
+                } else {
+                    PendingApprovalResolution::NotFound
+                });
+            };
+            if pending.generation != generation {
+                return Ok(PendingApprovalResolution::ReceiverClosed);
+            }
+            let classification = if !allowed {
+                Some("unauthorized_responder")
+            } else if reply.destination.is_empty() || pending.channel_id != reply.destination {
+                Some("wrong_destination")
+            } else {
+                None
+            };
+            if let Some(classification) = classification {
+                (None, Some((pending.audit.clone(), classification)))
+            } else {
+                (state.retire_generation(reply.token, generation), None)
+            }
+        };
+        if let Some((audit, classification)) = rejected {
+            if let Some(audit) = audit
+                && let Err(error) = audit
+                    .record_approval_reply_rejected(
+                        classification.into(),
+                        reply.rejection_evidence(),
+                    )
+                    .await
+            {
+                let (handler_error, waiter_error) =
+                    zeroclaw_api::session_events::capture::share_capture_failure(error);
+                let entry = self
+                    .approvals
+                    .lock()
+                    .retire_generation(reply.token, generation);
+                if let Some(entry) = entry {
+                    let _ = entry.sender.send(Err(waiter_error));
+                }
+                return Err(handler_error);
+            }
+            return Ok(PendingApprovalResolution::Rejected);
+        }
+        let Some(entry) = entry else {
+            return Ok(PendingApprovalResolution::NotFound);
+        };
+        crate::approval::deliver_approval_reply(
+            ApprovalReplySink {
+                sender: entry.sender,
+                audit: entry.audit,
+            },
+            reply,
+            authorize,
+        )
+        .await
+    }
+
+    /// Resolve only reactions bound to a live prompt, with a verified human
+    /// author. Reactions are never forwarded as model input.
+    async fn try_resolve_approval_reaction(&self, event: &serde_json::Value) -> Result<bool> {
         let Some(reaction) = Self::ws_reaction_from_event(event) else {
-            return false;
+            return Ok(false);
         };
         let emoji = reaction
             .get("emoji_name")
             .and_then(|emoji| emoji.as_str())
             .unwrap_or("");
         let Some(response) = approval_response_for_emoji(emoji) else {
-            return false;
+            return Ok(false);
         };
         let post_id = reaction
             .get("post_id")
@@ -1929,7 +2015,7 @@ impl MattermostChannel {
         // Cheap check first: a reaction on any other post is not ours, and
         // rejecting it here keeps unrelated chatter out of the auth logs.
         let Some((token, generation)) = self.approvals.lock().posts.get(post_id).cloned() else {
-            return false;
+            return Ok(false);
         };
 
         let user_id = reaction
@@ -1958,54 +2044,38 @@ impl MattermostChannel {
         } else if user_id == bot_user_id {
             // The bot's own seeded reaction: expected on every prompt, so this
             // is routine rather than a rejection worth logging.
-            return false;
+            return Ok(false);
         } else {
             None
         };
-        if let Some(reason) = reason {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"token": token, "reason": reason})),
-                "refusing to decide an approval without a trustworthy bot identity"
-            );
-            return false;
-        }
-
-        if !self.is_user_allowed(user_id) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "user_id": user_id,
-                        "token": token,
-                        "emoji": emoji,
-                    })),
-                "ignoring approval reaction from unauthorized user"
-            );
-            // Leave the prompt pending so an authorized operator can still
-            // answer it, by reaction or by reply.
-            return false;
-        }
-
-        // Retire by generation, not by token. This post belongs to one specific
-        // registration; if a later request has since drawn the same token, a tap
-        // on this older, still-visible prompt must not resolve it. Retiring also
-        // drops the post binding, so a second tap finds nothing.
-        let Some(pending) = self.approvals.lock().retire_generation(&token, generation) else {
-            return false;
+        let destination = self
+            .approvals
+            .lock()
+            .pending
+            .get(&token)
+            .filter(|pending| pending.generation == generation)
+            .map(|pending| pending.channel_id.clone());
+        let Some(destination) = destination else {
+            return Ok(false);
         };
-        // A closed receiver means the waiter already timed out; the decision is
-        // simply dropped.
-        let _ = pending.sender.send(response);
-        true
+        let outcome = self
+            .deliver_approval_reply(
+                generation,
+                crate::approval::PendingApprovalReply {
+                    token: &token,
+                    registration_id: None,
+                    response,
+                    actor: crate::approval::reply_actor(self, user_id),
+                    destination: &destination,
+                },
+                reason.is_none(),
+            )
+            .await?;
+        Ok(outcome == crate::approval::PendingApprovalResolution::Resolved)
     }
 
-    /// Consume `post` if it is an authorized reply to a pending approval
-    /// prompt. Returns `true` when the post was consumed, so the caller skips
-    /// the normal message path and the reply never reaches the model.
+    /// Consume recognized approval traffic, including rejected and late
+    /// replies, before normal chat admission.
     /// `bot_user_id` is the authenticated identity from `get_bot_identity`.
     /// It is passed in rather than read here because this runs *before*
     /// `parse_mattermost_post`, and so inherits none of that parser's
@@ -2014,13 +2084,13 @@ impl MattermostChannel {
         &self,
         post: &serde_json::Value,
         bot_user_id: &str,
-    ) -> ApprovalReplyOutcome {
+    ) -> Result<ApprovalReplyOutcome> {
         let text = post
             .get("message")
             .and_then(|message| message.as_str())
             .unwrap_or("");
         let Some((token, response)) = crate::util::parse_approval_reply(text) else {
-            return ApprovalReplyOutcome::NotFound;
+            return Ok(ApprovalReplyOutcome::NotFound);
         };
 
         let user_id = post
@@ -2047,7 +2117,7 @@ impl MattermostChannel {
             match state.pending.get(&token) {
                 Some(pending) => Some(pending.generation),
                 None if state.was_retired(&token) => None,
-                None => return ApprovalReplyOutcome::NotFound,
+                None => return Ok(ApprovalReplyOutcome::NotFound),
             }
         };
 
@@ -2087,103 +2157,22 @@ impl MattermostChannel {
         } else {
             None
         };
-        if let Some(reason) = reason {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"token": token, "reason": reason})),
-                "refusing to decide an approval without a trustworthy author identity"
-            );
-            // Consumed, and the prompt stays pending: approval-shaped text must
-            // never reach the model, and refusing here only defers the decision
-            // to a reply made once identity can be established.
-            return ApprovalReplyOutcome::Consumed;
-        }
-
-        // One critical section for the whole decision. Recognition, destination,
-        // and removal cannot be split: the reaction path shares this state, and
-        // a token retired between two of those steps would otherwise look like
-        // text that was never ours and be forwarded to the model.
-        let (outcome, resolved) = {
-            let mut state = self.approvals.lock();
-
-            let Some(pending) = state.pending.get(&token) else {
-                // Already answered, cancelled, or timed out: still ours, so the
-                // losing reply is swallowed rather than delivered as chat.
-                return if state.was_retired(&token) {
-                    ApprovalReplyOutcome::Consumed
-                } else {
-                    ApprovalReplyOutcome::NotFound
-                };
-            };
-
-            // A different registration holds the token than the one this reply
-            // was recognized against — it was reused while the identity lookup
-            // awaited. The reply is still approval traffic, so it is swallowed,
-            // but it must not answer a prompt it was never shown.
-            if observed_generation != Some(pending.generation) {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"token": token})),
-                    "ignoring approval reply whose prompt was replaced by a newer request"
-                );
-                return ApprovalReplyOutcome::Consumed;
-            }
-
-            // The reply has to come from the channel the prompt went to. The
-            // token is readable by everyone who can see the prompt, and this one
-            // channel instance serves many Mattermost channels, so without this
-            // an authorized user could carry a token into a different room and
-            // answer there. Peer-group membership is a separate, necessary
-            // condition: it says *who* may decide, not *where*.
-            if pending.channel_id != reply_channel {
-                let origin_channel = pending.channel_id.clone();
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "token": token,
-                            "reply_channel": reply_channel,
-                            "origin_channel": origin_channel,
-                        })),
-                    "ignoring approval reply from a channel the prompt was not posted to"
-                );
-                // Consumed, not resolved: the prompt stays answerable in the
-                // channel it actually belongs to.
-                return ApprovalReplyOutcome::Consumed;
-            }
-
-            if !self.is_user_allowed(user_id) {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"user_id": user_id, "token": token})),
-                    "ignoring approval reply from unauthorized user"
-                );
-                // Leaves the prompt pending so an authorized operator can still
-                // answer, but never forwards the attempt to the model.
-                return ApprovalReplyOutcome::Consumed;
-            }
-
-            (
-                ApprovalReplyOutcome::Consumed,
-                observed_generation
-                    .and_then(|generation| state.retire_generation(&token, generation))
-                    .map(|pending| pending.sender),
-            )
+        let Some(generation) = observed_generation else {
+            return Ok(ApprovalReplyOutcome::Consumed);
         };
-
-        if let Some(sender) = resolved {
-            // A closed receiver means the waiter already gave up; the decision
-            // is dropped and the reply is still consumed.
-            let _ = sender.send(response);
-        }
-        outcome
+        self.deliver_approval_reply(
+            generation,
+            crate::approval::PendingApprovalReply {
+                token: &token,
+                registration_id: None,
+                response,
+                actor: crate::approval::reply_actor(self, user_id),
+                destination: reply_channel,
+            },
+            reason.is_none(),
+        )
+        .await?;
+        Ok(ApprovalReplyOutcome::Consumed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2196,7 +2185,7 @@ impl MattermostChannel {
         bootstrap_ms: i64,
         cursors: &mut HashMap<String, i64>,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
-    ) -> bool {
+    ) -> Result<bool> {
         let cursor = *cursors.entry(target.id.clone()).or_insert(bootstrap_ms);
 
         let resp = match self
@@ -2223,7 +2212,7 @@ impl MattermostChannel {
                         })),
                     "Mattermost poll error"
                 );
-                return false;
+                return Ok(false);
             }
         };
 
@@ -2241,12 +2230,12 @@ impl MattermostChannel {
                         })),
                     "Mattermost parse error"
                 );
-                return false;
+                return Ok(false);
             }
         };
 
         let Some(posts) = data.get("posts").and_then(|p| p.as_object()) else {
-            return false;
+            return Ok(false);
         };
 
         let mut post_list: Vec<_> = posts.values().collect();
@@ -2271,13 +2260,13 @@ impl MattermostChannel {
                     target.is_direct,
                     tx,
                 )
-                .await
+                .await?
             {
-                return true;
+                return Ok(true);
             }
         }
         cursors.insert(target.id.clone(), new_cursor);
-        false
+        Ok(false)
     }
 
     fn parse_mattermost_post(
@@ -4594,11 +4583,12 @@ mod approval_tests {
     async fn pending_in_origin(
         ch: &MattermostChannel,
         token: &str,
-    ) -> tokio::sync::oneshot::Receiver<ChannelApprovalResponse> {
+    ) -> tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         ch.approvals.lock().pending.insert(
             token.to_string(),
             PendingApproval {
+                audit: None,
                 generation: 0,
                 channel_id: ORIGIN_CHANNEL.to_string(),
                 sender: tx,
@@ -4632,13 +4622,100 @@ mod approval_tests {
         ch: &MattermostChannel,
         token: &str,
         post_id: &str,
-    ) -> tokio::sync::oneshot::Receiver<ChannelApprovalResponse> {
+    ) -> tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
         let rx = pending_in_origin(ch, token).await;
         ch.approvals
             .lock()
             .posts
             .insert(post_id.to_string(), (token.to_string(), 0));
         rx
+    }
+
+    #[tokio::test]
+    async fn approval_capture_orders_both_reply_paths_and_preserves_failures() {
+        use crate::approval::test_support::Audit;
+        for reaction in [false, true] {
+            for case in ["delivered", "revoked", "append_failed", "rejection_failed"] {
+                let mut channel = channel_with_peers(vec![ALLOWED_USER.to_string()]);
+                let peers = Arc::new(parking_lot::RwLock::new(vec![ALLOWED_USER.to_string()]));
+                let live = peers.clone();
+                channel.peer_resolver = Arc::new(move || live.read().clone());
+                let audit = Arc::new(Audit {
+                    arrived: tokio::sync::Notify::new(),
+                    release: tokio::sync::Notify::new(),
+                    fail_reply: case == "append_failed",
+                    fail_rejection: case == "rejection_failed",
+                    replies: parking_lot::Mutex::new(Vec::new()),
+                    rejections: parking_lot::Mutex::new(Vec::new()),
+                });
+                let receiver = pending_with_post(&channel, "abc123", "prompt_post").await;
+                channel
+                    .approvals
+                    .lock()
+                    .pending
+                    .get_mut("abc123")
+                    .unwrap()
+                    .audit = Some(audit.clone());
+                let actor_id = if case == "rejection_failed" {
+                    "unlisted_operator"
+                } else {
+                    ALLOWED_USER
+                };
+                let post = post_from(actor_id, "abc123 yes");
+                let event = reaction_event(actor_id, "prompt_post", APPROVAL_EMOJI_APPROVE);
+                let delivery = async {
+                    if reaction {
+                        channel
+                            .try_resolve_approval_reaction(&event)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        channel
+                            .try_resolve_approval_reply(&post, BOT_USER)
+                            .await
+                            .map(|_| ())
+                    }
+                };
+                tokio::pin!(delivery);
+                if case != "rejection_failed" {
+                    tokio::select! {
+                        _ = audit.arrived.notified() => {},
+                        _ = &mut delivery => panic!("reply delivered before persistence"),
+                    }
+                    if case == "revoked" {
+                        peers.write().clear();
+                    }
+                    audit.release.notify_one();
+                }
+                let result = delivery.await;
+                match case {
+                    "delivered" => {
+                        result.unwrap();
+                        let response = receiver.await.unwrap().unwrap();
+                        assert_eq!(response.response, ChannelApprovalResponse::Approve);
+                        assert!(response.reply_event_id.is_some());
+                        assert_eq!(
+                            audit.replies.lock()[0].0,
+                            crate::approval::reply_actor(&channel, ALLOWED_USER)
+                        );
+                    }
+                    "revoked" => {
+                        result.unwrap();
+                        assert!(receiver.await.is_err());
+                    }
+                    _ => {
+                        for error in [result.unwrap_err(), receiver.await.unwrap().unwrap_err()] {
+                            assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                                &error
+                            ));
+                            assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+                        }
+                    }
+                }
+                assert!(channel.approvals.lock().pending.is_empty());
+                assert!(channel.approvals.lock().posts.is_empty());
+            }
+        }
     }
 
     /// The point of the feature: a tap on the seeded checkmark answers the
@@ -4654,10 +4731,14 @@ mod approval_tests {
                 "prompt_post",
                 APPROVAL_EMOJI_APPROVE,
             ))
-            .await;
+            .await
+            .unwrap();
 
         assert!(consumed, "a decision reaction must resolve the prompt");
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             ch.approvals.lock().pending.is_empty(),
             "resolving must retire the pending token"
@@ -4681,8 +4762,12 @@ mod approval_tests {
                 APPROVAL_EMOJI_DENY,
             ))
             .await
+            .unwrap()
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Deny);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Deny
+        );
     }
 
     /// Reacting is as privileged as replying, so the same allowlist applies.
@@ -4699,7 +4784,8 @@ mod approval_tests {
                 "prompt_post",
                 APPROVAL_EMOJI_APPROVE,
             ))
-            .await;
+            .await
+            .unwrap();
 
         assert!(
             !consumed,
@@ -4733,7 +4819,8 @@ mod approval_tests {
                 "prompt_post",
                 APPROVAL_EMOJI_APPROVE,
             ))
-            .await;
+            .await
+            .unwrap();
 
         assert!(
             !consumed,
@@ -4760,6 +4847,7 @@ mod approval_tests {
                 "thumbsup",
             ))
             .await
+            .unwrap()
         );
         assert!(rx.try_recv().is_err());
         assert!(!ch.approvals.lock().pending.is_empty());
@@ -4778,6 +4866,7 @@ mod approval_tests {
                 APPROVAL_EMOJI_APPROVE,
             ))
             .await
+            .unwrap()
         );
         assert!(rx.try_recv().is_err());
         assert!(!ch.approvals.lock().pending.is_empty());
@@ -4793,9 +4882,13 @@ mod approval_tests {
         assert!(
             ch.try_resolve_approval_reply(&post_from(ALLOWED_USER, "abc123 yes"), BOT_USER)
                 .await
+                .unwrap()
                 == ApprovalReplyOutcome::Consumed
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
 
         // The reaction arrives afterwards — the operator tapped as well as typed.
         assert!(
@@ -4804,7 +4897,8 @@ mod approval_tests {
                 "prompt_post",
                 APPROVAL_EMOJI_DENY,
             ))
-            .await,
+            .await
+            .unwrap(),
             "a second answer must not resolve an already-retired prompt"
         );
     }
@@ -4818,14 +4912,18 @@ mod approval_tests {
 
         let consumed = ch
             .try_resolve_approval_reply(&post_from(ALLOWED_USER, "abc123 yes"), BOT_USER)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             consumed,
             ApprovalReplyOutcome::Consumed,
             "an approval reply must not fall through to the model"
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             ch.approvals.lock().pending.is_empty(),
             "resolving must retire the pending token"
@@ -4841,7 +4939,8 @@ mod approval_tests {
 
         let consumed = ch
             .try_resolve_approval_reply(&post_from("intruder_user_id", "abc123 yes"), BOT_USER)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             consumed,
@@ -4866,6 +4965,7 @@ mod approval_tests {
         assert!(
             ch.try_resolve_approval_reply(&post_from(ALLOWED_USER, "zzz999 yes"), BOT_USER)
                 .await
+                .unwrap()
                 == ApprovalReplyOutcome::NotFound
         );
     }
@@ -4894,7 +4994,8 @@ mod approval_tests {
             false,
             &tx,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             rx.try_recv().is_err(),
@@ -4919,9 +5020,13 @@ mod approval_tests {
             false,
             &tx,
         )
-        .await;
+        .await
+        .unwrap();
 
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(ch.approvals.lock().pending.is_empty());
     }
 
@@ -5098,6 +5203,7 @@ mod approval_tests {
                 BOT_USER
             )
             .await
+            .unwrap()
                 == ApprovalReplyOutcome::NotFound
         );
         assert!(ch.approvals.lock().pending.contains_key("abc123"));
@@ -5116,9 +5222,10 @@ mod approval_tests {
             assert!(
                 ch.try_resolve_approval_reply(&post_from(ALLOWED_USER, reply), BOT_USER)
                     .await
+                    .unwrap()
                     == ApprovalReplyOutcome::Consumed
             );
-            assert_eq!(rx.await.unwrap(), expected);
+            assert_eq!(rx.await.unwrap().unwrap().response, expected);
         }
     }
 
@@ -5206,11 +5313,12 @@ mod approval_lifecycle_tests {
     fn pending(
         ch: &MattermostChannel,
         token: &str,
-    ) -> tokio::sync::oneshot::Receiver<ChannelApprovalResponse> {
+    ) -> tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         ch.approvals.lock().pending.insert(
             token.to_string(),
             PendingApproval {
+                audit: None,
                 generation: 0,
                 channel_id: ORIGIN_CHANNEL.to_string(),
                 sender: tx,
@@ -5241,13 +5349,23 @@ mod approval_lifecycle_tests {
             .get("abc123")
             .expect("token was live")
             .generation;
-        let resolved = ch
-            .approvals
-            .lock()
-            .retire_generation("abc123", generation)
-            .expect("token was live");
-        let _ = resolved.sender.send(ChannelApprovalResponse::Approve);
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        ch.deliver_approval_reply(
+            generation,
+            crate::approval::PendingApprovalReply {
+                token: "abc123",
+                registration_id: None,
+                response: ChannelApprovalResponse::Approve,
+                actor: crate::approval::reply_actor(&ch, ALLOWED_USER),
+                destination: ORIGIN_CHANNEL,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
 
         // The operator's typed reply is already in flight and lands afterwards.
         ch.process_inbound_post(
@@ -5259,7 +5377,8 @@ mod approval_lifecycle_tests {
             false,
             &tx,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             inbound.try_recv().is_err(),
@@ -5274,7 +5393,8 @@ mod approval_lifecycle_tests {
         let ch = channel_with_peers(vec![ALLOWED_USER.to_string()]);
         assert_eq!(
             ch.try_resolve_approval_reply(&post_from(ALLOWED_USER, "zzz999 yes"), BOT_USER)
-                .await,
+                .await
+                .unwrap(),
             ApprovalReplyOutcome::NotFound,
             "only tokens this channel knows about may be swallowed"
         );
@@ -5360,7 +5480,8 @@ mod approval_lifecycle_tests {
 
         let outcome = ch
             .try_resolve_approval_reply(&post_from(BOT_USER, "abc123 yes"), BOT_USER)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             outcome,
@@ -5394,7 +5515,8 @@ mod approval_lifecycle_tests {
                 }),
                 BOT_USER,
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(outcome, ApprovalReplyOutcome::Consumed);
         assert!(
@@ -5426,7 +5548,7 @@ mod approval_lifecycle_tests {
         });
 
         assert!(
-            !ch.try_resolve_approval_reaction(&event).await,
+            !ch.try_resolve_approval_reaction(&event).await.unwrap(),
             "a reaction with no author must not resolve an approval"
         );
         assert!(rx.try_recv().is_err());
@@ -5472,11 +5594,12 @@ mod approval_identity_tests {
     fn pending(
         ch: &MattermostChannel,
         token: &str,
-    ) -> tokio::sync::oneshot::Receiver<ChannelApprovalResponse> {
+    ) -> tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         ch.approvals.lock().pending.insert(
             token.to_string(),
             PendingApproval {
+                audit: None,
                 generation: 0,
                 channel_id: ORIGIN_CHANNEL.to_string(),
                 sender: tx,
@@ -5508,7 +5631,8 @@ mod approval_identity_tests {
             false,
             &tx,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             rx.try_recv().is_err(),
@@ -5550,7 +5674,7 @@ mod approval_identity_tests {
         });
 
         assert!(
-            !ch.try_resolve_approval_reaction(&event).await,
+            !ch.try_resolve_approval_reaction(&event).await.unwrap(),
             "the bot's own seeded reaction must not approve while identity is unknown"
         );
         assert!(rx.try_recv().is_err());
@@ -5579,7 +5703,8 @@ mod approval_identity_tests {
                 }),
                 UNKNOWN_BOT,
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             outcome,
@@ -5663,7 +5788,10 @@ mod approval_generation_tests {
         ch: &MattermostChannel,
         token: &str,
         post_id: &str,
-    ) -> (tokio::sync::oneshot::Receiver<ChannelApprovalResponse>, u64) {
+    ) -> (
+        tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult>,
+        u64,
+    ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut state = ch.approvals.lock();
         let generation = state.next_generation;
@@ -5671,6 +5799,7 @@ mod approval_generation_tests {
         state.pending.insert(
             token.to_string(),
             PendingApproval {
+                audit: None,
                 generation,
                 channel_id: ORIGIN_CHANNEL.to_string(),
                 sender: tx,
@@ -5795,7 +5924,8 @@ mod approval_generation_tests {
                 }),
                 &startup_id,
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(outcome, ApprovalReplyOutcome::Consumed);
         assert!(
@@ -5824,7 +5954,8 @@ mod approval_generation_tests {
                 }),
                 "",
             )
-            .await,
+            .await
+            .unwrap(),
             ApprovalReplyOutcome::NotFound,
             "a security refusal must not also lose unrelated user text"
         );
@@ -5869,7 +6000,10 @@ mod approval_registration_identity_tests {
         ch: &MattermostChannel,
         token: &str,
         post_id: Option<&str>,
-    ) -> (tokio::sync::oneshot::Receiver<ChannelApprovalResponse>, u64) {
+    ) -> (
+        tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult>,
+        u64,
+    ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut state = ch.approvals.lock();
         let generation = state.next_generation;
@@ -5877,6 +6011,7 @@ mod approval_registration_identity_tests {
         state.pending.insert(
             token.to_string(),
             PendingApproval {
+                audit: None,
                 generation,
                 channel_id: ORIGIN_CHANNEL.to_string(),
                 sender: tx,
@@ -5916,7 +6051,7 @@ mod approval_registration_identity_tests {
         });
 
         assert!(
-            !ch.try_resolve_approval_reaction(&event).await,
+            !ch.try_resolve_approval_reaction(&event).await.unwrap(),
             "a reaction on A's post must not resolve B"
         );
         assert!(
@@ -5947,7 +6082,9 @@ mod approval_registration_identity_tests {
         struct SwapDuringLookup {
             approvals: Arc<Mutex<ApprovalState>>,
             old_generation: u64,
-            replacement: Mutex<Option<tokio::sync::oneshot::Sender<ChannelApprovalResponse>>>,
+            replacement: Mutex<
+                Option<tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>>,
+            >,
         }
 
         impl Respond for SwapDuringLookup {
@@ -5964,6 +6101,7 @@ mod approval_registration_identity_tests {
                 state.pending.insert(
                     "abc123".to_string(),
                     PendingApproval {
+                        audit: None,
                         generation,
                         channel_id: ORIGIN_CHANNEL.to_string(),
                         sender,
@@ -6018,7 +6156,8 @@ mod approval_registration_identity_tests {
                 }),
                 "",
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(
             outcome,
@@ -6135,7 +6274,8 @@ mod bot_identity_admission_tests {
             false,
             &tx,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             inbound.try_recv().is_err(),
@@ -6159,7 +6299,8 @@ mod bot_identity_admission_tests {
             false,
             &tx,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             inbound.try_recv().is_err(),
@@ -6184,7 +6325,8 @@ mod bot_identity_admission_tests {
             false,
             &tx,
         )
-        .await;
+        .await
+        .unwrap();
 
         let message = inbound
             .try_recv()
@@ -6208,7 +6350,8 @@ mod bot_identity_admission_tests {
             false,
             &tx,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(inbound.try_recv().is_err());
     }

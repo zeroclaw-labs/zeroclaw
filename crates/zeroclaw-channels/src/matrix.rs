@@ -9254,71 +9254,7 @@ mod tests {
         use std::collections::HashSet;
         use zeroclaw_api::channel::ChannelApprovalResponse;
 
-        struct ApprovalAudit {
-            arrived: tokio::sync::Notify,
-            release: tokio::sync::Notify,
-            fail_reply: bool,
-            fail_rejection: bool,
-            replies: parking_lot::Mutex<Vec<zeroclaw_api::session_events::EventActor>>,
-        }
-
-        #[async_trait::async_trait]
-        impl zeroclaw_api::session_events::capture::PreparedToolPort for ApprovalAudit {
-            async fn verify_action(&self, _: &str, _: &serde_json::Value) -> anyhow::Result<()> {
-                unreachable!()
-            }
-            async fn request_approval(
-                &self,
-                _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
-            ) -> anyhow::Result<()> {
-                unreachable!()
-            }
-            async fn resolve_approval(
-                &self,
-                _: ChannelApprovalResponse,
-                _: &str,
-                _: Option<zeroclaw_api::session_events::EventId>,
-                _: serde_json::Value,
-            ) -> anyhow::Result<()> {
-                unreachable!()
-            }
-            async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
-                unreachable!()
-            }
-            async fn start(
-                &self,
-            ) -> anyhow::Result<
-                std::sync::Arc<dyn zeroclaw_api::session_events::capture::ToolObservationPort>,
-            > {
-                unreachable!()
-            }
-            async fn record_approval_reply(
-                &self,
-                actor: zeroclaw_api::session_events::EventActor,
-                _: ChannelApprovalResponse,
-                _: serde_json::Value,
-            ) -> anyhow::Result<zeroclaw_api::session_events::EventId> {
-                self.arrived.notify_one();
-                self.release.notified().await;
-                if self.fail_reply {
-                    return Err(std::io::Error::other("fixture_reply_append_failed").into());
-                }
-                self.replies.lock().push(actor);
-                Ok(zeroclaw_api::session_events::EventId::parse(
-                    "fixture-matrix-reply",
-                )?)
-            }
-            async fn record_approval_reply_rejected(
-                &self,
-                _: String,
-                _: serde_json::Value,
-            ) -> anyhow::Result<()> {
-                if self.fail_rejection {
-                    return Err(std::io::Error::other("fixture_rejection_append_failed").into());
-                }
-                Ok(())
-            }
-        }
+        use crate::approval::test_support::Audit as ApprovalAudit;
 
         #[tokio::test]
         async fn typed_and_reaction_replies_persist_before_delivery_and_recheck_live_peers() {
@@ -9337,6 +9273,7 @@ mod tests {
                         fail_reply: case == "append_failed",
                         fail_rejection: false,
                         replies: parking_lot::Mutex::new(Vec::new()),
+                        rejections: parking_lot::Mutex::new(Vec::new()),
                     });
                     let (sender, mut receiver) = tokio::sync::oneshot::channel();
                     state.lock().await.pending.insert(
@@ -9401,7 +9338,10 @@ mod tests {
                             let response = receiver.await.unwrap().unwrap();
                             assert_eq!(response.response, ChannelApprovalResponse::Approve);
                             assert!(response.reply_event_id.is_some());
-                            assert_eq!(*audit.replies.lock(), vec![actor]);
+                            assert_eq!(
+                                *audit.replies.lock(),
+                                vec![(actor, ChannelApprovalResponse::Approve)]
+                            );
                         }
                         "revoked" => {
                             assert_eq!(result.unwrap(), PendingApprovalResolution::Rejected);
@@ -9434,6 +9374,7 @@ mod tests {
                     fail_reply: false,
                     fail_rejection: true,
                     replies: parking_lot::Mutex::new(Vec::new()),
+                    rejections: parking_lot::Mutex::new(Vec::new()),
                 });
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 state.lock().await.pending.insert(

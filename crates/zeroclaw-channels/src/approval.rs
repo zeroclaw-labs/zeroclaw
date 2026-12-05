@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 #[cfg(any(
+    feature = "channel-mattermost",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -188,6 +189,7 @@ impl ApprovalRegistration for PendingApproval {
 }
 
 #[cfg(any(
+    feature = "channel-mattermost",
     feature = "channel-discord",
     feature = "channel-matrix",
     feature = "channel-lark",
@@ -223,6 +225,7 @@ impl PendingApprovalResolution {
 /// A reply carries transport evidence. Current authorization remains a live
 /// operation supplied by the receiving adapter, rather than stored policy.
 #[cfg(any(
+    feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
     feature = "channel-lark",
@@ -240,6 +243,7 @@ pub(crate) struct PendingApprovalReply<'a> {
 }
 
 #[cfg(any(
+    feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
     feature = "channel-lark",
@@ -258,6 +262,7 @@ impl PendingApprovalReply<'_> {
 }
 
 #[cfg(any(
+    feature = "channel-mattermost",
     test,
     feature = "channel-lark",
     feature = "channel-discord",
@@ -388,6 +393,7 @@ pub(crate) async fn resolve_pending_approval(
 }
 
 #[cfg(any(
+    feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
     feature = "channel-lark",
@@ -404,6 +410,7 @@ pub(crate) struct ApprovalReplySink {
 /// Deliver through the original reply sink only after persistence and current
 /// authorization. Each adapter retains ownership of its registry and UI state.
 #[cfg(any(
+    feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
     feature = "channel-lark",
@@ -491,21 +498,21 @@ pub(crate) async fn deliver_approval_reply(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_support {
+    use std::sync::Arc;
 
-    struct Audit {
-        arrived: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-        fail_reply: bool,
-        fail_rejection: bool,
-        replies: parking_lot::Mutex<
+    pub(crate) struct Audit {
+        pub(crate) arrived: tokio::sync::Notify,
+        pub(crate) release: tokio::sync::Notify,
+        pub(crate) fail_reply: bool,
+        pub(crate) fail_rejection: bool,
+        pub(crate) replies: parking_lot::Mutex<
             Vec<(
                 zeroclaw_api::session_events::EventActor,
                 zeroclaw_api::channel::ChannelApprovalResponse,
             )>,
         >,
-        rejections: parking_lot::Mutex<Vec<(String, serde_json::Value)>>,
+        pub(crate) rejections: parking_lot::Mutex<Vec<(String, serde_json::Value)>>,
     }
 
     #[async_trait::async_trait]
@@ -565,6 +572,12 @@ mod tests {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::Audit;
+    use super::*;
 
     #[tokio::test]
     async fn shared_reply_capture_precedes_delivery_and_rechecks_live_authority() {
