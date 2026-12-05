@@ -235,7 +235,7 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("search_status=unavailable, transport=redirect, stage=request"),
+                .contains("search_status=client_error, http=307"),
             "{err}"
         );
         let err = tool
@@ -244,9 +244,11 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("outcome unknown and request was not replayed"),
+                .contains("search_status=client_error, http=307"),
             "{err}"
         );
+        // Neither 307 was followed: the second server saw only the first initialize.
+        assert_eq!(redirects.received_requests().await.unwrap().len(), 1);
 
         let tool = WebSearchTool::new("parallel".into(), None, None, 1, 1);
         let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
