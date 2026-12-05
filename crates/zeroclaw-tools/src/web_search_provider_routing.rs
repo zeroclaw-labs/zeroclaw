@@ -11,6 +11,7 @@ pub enum WebSearchProviderRoute {
     Keenable,
     Parallel,
     Firecrawl,
+    SearchApi,
 }
 
 /// Provider HTTP-failure status surfaced to the agent via the error message's
@@ -53,6 +54,7 @@ const ANYSEARCH_PROVIDER: &str = "anysearch";
 const SERPLY_PROVIDER: &str = "serply";
 const KEENABLE_PROVIDER: &str = "keenable";
 const FIRECRAWL_PROVIDER: &str = "firecrawl";
+const SEARCHAPI_PROVIDER: &str = "searchapi";
 
 pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProviderResolution {
     let normalized = raw_model_provider.trim().to_ascii_lowercase();
@@ -116,6 +118,11 @@ pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProvide
         "firecrawl" | "firecrawl-search" | "firecrawl_search" => WebSearchProviderResolution {
             route: WebSearchProviderRoute::Firecrawl,
             canonical_provider: FIRECRAWL_PROVIDER,
+            used_fallback: false,
+        },
+        "searchapi" | "searchapi-io" | "searchapi_io" => WebSearchProviderResolution {
+            route: WebSearchProviderRoute::SearchApi,
+            canonical_provider: SEARCHAPI_PROVIDER,
             used_fallback: false,
         },
         // Warns for unknown model_providers, falls back to default.
@@ -258,6 +265,16 @@ mod tests {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::Firecrawl);
             assert_eq!(resolved.canonical_provider, FIRECRAWL_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_searchapi() {
+        for alias in ["searchapi", "searchapi-io", "searchapi_io", " SearchApi "] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::SearchApi);
+            assert_eq!(resolved.canonical_provider, SEARCHAPI_PROVIDER);
             assert!(!resolved.used_fallback);
         }
     }
