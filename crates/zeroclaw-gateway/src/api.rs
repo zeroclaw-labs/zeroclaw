@@ -3208,6 +3208,10 @@ pub(crate) mod tests {
             node_registry: Arc::new(nodes::NodeRegistry::new(16)),
             mdns_peer_registry: nodes::mdns::MdnsPeerRegistry::default(),
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: Arc::new(crate::session_queue::SessionActorQueue::new(8, 30, 600)),
             device_registry: None,
             path_prefix: String::new(),
