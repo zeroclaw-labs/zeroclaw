@@ -4494,7 +4494,14 @@ impl SlackChannel {
                         Self::inbound_thread_ts_genuine_only(event)
                     },
                     interruption_scope_id: Self::inbound_interruption_scope_id(event, ts),
-                    attachments: normalized_text.attachments,
+                    attachments: normalized_text
+                        .attachments
+                        .into_iter()
+                        .map(|reference| MediaAttachment {
+                            reference: Some(reference),
+                            ..Default::default()
+                        })
+                        .collect(),
                     subject: None,
 
                     ..Default::default()
@@ -5942,7 +5949,14 @@ impl Channel for SlackChannel {
                                 Self::inbound_thread_ts_genuine_only(msg)
                             },
                             interruption_scope_id: Self::inbound_interruption_scope_id(msg, ts),
-                            attachments: normalized_text.attachments,
+                            attachments: normalized_text
+                                .attachments
+                                .into_iter()
+                                .map(|reference| MediaAttachment {
+                                    reference: Some(reference),
+                                    ..Default::default()
+                                })
+                                .collect(),
                             subject: None,
 
                             ..Default::default()
@@ -6062,7 +6076,14 @@ impl Channel for SlackChannel {
                             .as_secs(),
                         thread_ts: Some(thread_ts.clone()),
                         interruption_scope_id: Some(thread_ts.clone()),
-                        attachments: normalized_text.attachments,
+                        attachments: normalized_text
+                            .attachments
+                            .into_iter()
+                            .map(|reference| MediaAttachment {
+                                reference: Some(reference),
+                                ..Default::default()
+                            })
+                            .collect(),
                         subject: None,
 
                         ..Default::default()

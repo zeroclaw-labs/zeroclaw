@@ -15,7 +15,7 @@ use axum::{
         Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, header},
+    http::header,
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -2669,7 +2669,7 @@ mod tests {
     use super::*;
     use axum::{
         Json, Router,
-        http::{HeaderMap, header},
+        http::header,
         routing::{get, post},
     };
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};

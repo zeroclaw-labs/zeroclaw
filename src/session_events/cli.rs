@@ -1,8 +1,9 @@
 //! Local CLI composition. The CLI is the authenticated shared operator;
 //! remote/channel identities must enter through their own admission owner.
-use super::{AppendError, Arc, Path, SessionCoordinator, SessionEventStore, open_event_store};
+use std::{path::Path, sync::Arc};
 use zeroclaw_api::principal::PrincipalId;
 use zeroclaw_api::session_events::capture::SessionExecutionPort;
+use zeroclaw_api::session_events::{AppendError, SessionEventStore};
 use zeroclaw_api::session_events::{
     AppendRequest, BranchId, CaptureMode, Digest, EventActor, EventCursor, EventData, EventKind,
     PayloadRecord, SessionEvent, SessionStreamId, StoredPayloadRef,
@@ -10,6 +11,8 @@ use zeroclaw_api::session_events::{
 use zeroclaw_infra::session_events::installation::{
     InstallationGuard, NativeBackend, creation_source,
 };
+use zeroclaw_infra::session_events::open_event_store;
+use zeroclaw_kernel::session::SessionCoordinator;
 use zeroclaw_kernel::session::SessionError;
 use zeroclaw_kernel::session::engine::EngineSession;
 use zeroclaw_runtime::live_config_authority::AgentExecutionCapability;
@@ -145,7 +148,7 @@ pub async fn open_cli_session(
             None => Arc::new(ScopedEventStore::open_with_execution_lease(&data_dir, &family, Arc::new(zeroclaw_infra::session_events::ownership::SessionExecutionLease::acquire(&data_dir,&family)?))?),
         };
         let page=store.read_page(&stream,&EventCursor::beginning(stream),None,4)?;
-        anyhow::ensure!(matches!(page.events.first().map(|event|&event.body.data),Some(EventData::SessionStarted {owning_agent,..}) if owning_agent==&alias),"CLI persisted owning agent differs");
+        anyhow::ensure!(matches!(page.events.first().map(|event|&event.body.data),Some(EventData::SessionStarted {owning_agent,..}) if owning_agent.as_str()==alias.as_str()),"CLI persisted owning agent differs");
         anyhow::ensure!(store.read_latest_event(&stream, &branch, None, &EventKind::ContextProjectionCreated)?.is_some(),"CLI initial context missing");
         Ok(CliSession {owner:Arc::new(SessionCoordinator::new(store).with_search(Arc::new(zeroclaw_infra::session_events::search::FullTextSearch))),authority:Arc::new(CliAuthority {admission:capability.admit(&alias)?.into(),actor:EventActor::Principal {principal_id:PrincipalId::shared_operator().0},stream,origin:zeroclaw_api::ingress::TurnOrigin::Interactive,parent_alias:None}),branch})
     }).await??;

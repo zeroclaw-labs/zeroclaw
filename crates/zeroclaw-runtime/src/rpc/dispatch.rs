@@ -3061,21 +3061,19 @@ impl RpcDispatcher {
         }
         let mut chat_durable: Option<DurableSession> = None;
         let mut has_acp = false;
-        if let Some(source) = &self.ctx.native_sessions {
-            if let Some(meta) = source
+        if let Some(source) = &self.ctx.native_sessions
+            && let Some(meta) = source
                 .describe(session_id.to_owned())
                 .await
                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?
-            {
-                owners.push(meta.owner);
-                if live.as_ref().map(|(_, _, mode)| mode).or(selected_mode) == Some(&ChatMode::Acp)
-                {
-                    has_acp = true;
-                } else {
-                    chat_durable = Some(DurableSession::Chat {
-                        key: session_id.to_owned(),
-                    });
-                }
+        {
+            owners.push(meta.owner);
+            if live.as_ref().map(|(_, _, mode)| mode).or(selected_mode) == Some(&ChatMode::Acp) {
+                has_acp = true;
+            } else {
+                chat_durable = Some(DurableSession::Chat {
+                    key: session_id.to_owned(),
+                });
             }
         }
         if let Some(store) = self.ctx.session_repository.as_ref() {
@@ -6126,30 +6124,26 @@ impl RpcDispatcher {
 
             if matches!(chat_mode, crate::rpc::types::ChatMode::Acp)
                 && let Some(port) = &native_restore
-            {
-                if let Some(context) = port
+                && let Some(context) = port
                     .restore_context()
                     .await
                     .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?
-                {
-                    agent.set_history_has_trim_breadcrumb(
-                        context.history_has_trim_breadcrumb.unwrap_or(false),
-                    );
-                    message_count = context.messages.len();
-                    seed_event = agent.seed_conversation_history_with_event(context.messages);
-                    if seed_event.is_some() {
-                        port.replace_context(
-                            zeroclaw_api::session_events::capture::ContextSnapshot {
-                                messages: agent.history().to_vec(),
-                                history_has_trim_breadcrumb: Some(
-                                    agent.history_has_trim_breadcrumb(),
-                                ),
-                            },
-                            "session_restore_trim",
-                        )
-                        .await
-                        .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
-                    }
+            {
+                agent.set_history_has_trim_breadcrumb(
+                    context.history_has_trim_breadcrumb.unwrap_or(false),
+                );
+                message_count = context.messages.len();
+                seed_event = agent.seed_conversation_history_with_event(context.messages);
+                if seed_event.is_some() {
+                    port.replace_context(
+                        zeroclaw_api::session_events::capture::ContextSnapshot {
+                            messages: agent.history().to_vec(),
+                            history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
+                        },
+                        "session_restore_trim",
+                    )
+                    .await
+                    .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
                 }
             }
             Ok::<_, JsonRpcError>((message_count, seed_event, plan))
@@ -32236,48 +32230,6 @@ mod tests {
             rx.try_recv().is_err(),
             "one seed trim must emit exactly one notification"
         );
-    }
-
-    fn make_agent_rename_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
-        use zeroclaw_config::multi_agent::{AccessMode, AgentAlias, PeerGroupConfig};
-        use zeroclaw_config::schema::{AliasedAgentConfig, DelegateTargetConfig};
-
-        let mut config = zeroclaw_config::schema::Config {
-            config_path: tmp.path().join("config.toml"),
-            data_dir: tmp.path().join("data"),
-            ..Default::default()
-        };
-        config.heartbeat.enabled = true;
-        config.heartbeat.agent = "alpha".to_string();
-        config.acp.default_agent = Some("alpha".to_string());
-
-        let mut alpha = AliasedAgentConfig {
-            delegates: vec![DelegateTargetConfig::bounded("alpha")],
-            ..Default::default()
-        };
-        alpha
-            .workspace
-            .access
-            .insert(AgentAlias::new("alpha"), AccessMode::Read);
-        config.agents.insert("alpha".to_string(), alpha);
-
-        let mut reviewer = AliasedAgentConfig {
-            delegates: vec![DelegateTargetConfig::bounded("alpha")],
-            ..Default::default()
-        };
-        reviewer
-            .workspace
-            .read_memory_from
-            .push(zeroclaw_config::multi_agent::MemoryGrant::Agent(
-                AgentAlias::new("alpha"),
-            ));
-        config.agents.insert("reviewer".to_string(), reviewer);
-
-        let mut group = PeerGroupConfig::default();
-        group.agents.push(AgentAlias::new("alpha"));
-        config.peer_groups.insert("crew".to_string(), group);
-
-        config
     }
 
     #[test]

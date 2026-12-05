@@ -3389,7 +3389,7 @@ impl AcpServer {
     ///
     /// Persisting a failed turn makes its prompt durable, and an image the
     /// provider rejected is part of that prompt. `resolve_vision_provider`
-    /// keeps historical image markers whenever the active provider advertises
+    /// keeps historical image references whenever the active provider advertises
     /// vision, so without this the concrete attachment that failed the turn is
     /// attached to every later request on the session: one rejection becomes a
     /// permanently poisoned transcript. The reference is replaced with a note
@@ -4935,18 +4935,6 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
 
-    fn valid_1x1_png() -> Vec<u8> {
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            1,
-            1,
-            image::Rgba([255, 0, 0, 255]),
-        ))
-        .write_to(&mut bytes, image::ImageFormat::Png)
-        .expect("test PNG encodes");
-        bytes.into_inner()
-    }
-
     struct RecordingNativeProvider {
         requests: Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>,
         expected_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
@@ -5008,68 +4996,6 @@ mod tests {
     }
 
     use zeroclaw_api::model_provider::ModelProvider;
-
-    /// Like `RecordingNativeProvider` but advertises vision, so historical
-    /// image attachments are retained on the way to the provider instead of
-    /// stripped by the text-only degrade path. A request recorded here
-    /// genuinely carries whatever media the seed still contains, which makes
-    /// the failed-media regressions discriminate: a resent rejected image
-    /// shows up as a `[IMAGE:data:...]` part, a degraded one as the omission
-    /// note only.
-    struct RecordingVisionProvider {
-        requests: Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>,
-    }
-
-    impl zeroclaw_api::attribution::Attributable for RecordingVisionProvider {
-        fn role(&self) -> zeroclaw_api::attribution::Role {
-            zeroclaw_api::attribution::Role::Provider(
-                zeroclaw_api::attribution::ProviderKind::Model(
-                    zeroclaw_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
-        }
-
-        fn alias(&self) -> &str {
-            "RecordingVisionProvider"
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for RecordingVisionProvider {
-        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
-            zeroclaw_api::model_provider::ProviderCapabilities {
-                native_tool_calling: true,
-                vision: true,
-                ..Default::default()
-            }
-        }
-
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            Ok("recovered".to_string())
-        }
-
-        async fn chat(
-            &self,
-            request: zeroclaw_api::model_provider::ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
-            self.requests.lock().push(request.messages.to_vec());
-            Ok(zeroclaw_api::model_provider::ChatResponse {
-                text: Some("recovered".to_string()),
-                tool_calls: Vec::new(),
-                usage: None,
-                reasoning_content: None,
-                output_blocks: Vec::new(),
-            })
-        }
-    }
 
     #[test]
     fn usage_event_has_no_acp_notification() {
