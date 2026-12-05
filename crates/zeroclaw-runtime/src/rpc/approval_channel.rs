@@ -178,7 +178,7 @@ impl RpcApprovalChannel {
         // authorized against the session's owner.
         let mut pending_request =
             self.pending
-                .register(request_id.clone(), self.session_id.clone(), tx);
+                .register_result(request_id.clone(), self.session_id.clone(), tx);
 
         let response = async {
             let send_prompt = async {

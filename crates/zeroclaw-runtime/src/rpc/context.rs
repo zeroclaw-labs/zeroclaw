@@ -64,13 +64,28 @@ impl Drop for PendingApproval {
 }
 
 impl ApprovalPendingMap {
-    pub fn register(
+    pub fn register_result(
         self: &Arc<Self>,
         request_id: String,
         session_id: String,
         tx: oneshot::Sender<ApprovalReplyResult>,
     ) -> PendingApproval {
         self.insert_result(request_id.clone(), session_id, tx);
+        PendingApproval {
+            map: Arc::clone(self),
+            request_id,
+            active: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn register(
+        self: &Arc<Self>,
+        request_id: String,
+        session_id: String,
+        tx: oneshot::Sender<ChannelApprovalResponse>,
+    ) -> PendingApproval {
+        self.insert(request_id.clone(), session_id, tx);
         PendingApproval {
             map: Arc::clone(self),
             request_id,
@@ -129,7 +144,9 @@ impl ApprovalPendingMap {
                 }
                 #[cfg(test)]
                 PendingApprovalSender::Legacy(tx) => {
-                    let _ = tx.send(response.map(|attributed| attributed.response));
+                    if let Ok(attributed) = response {
+                        let _ = tx.send(attributed.response);
+                    }
                 }
             }
             return true;
