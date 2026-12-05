@@ -952,7 +952,10 @@ async fn handle_socket(
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
             if parsed["type"].as_str() == Some("message") {
                 if let Some(content) = first_chat_message_content(text) {
-                    if !live_agent_takes_turns(&state, &agent_alias) {
+                    let trim_context = chat_message_trim_context(&parsed);
+                    if let Err(frame) = &trim_context {
+                        let _ = sender.send(Message::Text(frame.to_string().into())).await;
+                    } else if !live_agent_takes_turns(&state, &agent_alias) {
                         let _ = sender
                             .send(Message::Text(
                                 agent_not_dispatchable_frame(&agent_alias)
@@ -1028,6 +1031,7 @@ async fn handle_socket(
                                 &ws_memory,
                                 &mut persisted_watermark,
                                 &content,
+                                trim_context.ok().flatten(),
                                 &session_key,
                                 &session_id,
                                 auth_subject.as_deref(),
@@ -1202,6 +1206,13 @@ async fn handle_socket(
                     let _ = sender.send(Message::Text(err.to_string().into())).await;
                     continue;
                 }
+                let trim_context = match chat_message_trim_context(&parsed) {
+                    Ok(trim_context) => trim_context,
+                    Err(frame) => {
+                        let _ = sender.send(Message::Text(frame.to_string().into())).await;
+                        continue;
+                    }
+                };
 
                 if !live_agent_takes_turns(&state, &agent_alias) {
                     let _ = sender
@@ -1272,6 +1283,7 @@ async fn handle_socket(
                     &ws_memory,
                     &mut persisted_watermark,
                     &content,
+                    trim_context,
                     &session_key,
                     &session_id,
                     auth_subject.as_deref(),
@@ -1812,6 +1824,36 @@ fn needs_onboarding_ws_error(
     }))
 }
 
+/// Largest `trim_context` a chat message may carry. It rides in the trim
+/// breadcrumb of every request after a trim, so it must stay small next to
+/// the context window it is meant to survive.
+const MAX_TRIM_CONTEXT_BYTES: usize = 16 * 1024;
+
+/// The optional `trim_context` of a chat message frame: text the client wants
+/// kept in front of the model when this turn trims history. Absent, null or
+/// blank is `Ok(None)`; a non-string or oversized value is the error frame
+/// to send instead of running the turn.
+fn chat_message_trim_context(
+    parsed: &serde_json::Value,
+) -> Result<Option<Arc<str>>, serde_json::Value> {
+    match parsed.get("trim_context") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) if text.len() <= MAX_TRIM_CONTEXT_BYTES => {
+            Ok((!text.trim().is_empty()).then(|| Arc::from(text.as_str())))
+        }
+        Some(serde_json::Value::String(_)) => Err(serde_json::json!({
+            "type": "error",
+            "message": format!("trim_context exceeds {MAX_TRIM_CONTEXT_BYTES} bytes"),
+            "code": "TRIM_CONTEXT_TOO_LARGE"
+        })),
+        Some(_) => Err(serde_json::json!({
+            "type": "error",
+            "message": "trim_context must be a string",
+            "code": "INVALID_TRIM_CONTEXT"
+        })),
+    }
+}
+
 pub(crate) fn first_chat_message_content(text: &str) -> Option<String> {
     let parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
     (parsed["type"].as_str() == Some("message"))
@@ -1915,6 +1957,8 @@ async fn process_chat_message(
     // refreshed under the session permit before the turn, advanced by its writes.
     persisted_watermark: &mut PersistedWatermark,
     content: &str,
+    // Kept in the trim breadcrumb if this turn trims history.
+    trim_context: Option<Arc<str>>,
     session_key: &str,
     session_id: &str,
     // Transport-authenticated approval subject (paired-token hash), threaded so a
@@ -2022,18 +2066,21 @@ async fn process_chat_message(
         );
         zeroclaw_runtime::agent::loop_::scope_session_key(
             Some(session_key_owned.clone()),
-            zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-                turn_usage.clone(),
-                zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                    cost_tracking_context.clone(),
-                    agent
-                        .turn_streamed_with_steering_state(
-                            &content_owned,
-                            event_tx,
-                            Some(cancel_token.as_ref().clone()),
-                            Some(&mut steering_rx),
-                        )
-                        .instrument(span),
+            zeroclaw_runtime::agent::history_trim::scope_breadcrumb_context(
+                trim_context,
+                zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                    turn_usage.clone(),
+                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        cost_tracking_context.clone(),
+                        agent
+                            .turn_streamed_with_steering_state(
+                                &content_owned,
+                                event_tx,
+                                Some(cancel_token.as_ref().clone()),
+                                Some(&mut steering_rx),
+                            )
+                            .instrument(span),
+                    ),
                 ),
             ),
         )
@@ -5551,6 +5598,46 @@ data: {\"type\":\"message_stop\"}\n\n",
             first_chat_message_content(&text).as_deref(),
             Some("hello after an idle keepalive")
         );
+    }
+
+    #[test]
+    fn chat_message_trim_context_accepts_text_and_ignores_absent_or_blank() {
+        let frame = |value: serde_json::Value| serde_json::json!({"type": "message", "content": "hi", "trim_context": value});
+        let ledger = chat_message_trim_context(&frame(serde_json::json!("sources: a")));
+        assert_eq!(ledger.ok().flatten().as_deref(), Some("sources: a"));
+
+        let absent = serde_json::json!({"type": "message", "content": "hi"});
+        assert_eq!(chat_message_trim_context(&absent), Ok(None));
+        assert_eq!(
+            chat_message_trim_context(&frame(serde_json::Value::Null)),
+            Ok(None)
+        );
+        assert_eq!(
+            chat_message_trim_context(&frame(serde_json::json!(" \n"))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn chat_message_trim_context_rejects_non_strings_and_oversized_text() {
+        let frame = |value: serde_json::Value| serde_json::json!({"type": "message", "content": "hi", "trim_context": value});
+        let code = |value| {
+            chat_message_trim_context(&frame(value))
+                .expect_err("must be rejected")
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            code(serde_json::json!(["a"])).as_deref(),
+            Some("INVALID_TRIM_CONTEXT")
+        );
+        assert_eq!(
+            code(serde_json::json!("x".repeat(MAX_TRIM_CONTEXT_BYTES + 1))).as_deref(),
+            Some("TRIM_CONTEXT_TOO_LARGE")
+        );
+        let at_limit = "x".repeat(MAX_TRIM_CONTEXT_BYTES);
+        assert!(chat_message_trim_context(&frame(serde_json::json!(at_limit))).is_ok());
     }
 
     #[test]

@@ -120,6 +120,42 @@ The event is surfaced through the active client transport and through the
 observer path used by dashboards and event subscribers. Trimming is therefore
 not log-only and is not silent to either the model or connected clients.
 
+### Client context in the breadcrumb
+
+A chat message on the gateway's operator WebSocket (`/ws/chat` with the paired
+operator token) may carry an optional `trim_context` string next to `content`:
+
+```json
+{"type": "message", "content": "…", "trim_context": "Sources read so far: …"}
+```
+
+If that turn trims history, the breadcrumb carries the text after its notice,
+so it stays in front of the model for the rest of the turn and for later turns,
+including a trim that happens between two tool calls of the same turn. A later
+trim in a turn that sends `trim_context` replaces the text in the existing
+breadcrumb. A turn without it leaves the breadcrumb as it is. The text is
+stored with the breadcrumb in the session history.
+
+Nothing is added to requests until a trim happens. The trim has already changed
+the start of the request at that point, so the text costs no extra prompt-cache
+miss. The client owns the text, and it is treated like the user's own message
+content. The field is limited to 16 KiB. A value that is not a string, or that is
+too large, is rejected with `INVALID_TRIM_CONTEXT` or `TRIM_CONTEXT_TOO_LARGE`,
+and the turn does not run. A message sent while a turn is running steers that
+turn; it does not change the turn's `trim_context`.
+
+The text counts toward the token budget like the rest of the breadcrumb. When
+only the newest turn is left, a large `trim_context` can push that request over
+the model's context window, and the turn then fails as an oversized newest turn
+does today. Keep the text well below the window.
+
+The text stays in the client's own conversation. Delegated agents, subagents
+and other separate agent runs started during the turn write their own plain
+breadcrumb. A signed-in dashboard chat runs through the core, which has no
+breadcrumb context, so it refuses a non-blank value with
+`TRIM_CONTEXT_UNSUPPORTED`. On both sockets an absent, null or blank value means
+no context.
+
 The legacy `agent::run` path in `loop_.rs` reports count-based trimming through
 logs only, without the breadcrumb or `HistoryTrimmed` event. This path serves
 interactive use as well as one-shot and non-interactive daemon, cron, subagent,

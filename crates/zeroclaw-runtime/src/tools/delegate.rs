@@ -5895,6 +5895,13 @@ impl DelegateTool {
         );
         let execution =
             ExecutionTreeBudget::scope_optional(execution_tree_budget, Box::pin(execution));
+        // The delegate's loop has its own history; the caller's breadcrumb
+        // context must not reach it or its provider. Boxed as a trait object
+        // so callers prove `Send` here once instead of through every layer.
+        let execution: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
+            Box::pin(crate::agent::history_trim::without_breadcrumb_context(
+                execution,
+            ));
         let result = match thinking_params {
             Some(params) => {
                 zeroclaw_api::NATIVE_THINKING_OVERRIDE
