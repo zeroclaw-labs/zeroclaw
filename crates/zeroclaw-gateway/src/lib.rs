@@ -10940,29 +10940,36 @@ path = "{trigger_path}"
         );
         zeroclaw_spawn::spawn!(async move {
             assert!(zeroclaw_session_host::current_session_source().is_none());
-            zeroclaw_session_host::scope_session_source(caller.clone(), async {
-                let response =
-                    run_gateway_chat_with_tools(&state, "source-scope-http", Some("http"), None)
-                        .await
-                        .unwrap();
-                assert_eq!(response.response, "ok");
-                let (events, mut received) = tokio::sync::mpsc::channel(4);
-                let response = dispatch_gateway_turn_streaming(
-                    &state,
-                    "source-scope-stream",
-                    events,
-                    &tokio_util::sync::CancellationToken::new(),
-                    Some("streamed"),
-                    None,
-                    "streamed",
-                )
-                .await
-                .unwrap();
-                assert_eq!(response.response, "ok");
-                assert!(received.recv().await.is_some());
-                let restored = zeroclaw_session_host::current_session_source().unwrap();
-                assert!(Arc::ptr_eq(&restored, &caller));
-            })
+            session_history::scope_ingress(
+                session_history::IngressProof::Paired { subject: None },
+                zeroclaw_session_host::scope_session_source(caller.clone(), async {
+                    let response = run_gateway_chat_with_tools(
+                        &state,
+                        "source-scope-http",
+                        Some("http"),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(response.response, "ok");
+                    let (events, mut received) = tokio::sync::mpsc::channel(4);
+                    let response = dispatch_gateway_turn_streaming(
+                        &state,
+                        "source-scope-stream",
+                        events,
+                        &tokio_util::sync::CancellationToken::new(),
+                        Some("streamed"),
+                        None,
+                        "streamed",
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(response.response, "ok");
+                    assert!(received.recv().await.is_some());
+                    let restored = zeroclaw_session_host::current_session_source().unwrap();
+                    assert!(Arc::ptr_eq(&restored, &caller));
+                }),
+            )
             .await;
             assert!(zeroclaw_session_host::current_session_source().is_none());
         })

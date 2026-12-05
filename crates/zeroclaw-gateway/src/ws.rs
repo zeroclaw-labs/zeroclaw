@@ -444,6 +444,7 @@ pub(crate) async fn close_with<S, R>(
 /// while initialization awaited. Preserve the sign-in protocol's close code.
 async fn refuse_history_restore<S, R>(
     state: &AppState,
+    agent_alias: &str,
     session: &mut Option<crate::dashboard_session::SessionWatch>,
     sender: &mut S,
     receiver: &mut R,
@@ -454,6 +455,11 @@ async fn refuse_history_restore<S, R>(
 {
     if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
         close_with(sender, receiver, code, "dashboard session ended").await;
+        return;
+    }
+    if !live_agent_takes_turns(state, agent_alias) {
+        let frame = agent_not_dispatchable_frame(agent_alias);
+        let _ = sender.send(Message::Text(frame.to_string().into())).await;
         return;
     }
     let frame = serde_json::json!({
@@ -741,6 +747,7 @@ async fn handle_socket(
         if let Err(error) = restored {
             refuse_history_restore(
                 &state,
+                &agent_alias,
                 &mut session_watch,
                 &mut sender,
                 &mut receiver,
@@ -931,6 +938,7 @@ async fn handle_socket(
         Err(error) => {
             refuse_history_restore(
                 &state,
+                &agent_alias,
                 &mut session_watch,
                 &mut sender,
                 &mut receiver,
@@ -952,6 +960,7 @@ async fn handle_socket(
         if let Err(error) = restore {
             refuse_history_restore(
                 &state,
+                &agent_alias,
                 &mut session_watch,
                 &mut sender,
                 &mut receiver,
@@ -3376,6 +3385,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             }
             adjust(&mut config);
             let mut state = crate::api::tests::test_state(config.clone());
+            state.auto_save = config.memory.auto_save;
             if let Some((backend, session_id)) = native {
                 state.native_sessions = Some(crate::session_history::tests::Source::new(
                     &workspace, backend, session_id,
