@@ -12289,6 +12289,69 @@ pub(crate) fn validate_required_field(
     Ok(())
 }
 
+/// Required credential leaves for channel families whose credentials are not
+/// named `bot_token`. Single source of truth: `Config::validate` and
+/// Quickstart both read this list, so an advertised field and a validated
+/// field cannot drift apart.
+pub const CHANNEL_REQUIRED_CREDENTIALS: &[(&str, &[&str])] = &[
+    ("lark", &["app_id", "app_secret"]),
+    ("qq", &["app_id", "app_secret"]),
+    ("dingtalk", &["client_id", "client_secret"]),
+    ("wecom", &["webhook_key"]),
+    ("wecom_ws", &["bot_id", "secret"]),
+    ("matrix", &["homeserver"]),
+];
+
+/// Fields Quickstart may collect that are not individually required:
+/// regional selection and alternative authentication modes. Matrix requires
+/// at least one auth mode, which `apply_channels` enforces as a disjunction.
+pub const CHANNEL_OPTIONAL_CREDENTIALS: &[(&str, &[&str])] = &[
+    ("lark", &["use_feishu"]),
+    ("matrix", &["access_token", "user_id", "password"]),
+];
+
+/// Validate one alias's always-required credential leaves against the shared
+/// [`CHANNEL_REQUIRED_CREDENTIALS`] list. The config is serialized once so the
+/// field names come from the same list Quickstart advertises, instead of a
+/// second hand-written set that could drift.
+fn validate_serialized_required_credentials<T: serde::Serialize>(
+    channel: &str,
+    alias: &str,
+    enabled: bool,
+    config: &T,
+    fields: &[&str],
+) -> Result<()> {
+    let table = toml::Value::try_from(config)
+        .with_context(|| format!("cannot inspect channels.{channel}.{alias} credentials"))?;
+    let enabled_path = format!("channels.{channel}.{alias}.enabled");
+    for field in fields {
+        let value = table
+            .get(*field)
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        validate_required_field(
+            &format!("channels.{channel}.{alias}.{field}"),
+            &enabled_path,
+            enabled,
+            value,
+        )?;
+    }
+    Ok(())
+}
+
+/// Matrix accepts an access token or a user ID + password login. At least one
+/// mode must be present once the alias is enabled, unless the channel can
+/// restore a saved session. Config validation treats a missing mode as a
+/// warning rather than an error so an existing restored-session config keeps
+/// loading and saving; Quickstart still refuses to stage an alias without one.
+fn matrix_has_auth(config: &MatrixConfig) -> bool {
+    let present = |value: Option<&str>| {
+        value.is_some_and(|value| !crate::traits::is_unset_display_value(value))
+    };
+    present(config.access_token.as_deref())
+        || (present(config.user_id.as_deref()) && present(config.password.as_deref()))
+}
+
 unsafe fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     let lowercase_key = key.to_ascii_lowercase();
     if let Some(value) = value.and_then(|candidate| normalize_proxy_url_option(Some(candidate))) {
@@ -18884,7 +18947,13 @@ pub struct MatrixConfig {
     /// Matrix server name or homeserver URL (e.g. `"matrix.org"` or
     /// `"https://matrix.example.org"`). Server names use standard
     /// `/.well-known/matrix/client` discovery.
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub homeserver: String,
     /// Matrix access token for the bot account. When unset, the channel
     /// falls back to password login using `user_id` + `password`.
@@ -19036,12 +19105,12 @@ pub struct MatrixConfig {
 }
 
 impl Default for MatrixConfig {
-    /// Built by deserializing an object supplying only `homeserver`, the one
-    /// field with no serde default - a Matrix channel must always name a
-    /// homeserver, so it stays required rather than gaining one. Every other
-    /// field either declares a serde default or is an `Option`, so this is
-    /// the minimal object that makes the deserialize total; those defaults
-    /// stay the only source of truth for everything but `homeserver`.
+    /// Deserialized from an empty homeserver object rather than derived, for
+    /// the same reason as `LarkConfig::default`: the distinct serde defaults
+    /// must stay the only source of truth. `homeserver` defaults to an empty
+    /// string so a freshly created alias survives `prune_empty_leaves`; an
+    /// enabled alias still needs a real homeserver, which Quickstart requires
+    /// before staging it.
     fn default() -> Self {
         serde_json::from_str(r#"{"homeserver":""}"#)
             .expect("every other MatrixConfig field declares a serde default or is Option")
@@ -20539,11 +20608,21 @@ pub struct LarkConfig {
     #[serde(default)]
     pub enabled: bool,
     /// App ID from Lark/Feishu developer console
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` before the incremental write still
+    /// deserializes, instead of failing with `missing field 'app_id'` and
+    /// being dropped by the resilient salvage pass. An enabled alias must
+    /// still carry a real value; see `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub app_id: String,
     /// App Secret from Lark/Feishu developer console
+    ///
+    /// Same `prune_empty_leaves` accommodation as `app_id`.
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub app_secret: String,
     /// Encrypt key for webhook message decryption and signed event-subscription
@@ -20631,13 +20710,14 @@ pub struct LarkConfig {
 }
 
 impl Default for LarkConfig {
-    /// Built by deserializing an object supplying only `app_id` and
-    /// `app_secret`, the two fields with no serde default - a Lark channel
-    /// must always name its app credentials, so they stay required rather
-    /// than gaining one. Every other field either declares a serde default
-    /// or is an `Option`, so this is the minimal object that makes the
-    /// deserialize total; those defaults stay the only source of truth for
-    /// everything but `app_id` and `app_secret`.
+    /// Deserialized from an empty credential object rather than derived:
+    /// a derived `Default` zeroes `approval_timeout_secs` too, which would
+    /// turn a Rust-constructed alias into one that denies every approval.
+    /// Every field declares a serde default or is an `Option`, so this is a
+    /// total deserialize and those defaults stay the only source of truth.
+    /// `app_id` / `app_secret` default to empty strings so a freshly created
+    /// alias survives `prune_empty_leaves`; an enabled alias still needs
+    /// real credentials, which Quickstart requires before staging it.
     fn default() -> Self {
         serde_json::from_str(r#"{"app_id":"","app_secret":""}"#)
             .expect("every other LarkConfig field declares a serde default or is Option")
@@ -21246,11 +21326,18 @@ pub struct DingTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Client ID (AppKey) from DingTalk developer console
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub client_id: String,
     /// Client Secret (AppSecret) from DingTalk developer console
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub client_secret: String,
     /// Per-channel proxy URL (http, https, socks5, socks5h).
@@ -21288,8 +21375,14 @@ pub struct WeComConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Webhook key from WeCom Bot configuration
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_key: String,
 
@@ -21336,9 +21429,16 @@ pub struct WeComWsConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Bot ID for WeCom WebSocket subscription.
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
+    #[serde(default)]
     pub bot_id: String,
     /// Secret for WeCom WebSocket subscription authentication.
     #[secret]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub secret: String,
     /// Allowed WeCom user IDs. Empty = deny all, "*" = allow all users.
@@ -21458,11 +21558,18 @@ pub struct QQConfig {
     #[serde(default)]
     pub enabled: bool,
     /// App ID from QQ Bot developer console
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub app_id: String,
     /// App Secret from QQ Bot developer console
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub app_secret: String,
     /// Per-channel proxy URL (http, https, socks5, socks5h).
@@ -24643,6 +24750,19 @@ impl Config {
         for (alias, em) in &self.channels.email {
             warnings.extend(validate_email_smtp_semantics(alias, em));
         }
+        for (alias, mx) in &self.channels.matrix {
+            if mx.enabled && !matrix_has_auth(mx) {
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    "matrix_auth_missing",
+                    format!(
+                        "channels.matrix.{alias} is enabled without `access_token` or \
+                         `user_id` + `password`. It can only connect when a saved Matrix \
+                         session is restored; Quickstart requires one of those auth modes."
+                    ),
+                    format!("channels.matrix.{alias}.access_token"),
+                ));
+            }
+        }
         // `wire_api` is only honored by bring-your-own-endpoint families; on a
         // branded family with a fixed wire protocol it is silently ignored.
         // Surface that so an operator who sets it on, e.g., `mistral` learns it
@@ -25611,6 +25731,87 @@ impl Config {
 
         for (alias, dc) in &self.channels.discord {
             dc.validate_bot_token(alias)?;
+        }
+
+        // Channel families whose credentials are not named `bot_token` state
+        // their required leaves in one shared list, so Quickstart advertising
+        // and config validation cannot drift apart. Same crashloop rationale
+        // as Signal and Voice Call below: an enabled alias with an empty
+        // credential never connects, and its supervisor would restart it
+        // forever.
+        for (channel, fields) in CHANNEL_REQUIRED_CREDENTIALS {
+            match *channel {
+                "lark" => {
+                    for (alias, cfg) in &self.channels.lark {
+                        validate_serialized_required_credentials(
+                            "lark",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "qq" => {
+                    for (alias, cfg) in &self.channels.qq {
+                        validate_serialized_required_credentials(
+                            "qq",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "dingtalk" => {
+                    for (alias, cfg) in &self.channels.dingtalk {
+                        validate_serialized_required_credentials(
+                            "dingtalk",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "wecom" => {
+                    for (alias, cfg) in &self.channels.wecom {
+                        validate_serialized_required_credentials(
+                            "wecom",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "wecom_ws" => {
+                    for (alias, cfg) in &self.channels.wecom_ws {
+                        validate_serialized_required_credentials(
+                            "wecom_ws",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "matrix" => {
+                    for (alias, cfg) in &self.channels.matrix {
+                        validate_serialized_required_credentials(
+                            "matrix",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                other => debug_assert!(
+                    false,
+                    "unhandled required-credential channel family {other}"
+                ),
+            }
         }
 
         // Signal and Voice Call: like Telegram/Discord's bot_token, these
@@ -52285,6 +52486,306 @@ model = "gpt-4o"
             reloaded.channels.discord.contains_key("myalias"),
             "created discord alias must survive save_dirty + reload; got:\n{written}"
         );
+    }
+
+    /// Required-credential twins of the Telegram/Discord alias tests: a fresh
+    /// alias created with `create_map_key` + `mark_dirty` has every required
+    /// leaf emptied by `prune_empty_leaves`, so the family's credential
+    /// fields must carry `#[serde(default)]` or the alias is salvage-dropped
+    /// on reload.
+    #[test]
+    async fn required_credential_channel_aliases_survive_incremental_save() {
+        for section in [
+            "channels.lark",
+            "channels.qq",
+            "channels.dingtalk",
+            "channels.wecom",
+            "channels.wecom_ws",
+            "channels.matrix",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    "schema_version = {}\n\n[observability]\nbackend = \"none\"\n",
+                    crate::migration::CURRENT_SCHEMA_VERSION
+                ),
+            )
+            .unwrap();
+
+            let mut config = Config {
+                config_path: config_path.clone(),
+                ..Default::default()
+            };
+            assert!(
+                config
+                    .create_map_key(section, "myalias")
+                    .expect("map-keyed section accepts a new alias")
+            );
+            config.mark_dirty(&format!("{section}.myalias"));
+            config.save_dirty().await.unwrap();
+
+            let written = std::fs::read_to_string(&config_path).unwrap();
+            let reloaded: Config = toml::from_str(&written).unwrap_or_else(|e| {
+                panic!("rewritten {section} config must reparse: {e}\n---\n{written}")
+            });
+            let survived = match section {
+                "channels.lark" => reloaded.channels.lark.contains_key("myalias"),
+                "channels.qq" => reloaded.channels.qq.contains_key("myalias"),
+                "channels.dingtalk" => reloaded.channels.dingtalk.contains_key("myalias"),
+                "channels.wecom" => reloaded.channels.wecom.contains_key("myalias"),
+                "channels.wecom_ws" => reloaded.channels.wecom_ws.contains_key("myalias"),
+                "channels.matrix" => reloaded.channels.matrix.contains_key("myalias"),
+                other => panic!("unexpected section {other}"),
+            };
+            assert!(
+                survived,
+                "created alias under {section} must survive save_dirty + reload; got:\n{written}"
+            );
+        }
+    }
+
+    #[test]
+    async fn enabled_app_credential_channels_require_their_credentials() {
+        for channel in ["lark", "qq", "dingtalk", "wecom", "wecom_ws", "matrix"] {
+            let mut config = Config::default();
+            match channel {
+                "lark" => {
+                    config.channels.lark.insert(
+                        "probe".into(),
+                        LarkConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "qq" => {
+                    config.channels.qq.insert(
+                        "probe".into(),
+                        QQConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "dingtalk" => {
+                    config.channels.dingtalk.insert(
+                        "probe".into(),
+                        DingTalkConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "wecom" => {
+                    config.channels.wecom.insert(
+                        "probe".into(),
+                        WeComConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "wecom_ws" => {
+                    config.channels.wecom_ws.insert(
+                        "probe".into(),
+                        WeComWsConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "matrix" => {
+                    config.channels.matrix.insert(
+                        "probe".into(),
+                        MatrixConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                other => panic!("unexpected channel {other}"),
+            }
+
+            let error = config
+                .validate()
+                .expect_err(&format!(
+                    "enabled {channel} alias without credentials must fail"
+                ))
+                .to_string();
+            assert!(
+                error.contains(&format!("channels.{channel}.probe.")),
+                "{channel} validation must name the missing credential; got {error}"
+            );
+        }
+
+        let mut filled = Config::default();
+        filled.channels.lark.insert(
+            "probe".into(),
+            LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "lark-secret".into(),
+                ..Default::default()
+            },
+        );
+        filled
+            .validate()
+            .expect("filled Lark credentials must validate");
+
+        let mut qq = Config::default();
+        qq.channels.qq.insert(
+            "probe".into(),
+            QQConfig {
+                enabled: true,
+                app_id: "qq-id".into(),
+                app_secret: "qq-secret".into(),
+                ..Default::default()
+            },
+        );
+        qq.validate().expect("filled QQ credentials must validate");
+
+        let mut dingtalk = Config::default();
+        dingtalk.channels.dingtalk.insert(
+            "probe".into(),
+            DingTalkConfig {
+                enabled: true,
+                client_id: "ding-id".into(),
+                client_secret: "ding-secret".into(),
+                ..Default::default()
+            },
+        );
+        dingtalk
+            .validate()
+            .expect("filled DingTalk credentials must validate");
+
+        let mut wecom = Config::default();
+        wecom.channels.wecom.insert(
+            "probe".into(),
+            WeComConfig {
+                enabled: true,
+                webhook_key: "hook-key".into(),
+                ..Default::default()
+            },
+        );
+        wecom
+            .validate()
+            .expect("filled WeCom credentials must validate");
+
+        let mut wecom_ws = Config::default();
+        wecom_ws.channels.wecom_ws.insert(
+            "probe".into(),
+            WeComWsConfig {
+                enabled: true,
+                bot_id: "bot-id".into(),
+                secret: "bot-secret".into(),
+                ..Default::default()
+            },
+        );
+        wecom_ws
+            .validate()
+            .expect("filled WeCom WS credentials must validate");
+
+        let mut matrix = Config::default();
+        matrix.channels.matrix.insert(
+            "probe".into(),
+            MatrixConfig {
+                enabled: true,
+                homeserver: "matrix.example.org".into(),
+                ..Default::default()
+            },
+        );
+        matrix
+            .validate()
+            .expect("Matrix homeserver is its only always-required leaf");
+
+        let has_matrix_auth_warning = |config: &Config| {
+            config
+                .collect_warnings()
+                .iter()
+                .any(|warning| warning.code == "matrix_auth_missing")
+        };
+        assert!(
+            has_matrix_auth_warning(&matrix),
+            "an enabled Matrix alias without auth must warn"
+        );
+        let warning = matrix
+            .collect_warnings()
+            .into_iter()
+            .find(|warning| warning.code == "matrix_auth_missing")
+            .expect("Matrix auth warning");
+        assert!(
+            !warning.message.contains("  "),
+            "Matrix auth warning must not carry collapsed indentation: {}",
+            warning.message
+        );
+
+        for blank in ["", "   ", crate::traits::UNSET_DISPLAY] {
+            matrix
+                .channels
+                .matrix
+                .get_mut("probe")
+                .unwrap()
+                .access_token = Some(blank.into());
+            assert!(
+                has_matrix_auth_warning(&matrix),
+                "Matrix token {blank:?} must count as missing"
+            );
+        }
+
+        matrix
+            .channels
+            .matrix
+            .get_mut("probe")
+            .unwrap()
+            .access_token = Some("matrix-token".into());
+        matrix
+            .validate()
+            .expect("Matrix access token must validate");
+        assert!(
+            !has_matrix_auth_warning(&matrix),
+            "an access token must clear the Matrix auth warning"
+        );
+
+        {
+            let probe = matrix.channels.matrix.get_mut("probe").unwrap();
+            probe.access_token = None;
+            probe.user_id = Some("@bot:matrix.org".into());
+            probe.password = Some("matrix-password".into());
+        }
+        matrix
+            .validate()
+            .expect("Matrix user ID and password must validate");
+        assert!(
+            !has_matrix_auth_warning(&matrix),
+            "user ID + password must clear the Matrix auth warning"
+        );
+    }
+
+    #[test]
+    async fn shared_channel_credential_lists_name_existing_fields() {
+        for (family, fields) in CHANNEL_REQUIRED_CREDENTIALS
+            .iter()
+            .chain(CHANNEL_OPTIONAL_CREDENTIALS)
+        {
+            let mut config = Config::default();
+            config
+                .create_map_key(&format!("channels.{family}"), "probe")
+                .expect("map-keyed section accepts a new alias");
+            let names: Vec<String> = config
+                .prop_fields()
+                .into_iter()
+                .map(|field| field.name)
+                .collect();
+            for field in *fields {
+                let path = format!("channels.{family}.probe.{field}");
+                assert!(
+                    names.contains(&path),
+                    "{family} credential list names `{field}`, which is not a schema field ({path})"
+                );
+            }
+        }
     }
 
     #[test]
