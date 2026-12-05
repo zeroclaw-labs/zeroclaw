@@ -210,7 +210,7 @@ pub(crate) async fn ws_chat_through_core(
         let _ = core
             .call::<Value>(
                 Method::SessionRename,
-                json!({ "session_id": session_id, "name": name }),
+                json!({ "session_id": session_id, "title": name }),
             )
             .await;
     }

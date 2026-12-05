@@ -42,7 +42,7 @@ const { createRoot } = await import('react-dom/client');
 const { MemoryRouter } = await import('react-router-dom');
 const { AgentProvider, useAgent } = await import('./AgentContext.tsx');
 const { AgentChatInner } = await import('../pages/AgentChat.tsx');
-const { DraftContext } = await import('../hooks/useDraft.ts');
+const { DraftContext, useDraftStore } = await import('../hooks/useDraft.ts');
 
 class MeterSocket implements SessionSocket {
   onMessage: ((msg: WsMessage) => void) | null = null;
@@ -65,10 +65,14 @@ async function mountMeter() {
     getMessages: async (sessionId) => ({ session_id: sessionId, session_persistence: true, messages: [] }),
     getState: async (sessionId) => ({ session_id: sessionId, state: 'idle' }),
     delete: async () => ({ deleted: true }),
-    rename: async (sessionId, name) => ({ session_id: sessionId, name }),
+    rename: async (sessionId, title) => ({ session_id: sessionId, title }),
     mintId: () => 'meter-session',
   };
-  const drafts = new Map<string, string>();
+  function DraftPage() {
+    const drafts = useDraftStore();
+    return createElement(DraftContext.Provider, { value: drafts },
+      createElement(AgentChatInner, { agentAlias: 'ops' }));
+  }
   let current: AgentContextValue | undefined;
   function Probe() { current = useAgent(); return null; }
   const container = document.createElement('div');
@@ -80,11 +84,7 @@ async function mountMeter() {
         agentAlias: 'ops', sessionRuntime: runtime,
         children: createElement(React.Fragment, null,
           createElement(Probe),
-          createElement(DraftContext.Provider, { value: {
-            getDraft: (key: string) => drafts.get(key) ?? '',
-            setDraft: (key: string, value: string) => { drafts.set(key, value); },
-            clearDraft: (key: string) => { drafts.delete(key); },
-          } }, createElement(AgentChatInner, { agentAlias: 'ops' }))),
+          createElement(DraftPage)),
       })));
   });
   assert.ok(socket.onMessage, 'the real AgentProvider installs the receiving callback');

@@ -22,6 +22,8 @@ members = [
   "crates/zeroclaw-channels",
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
+  "crates/zeroclaw-kernel",
+  "crates/zeroclaw-session-host",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-eval",
   "apps/zerocode",
@@ -62,6 +64,8 @@ rust-version = "1.96.0"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.0" }
 zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.0" }
+zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.0" }
+zeroclaw-session-host = { path = "crates/zeroclaw-session-host", version = "0.9.0" }
 zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.0" }
 zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.0" }
 zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.0", default-features = false }
@@ -153,6 +157,8 @@ zeroclaw-tls = { workspace = true }
 zeroclaw-eval = { workspace = true, optional = true }
 zeroclaw-plugins = { workspace = true, optional = true }
 zeroclaw-gateway = { workspace = true, optional = true }
+zeroclaw-session-host = { workspace = true, optional = true }
+zeroclaw-kernel = { workspace = true, optional = true }
 zeroclaw-hardware = { workspace = true, optional = true }
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-macros.workspace = true
@@ -355,6 +361,7 @@ default = [
 agent-runtime = [
     "dep:zeroclaw-i18n",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
+    "dep:zeroclaw-session-host", "dep:zeroclaw-kernel",
     "dep:rusqlite",
     "dep:which",
     "dep:crossterm",
@@ -429,6 +436,7 @@ tool-opencode-cli = ["zeroclaw-runtime/tool-opencode-cli"]
 # Major subsystems — each forwards to exactly ONE crate
 gateway = [
     "dep:zeroclaw-gateway",
+    "dep:zeroclaw-session-host",
     "dep:axum", "dep:tower",
 ]
 schema-export = ["dep:schemars", "zeroclaw-config/schema-export"]

@@ -88,14 +88,13 @@ impl AcpChannel {
             }
         });
 
-        let call = self.rpc.request("session/request_permission", params);
-        let response = match tokio::time::timeout(timeout, call).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(e)) => {
-                anyhow::bail!("ACP request_permission failed: {} ({})", e.message, e.code)
-            }
-            Err(_) => anyhow::bail!("ACP request_permission timed out after {timeout:?}"),
-        };
+        let response = zeroclaw_api::elicitation::observe_elicitation(
+            question,
+            &single_select_schema(choices),
+            timeout,
+            self.rpc.request("session/request_permission", params),
+        )
+        .await?;
 
         // Response shape: { outcome: { outcome: "selected", optionId: "..." } | { outcome: "cancelled" } }
         let outcome = response.get("outcome");
@@ -143,14 +142,13 @@ impl AcpChannel {
         );
 
         let params = serde_json::to_value(&req)?;
-        let call = self.rpc.request("elicitation/create", params);
-        let response_value = match tokio::time::timeout(timeout, call).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(e)) => {
-                anyhow::bail!("ACP elicitation/create failed: {} ({})", e.message, e.code)
-            }
-            Err(_) => anyhow::bail!("ACP elicitation/create timed out after {timeout:?}"),
-        };
+        let response_value = zeroclaw_api::elicitation::observe_elicitation(
+            question,
+            &req.requested_schema,
+            timeout,
+            self.rpc.request("elicitation/create", params),
+        )
+        .await?;
 
         let parsed: ElicitationResponse = serde_json::from_value(response_value)
             .map_err(|e| anyhow::Error::msg(format!("malformed elicitation response: {e}")))?;
@@ -382,18 +380,13 @@ impl Channel for AcpChannel {
             requested_schema: multi_select_schema(choices, min_items, max_items),
         };
         let params = serde_json::to_value(&req)?;
-        let call = self.rpc.request("elicitation/create", params);
-        let response_value = match tokio::time::timeout(timeout, call).await {
-            Ok(Ok(value)) => value,
-            Ok(Err(e)) => anyhow::bail!(
-                "ACP elicitation/create (multi) failed: {} ({})",
-                e.message,
-                e.code
-            ),
-            Err(_) => {
-                anyhow::bail!("ACP elicitation/create (multi) timed out after {timeout:?}")
-            }
-        };
+        let response_value = zeroclaw_api::elicitation::observe_elicitation(
+            question,
+            &req.requested_schema,
+            timeout,
+            self.rpc.request("elicitation/create", params),
+        )
+        .await?;
 
         let parsed: ElicitationResponse = serde_json::from_value(response_value)
             .map_err(|e| anyhow::Error::msg(format!("malformed elicitation response: {e}")))?;

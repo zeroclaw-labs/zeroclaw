@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_providers::turn_accounting::UsageFold;
 
+mod native;
+
 pub enum TurnOutcome {
     Completed {
         text: String,
@@ -56,7 +58,21 @@ impl std::error::Error for TurnRefusal {}
 /// Judges a turn's caller on the Agent guard the turn runs under, after the
 /// last wait before the turn, and applies the caller's tool posture to that
 /// Agent. A refusal stops the turn before it touches the Agent.
-pub type TurnAdmission = Box<dyn FnOnce(&mut Agent) -> Result<(), TurnRefusal> + Send>;
+pub type TurnAdmission = Box<dyn FnMut(&mut Agent) -> Result<(), TurnRefusal> + Send>;
+
+/// Materialize an accepted, effect-free input under the entrance's live policy.
+pub type TurnRecovery = Box<
+    dyn Fn(
+            zeroclaw_api::session_events::capture::EngineTurnInput,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = anyhow::Result<zeroclaw_api::model_provider::ChatMessage>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
 
 impl std::fmt::Display for TurnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -95,44 +111,49 @@ pub struct TurnAttribution {
     pub channel: &'static str,
 }
 
+/// The entrance-owned command transferred to the turn task. These fields are
+/// the inputs to that execution, not a second source of live authorization.
+pub struct TurnRequest {
+    pub prompt: zeroclaw_api::model_provider::ChatMessage,
+    pub cancel: CancellationToken,
+    pub attribution: TurnAttribution,
+    pub cost_context: Option<ToolLoopCostTrackingContext>,
+    pub connection_activity: Option<crate::rpc::ConnectionActivity>,
+    pub steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
+    pub admission: Option<TurnAdmission>,
+    pub recovery: Option<TurnRecovery>,
+}
+
+impl Default for TurnRequest {
+    fn default() -> Self {
+        Self {
+            prompt: zeroclaw_api::model_provider::ChatMessage::user(""),
+            cancel: CancellationToken::new(),
+            attribution: TurnAttribution::default(),
+            cost_context: None,
+            connection_activity: None,
+            steering_rx: None,
+            admission: None,
+            recovery: None,
+        }
+    }
+}
+
 pub async fn execute_turn<F, Fut>(
     agent: Arc<Mutex<Agent>>,
-    prompt: String,
-    cancel: CancellationToken,
-    attribution: TurnAttribution,
-    cost_context: Option<ToolLoopCostTrackingContext>,
-    connection_activity: Option<crate::rpc::ConnectionActivity>,
-    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
-    admission: Option<TurnAdmission>,
+    request: TurnRequest,
     on_event: F,
 ) -> Result<TurnOutcome, TurnError>
 where
     F: Fn(TurnEvent) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
-    execute_turn_prepared(
-        agent,
-        prompt,
-        cancel,
-        attribution,
-        cost_context,
-        connection_activity,
-        steering_rx,
-        admission,
-        (|guard| async { Ok(guard) }, on_event),
-    )
-    .await
+    execute_turn_prepared(agent, request, (|guard| async { Ok(guard) }, on_event)).await
 }
 
 pub async fn execute_turn_prepared<F, Fut, P, Prep>(
     agent: Arc<Mutex<Agent>>,
-    prompt: String,
-    cancel: CancellationToken,
-    attribution: TurnAttribution,
-    cost_context: Option<ToolLoopCostTrackingContext>,
-    connection_activity: Option<crate::rpc::ConnectionActivity>,
-    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
-    admission: Option<TurnAdmission>,
+    request: TurnRequest,
     callbacks: (P, F),
 ) -> Result<TurnOutcome, TurnError>
 where
@@ -143,32 +164,56 @@ where
         + Send,
 {
     let (prepare, on_event) = callbacks;
+    // Transfer the host's pending command before spawning. Tokio task locals
+    // do not propagate; the spawned owner must retain native admission through
+    // engine cleanup and terminal persistence.
+    let mut native = native::NativeTurnBinding::current()
+        .map_err(|error| TurnError::AgentError(error.to_string()))?;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
+    let cancel = request.cancel.clone();
     let cancel_clone = cancel.clone();
-    let session_key = attribution.session_key.clone();
+    let session_key = request.attribution.session_key.clone();
 
     let turn_handle = zeroclaw_spawn::spawn!(async move {
         // Held inside the task body so the connection stays counted until this
         // task's future is actually dropped. An abort requested by the caller
         // only schedules that drop; provider and tool cleanup still runs after
         // it, and the reload drain must not read zero while it does.
-        let _connection_activity = connection_activity;
-        let mut steering_rx = steering_rx;
+        let mut request = request;
+        let _connection_activity = request.connection_activity.take();
         let guard = agent.lock_owned().await;
         let mut guard = prepare(guard).await?;
-        // Judged on this guard, with no await before the turn starts under
-        // it: every earlier check predates at least this lock wait.
-        if let Some(admit) = admission
-            && let Err(refusal) = admit(&mut guard)
-        {
-            return Err(StreamedTurnError {
-                error: anyhow::Error::new(refusal),
-                committed_response: String::new(),
-                new_messages: Vec::new(),
-            });
+        if let Some(binding) = native.as_mut() {
+            binding
+                .restore_agent(&mut guard, &mut request)
+                .await
+                .map_err(|error| StreamedTurnError {
+                    error,
+                    committed_response: String::new(),
+                    new_messages: Vec::new(),
+                })?;
         }
+        let TurnRequest {
+            prompt,
+            attribution,
+            cost_context,
+            mut steering_rx,
+            mut admission,
+            ..
+        } = request;
         let sk = attribution.session_key.clone();
-        crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+        let engine = crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+            // Native durable admission may wait too. Judge on the Agent guard
+            // when the admitted engine is actually polled, after that wait.
+            if let Some(admit) = admission.as_mut()
+                && let Err(refusal) = admit(&mut guard)
+            {
+                return Err(StreamedTurnError {
+                    error: anyhow::Error::new(refusal),
+                    committed_response: String::new(),
+                    new_messages: Vec::new(),
+                });
+            }
             use ::zeroclaw_log::Instrument as _;
             let span = ::zeroclaw_log::info_span!(
                 target: "zeroclaw_log_internal_scope",
@@ -192,8 +237,11 @@ where
                         .instrument(span),
                 )
                 .await
-        })
-        .await
+        });
+        match native {
+            Some(binding) => binding.execute(engine).await,
+            None => engine.await,
+        }
     });
 
     let mut turn_handle_guard = TurnHandleGuard(Some(turn_handle));
@@ -408,7 +456,9 @@ fn outcome_from_task_result(
                     user_message,
                 });
             }
-            Err(TurnError::AgentError(error.to_string()))
+            Err(TurnError::AgentError(Agent::session_execution_diagnostic(
+                &error,
+            )))
         }
     }
 }
@@ -521,6 +571,7 @@ impl TurnUsageFold {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+    use zeroclaw_api::model_provider::ChatMessage;
 
     fn noop(_e: TurnEvent) -> std::future::Ready<()> {
         std::future::ready(())
@@ -1190,7 +1241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_turn_scopes_cost_context_so_usage_is_persisted() {
+    async fn execute_turn_transfers_native_binding_and_persists_cost_context() {
         use crate::agent::agent::Agent;
         use crate::agent::dispatcher::NativeToolDispatcher;
         use crate::cost::CostTracker;
@@ -1199,13 +1250,37 @@ mod tests {
         use std::collections::HashMap;
         use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
         use zeroclaw_api::model_provider::ModelProvider;
+        use zeroclaw_api::session_events::capture::{
+            EngineInputPart, EngineTurnFuture, EngineTurnInput, SessionContextPort,
+            SessionControlPort, SessionExecutionPort, current_engine_turn_id,
+            current_session_execution, scope_engine_input, scope_session_execution,
+        };
         use zeroclaw_memory::Memory;
         use zeroclaw_providers::ChatRequest;
+
+        struct Execution;
+        #[async_trait]
+        impl SessionContextPort for Execution {}
+        #[async_trait]
+        impl SessionControlPort for Execution {}
+        #[async_trait]
+        impl SessionExecutionPort for Execution {
+            async fn execute(
+                &self,
+                input: EngineTurnInput,
+                engine: EngineTurnFuture<'_>,
+            ) -> anyhow::Result<String> {
+                scope_engine_input(input, engine).await
+            }
+        }
+        let native: Arc<dyn SessionExecutionPort> = Arc::new(Execution);
 
         // Minimal provider that returns a final answer carrying non-zero token
         // usage on the non-streaming `chat` path (the default the engine takes
         // when the provider does not advertise streaming).
-        struct UsageProvider;
+        struct UsageProvider {
+            expected_execution: Arc<dyn SessionExecutionPort>,
+        }
 
         #[async_trait]
         impl ModelProvider for UsageProvider {
@@ -1225,6 +1300,11 @@ mod tests {
                 _model: &str,
                 _temperature: Option<f64>,
             ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+                assert!(Arc::ptr_eq(
+                    &self.expected_execution,
+                    &current_session_execution().expect("native execution scope"),
+                ));
+                assert_eq!(current_engine_turn_id().as_deref(), Some("rpc-cost-turn"));
                 Ok(zeroclaw_providers::ChatResponse {
                     text: Some("done".into()),
                     tool_calls: vec![],
@@ -1235,6 +1315,7 @@ mod tests {
                         output_tokens: Some(200),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -1265,6 +1346,7 @@ mod tests {
                     ..zeroclaw_config::schema::CostConfig::default()
                 },
                 workspace.path(),
+                "jsonl",
             )
             .expect("cost tracker should initialize"),
         );
@@ -1279,7 +1361,10 @@ mod tests {
             .with_agent_alias("rpc-agent");
 
         let agent = Agent::builder()
-            .model_provider(Box::new(UsageProvider))
+            .model_provider(Box::new(UsageProvider {
+                expected_execution: native.clone(),
+            }))
+            .session_execution(Arc::new(Execution))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
                 vec![],
             ))
@@ -1293,22 +1378,37 @@ mod tests {
             .build()
             .expect("agent builder should succeed");
 
-        let outcome = execute_turn(
+        let pending = execute_turn(
             Arc::new(Mutex::new(agent)),
-            "hello".to_string(),
-            CancellationToken::new(),
-            TurnAttribution {
-                session_key: Some("s1".into()),
-                agent_alias: "rpc-agent".into(),
-                model_provider: "mock-provider".into(),
-                model: "test-model".into(),
-                channel: "rpc",
+            TurnRequest {
+                prompt: ChatMessage::user("hello"),
+                attribution: TurnAttribution {
+                    session_key: Some("s1".into()),
+                    agent_alias: "rpc-agent".into(),
+                    model_provider: "mock-provider".into(),
+                    model: "test-model".into(),
+                    channel: "rpc",
+                },
+                cost_context: Some(cost_context),
+                ..Default::default()
             },
-            Some(cost_context),
-            None,
-            None,
-            None,
             noop,
+        );
+        let outcome = scope_session_execution(
+            native,
+            scope_engine_input(
+                EngineTurnInput {
+                    execution_workspace: None,
+                    turn_id: "rpc-cost-turn".into(),
+                    agent_alias: Some("rpc-agent".into()),
+                    ingress: zeroclaw_api::ingress::IngressContext::interactive(),
+                    reply_route: None,
+                    parts: vec![EngineInputPart::Text("hello".into())],
+                    provider_ref: "mock-provider".into(),
+                    model: "test-model".into(),
+                },
+                pending,
+            ),
         )
         .await
         .expect("turn should complete");
@@ -1391,6 +1491,7 @@ mod tests {
                         cache_creation_input_tokens: None,
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -1451,19 +1552,17 @@ mod tests {
 
         let outcome = execute_turn(
             Arc::new(Mutex::new(agent)),
-            "hello".to_string(),
-            CancellationToken::new(),
-            TurnAttribution {
-                session_key: Some("drain-test".into()),
-                agent_alias: "rpc-agent".into(),
-                model_provider: "openai.default".into(),
-                model: "test-model".into(),
-                channel: "rpc",
+            TurnRequest {
+                prompt: ChatMessage::user("hello"),
+                attribution: TurnAttribution {
+                    session_key: Some("drain-test".into()),
+                    agent_alias: "rpc-agent".into(),
+                    model_provider: "openai.default".into(),
+                    model: "test-model".into(),
+                    channel: "rpc",
+                },
+                ..Default::default()
             },
-            None,
-            None,
-            None,
-            None,
             move |event| {
                 let cfg = Arc::clone(&cfg_for_cb);
                 let uc = Arc::clone(&uc);
@@ -1584,12 +1683,14 @@ mod tests {
                 }],
                 usage: Some(token_usage(10, 5)),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             let second = ChatResponse {
                 text: Some("matrix done".into()),
                 tool_calls: vec![],
                 usage: Some(token_usage(20, 8)),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
 
             let provider = TwoCallToolProvider {
@@ -1626,19 +1727,17 @@ mod tests {
 
             let outcome = execute_turn(
                 Arc::new(Mutex::new(agent)),
-                "matrix".to_string(),
-                CancellationToken::new(),
-                TurnAttribution {
-                    session_key: Some("drain-matrix-test".into()),
-                    agent_alias: "rpc-matrix".into(),
-                    model_provider: cell.provider_ref.into(),
-                    model: "matrix-model".into(),
-                    channel: "rpc",
+                TurnRequest {
+                    prompt: ChatMessage::user("matrix"),
+                    attribution: TurnAttribution {
+                        session_key: Some("drain-matrix-test".into()),
+                        agent_alias: "rpc-matrix".into(),
+                        model_provider: cell.provider_ref.into(),
+                        model: "matrix-model".into(),
+                        channel: "rpc",
+                    },
+                    ..Default::default()
                 },
-                None,
-                None,
-                None,
-                None,
                 move |event| {
                     let cfg = Arc::clone(&cfg_arc);
                     let dc = Arc::clone(&dc);
@@ -1852,12 +1951,14 @@ mod tests {
             }],
             usage: Some(token_usage(100, 50)),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let second = ChatResponse {
             text: Some("w1 done".into()),
             tool_calls: vec![],
             usage: Some(token_usage(200, 80)),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         let provider = TwoCallToolProvider {
@@ -1892,19 +1993,17 @@ mod tests {
         let rpc_for_drop = Arc::clone(&rpc);
         let outcome = execute_turn(
             Arc::new(Mutex::new(agent)),
-            "w1".to_string(),
-            CancellationToken::new(),
-            TurnAttribution {
-                session_key: Some("w1-test".into()),
-                agent_alias: "rpc-w1".into(),
-                model_provider: "openai.default".into(),
-                model: "w1-model".into(),
-                channel: "rpc",
+            TurnRequest {
+                prompt: ChatMessage::user("w1"),
+                attribution: TurnAttribution {
+                    session_key: Some("w1-test".into()),
+                    agent_alias: "rpc-w1".into(),
+                    model_provider: "openai.default".into(),
+                    model: "w1-model".into(),
+                    channel: "rpc",
+                },
+                ..Default::default()
             },
-            None,
-            None,
-            None,
-            None,
             move |event| {
                 let rpc = Arc::clone(&rpc);
                 async move {
@@ -2171,19 +2270,19 @@ mod tests {
         let prompt_task = zeroclaw_spawn::spawn!(async move {
             let _ = execute_turn(
                 Arc::new(Mutex::new(agent)),
-                "hold".to_string(),
-                turn_cancel,
-                TurnAttribution {
-                    session_key: Some("forced-drop".into()),
-                    agent_alias: "rpc-agent".into(),
-                    model_provider: "held-provider".into(),
-                    model: "test-model".into(),
-                    channel: "rpc",
+                TurnRequest {
+                    prompt: ChatMessage::user("hold"),
+                    cancel: turn_cancel,
+                    attribution: TurnAttribution {
+                        session_key: Some("forced-drop".into()),
+                        agent_alias: "rpc-agent".into(),
+                        model_provider: "held-provider".into(),
+                        model: "test-model".into(),
+                        channel: "rpc",
+                    },
+                    connection_activity: Some(activity),
+                    ..Default::default()
                 },
-                None,
-                Some(activity),
-                None,
-                None,
                 noop,
             )
             .await;

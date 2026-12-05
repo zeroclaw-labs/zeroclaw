@@ -698,6 +698,10 @@ jobs:
         if: needs.windows-required-changes.outputs.windows_voice_wake == 'true'
         shell: bash
         run: cargo check --locked -p zeroclaw-channels --no-default-features --features voice-wake --target x86_64-pc-windows-msvc
+      - name: Test Windows SQLite session publication
+        if: needs.windows-required-changes.outputs.windows_root == 'true'
+        shell: bash
+        run: cargo test --locked -p zeroclaw-infra --lib --target x86_64-pc-windows-msvc session_events::upgrade::tests::sqlite_publication_supports_fresh_reopen_and_legacy_upgrade -- --exact
 
   # Split out of the Windows build leg so the recovery harness compiles in
   # parallel with `cargo check` and voice-wake instead of after them. The three
@@ -1611,7 +1615,7 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run tests
-        run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop
+        run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -1681,6 +1685,10 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-wechat --lib wechat::"
           - name: Lark
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-lark --lib lark::"
+          - name: Signal
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-signal --lib signal::"
+          - name: Slack
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-slack --lib slack::"
           - name: Matrix
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-matrix --lib matrix::"
           - name: MQTT

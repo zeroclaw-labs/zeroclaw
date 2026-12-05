@@ -5,6 +5,10 @@
       "owner": "crates/zeroclaw-runtime/src/composition.rs",
       "reason": "Composition ports, model/tool/channel/memory traits, principal identity and observer events; this is the capability contract owner."
     },
+    "zeroclaw-kernel": {
+      "owner": "crates/zeroclaw-runtime/src/approval/mod.rs",
+      "reason": "The runtime approval bridge delegates policy, temporary allowlists and decision records to their extracted kernel owner. Terminal input and Fluent rendering remain in the bridge. The kernel has no runtime, storage or edge-adapter dependency and supplies no concrete adapter construction capability."
+    },
     "zeroclaw-config": {
       "owner": "crates/zeroclaw-runtime/src/live_config_authority.rs",
       "reason": "Authoritative schema3 config generation, policy resolution and admitted agent identity; the runtime keeps enforcement and resolves live state at use time."
@@ -16,6 +20,10 @@
     "zeroclaw-infra": {
       "owner": "crates/zeroclaw-runtime/src/agent/agent.rs",
       "reason": "Existing ACP session persistence and key-free filesystem/HTTP support; the session lifecycle owns those handles."
+    },
+    "zeroclaw-session-host": {
+      "owner": "crates/zeroclaw-runtime/src/daemon/mod.rs",
+      "reason": "Daemon application composition creates the generation-owned NativeSessionHub and shares it with entrances through DaemonInboundAuthority. Native backend selection, installation locking and session ownership remain in session-host; the agent loop and supplied-capability constructors do not construct stores or hubs."
     },
     "zeroclaw-tls": {
       "owner": "crates/zeroclaw-runtime/src/lib.rs",

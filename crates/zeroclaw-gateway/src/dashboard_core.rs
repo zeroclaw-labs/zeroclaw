@@ -571,7 +571,7 @@ pub(crate) struct CoreChat {
     /// The connection the conversation was created or last rebound on: the
     /// one its turns' updates and approval requests reach.
     bound: Arc<RpcClient>,
-    /// How many times [`Self::renew`] has replaced `client`, counted here
+    /// How many times [`Self::renew`] renewed the binding, counted here
     /// and nowhere else. A renewal can wait on the identity provider, so a
     /// caller that checked the session before a call compares this to tell
     /// whether one came between.
@@ -779,10 +779,9 @@ impl CoreChat {
         Arc::clone(&self.bound)
     }
 
-    /// A new connection in place of one whose binding the core no longer
-    /// honours (`AUTH_REQUIRED`), presenting the chat's own identity, so the
-    /// conversation stays the chat's. The old one is not cut off: a turn
-    /// running on it ends normally. A second refusal ends the session.
+    /// Revalidate a live connection in place, so a turn waiting on approval
+    /// observes the same identity's refreshed credential. A lost connection is
+    /// replaced using the chat's identity. A second refusal ends the session.
     ///
     /// Signing out ends the session, not the token kept here, which may
     /// still verify: the wait stops when the session ends. The handshake
@@ -793,6 +792,39 @@ impl CoreChat {
     /// ([`Redial`]), not through this.
     pub(crate) async fn renew(&mut self) -> Result<(), CoreFailure> {
         let ended = self.ended();
+        if self.client.state() == ConnectionState::Connected {
+            let params = serde_json::to_value(
+                ConnectOptions {
+                    auth_token: Some(self.credential.bearer.to_string()),
+                    auth_provider: Some(format!("oidc.{}", self.caller.session.alias)),
+                    tui_id: Some(self.identity.id.clone()),
+                    tui_sig: Some(self.identity.sig.clone()),
+                    ..ConnectOptions::default()
+                }
+                .initialize_params(),
+            )
+            .map_err(|error| CoreFailure::Lost(error.to_string()))?;
+            let published = self.caller.auth.inbound.generation();
+            let revalidate = async {
+                let mut result = self
+                    .client
+                    .request(Method::Initialize, params.clone())
+                    .await;
+                if matches!(&result, Err(ClientError::Rpc(error)) if error.code == AUTH_REQUIRED)
+                    && self.caller.auth.inbound.generation() != published
+                {
+                    result = self.client.request(Method::Initialize, params).await;
+                }
+                result.map_err(|error| self.caller.failure(error))
+            };
+            tokio::select! {
+                biased;
+                () = ended.cancelled() => return Err(CoreFailure::SessionEnded),
+                result = revalidate => { result?; }
+            }
+            self.renewals += 1;
+            return Ok(());
+        }
         let kept = self
             .closing
             .as_ref()
@@ -1848,7 +1880,7 @@ mod tests {
         AliasedAgentConfig, Config, OidcConfig, OidcValidation, PermissionProfileConfig,
         RiskProfileConfig, RuntimeProfileConfig, WireApi,
     };
-    use zeroclaw_infra::session_backend::SessionBackend as _;
+    use zeroclaw_infra::session_repository::SessionRepository;
     use zeroclaw_rpc_proto::MAX_FRAME_BYTES;
     use zeroclaw_runtime::rpc::context::RpcContext;
     use zeroclaw_runtime::rpc::inproc::InprocConnector;
@@ -2215,10 +2247,13 @@ mod tests {
             ctx.tui_registry = Arc::new(zeroclaw_runtime::rpc::tui_identity::TuiRegistry::new(
                 &key_dir,
             ));
-            ctx.session_backend = Some(Arc::new(
-                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&config.data_dir)
-                    .expect("sqlite session backend"),
+            ctx.session_repository = Some(Arc::new(
+                zeroclaw_session_host::open_repository(config)
+                    .expect("standard session repository"),
             ));
+            ctx.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                ctx.config.clone(),
+            )));
             let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
             hooks.register(Box::new(GatedHooks {
                 start: Arc::clone(gates.0),
@@ -2750,6 +2785,21 @@ mod tests {
         .expect("the handshake succeeds")
     }
 
+    fn stored_transcript(
+        fixture: &Fixture,
+        core_id: &str,
+    ) -> Vec<zeroclaw_api::model_provider::ChatMessage> {
+        SessionRepository::new(&fixture.config.data_dir)
+            .expect("standard session repository")
+            .load_session(core_id)
+            .expect("stored context")
+            .expect("stored session")
+            .messages
+            .iter()
+            .flat_map(zeroclaw_api::model_provider::ConversationMessage::chat_messages)
+            .collect()
+    }
+
     /// Wait until the core no longer holds `core_id` live, then show its
     /// transcript is still there: closed, not deleted.
     async fn assert_closed_not_deleted(fixture: &Fixture, core_id: &str) {
@@ -2766,10 +2816,7 @@ mod tests {
         })
         .await
         .expect("the conversation is closed");
-        let durable =
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&fixture.config.data_dir)
-                .expect("sqlite session backend");
-        let transcript = durable.load(&format!("rpc_{core_id}"));
+        let transcript = stored_transcript(fixture, core_id);
         assert!(
             transcript
                 .iter()
@@ -2889,12 +2936,12 @@ mod tests {
         // The core ran the chat as alice: on disk, where it outlives every
         // connection, the conversation is hers.
         let durable =
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&fixture.config.data_dir)
-                .expect("sqlite session backend");
+            SessionRepository::new(&fixture.config.data_dir).expect("standard session repository");
         assert_eq!(
             durable
-                .get_session_metadata(&format!("rpc_{core_id}"))
-                .and_then(|metadata| metadata.principal_id)
+                .session_principal(&core_id)
+                .expect("stored owner")
+                .flatten()
                 .as_deref(),
             Some(alice_session.principal().id.as_str()),
             "the conversation belongs to the signed-in principal"
@@ -3771,10 +3818,7 @@ mod tests {
             Some(crate::dashboard_session::WS_CLOSE_SESSION_ENDED),
             "{frames:?}"
         );
-        let durable =
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&fixture.config.data_dir)
-                .expect("sqlite session backend");
-        let transcript = durable.load(&format!("rpc_{core_id}"));
+        let transcript = stored_transcript(&fixture, &core_id);
         assert!(
             !transcript
                 .iter()
@@ -3806,10 +3850,7 @@ mod tests {
             "{frames:?}"
         );
         assert_closed_not_deleted(&fixture, &core_id).await;
-        let durable =
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&fixture.config.data_dir)
-                .expect("sqlite session backend");
-        let transcript = durable.load(&format!("rpc_{core_id}"));
+        let transcript = stored_transcript(&fixture, &core_id);
         assert!(
             !transcript
                 .iter()
@@ -4909,7 +4950,7 @@ mod tests {
                 ),
                 (
                     Method::SessionRename,
-                    json!({ "session_id": core_id, "name": "taken" }),
+                    json!({ "session_id": core_id, "title": "taken" }),
                 ),
                 (
                     Method::SessionNew,

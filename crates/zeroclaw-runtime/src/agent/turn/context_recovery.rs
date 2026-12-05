@@ -89,8 +89,25 @@ pub(crate) async fn try_recover_context_overflow(
     // `history_trim::insert_breadcrumb_deduped`); set when this recovery
     // inserts a fresh crumb so classification never depends on text.
     crumb_present: &mut bool,
-) -> ContextRecovery {
-    if zeroclaw_providers::reliable::is_context_window_exceeded(e) {
+) -> anyhow::Result<ContextRecovery> {
+    use zeroclaw_api::session_events::capture::{
+        ContextTransformIntent, capture_stopped, current_provider_admission, is_capture_stopped,
+    };
+    if is_capture_stopped(e) || !zeroclaw_providers::reliable::is_context_window_exceeded(e) {
+        return Ok(ContextRecovery::NotOverflow);
+    }
+    let capture = match current_provider_admission() {
+        Some(admission) => admission
+            .begin_context_transform(ContextTransformIntent {
+                reason_key: "context_overflow_repair".into(),
+                algorithm_version: "whole-turn-recovery/v1".into(),
+                budget: (estimate_history_tokens(history).saturating_mul(2) / 3) as u64,
+            })
+            .await
+            .map_err(capture_stopped)?,
+        None => None,
+    };
+    let outcome = async {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
@@ -237,9 +254,30 @@ pub(crate) async fn try_recover_context_overflow(
                 "Context overflow unrecoverable: only one turn left, cannot trim further"
             );
         }
-        return ContextRecovery::Unrecoverable;
+        ContextRecovery::Unrecoverable
     }
-    ContextRecovery::NotOverflow
+    .await;
+    if let Some(capture) = capture {
+        if outcome.recovered() {
+            let snapshot = super::durable_context_snapshot(
+                history,
+                *crumb_present,
+                injected_memory_preamble
+                    .as_ref()
+                    .map(|memory| (memory.preamble.as_str(), memory.index)),
+            );
+            capture
+                .complete_snapshot(snapshot)
+                .await
+                .map_err(capture_stopped)?;
+        } else {
+            capture
+                .failed(format!("context_retention_floor_prevents_recovery: {e:#}"))
+                .await
+                .map_err(capture_stopped)?;
+        }
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -265,8 +303,18 @@ mod tests {
             ChatMessage::assistant("old reply"),
             ChatMessage::user(format!("{preamble}current request")),
             ChatMessage::assistant("current progress"),
-            ChatMessage::assistant(crate::agent::loop_::build_native_assistant_history("", &[call], Some("private reasoning"))),
-            ChatMessage { role: "tool".into(), content: serde_json::json!({"tool_call_id": "listing-call", "content": "/tmp/listed-image.png"}).to_string() },
+            crate::agent::loop_::build_native_assistant_history(
+                "",
+                &[call],
+                Some("private reasoning"),
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "listing-call".into(),
+                tool_name: "glob_search".into(),
+                success: Some(true),
+                content: "/tmp/listed-image.png".into(),
+                attachments: Vec::new(),
+            }),
             ChatMessage::user(genuine.clone()),
         ];
         let mut injected = Some(super::super::MemoryPreamble {
@@ -290,7 +338,8 @@ mod tests {
                 "test",
                 &mut crumb,
             )
-            .await,
+            .await
+            .expect("context recovery capture"),
             ContextRecovery::Recovered
         );
         let first = rx.try_recv().unwrap();
@@ -306,25 +355,25 @@ mod tests {
         assert_eq!(json.matches("private recalled memory").count(), 1);
         assert!(json.contains("genuine retry text"));
         assert!(!json.contains("private reasoning"));
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap();
-        store
-            .create_session("typed-trim", "agent", "/tmp", None)
-            .unwrap();
-        store
-            .persist_retained_context_seed("typed-trim", &first.retained_messages, first.breadcrumb)
-            .unwrap();
-        drop(store);
-        let store = zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap();
-        let retained = store
-            .load_session("typed-trim")
-            .unwrap()
-            .unwrap()
-            .retained_context
-            .unwrap();
-        assert!(retained.iter().any(|message| matches!(message,
-            zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls { tool_calls, reasoning_content: None, .. }
-                if tool_calls[0].extra_content.as_ref() == Some(&signature))));
+        let retained = first.retained_messages;
+        assert!(retained.iter().any(|message| {
+            match message {
+                zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
+                    tool_calls,
+                    reasoning_content: None,
+                    ..
+                }
+                | zeroclaw_api::model_provider::ConversationMessage::Chat(
+                    zeroclaw_api::model_provider::ChatMessage { tool_calls, .. },
+                ) => {
+                    tool_calls
+                        .first()
+                        .and_then(|call| call.extra_content.as_ref())
+                        == Some(&signature)
+                }
+                _ => false,
+            }
+        }));
         assert!(retained.iter().any(|message| matches!(message,
             zeroclaw_api::model_provider::ConversationMessage::ToolResults(results)
                 if results[0].tool_name == "glob_search" && results[0].content == "/tmp/listed-image.png")));
@@ -345,7 +394,8 @@ mod tests {
                 "test",
                 &mut crumb,
             )
-            .await,
+            .await
+            .expect("context recovery capture"),
             ContextRecovery::Recovered
         );
         let second = rx.try_recv().unwrap();
@@ -389,6 +439,7 @@ mod tests {
             crumb_present,
         )
         .await
+        .expect("context recovery capture")
     }
 
     #[derive(Default)]
@@ -439,7 +490,8 @@ mod tests {
             "turn-1",
             &mut false,
         )
-        .await;
+        .await
+        .expect("context recovery capture");
         assert_eq!(recovered, ContextRecovery::Recovered);
         let events = observer.0.lock().expect("trim events lock");
         assert!(events.iter().any(|event| matches!(

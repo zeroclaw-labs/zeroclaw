@@ -37,11 +37,15 @@ pub(crate) struct ProviderCallOutcome {
 }
 
 fn is_image_recovery_candidate_error(error: &anyhow::Error) -> bool {
-    !zeroclaw_providers::reliable::is_context_window_exceeded(error)
+    !zeroclaw_api::session_events::capture::is_capture_stopped(error)
+        && !zeroclaw_providers::reliable::is_context_window_exceeded(error)
         && error.chain().any(|cause| {
             cause
                 .downcast_ref::<zeroclaw_providers::reliable::ProviderHttpError>()
                 .is_some_and(|error| error.status() == 400)
+                || cause
+                    .downcast_ref::<zeroclaw_providers::dispatch::ProviderHttpFailure>()
+                    .is_some_and(|error| error.status() == 400)
                 || matches!(
                     cause.downcast_ref::<zeroclaw_api::model_provider::StreamError>(),
                     Some(zeroclaw_api::model_provider::StreamError::HttpStatus { status: 400, .. })
@@ -346,6 +350,7 @@ pub(crate) async fn call_provider(
                                 .then_some(streamed.reasoning_content);
                             (
                                 Ok(ChatResponse {
+                                    output_blocks: streamed.output_blocks,
                                     text: Some(streamed.response_text),
                                     tool_calls: streamed.tool_calls,
                                     usage: streamed.usage,
@@ -441,9 +446,11 @@ pub(crate) async fn call_provider(
                                 scope.mark_stream_recovery_semantic_empty();
                             }
                             scope.record_stream_recovery_failure(&stream_err);
-                            let terminal_stream_error = stream_err
-                                .downcast_ref::<StreamProviderFailure>()
-                                .is_some_and(StreamProviderFailure::is_terminal);
+                            let terminal_stream_error =
+                                zeroclaw_api::session_events::capture::is_capture_stopped(&stream_err)
+                                || stream_err
+                                    .downcast_ref::<StreamProviderFailure>()
+                                    .is_some_and(StreamProviderFailure::is_terminal);
                             if terminal_stream_error {
                                 ::zeroclaw_log::record!(
                                     WARN,
@@ -1321,7 +1328,12 @@ mod streaming_fallback_tests {
             let token = tokio_util::sync::CancellationToken::new();
             let mut ctx = recovery_test_ctx(&observer, &pacing);
             ctx.cancellation_token = Some(&token);
-            let original = [ChatMessage::user("[IMAGE:data:image/png;base64,aGVsbG8=]")];
+            let original = [ChatMessage::user("").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,aGVsbG8=".to_string(),
+                },
+            ])];
             let recovery = [ChatMessage::user("image omitted")];
             let call = call_provider(
                 &ctx,
@@ -1371,7 +1383,12 @@ mod streaming_fallback_tests {
             ..Default::default()
         };
         let ctx = recovery_test_ctx(&observer, &pacing);
-        let original = [ChatMessage::user("[IMAGE:data:image/png;base64,aGVsbG8=]")];
+        let original = [ChatMessage::user("").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "data:image/png;base64,aGVsbG8=".to_string(),
+            },
+        ])];
         let recovery = [ChatMessage::user("image omitted")];
         let started = tokio::time::Instant::now();
         let outcome = tokio::time::timeout(
@@ -1557,6 +1574,7 @@ mod streaming_fallback_tests {
         ) -> Result<ChatResponse> {
             self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("fallback response".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -1626,6 +1644,7 @@ mod streaming_fallback_tests {
         ) -> Result<ChatResponse> {
             self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("must not be requested".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1646,10 +1665,12 @@ mod streaming_fallback_tests {
         ) -> BoxStream<'static, StreamResult<StreamEvent>> {
             Box::pin(futures_util::stream::iter(vec![
                 Ok(StreamEvent::PreExecutedToolCall {
+                    provider_call_id: None,
                     name: "provider_tool".to_string(),
                     args: "{}".to_string(),
                 }),
                 Ok(StreamEvent::PreExecutedToolResult {
+                    provider_call_id: None,
                     name: "provider_tool".to_string(),
                     output: "completed".to_string(),
                 }),
@@ -1678,6 +1699,7 @@ mod streaming_fallback_tests {
         ) -> Result<ChatResponse> {
             if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: None,
                     tool_calls: Vec::new(),
                     usage: Some(TokenUsage {
@@ -1714,6 +1736,7 @@ mod streaming_fallback_tests {
         ) -> Result<ChatResponse> {
             self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("must not replay".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1770,6 +1793,7 @@ mod streaming_fallback_tests {
         ) -> Result<ChatResponse> {
             self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("rescued".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -1803,6 +1827,7 @@ mod streaming_fallback_tests {
         ) -> Result<ChatResponse> {
             self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("must not replay".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1851,6 +1876,7 @@ mod streaming_fallback_tests {
         ) -> Result<ChatResponse> {
             self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("must not replay".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -2356,9 +2382,7 @@ mod streaming_fallback_tests {
                 .await
                 .expect("serve compatible recovery responses");
         });
-        let original = [ChatMessage::user(
-            "inspect [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]",
-        )];
+        let original = [ChatMessage::user("inspect").with_attachments(vec![zeroclaw_api::media::AttachmentReference { kind: zeroclaw_api::media::AttachmentKind::Image, target: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".to_string() }])];
         let recovery = [ChatMessage::user("inspect")];
         let provider = zeroclaw_providers::create_resilient_model_provider_with_options(
             "custom",
@@ -2806,7 +2830,7 @@ mod streaming_fallback_tests {
     impl ImageRecoveryPolicyProvider {
         fn record_request(&self, request: ChatRequest<'_>, policy: ToolRoundPolicy) -> bool {
             let has_image =
-                zeroclaw_providers::multimodal::count_image_markers(request.messages) > 0;
+                zeroclaw_providers::multimodal::count_image_attachments(request.messages) > 0;
             self.requests.lock().unwrap().push((policy, has_image));
             has_image
         }
@@ -2857,6 +2881,7 @@ mod streaming_fallback_tests {
                 .into());
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -2890,9 +2915,12 @@ mod streaming_fallback_tests {
                 let observer = NoopObserver;
                 let pacing = PacingConfig::default();
                 let ctx = recovery_test_ctx(&observer, &pacing);
-                let original = [ChatMessage::user(
-                    "inspect [IMAGE:https://example.test/image.png]",
-                )];
+                let original = [ChatMessage::user("inspect").with_attachments(vec![
+                    zeroclaw_api::media::AttachmentReference {
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
+                        target: "https://example.test/image.png".to_string(),
+                    },
+                ])];
                 let recovery = [ChatMessage::user("inspect")];
                 let outcome = call_provider(
                     &ctx,
@@ -2963,7 +2991,7 @@ mod streaming_fallback_tests {
         ) -> anyhow::Result<ChatResponse> {
             self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
             assert_eq!(
-                zeroclaw_providers::multimodal::count_image_markers(request.messages),
+                zeroclaw_providers::multimodal::count_image_attachments(request.messages),
                 usize::from(self.draft_before_error || self.thinking_before_error),
                 "activity permits original-request fallback, not image-free recovery"
             );
@@ -2971,6 +2999,7 @@ mod streaming_fallback_tests {
                 anyhow::bail!("recovery failed");
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -3093,7 +3122,12 @@ mod streaming_fallback_tests {
         let token = tokio_util::sync::CancellationToken::new();
         let mut ctx = recovery_test_ctx(&observer, &pacing);
         ctx.cancellation_token = Some(&token);
-        let original = [ChatMessage::user("[IMAGE:data:image/png;base64,AAAA]")];
+        let original = [ChatMessage::user("").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "data:image/png;base64,AAAA".to_string(),
+            },
+        ])];
         let recovery = [ChatMessage::user("[image removed]")];
 
         let call = call_provider(
@@ -3150,9 +3184,12 @@ mod streaming_fallback_tests {
         let observer = NoopObserver;
         let pacing = PacingConfig::default();
         let ctx = recovery_test_ctx(&observer, &pacing);
-        let original = [ChatMessage::user(
-            "inspect [IMAGE:data:image/png;base64,AAAA]",
-        )];
+        let original = [ChatMessage::user("inspect").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "data:image/png;base64,AAAA".to_string(),
+            },
+        ])];
         let recovery = [ChatMessage::user("inspect")];
 
         let outcome = call_provider(
@@ -3206,7 +3243,12 @@ mod streaming_fallback_tests {
             let observer = NoopObserver;
             let pacing = PacingConfig::default();
             let ctx = recovery_test_ctx(&observer, &pacing);
-            let original = [ChatMessage::user("[IMAGE:data:image/png;base64,AAAA]")];
+            let original = [ChatMessage::user("").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,AAAA".to_string(),
+                },
+            ])];
             let recovery = [ChatMessage::user("[image removed]")];
 
             let outcome = call_provider(
@@ -3243,9 +3285,32 @@ mod streaming_fallback_tests {
     }
 
     #[tokio::test]
-    async fn context_overflow_bad_request_does_not_omit_images_in_either_transport() {
+    async fn overflow_and_capture_stop_do_not_omit_images_or_retry_stopped_capture() {
         struct OverflowProvider {
             requests: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+            capture_stopped: bool,
+        }
+
+        impl OverflowProvider {
+            fn failure(&self) -> StreamError {
+                let error = StreamError::HttpStatus {
+                    status: 400,
+                    message: if self.capture_stopped {
+                        "invalid image request"
+                    } else {
+                        "prompt is too long"
+                    }
+                    .into(),
+                };
+                if self.capture_stopped {
+                    StreamError::ProtocolFailure(
+                        zeroclaw_api::session_events::capture::capture_stopped(error.into())
+                            .reallocate_into_boxed_dyn_error_without_backtrace(),
+                    )
+                } else {
+                    error
+                }
+            }
         }
 
         impl Attributable for OverflowProvider {
@@ -3292,11 +3357,7 @@ mod streaming_fallback_tests {
                     .lock()
                     .expect("request lock")
                     .push(request.messages.to_vec());
-                Err(zeroclaw_api::model_provider::StreamError::HttpStatus {
-                    status: 400,
-                    message: "prompt is too long".into(),
-                }
-                .into())
+                Err(self.failure().into())
             }
 
             fn stream_chat(
@@ -3310,25 +3371,26 @@ mod streaming_fallback_tests {
                     .lock()
                     .expect("request lock")
                     .push(request.messages.to_vec());
-                Box::pin(futures_util::stream::iter(vec![Err(
-                    zeroclaw_api::model_provider::StreamError::HttpStatus {
-                        status: 400,
-                        message: "prompt is too long".into(),
-                    },
-                )]))
+                Box::pin(futures_util::stream::iter(vec![Err(self.failure())]))
             }
         }
 
-        for streaming in [false, true] {
+        for (streaming, capture_stopped) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let provider = OverflowProvider {
                 requests: std::sync::Mutex::new(Vec::new()),
+                capture_stopped,
             };
             let observer = NoopObserver;
             let pacing = PacingConfig::default();
             let ctx = recovery_test_ctx(&observer, &pacing);
-            let original = [ChatMessage::user(
-                "inspect [IMAGE:data:image/png;base64,AAAA]",
-            )];
+            let original = [ChatMessage::user("inspect").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,AAAA".to_string(),
+                },
+            ])];
             let recovery = [ChatMessage::user("inspect")];
             let outcome = call_provider(
                 &ctx,
@@ -3355,12 +3417,21 @@ mod streaming_fallback_tests {
             let error = outcome
                 .chat_result
                 .expect_err("context recovery must receive the overflow");
-            assert!(zeroclaw_providers::reliable::is_context_window_exceeded(
-                &error
-            ));
+            if capture_stopped {
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &error
+                ));
+            } else {
+                assert!(zeroclaw_providers::reliable::is_context_window_exceeded(
+                    &error
+                ));
+            }
             assert!(!outcome.image_recovery_succeeded);
             let requests = provider.requests.lock().expect("request lock");
-            assert_eq!(requests.len(), if streaming { 2 } else { 1 });
+            assert_eq!(
+                requests.len(),
+                if streaming && !capture_stopped { 2 } else { 1 }
+            );
             for messages in requests.iter() {
                 assert_eq!(messages.len(), original.len());
                 assert_eq!(messages[0].role, original[0].role);
@@ -3385,7 +3456,12 @@ mod streaming_fallback_tests {
             let (event_tx, _event_rx) = tokio::sync::mpsc::channel(16);
             ctx.on_delta = Some(&draft_tx);
             ctx.event_tx = committed_output.then_some(&event_tx);
-            let original = [ChatMessage::user("[IMAGE:data:image/png;base64,AAAA]")];
+            let original = [ChatMessage::user("").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,AAAA".to_string(),
+                },
+            ])];
             let recovery = [ChatMessage::user("[image removed]")];
 
             let outcome = call_provider(
@@ -3768,6 +3844,7 @@ mod streaming_fallback_tests {
         ) -> Result<ChatResponse> {
             self.physical_requests.fetch_add(1, Ordering::Relaxed);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("synthesized ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -3839,6 +3916,7 @@ mod streaming_fallback_tests {
             assert_eq!(request.messages[0].role, "user");
             assert_eq!(request.messages[0].content, "go");
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("recovered via non-streaming fallback".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -4098,6 +4176,7 @@ mod tests {
                 ..Default::default()
             },
             tmp.path(),
+            "jsonl",
         )
         .unwrap();
         // 1M input tokens at `spent_usd` per million = `spent_usd`.

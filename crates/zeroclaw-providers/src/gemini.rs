@@ -128,18 +128,19 @@ struct InlineData {
     data: String,
 }
 
-/// Build Gemini Parts from a message content string.
-/// If the content contains [IMAGE:data:...] markers (already normalized by the
-/// multimodal pipeline), they are extracted as inline_data parts. The remaining
-/// text becomes a text part. Falls back to a single text part if no markers.
-fn build_parts(content: &str) -> Vec<Part> {
-    let (text, image_refs) = crate::multimodal::parse_user_message_image_refs(content);
+/// Convert typed message attachments at the Gemini wire boundary.
+fn build_parts(message: &ChatMessage) -> Vec<Part> {
+    let image_refs = crate::multimodal::message_image_refs(message);
+    build_parts_from_parts(&message.content, &message.content, &image_refs)
+}
+
+fn build_parts_from_parts(original: &str, text: &str, image_refs: &[String]) -> Vec<Part> {
     let mut parts = Vec::new();
     let trimmed = text.trim();
     if !trimmed.is_empty() {
         parts.push(Part::text(trimmed));
     }
-    for uri in &image_refs {
+    for uri in image_refs {
         if let Some(rest) = uri.strip_prefix("data:")
             && let Some(semi_pos) = rest.find(';')
         {
@@ -155,7 +156,7 @@ fn build_parts(content: &str) -> Vec<Part> {
         }
     }
     if parts.is_empty() {
-        parts.push(Part::text(content));
+        parts.push(Part::text(original));
     }
     parts
 }
@@ -170,6 +171,9 @@ struct GenerationConfig {
 
 #[derive(Debug, Deserialize)]
 struct GenerateContentResponse {
+    #[serde(default, rename = "modelVersion")]
+    model_version: Option<String>,
+
     candidates: Option<Vec<Candidate>>,
     error: Option<ApiError>,
     #[serde(default)]
@@ -178,48 +182,48 @@ struct GenerateContentResponse {
     usage_metadata: Option<GeminiUsageMetadata>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct GeminiUsageMetadata {
     #[serde(default, rename = "promptTokenCount")]
     prompt_token_count: Option<u64>,
     #[serde(default, rename = "candidatesTokenCount")]
     candidates_token_count: Option<u64>,
+    #[serde(default, rename = "thoughtsTokenCount")]
+    thoughts_token_count: Option<u64>,
+    #[serde(default, rename = "toolUsePromptTokenCount")]
+    tool_use_prompt_token_count: Option<u64>,
+    #[serde(default, rename = "cachedContentTokenCount")]
+    cached_content_token_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Candidate {
+    #[serde(default, rename = "finishReason")]
+    finish_reason: Option<String>,
     #[serde(default)]
     content: Option<CandidateContent>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 struct CandidateContent {
-    parts: Vec<ResponsePart>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ResponsePart {
-    #[serde(default)]
-    text: Option<String>,
-    /// Thinking models (e.g. gemini-3-pro-preview) mark reasoning parts with `thought: true`.
-    #[serde(default)]
-    thought: bool,
+    // Keep each observed part unchanged, including absent and future fields.
+    parts: Vec<serde_json::Value>,
 }
 
 impl CandidateContent {
-    fn effective_text(self) -> Option<String> {
+    fn effective_text(&self) -> Option<String> {
         let mut answer_parts: Vec<String> = Vec::new();
         let mut first_thinking: Option<String> = None;
 
-        for part in self.parts {
-            if let Some(text) = part.text {
+        for part in &self.parts {
+            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
                 if text.is_empty() {
                     continue;
                 }
-                if !part.thought {
-                    answer_parts.push(text);
+                if part.get("thought").and_then(serde_json::Value::as_bool) != Some(true) {
+                    answer_parts.push(text.to_owned());
                 } else if first_thinking.is_none() {
-                    first_thinking = Some(text);
+                    first_thinking = Some(text.to_owned());
                 }
             }
         }
@@ -232,9 +236,11 @@ impl CandidateContent {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Serialize, Deserialize)]
 struct ApiError {
     message: String,
+    #[serde(flatten)]
+    fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl GenerateContentResponse {
@@ -244,10 +250,14 @@ impl GenerateContentResponse {
             Self {
                 response: Some(mut inner),
                 usage_metadata,
+                model_version,
                 ..
             } => {
                 if inner.usage_metadata.is_none() {
                     inner.usage_metadata = usage_metadata;
+                }
+                if inner.model_version.is_none() {
+                    inner.model_version = model_version;
                 }
                 *inner
             }
@@ -1080,14 +1090,18 @@ impl GeminiModelProvider {
         messages: &[ChatMessage],
         tool_instructions: Option<&str>,
     ) -> anyhow::Result<(Vec<Content>, Option<Content>)> {
+        let mut messages = messages.to_vec();
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
+        let projected = crate::multimodal::project_attachment_metadata(&messages);
+        let messages = projected.as_ref();
         let mut system_parts: Vec<&str> = Vec::new();
         let mut contents: Vec<Content> = Vec::new();
-        for msg in messages {
+        for msg in messages.iter() {
             match msg.role.as_str() {
                 "system" => system_parts.push(&msg.content),
                 "user" => contents.push(Content {
                     role: Some("user".to_string()),
-                    parts: build_parts(&msg.content),
+                    parts: build_parts(msg),
                 }),
                 "assistant" => contents.push(Content {
                     role: Some("model".to_string()),
@@ -1149,25 +1163,28 @@ impl GeminiModelProvider {
         Ok((contents, system_instruction))
     }
 
-    async fn chat_with_history_full(
-        &self,
-        messages: &[ChatMessage],
-        model: &str,
-        temperature: Option<f64>,
-    ) -> anyhow::Result<(String, Option<TokenUsage>)> {
-        let (contents, system_instruction) = Self::build_chat_contents(messages, None)?;
-        self.send_generate_content(contents, system_instruction, model, temperature)
-            .await
-    }
-
     fn token_usage_from_metadata(usage: GeminiUsageMetadata) -> Option<TokenUsage> {
-        if usage.prompt_token_count.is_none() && usage.candidates_token_count.is_none() {
+        let sum = |left: Option<u64>, right: Option<u64>| match (left, right) {
+            (None, None) => None,
+            (left, right) => Some(
+                left.unwrap_or_default()
+                    .saturating_add(right.unwrap_or_default()),
+            ),
+        };
+        // Gemini includes cached tokens in promptTokenCount. Its total also
+        // includes tool-use prompts and thinking, outside the two basic counts.
+        let input_tokens = sum(usage.prompt_token_count, usage.tool_use_prompt_token_count);
+        let output_tokens = sum(usage.candidates_token_count, usage.thoughts_token_count);
+        if input_tokens.is_none()
+            && output_tokens.is_none()
+            && usage.cached_content_token_count.is_none()
+        {
             return None;
         }
         Some(TokenUsage {
-            input_tokens: usage.prompt_token_count,
-            output_tokens: usage.candidates_token_count,
-            cached_input_tokens: None,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens: usage.cached_content_token_count,
             cache_creation_input_tokens: None,
         })
     }
@@ -1178,7 +1195,7 @@ impl GeminiModelProvider {
         system_instruction: Option<Content>,
         model: &str,
         temperature: Option<f64>,
-    ) -> anyhow::Result<(String, Option<TokenUsage>)> {
+    ) -> anyhow::Result<ProviderChatResponse> {
         let auth = self.auth.as_ref().ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
@@ -1348,7 +1365,7 @@ impl GeminiModelProvider {
                         .send()
                         .await?;
                 } else {
-                    anyhow::bail!("Gemini API error ({status}): {error_text}");
+                    return Err(super::api_error_from_parts("Gemini", status, &error_text).into());
                 }
             } else if auth.is_oauth()
                 && Self::should_retry_oauth_without_generation_config(status, &error_text)
@@ -1372,7 +1389,7 @@ impl GeminiModelProvider {
                     .send()
                     .await?;
             } else {
-                anyhow::bail!("Gemini API error ({status}): {error_text}");
+                return Err(super::api_error_from_parts("Gemini", status, &error_text).into());
             }
         }
 
@@ -1401,46 +1418,95 @@ impl GeminiModelProvider {
                     .send()
                     .await?;
             } else {
-                anyhow::bail!("Gemini API error ({status}): {error_text}");
+                return Err(super::api_error_from_parts("Gemini", status, &error_text).into());
             }
         }
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Gemini API error ({status}): {error_text}");
-        }
-
-        let result: GenerateContentResponse = response.json().await?;
-        if let Some(err) = &result.error {
-            anyhow::bail!("Gemini API error: {}", err.message);
-        }
-        let result = result.into_effective_response();
-        if let Some(err) = result.error {
-            anyhow::bail!("Gemini API error: {}", err.message);
-        }
-
-        let usage = result
-            .usage_metadata
-            .and_then(Self::token_usage_from_metadata);
-
-        let text = result
-            .candidates
-            .and_then(|c| c.into_iter().next())
-            .and_then(|c| c.content)
-            .and_then(|c| c.effective_text())
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "gemini: empty response text"
-                );
-                anyhow::Error::msg("No response from Gemini")
-            })?;
-
-        Ok((text, usage))
+        decode_generate_content_response(response).await
     }
+}
+
+/// Decode once at the wire boundary, before any public string projection.
+pub(crate) async fn decode_generate_content_response(
+    response: reqwest::Response,
+) -> anyhow::Result<ProviderChatResponse> {
+    use zeroclaw_api::model_provider::ProviderOutputBlock;
+
+    if !response.status().is_success() {
+        return Err(super::api_error("Gemini", response).await);
+    }
+    let result: GenerateContentResponse = response.json().await?;
+    if let Some(error) = &result.error {
+        return Err(crate::dispatch::ProviderProtocolFailure::new(
+            serde_json::json!({"error":error}),
+        )
+        .into());
+    }
+    let result = result.into_effective_response();
+    if let Some(error) = &result.error {
+        return Err(crate::dispatch::ProviderProtocolFailure::new(
+            serde_json::json!({"error":error}),
+        )
+        .into());
+    }
+    let candidate = result
+        .candidates
+        .and_then(|candidates| candidates.into_iter().next())
+        .ok_or_else(|| anyhow::Error::msg("No response from Gemini"))?;
+    let content = candidate
+        .content
+        .ok_or_else(|| anyhow::Error::msg("No response from Gemini"))?;
+    anyhow::ensure!(!content.parts.is_empty(), "No response from Gemini");
+    let mut output_blocks = Vec::new();
+    if let Some(model) = result.model_version {
+        output_blocks.push(ProviderOutputBlock::ProtocolMetadata {
+            metadata: serde_json::json!({"kind":"served_attribution","protocol":"gemini","model":model}),
+        });
+    }
+    if let Some(reason) = candidate.finish_reason {
+        output_blocks.push(ProviderOutputBlock::ProtocolMetadata {
+            metadata: serde_json::json!({"kind":"finish","protocol":"gemini","finish_reason":reason}),
+        });
+    }
+    for part in &content.parts {
+        output_blocks.extend(crate::output::gemini_blocks(part));
+    }
+    let text = output_blocks
+        .iter()
+        .filter_map(|block| match block {
+            ProviderOutputBlock::Text { text } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let thinking = content
+        .parts
+        .iter()
+        .filter(|part| part.get("thought").and_then(serde_json::Value::as_bool) == Some(true))
+        .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>();
+    let tool_calls = output_blocks
+        .iter()
+        .filter_map(|block| match block {
+            ProviderOutputBlock::ToolCall { call } => Some(call.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut response = ProviderChatResponse {
+        text: (!text.is_empty()).then(|| text.concat()),
+        reasoning_content: (!thinking.is_empty()).then(|| thinking.concat()),
+        tool_calls,
+        usage: result
+            .usage_metadata
+            .and_then(GeminiModelProvider::token_usage_from_metadata),
+        output_blocks,
+    };
+    crate::dispatch::capture::observe_adapter_response(&response, false).await?;
+    // Preserve the existing thinking-only display fallback after capture, so
+    // it never manufactures a text observation in the durable trace.
+    if response.text.is_none() {
+        response.text = content.effective_text();
+    }
+    Ok(response)
 }
 
 #[async_trait]
@@ -1473,13 +1539,13 @@ impl ModelProvider for GeminiModelProvider {
 
         let contents = vec![Content {
             role: Some("user".to_string()),
-            parts: build_parts(message),
+            parts: build_parts(&ChatMessage::user(message)),
         }];
 
-        let (text, _usage) = self
+        let response = self
             .send_generate_content(contents, system_instruction, model, temperature)
             .await?;
-        Ok(text)
+        Ok(response.text.unwrap_or_default())
     }
 
     async fn chat_with_history(
@@ -1488,10 +1554,11 @@ impl ModelProvider for GeminiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
-        let (text, _usage) = self
-            .chat_with_history_full(messages, model, temperature)
+        let (contents, system_instruction) = Self::build_chat_contents(messages, None)?;
+        let response = self
+            .send_generate_content(contents, system_instruction, model, temperature)
             .await?;
-        Ok(text)
+        Ok(response.text.unwrap_or_default())
     }
 
     async fn chat(
@@ -1517,15 +1584,8 @@ impl ModelProvider for GeminiModelProvider {
         };
         let (contents, system_instruction) =
             Self::build_chat_contents(request.messages, tool_instructions.as_deref())?;
-        let (text, usage) = self
-            .send_generate_content(contents, system_instruction, model, temperature)
-            .await?;
-        Ok(ProviderChatResponse {
-            text: Some(text),
-            tool_calls: Vec::new(),
-            usage,
-            reasoning_content: None,
-        })
+        self.send_generate_content(contents, system_instruction, model, temperature)
+            .await
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
@@ -2240,7 +2300,7 @@ mod tests {
 
         let response: GenerateContentResponse = serde_json::from_str(json).unwrap();
         assert!(response.candidates.is_some());
-        let text = response
+        let part = response
             .candidates
             .unwrap()
             .into_iter()
@@ -2251,9 +2311,8 @@ mod tests {
             .parts
             .into_iter()
             .next()
-            .unwrap()
-            .text;
-        assert_eq!(text, Some("Hello there!".to_string()));
+            .unwrap();
+        assert_eq!(part["text"], "Hello there!");
     }
 
     #[test]
@@ -2282,7 +2341,7 @@ mod tests {
         }"#;
 
         let response: GenerateContentResponse = serde_json::from_str(json).unwrap();
-        let text = response
+        let part = response
             .into_effective_response()
             .candidates
             .unwrap()
@@ -2294,9 +2353,8 @@ mod tests {
             .parts
             .into_iter()
             .next()
-            .unwrap()
-            .text;
-        assert_eq!(text, Some("Hello from internal".to_string()));
+            .unwrap();
+        assert_eq!(part["text"], "Hello from internal");
     }
 
     // ── Thinking model response tests ──────────────────────────────────────
@@ -2480,6 +2538,7 @@ mod tests {
         let usage = GeminiUsageMetadata {
             prompt_token_count: Some(120),
             candidates_token_count: Some(40),
+            ..Default::default()
         };
 
         let token_usage =
@@ -2495,6 +2554,7 @@ mod tests {
         let usage = GeminiUsageMetadata {
             prompt_token_count: None,
             candidates_token_count: None,
+            ..Default::default()
         };
 
         assert!(GeminiModelProvider::token_usage_from_metadata(usage).is_none());
@@ -2635,7 +2695,7 @@ mod tests {
 
     #[test]
     fn build_parts_plain_text_returns_single_text_part() {
-        let parts = build_parts("Hello, world!");
+        let parts = build_parts(&ChatMessage::user("Hello, world!"));
         assert_eq!(parts.len(), 1);
         assert_eq!(
             serde_json::to_value(&parts[0]).unwrap(),
@@ -2644,8 +2704,98 @@ mod tests {
     }
 
     #[test]
+    fn chat_contents_reads_declared_images_and_keeps_marker_like_body_literal() {
+        let text = "literal [IMAGE:data:image/png;base64,not-an-image]";
+        let image = "data:image/png;base64,cHJvdmlkZXItZml4dHVyZQ==";
+        let message = ChatMessage::user(text).with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: image.into(),
+            },
+        ]);
+        let (contents, _) = GeminiModelProvider::build_chat_contents(&[message], None).unwrap();
+        let wire = serde_json::to_value(&contents).unwrap();
+        assert_eq!(wire[0]["parts"][0]["text"], text);
+        assert_eq!(
+            wire[0]["parts"][1]["inline_data"]["data"],
+            "cHJvdmlkZXItZml4dHVyZQ=="
+        );
+        assert_eq!(wire[0]["parts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn chat_contents_renders_complete_typed_tool_round_without_promoting_body_markers() {
+        use crate::{ToolCall, ToolResultMessage};
+        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+
+        for declared_image in [false, true] {
+            let history = vec![
+                ChatMessage::user("request"),
+                ChatMessage::assistant_tool_calls(
+                    "working",
+                    ["call-1", "call-2"]
+                        .into_iter()
+                        .map(|id| ToolCall {
+                            id: id.into(),
+                            name: "fixture".into(),
+                            arguments: "{}".into(),
+                            extra_content: None,
+                        })
+                        .collect(),
+                    Some("private continuation".into()),
+                ),
+                ChatMessage::tool_result(ToolResultMessage {
+                    tool_call_id: "call-1".into(),
+                    tool_name: "fixture".into(),
+                    content: "first [IMAGE:data:image/png;base64,Qk9EWQ==]".into(),
+                    success: Some(false),
+                    attachments: if declared_image {
+                        vec![AttachmentReference {
+                            kind: AttachmentKind::Image,
+                            target: "data:image/png;base64,cG5n".into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                ChatMessage::tool_result(ToolResultMessage {
+                    tool_call_id: "call-2".into(),
+                    tool_name: "fixture".into(),
+                    content: "second".into(),
+                    success: Some(true),
+                    attachments: Vec::new(),
+                }),
+            ];
+            let original = serde_json::to_value(&history).unwrap();
+            let (contents, _) = GeminiModelProvider::build_chat_contents(&history, None).unwrap();
+            let wire = serde_json::to_value(contents).unwrap();
+            assert_eq!(wire.as_array().unwrap().len(), 3);
+            assert_eq!(wire[1]["role"], "model");
+            assert!(
+                wire[1]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<tool_call>")
+            );
+            assert_eq!(wire[2]["role"], "user");
+            let parts = wire[2]["parts"].as_array().unwrap();
+            let text = parts[0]["text"].as_str().unwrap();
+            assert!(text.contains("first [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+            assert!(text.contains("second"));
+            assert!(text.contains("status=\"error\""));
+            assert!(text.contains("status=\"ok\""));
+            assert_eq!(parts.len(), if declared_image { 2 } else { 1 });
+            if declared_image {
+                assert_eq!(parts[1]["inline_data"]["data"], "cG5n");
+            }
+            assert!(!wire.to_string().contains("private continuation"));
+            assert_eq!(serde_json::to_value(history).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn build_parts_empty_string_returns_single_text_part() {
-        let parts = build_parts("");
+        let parts = build_parts(&ChatMessage::user(""));
         assert_eq!(parts.len(), 1);
         // Falls back to original content when no markers and trimmed is empty
         assert_eq!(
@@ -2656,8 +2806,11 @@ mod tests {
 
     #[test]
     fn build_parts_extracts_data_uri_as_inline_part() {
-        let content = "Check this [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]";
-        let parts = build_parts(content);
+        let message = ChatMessage::user("Check this").with_attachments(vec![zeroclaw_api::media::AttachmentReference {
+            kind: zeroclaw_api::media::AttachmentKind::Image,
+            target: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+        }]);
+        let parts = build_parts(&message);
         assert_eq!(parts.len(), 2);
         // First part is text
         assert_eq!(
@@ -2673,8 +2826,16 @@ mod tests {
 
     #[test]
     fn build_parts_multiple_images() {
-        let content = "Image A: [IMAGE:data:image/png;base64,AAAA] Image B: [IMAGE:data:image/jpeg;base64,BBBB]";
-        let parts = build_parts(content);
+        let message = ChatMessage::user("Compare images A and B").with_attachments(
+            ["data:image/png;base64,AAAA", "data:image/jpeg;base64,BBBB"]
+                .into_iter()
+                .map(|target| zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: target.into(),
+                })
+                .collect(),
+        );
+        let parts = build_parts(&message);
         assert_eq!(parts.len(), 3); // text + 2 images
         // Verify both inline parts
         let inline_parts: Vec<_> = parts
@@ -2685,13 +2846,13 @@ mod tests {
     }
 
     #[test]
-    fn build_parts_ignores_non_data_uri_markers() {
-        // File paths and URLs are not data URIs — build_parts should only
-        // extract data: URIs, leaving non-data markers as stripped text.
+    fn build_parts_preserves_marker_text() {
         let content = "Look [IMAGE:/tmp/photo.png]";
-        let parts = build_parts(content);
-        // parse_image_markers extracts the marker, but build_parts only
-        // converts data: URIs to inline parts. The text remains.
+        let parts = build_parts(&ChatMessage::user(content));
+        assert_eq!(
+            serde_json::to_value(&parts[0]).unwrap(),
+            serde_json::json!({"text": content})
+        );
         for part in &parts {
             assert!(matches!(part, Part::Text { .. }));
         }
@@ -2699,9 +2860,13 @@ mod tests {
 
     #[test]
     fn build_parts_image_only_still_produces_inline_part() {
-        let content = "[IMAGE:data:image/gif;base64,R0lGODlh]";
-        let parts = build_parts(content);
-        // Should have just the inline part (text is empty after marker removal)
+        let message = ChatMessage::user("").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "data:image/gif;base64,R0lGODlh".into(),
+            },
+        ]);
+        let parts = build_parts(&message);
         assert_eq!(parts.len(), 1);
         assert!(matches!(&parts[0], Part::Inline { .. }));
     }
@@ -2712,7 +2877,12 @@ mod tests {
     fn chat_with_history_maps_roles_correctly() {
         let messages = vec![
             ChatMessage::system("You are helpful"),
-            ChatMessage::user("Hello [IMAGE:data:image/png;base64,AA==]"),
+            ChatMessage::user("Hello").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,AA==".to_string(),
+                },
+            ]),
         ];
 
         let (contents, system_instruction) =

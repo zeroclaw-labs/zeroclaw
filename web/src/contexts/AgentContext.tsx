@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import type {
   ApprovalDecision,
+  AttachmentReference,
   PendingApproval,
   SessionMessagesResponse,
   SessionStateResponse,
@@ -67,6 +68,8 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'agent';
   content: string;
+  attachments?: AttachmentReference[];
+  fileIds?: string[];
   thinking?: string;
   markdown?: boolean;
   toolCall?: ToolCallInfo;
@@ -90,7 +93,7 @@ export interface ChatMessage {
 
 export interface AgentContextValue {
   messages: ChatMessage[];
-  sendMessage: (content: string) => void;
+  sendMessage: (content: string, attachments?: AttachmentReference[]) => void;
   /** Ready to send; a per-socket conversation first waits for `session_start`. */
   connected: boolean;
   /** The gateway refused this conversation at the account's conversation limit;
@@ -244,7 +247,7 @@ export interface SessionSocket {
   connect(): void;
   disconnect(): void;
   readonly connected: boolean;
-  sendMessage(content: string): void;
+  sendMessage(content: string, attachments?: AttachmentReference[]): void;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
 }
 
@@ -258,7 +261,7 @@ export interface AgentSessionRuntime {
   /** Whether the session's turn is still running on the gateway. */
   getState(sessionId: string, signal?: AbortSignal): Promise<SessionStateResponse>;
   delete(sessionId: string): Promise<{ deleted: boolean }>;
-  rename(sessionId: string, name: string): Promise<{ session_id: string; name: string }>;
+  rename(sessionId: string, name: string): Promise<{ session_id: string; title: string }>;
   mintId(): string;
 }
 
@@ -1404,7 +1407,7 @@ export function AgentProvider({
     };
   }, [modelInfoVersion, agentAlias]);
 
-  const sendMessage = useCallback((content: string) => {
+  const sendMessage = useCallback((content: string, attachments: AttachmentReference[] = []) => {
     if (perSocket && pendingSendRef.current !== null) return;
     if (perSocket && !wsRef.current?.connected) {
       // No conversation is open: this message starts one on a new socket.
@@ -1428,7 +1431,7 @@ export function AgentProvider({
     }
     if (!wsRef.current?.connected) return;
     try {
-      wsRef.current.sendMessage(content);
+      wsRef.current.sendMessage(content, attachments);
 
       setTyping(true);
       foldTurnStream({ type: 'turn_start' });
@@ -1439,6 +1442,7 @@ export function AgentProvider({
           id: generateUUID(),
           role: 'user',
           content,
+          attachments,
           timestamp: new Date(),
           local: true,
         },

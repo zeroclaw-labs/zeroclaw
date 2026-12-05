@@ -7,6 +7,7 @@ pub mod auth;
 pub mod azure_openai;
 pub mod bedrock;
 pub mod catalog;
+mod cli_output;
 pub mod compatible;
 pub mod copilot;
 pub mod decision;
@@ -15,6 +16,7 @@ pub mod embedding;
 pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
+mod message_time;
 pub mod transcription;
 pub mod tts;
 pub mod turn_accounting;
@@ -31,12 +33,14 @@ pub mod openai_codex;
 pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
+mod output;
 pub mod pricing;
 pub mod reliable;
 pub mod router;
 pub mod safeguard_notice;
 pub(crate) mod stream_guard;
 pub mod telnyx;
+mod tool_protocol;
 pub mod traits;
 pub mod vision_override;
 
@@ -91,7 +95,6 @@ pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&trait
             })
         })
 }
-mod request_payload;
 
 #[cfg(test)]
 pub(crate) static RUNTIME_PROXY_TEST_LOCK: tokio::sync::Mutex<()> =
@@ -124,7 +127,7 @@ impl Drop for RuntimeProxyTestGuard {
 
 pub use traits::{
     ChatMessage, ChatRequest, ChatResponse, ConversationMessage, ModelProvider,
-    ProviderCapabilityError, ToolCall, ToolResultMessage, durable_chat_messages,
+    ProviderCapabilityError, ToolCall, ToolResultMessage,
 };
 
 use reliable::{ReliableModelProvider, ReliableModelProviderEntry};
@@ -791,8 +794,8 @@ pub struct ModelProviderRuntimeOptions {
     pub tls_ca_cert_path: Option<String>,
     /// The configured `[multimodal]` policy.
     ///
-    /// Providers normalize image markers on their own boundary (a channel can
-    /// call `chat` with raw `[IMAGE:<path>]` markers that never passed through
+    /// Providers normalize image references on their own boundary (a channel can
+    /// call `chat` with raw image references that never passed through
     /// the runtime), and that normalization now decodes pixels and applies
     /// `max_images` / `max_image_size_mb`. Carrying the configured policy here
     /// keeps that second pass on the same rules the runtime already applied,
@@ -801,9 +804,9 @@ pub struct ModelProviderRuntimeOptions {
     pub multimodal: zeroclaw_config::schema::MultimodalConfig,
     /// Installation-level translation rules for standalone provider image fetches.
     pub nat64_prefixes: Vec<String>,
-    /// How compatible chat-completions providers handle images a native
-    /// role=`tool` result declared in its `attachments` array; legacy tool
-    /// results (no array key) pass verbatim under both settings.
+    /// How compatible chat-completions providers handle images a structured
+    /// role=`tool` result declares in its `attachments` array; results without
+    /// attachments pass their text verbatim under both settings.
     pub tool_result_image_policy: zeroclaw_config::schema::ToolResultImagePolicy,
 }
 
@@ -1218,14 +1221,28 @@ pub(crate) fn stream_idle_error_message(
     }
 }
 
-/// Build a sanitized model_provider error from a failed HTTP response.
+pub(crate) fn stream_read_error(
+    error: &reqwest::Error,
+    idle_timeout: StreamIdleBound,
+) -> traits::StreamError {
+    let message = stream_idle_error_message(error, idle_timeout);
+    if error.is_timeout() {
+        traits::StreamError::ResponseTimeout(message)
+    } else {
+        traits::StreamError::Http(message)
+    }
+}
+
 pub async fn api_error(model_provider: &str, response: reqwest::Response) -> anyhow::Error {
-    let status = response.status();
+    let mut failure = dispatch::ProviderHttpFailure::from_response(model_provider, &response);
     let body = response
         .text()
         .await
         .unwrap_or_else(|_| "<failed to read model_provider error body>".to_string());
-    api_error_from_parts(model_provider, status, &body)
+    let observed = api_error_from_parts(model_provider, failure.status, &body);
+    failure.detail = observed.detail;
+    failure.provider_error_code = observed.provider_error_code;
+    failure.into()
 }
 
 /// Build a sanitized model_provider error after a caller has already consumed
@@ -1234,7 +1251,7 @@ pub(crate) fn api_error_from_parts(
     model_provider: &str,
     status: reqwest::StatusCode,
     body: &str,
-) -> anyhow::Error {
+) -> dispatch::ProviderHttpFailure {
     let sanitized = sanitize_api_error(body);
     ::zeroclaw_log::record!(
         ERROR,
@@ -1247,9 +1264,74 @@ pub(crate) fn api_error_from_parts(
             })),
         "providers: API error"
     );
-    anyhow::Error::msg(format!(
-        "{model_provider} API error ({status}): {sanitized}"
-    ))
+    dispatch::ProviderHttpFailure {
+        provider_ref: model_provider.into(),
+        status,
+        detail: sanitized,
+        provider_error_code: dispatch::http_error_code(body),
+        request_id: None,
+        retry_after: None,
+    }
+}
+
+#[cfg(test)]
+mod http_failure_tests {
+    use super::{api_error, api_error_from_parts, dispatch::ProviderHttpFailure};
+
+    #[test]
+    fn classified_parts_preserve_existing_status_reason_and_display() {
+        let failure =
+            api_error_from_parts("fixture", reqwest::StatusCode::TOO_MANY_REQUESTS, "limited");
+        assert_eq!(failure.status(), 429);
+        assert_eq!(failure.request_id(), None);
+        assert_eq!(failure.retry_after(), None);
+        assert_eq!(
+            failure.to_string(),
+            "fixture API error (429 Too Many Requests): limited"
+        );
+    }
+
+    #[tokio::test]
+    async fn classified_response_retains_selected_metadata_without_changing_display() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("x-request-id", "request-primary")
+                    .insert_header("request-id", "request-secondary")
+                    .insert_header("x-goog-request-id", "request-fallback")
+                    .insert_header("retry-after", "15")
+                    .insert_header("authorization", "Bearer fixture-only")
+                    .set_body_string("limited"),
+            )
+            .mount(&server)
+            .await;
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(server.uri())
+            .send()
+            .await
+            .unwrap();
+        let error = api_error("fixture", response).await;
+        let failure = error.downcast_ref::<ProviderHttpFailure>().unwrap();
+        assert!(
+            error
+                .downcast_ref::<crate::reliable::ProviderHttpError>()
+                .is_some()
+        );
+        assert_eq!(failure.status(), 429);
+        assert_eq!(failure.request_id(), Some("request-primary"));
+        assert_eq!(failure.retry_after(), Some("15"));
+        assert_eq!(
+            error.to_string(),
+            "fixture API error (429 Too Many Requests): limited"
+        );
+    }
 }
 
 /// Resolve API key for a model_provider from the typed alias config/override.
@@ -1934,7 +2016,9 @@ pub fn provider_runtime_options_for_bare_family(
     }
 }
 
-fn create_resilient_model_provider_from_ref_with_model_override(
+/// Build a profile's reliability chain with an explicit primary model pin.
+/// Fallback entries retain their own configured models and credentials.
+pub fn create_resilient_model_provider_from_ref_with_model_override(
     config: &zeroclaw_config::schema::Config,
     name: &str,
     api_key: Option<&str>,
@@ -3114,7 +3198,7 @@ mod tests {
             Some(&ModelProviderConfig::default()),
         );
 
-        // Operator limits must reach the adapter that expands `[IMAGE:...]`
+        // Operator limits must reach the adapter that expands image references
         // markers; library defaults here mean the section is inert.
         assert_eq!(opts.nat64_prefixes, config.security.nat64_prefixes);
         assert_eq!(
@@ -4166,22 +4250,23 @@ mod tests {
             0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
-        let mut markers = Vec::new();
+        let mut prompts = Vec::new();
         for index in 0..2 {
             let path = temp.path().join(format!("bare-{index}.png"));
             std::fs::write(&path, DECODABLE_PNG).unwrap();
-            markers.push(format!("[IMAGE:{}]", path.display()));
+            prompts.push(ChatMessage::user("look").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: path.display().to_string(),
+                },
+            ]));
         }
         // One image per message: `trim_old_images` evicts whole messages, so
         // co-locating both would measure that eviction granularity instead of
         // whether the operator policy reached this adapter at all.
-        let prompts: Vec<String> = markers
-            .iter()
-            .map(|marker| format!("look {marker}"))
-            .collect();
 
         // Same server, same ref, same messages; only the operator policy differs.
-        let outbound_images = |max_images: usize, prompts: Vec<String>| async move {
+        let outbound_images = |max_images: usize, messages: Vec<ChatMessage>| async move {
             let capture: Capture = Arc::new(Mutex::new(None));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -4203,7 +4288,6 @@ mod tests {
             )
             .expect("bare custom:<url> ref builds a provider");
 
-            let messages: Vec<ChatMessage> = prompts.into_iter().map(ChatMessage::user).collect();
             let _ = resolved
                 .provider
                 .chat(
