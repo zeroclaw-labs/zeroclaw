@@ -350,6 +350,7 @@ pub(crate) async fn call_provider(
                                     tool_calls: streamed.tool_calls,
                                     usage: streamed.usage,
                                     reasoning_content,
+                                    output_blocks: Vec::new(),
                                 }),
                                 streamed.forwarded_live_deltas,
                                 streamed.suppressed_protocol,
@@ -1566,6 +1567,7 @@ mod streaming_fallback_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1630,6 +1632,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1648,10 +1651,12 @@ mod streaming_fallback_tests {
                 Ok(StreamEvent::PreExecutedToolCall {
                     name: "provider_tool".to_string(),
                     args: "{}".to_string(),
+                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::PreExecutedToolResult {
                     name: "provider_tool".to_string(),
                     output: "completed".to_string(),
+                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::Final),
             ]))
@@ -1687,6 +1692,7 @@ mod streaming_fallback_tests {
                         cache_creation_input_tokens: None,
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             std::future::pending::<Result<ChatResponse>>().await
@@ -1718,6 +1724,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1779,6 +1786,7 @@ mod streaming_fallback_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1807,6 +1815,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1855,6 +1864,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -2861,6 +2871,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -2975,6 +2986,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -3777,6 +3789,7 @@ mod streaming_fallback_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -3843,6 +3856,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 

@@ -78,6 +78,7 @@ const DUPLICATE_TOOL_RESULT_PREFIX: &str = "[duplicate result for tool call";
 /// wrapped payload. See [`AnthropicModelProvider::residual_payload_end`].
 const WRAPPED_BASE64_WIDTH_MIN: usize = 16;
 
+#[cfg(test)]
 use crate::stream_guard::AbortOnDrop;
 use std::borrow::Cow;
 
@@ -286,6 +287,18 @@ const ANTHROPIC_OAUTH_BETA_FEATURES: &str =
 /// (`thinking.display` controls omitted/updates/summarized thinking blocks).
 const ANTHROPIC_THINKING_DISPLAY_BETA: &str = "thinking-display-updates-2026-08-18";
 
+pub(crate) const SIGNED_REPLAY_REPRESENTATION: &str = "anthropic.signed_replay";
+
+fn signed_replay_block(payload: &str) -> StreamEvent {
+    StreamEvent::OutputBlock(
+        zeroclaw_api::model_provider::ProviderOutputBlock::Reasoning {
+            representation: SIGNED_REPLAY_REPRESENTATION.into(),
+            bytes: payload.as_bytes().to_vec(),
+            replay_requirement: "provider_defined".into(),
+        },
+    )
+}
+
 /// Flush an in-flight streaming thinking block as a durable reasoning chunk.
 ///
 /// Emits the accumulated `{"thinking":..,"signature":..}` JSON object in the
@@ -319,6 +332,10 @@ async fn flush_streaming_thinking_block(
     payload
         .push_str(&serde_json::json!({ "thinking": thinking, "signature": signature }).to_string());
     *reasoning_block_emitted = true;
+    if tx.send(Ok(signed_replay_block(&payload))).await.is_err() {
+        return false;
+    }
+    // Legacy consumers still assemble continuation from this projection.
     tx.send(Ok(StreamEvent::ReasoningFinalized(payload)))
         .await
         .is_ok()
@@ -685,6 +702,8 @@ struct SystemBlock {
 #[derive(Debug, Deserialize)]
 struct NativeChatResponse {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     content: Vec<NativeContentIn>,
     #[serde(default)]
     usage: Option<AnthropicUsage>,
@@ -750,6 +769,8 @@ struct AnthropicUsageIteration {
 
 #[derive(Debug, Deserialize)]
 struct NativeContentIn {
+    #[serde(flatten)]
+    content_extensions: serde_json::Map<String, serde_json::Value>,
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -2321,6 +2342,54 @@ impl AnthropicModelProvider {
         let stop_reason = response.stop_reason.as_deref().unwrap_or("unknown");
         let content_block_count = response.content.len();
         let mut content_block_types = Vec::with_capacity(content_block_count);
+        let mut output_blocks: Vec<_> = response
+            .content
+            .iter()
+            .enumerate()
+            .flat_map(|(index, block)| {
+                // NativeContentIn contains content fields only, never headers.
+                let mut value = block.content_extensions.clone();
+                value.insert("type".into(), serde_json::json!(block.kind));
+                for (key, field) in [
+                    ("text", &block.text),
+                    ("thinking", &block.thinking),
+                    ("signature", &block.signature),
+                    ("id", &block.id),
+                    ("name", &block.name),
+                ] {
+                    if let Some(field) = field {
+                        value.insert(key.into(), serde_json::json!(field));
+                    }
+                }
+                if let Some(input) = &block.input {
+                    value.insert("input".into(), input.clone());
+                }
+                let mut blocks = crate::output::content_blocks(&serde_json::Value::Object(value));
+                for block in &mut blocks {
+                    if let zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                        metadata,
+                    } = block
+                    {
+                        metadata["position"] =
+                            serde_json::json!({"output_index":0,"content_index":index});
+                    }
+                }
+                blocks
+            })
+            .collect();
+        if let Some(id) = &response.id {
+            output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"provider_item","type_name":"message","position":{"output_index":0,"content_index":null},"fields":{"id":id}}),
+            });
+        }
+        if let Some(model) = &response.model {
+            output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {metadata:serde_json::json!({"kind":"served_attribution","protocol":"anthropic","model":model})});
+        }
+        if let Some(reason) = &response.stop_reason {
+            output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"finish", "protocol":"anthropic", "stop_reason":reason}),
+            });
+        }
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
         let mut tool_calls = Vec::new();
@@ -2354,6 +2423,17 @@ impl AnthropicModelProvider {
                         thinking_parts.push(json_block.to_string());
                     }
                 }
+                "redacted_thinking" => {
+                    if let Some(data) = block
+                        .content_extensions
+                        .get("data")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        thinking_parts.push(
+                            serde_json::json!({"type":"redacted_thinking","data":data}).to_string(),
+                        );
+                    }
+                }
                 "tool_use" => {
                     let name = block.name.unwrap_or_default();
                     if !name.is_empty() {
@@ -2380,6 +2460,7 @@ impl AnthropicModelProvider {
         };
 
         let parsed = ProviderChatResponse {
+            output_blocks,
             text: if text_parts.is_empty() {
                 None
             } else {
@@ -2735,9 +2816,17 @@ impl AnthropicModelProvider {
                             })),
                         "stream: SSE read error — aborting stream"
                     );
-                    let _ = tx
-                        .send(Err(StreamError::Http(format!("SSE read error: {err}"))))
-                        .await;
+                    let timed_out = err.kind() == std::io::ErrorKind::TimedOut
+                        || err
+                            .get_ref()
+                            .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                            .is_some_and(reqwest::Error::is_timeout);
+                    let failure = if timed_out {
+                        StreamError::ResponseTimeout(format!("SSE read error: {err}"))
+                    } else {
+                        StreamError::Io(err)
+                    };
+                    let _ = tx.send(Err(failure)).await;
                     return;
                 }
             };
@@ -2749,7 +2838,10 @@ impl AnthropicModelProvider {
 
             let event: serde_json::Value = match serde_json::from_str(json_str) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(error) => {
+                    let _ = tx.send(Err(StreamError::Json(error))).await;
+                    return;
+                }
             };
 
             let event_type = event
@@ -2759,11 +2851,23 @@ impl AnthropicModelProvider {
 
             match event_type {
                 "message_start" => {
+                    if let Some(id) = event.pointer("/message/id").and_then(serde_json::Value::as_str)
+                        && tx.send(Ok(StreamEvent::ProtocolMetadata(serde_json::json!({"kind":"provider_item","type_name":"message","position":{"output_index":0,"content_index":null},"fields":{"id":id}})))).await.is_err() {
+                        return;
+                    }
                     let model = event
                         .get("message")
                         .and_then(|m| m.get("model"))
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
+                    if let Some(model) = event
+                        .get("message")
+                        .and_then(|m| m.get("model"))
+                        .and_then(serde_json::Value::as_str)
+                        && tx.send(Ok(StreamEvent::ProtocolMetadata(serde_json::json!({"kind":"served_attribution","protocol":"anthropic","model":model})))).await.is_err()
+                    {
+                        return;
+                    }
                     let usage = event.get("message").and_then(|m| m.get("usage"));
                     let observed_input = usage
                         .and_then(|u| u.get("input_tokens"))
@@ -2817,6 +2921,46 @@ impl AnthropicModelProvider {
                         {
                             return;
                         }
+                        if !matches!(block_type, "text" | "thinking" | "tool_use")
+                            && tx
+                                .send(Ok(StreamEvent::OutputBlock(crate::output::content_block(
+                                    block,
+                                ))))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                        if let Some(
+                            zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                                mut metadata,
+                            },
+                        ) = crate::output::content_metadata(block)
+                        {
+                            metadata["position"] = serde_json::json!({"output_index":0,"content_index":event.get("index")});
+                            if tx
+                                .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if block_type == "redacted_thinking" {
+                            let mut payload = String::new();
+                            if reasoning_block_emitted {
+                                payload.push('\n');
+                            }
+                            payload.push_str(&block.to_string());
+                            reasoning_block_emitted = true;
+                            if tx
+                                .send(Ok(StreamEvent::ReasoningFinalized(payload)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
                         if block_type == "thinking" {
                             thinking_block_active = true;
                             thinking_text.clear();
@@ -2853,6 +2997,15 @@ impl AnthropicModelProvider {
                             .get("type")
                             .and_then(|t| t.as_str())
                             .unwrap_or_default();
+                        if !matches!(delta_type, "text_delta" | "thinking_delta")
+                            && tx.send(Ok(StreamEvent::ProtocolMetadata(serde_json::json!({
+                                "kind":"partial_content", "protocol":"anthropic",
+                                "component":if delta_type == "signature_delta" {"reasoning"} else {"opaque"},
+                                "type_name":delta_type, "activity":event,
+                            })))).await.is_err()
+                        {
+                            return;
+                        }
                         match delta_type {
                             "text_delta" => {
                                 if let Some(text) = delta.get("text").and_then(|t| t.as_str())
@@ -2876,8 +3029,8 @@ impl AnthropicModelProvider {
                             }
                             "thinking_delta" => {
                                 if let Some(text) = delta.get("thinking").and_then(|t| t.as_str()) {
-                                    // Transient, human-readable progress: goes
-                                    // to the UI immediately, never persisted.
+                                    // Readable progress is separate from signed replay
+                                    // content; native capture checkpoints it before UI delivery.
                                     if !text.is_empty()
                                         && tx
                                             .send(Ok(StreamEvent::ThinkingDelta(text.to_string())))
@@ -2931,6 +3084,16 @@ impl AnthropicModelProvider {
                         .and_then(|d| d.get("stop_reason"))
                         .and_then(|s| s.as_str())
                         .unwrap_or("none");
+                    if stop_reason != "none"
+                        && tx
+                            .send(Ok(StreamEvent::ProtocolMetadata(serde_json::json!({
+                                "kind":"finish", "protocol":"anthropic", "stop_reason":stop_reason
+                            }))))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
                     if stop_reason != "none" && collect_debug_metadata {
                         last_stop_reason = Some(stop_reason.to_string());
                     }
@@ -3056,19 +3219,10 @@ impl AnthropicModelProvider {
                     return;
                 }
                 "error" => {
-                    let error = event.get("error");
-                    let msg = error
-                        .and_then(|e| e.get("message"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("unknown streaming error");
-                    // Carry the machine-readable type (`overloaded_error`,
-                    // `rate_limit_error`, ...) so downstream retry
-                    // classification can match on it.
-                    let msg = match error.and_then(|e| e.get("type")).and_then(|t| t.as_str()) {
-                        Some(error_type) => format!("{error_type}: {msg}"),
-                        None => msg.to_string(),
-                    };
-                    let _ = tx.send(Err(StreamError::ModelProvider(msg))).await;
+                    let failure = crate::dispatch::ProviderProtocolFailure::new(event);
+                    let _ = tx
+                        .send(Err(StreamError::ProtocolFailure(Box::new(failure))))
+                        .await;
                     return;
                 }
                 _ => {}
@@ -3175,12 +3329,7 @@ impl ModelProvider for AnthropicModelProvider {
         let response = request.send().await?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error = super::api_error("Anthropic", response).await;
-            return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
-                status,
-                error.to_string(),
-            )));
+            return Err(super::api_error("Anthropic", response).await);
         }
 
         let chat_response: NativeChatResponse = response.json().await?;
@@ -3337,12 +3486,7 @@ impl ModelProvider for AnthropicModelProvider {
             .send()
             .await?;
         if !response.status().is_success() {
-            let status = response.status();
-            let error = super::api_error("Anthropic", response).await;
-            return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
-                status,
-                error.to_string(),
-            )));
+            return Err(super::api_error("Anthropic", response).await);
         }
 
         let native_response: NativeChatResponse = response.json().await?;
@@ -3604,6 +3748,8 @@ impl ModelProvider for AnthropicModelProvider {
                     // the redirect limit.
                     if e.is_connect() {
                         StreamError::ConnectFailed(e.to_string())
+                    } else if e.is_timeout() {
+                        StreamError::ResponseTimeout(e.to_string())
                     } else {
                         StreamError::Http(e.to_string())
                     }
@@ -3622,7 +3768,7 @@ impl ModelProvider for AnthropicModelProvider {
                 let parsed: NativeChatResponse = response
                     .json()
                     .await
-                    .map_err(|e| StreamError::ModelProvider(format!("response decode: {e}")))?;
+                    .map_err(|e| StreamError::ProtocolFailure(Box::new(e)))?;
                 commit_safeguard_fallback(None);
                 Self::record_response_transformations(&parsed);
                 Self::check_refusal(&parsed, &requested_model)
@@ -3636,26 +3782,76 @@ impl ModelProvider for AnthropicModelProvider {
             })
             .flat_map(|result| match result {
                 Ok(resp) => {
+                    use zeroclaw_api::model_provider::ProviderOutputBlock;
                     let mut events: Vec<StreamResult<StreamEvent>> = Vec::new();
-                    if let Some(rc) = resp.reasoning_content {
-                        // Readable thinking progress (transient): the raw
-                        // text without the signed JSON envelope. Visible
-                        // thinking must never carry the signature payload.
-                        for part in rc.split('\n') {
-                            if let Ok(block) = serde_json::from_str::<serde_json::Value>(part)
-                                && let Some(text) = block.get("thinking").and_then(|t| t.as_str())
-                                && !text.is_empty()
-                            {
-                                events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
+                    let mut reasoning_emitted = false;
+                    for block in resp.output_blocks {
+                        match block {
+                            ProviderOutputBlock::Text { text } => {
+                                if !text.is_empty() {
+                                    events
+                                        .push(Ok(StreamEvent::TextDelta(StreamChunk::delta(text))));
+                                }
                             }
+                            ProviderOutputBlock::ToolCall { call } => {
+                                events.push(Ok(StreamEvent::ToolCall(call)));
+                            }
+                            ProviderOutputBlock::Reasoning {
+                                ref representation,
+                                ref bytes,
+                                ..
+                            } if matches!(
+                                representation.as_str(),
+                                "thinking" | "redacted_thinking"
+                            ) =>
+                            {
+                                let value: serde_json::Value = match serde_json::from_slice(bytes) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        return stream::iter(vec![Err(StreamError::Json(error))]);
+                                    }
+                                };
+                                if representation == "redacted_thinking" {
+                                    let mut payload = String::new();
+                                    if reasoning_emitted {
+                                        payload.push('\n');
+                                    }
+                                    payload.push_str(&value.to_string());
+                                    reasoning_emitted = true;
+                                    events.push(Ok(StreamEvent::OutputBlock(block)));
+                                    events.push(Ok(StreamEvent::ReasoningFinalized(payload)));
+                                    continue;
+                                }
+                                let thinking = value
+                                    .get("thinking")
+                                    .or_else(|| value.get("text"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                let signature = value
+                                    .get("signature")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("");
+                                if thinking.is_empty() && signature.is_empty() {
+                                    events.push(Ok(StreamEvent::OutputBlock(block)));
+                                    continue;
+                                }
+                                if !thinking.is_empty() {
+                                    events.push(Ok(StreamEvent::ThinkingDelta(thinking.into())));
+                                }
+                                let mut payload = String::new();
+                                if reasoning_emitted {
+                                    payload.push('\n');
+                                }
+                                payload.push_str(
+                                    &serde_json::json!({"thinking":thinking,"signature":signature})
+                                        .to_string(),
+                                );
+                                reasoning_emitted = true;
+                                events.push(Ok(signed_replay_block(&payload)));
+                                events.push(Ok(StreamEvent::ReasoningFinalized(payload)));
+                            }
+                            block => events.push(Ok(StreamEvent::OutputBlock(block))),
                         }
-                        events.push(Ok(StreamEvent::ReasoningFinalized(rc)));
-                    }
-                    if let Some(text) = resp.text.filter(|t| !t.is_empty()) {
-                        events.push(Ok(StreamEvent::TextDelta(StreamChunk::delta(text))));
-                    }
-                    for tc in resp.tool_calls {
-                        events.push(Ok(StreamEvent::ToolCall(tc)));
                     }
                     if let Some(usage) = resp.usage {
                         events.push(Ok(StreamEvent::Usage(usage)));
@@ -3728,7 +3924,7 @@ impl ModelProvider for AnthropicModelProvider {
             "stream: spawning detached Anthropic SSE parser task"
         );
 
-        let parser_handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = async move {
             let mut req = client
                 .post(&url)
                 .header("anthropic-version", "2023-06-01")
@@ -3758,6 +3954,8 @@ impl ModelProvider for AnthropicModelProvider {
                     // unclassified Http form.
                     let error = if e.is_connect() {
                         StreamError::ConnectFailed(super::format_error_chain(&e))
+                    } else if e.is_timeout() {
+                        StreamError::ResponseTimeout(super::format_error_chain(&e))
                     } else {
                         StreamError::Http(super::format_error_chain(&e))
                     };
@@ -3766,7 +3964,7 @@ impl ModelProvider for AnthropicModelProvider {
                 }
                 Err(_) => {
                     let _ = tx
-                        .send(Err(StreamError::Http(format!(
+                        .send(Err(StreamError::ResponseTimeout(format!(
                             "streaming response headers not received within {}s",
                             phase_timeout.as_secs()
                         ))))
@@ -3795,17 +3993,9 @@ impl ModelProvider for AnthropicModelProvider {
             }
 
             Self::parse_anthropic_sse(response, &tx, &requested_model).await;
-        });
+        };
 
-        // The guard travels inside the unfold state so it is dropped at the
-        // exact moment the consumer drops the stream — turning a turn cancel
-        // (or normal completion) into an immediate parser-task abort instead
-        // of a leaked socket that lingers until STREAM_IDLE_TIMEOUT.
-        let guard = AbortOnDrop::new(parser_handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 }
 
@@ -3825,6 +4015,44 @@ impl ::zeroclaw_api::attribution::Attributable for AnthropicModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sse_reader_retains_partial_output_and_distinguishes_read_timeout() {
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            let frame = b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n";
+            let chunks = futures_util::stream::iter([
+                Ok::<_, std::io::Error>(&frame[..]),
+                Err(std::io::Error::new(kind, "fixture read fault")),
+            ]);
+            let reader = tokio_util::io::StreamReader::new(chunks);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            AnthropicModelProvider::parse_anthropic_sse_from_reader(reader, &tx, "fixture").await;
+            assert!(
+                matches!(rx.recv().await, Some(Ok(StreamEvent::TextDelta(chunk)))
+                if chunk.delta == "partial")
+            );
+            let error = rx
+                .recv()
+                .await
+                .expect("read failure")
+                .expect_err("typed failure");
+            if kind == std::io::ErrorKind::TimedOut {
+                assert!(matches!(error, StreamError::ResponseTimeout(message)
+                    if message.contains("fixture read fault")));
+            } else {
+                assert!(matches!(error, StreamError::Io(error)
+                    if error.kind() == kind && error.to_string() == "fixture read fault"));
+            }
+            drop(tx);
+            assert!(
+                rx.recv().await.is_none(),
+                "read failure must not emit Final"
+            );
+        }
+    }
     use crate::auth::anthropic_token::{AnthropicAuthKind, detect_auth_kind};
     use crate::safeguard_notice::{scope_safeguard_fallback, take_last_safeguard_fallback};
 
@@ -4159,11 +4387,14 @@ data: {\"type\":\"message_stop\"}\n\n"
             .map(|e| match e.as_ref() {
                 Ok(StreamEvent::TextDelta(_)) => "text",
                 Ok(StreamEvent::ThinkingDelta(_)) => "thinking",
+                Ok(StreamEvent::OutputBlock(_)) => "output_block",
                 Ok(StreamEvent::ReasoningFinalized(_)) => "reasoning_final",
                 Ok(StreamEvent::ToolCall(_)) => "tool_call",
                 Ok(StreamEvent::PreExecutedToolCall { .. }) => "pre_tool_call",
                 Ok(StreamEvent::PreExecutedToolResult { .. }) => "pre_tool_result",
                 Ok(StreamEvent::Usage(_)) => "usage",
+                Ok(StreamEvent::ProtocolMetadata(_)) => "protocol_metadata",
+                Ok(StreamEvent::ContentPosition(_)) => "content_position",
                 Ok(StreamEvent::Final) => "final",
                 Err(_) => "err",
             })
@@ -4232,13 +4463,14 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
             }
         }
         match last_err.expect("error frame must emit a StreamError") {
-            StreamError::ModelProvider(msg) => {
+            StreamError::ProtocolFailure(cause) => {
                 assert_eq!(
-                    msg, "overloaded_error: Overloaded",
+                    cause.to_string(),
+                    "overloaded_error: Overloaded",
                     "the machine-readable type must prefix the message so retry classification can match it"
                 );
             }
-            other => panic!("expected ModelProvider error, got {other:?}"),
+            other => panic!("expected protocol failure, got {other:?}"),
         }
     }
 
@@ -4262,13 +4494,14 @@ data: {\"type\":\"error\",\"error\":{\"message\":\"Overloaded\"}}\n\n";
             }
         }
         match last_err.expect("error frame must emit a StreamError") {
-            StreamError::ModelProvider(msg) => {
+            StreamError::ProtocolFailure(cause) => {
                 assert_eq!(
-                    msg, "Overloaded",
+                    cause.to_string(),
+                    "Overloaded",
                     "message must be unchanged when the type is absent"
                 );
             }
-            other => panic!("expected ModelProvider error, got {other:?}"),
+            other => panic!("expected protocol failure, got {other:?}"),
         }
     }
 
@@ -4453,7 +4686,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
         assert!(!saw_final, "truncated stream must not emit Final");
         let err = last_err.expect("truncated stream must emit a StreamError");
         assert!(
-            matches!(err, StreamError::Http(ref m) if m.contains("truncated")),
+            matches!(err, StreamError::MissingFinal(ref signal) if signal == "message_stop"),
             "expected truncation error, got: {err:?}"
         );
     }
@@ -5424,14 +5657,8 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn should_cache_conversation_short() {
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "System prompt".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
+            ChatMessage::system("System prompt".to_string()),
+            ChatMessage::user("Hello".to_string()),
         ];
         // Only 1 non-system message — should not cache
         assert!(!AnthropicModelProvider::should_cache_conversation(
@@ -5441,15 +5668,12 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn should_cache_conversation_long() {
-        let mut messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: "System prompt".to_string(),
-        }];
+        let mut messages = vec![ChatMessage::system("System prompt".to_string())];
         // Add 3 non-system messages
         for i in 0..3 {
             messages.push(ChatMessage {
                 role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
-                content: format!("Message {i}"),
+                ..ChatMessage::user(format!("Message {i}"))
             });
         }
         assert!(AnthropicModelProvider::should_cache_conversation(&messages));
@@ -5457,10 +5681,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn should_cache_conversation_boundary() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Hello".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("Hello".to_string())];
         // Exactly 1 non-system message — should not cache
         assert!(!AnthropicModelProvider::should_cache_conversation(
             &messages
@@ -5468,14 +5689,8 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         // Add one more to cross boundary (>1)
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Hi".to_string(),
-            },
+            ChatMessage::user("Hello".to_string()),
+            ChatMessage::assistant("Hi".to_string()),
         ];
         assert!(AnthropicModelProvider::should_cache_conversation(&messages));
     }
@@ -5921,10 +6136,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn convert_messages_small_system_prompt_uses_blocks_with_cache() {
-        let messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: "Short system prompt".to_string(),
-        }];
+        let messages = vec![ChatMessage::system("Short system prompt".to_string())];
 
         let (system_prompt, _) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -5947,10 +6159,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_large_system_prompt() {
         let large_content = "a".repeat(3073);
-        let messages = vec![ChatMessage {
-            role: "system".to_string(),
-            content: large_content.clone(),
-        }];
+        let messages = vec![ChatMessage::system(large_content.clone())];
 
         let (system_prompt, _) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6039,22 +6248,10 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[test]
     fn convert_messages_preserves_multi_turn_history() {
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "You are helpful.".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "gen a 2 sum in golang".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "```go\nfunc twoSum(nums []int) {}\n```".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "what's meaning of make here?".to_string(),
-            },
+            ChatMessage::system("You are helpful.".to_string()),
+            ChatMessage::user("gen a 2 sum in golang".to_string()),
+            ChatMessage::assistant("```go\nfunc twoSum(nums []int) {}\n```".to_string()),
+            ChatMessage::user("what's meaning of make here?".to_string()),
         ];
 
         let (system, native_msgs) =
@@ -6470,11 +6667,10 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn convert_messages_with_image_marker_data_uri() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Check this image: [IMAGE:data:image/jpeg;base64,/9j/4AAQ] What do you see?"
+        let messages = vec![ChatMessage::user(
+            "Check this image: [IMAGE:data:image/jpeg;base64,/9j/4AAQ] What do you see?"
                 .to_string(),
-        }];
+        )];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6513,10 +6709,9 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Payload is the canonical 1x1 PNG. The 11-character `iVBORw0KGgo`
         // this fixture used before is not a multiple of four, so it is not
         // canonical base64 and Anthropic's decoder would reject it.
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: format!("[IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"),
-        }];
+        let messages = vec![ChatMessage::user(format!(
+            "[IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"
+        ))];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6543,10 +6738,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn convert_messages_without_image_marker() {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "Hello, how are you?".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("Hello, how are you?".to_string())];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6588,17 +6780,10 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Simulate a multi-tool-call turn: assistant with two tool_use blocks
         // followed by two separate tool result messages.
         let messages = vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: "You are helpful.".to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do two things.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::system("You are helpful.".to_string()),
+            ChatMessage::user("Do two things.".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "",
                     "tool_calls": [
                         {"id": "call_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"},
@@ -6606,23 +6791,21 @@ data: {\"type\":\"message_stop\"}\n\n";
                     ]
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "tool".to_string(),
-                content: serde_json::json!({
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
                     "tool_call_id": "call_1",
                     "content": "file1.txt\nfile2.txt"
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "tool".to_string(),
-                content: serde_json::json!({
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
                     "tool_call_id": "call_2",
                     "content": "/home/user"
                 })
                 .to_string(),
-            },
+            ),
         ];
 
         let (system, native_msgs) =
@@ -6656,24 +6839,17 @@ data: {\"type\":\"message_stop\"}\n\n";
         // follows. Sending this raw is a hard 400. The converter must
         // synthesize a stub tool_result so the history stays well-formed.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do a thing.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::user("Do a thing.".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "",
                     "tool_calls": [
                         {"id": "orphan_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"}
                     ]
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Actually, never mind.".to_string(),
-            },
+            ),
+            ChatMessage::user("Actually, never mind.".to_string()),
         ];
 
         let (_, native_msgs) =
@@ -6712,20 +6888,16 @@ data: {\"type\":\"message_stop\"}\n\n";
         // The interrupted tool_use is the very last thing in history with no
         // following message at all. A tool_result message must be appended.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Do a thing.".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::user("Do a thing.".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "",
                     "tool_calls": [
                         {"id": "trailing_1", "name": "shell", "arguments": "{}"}
                     ]
                 })
                 .to_string(),
-            },
+            ),
         ];
 
         let (_, native_msgs) =
@@ -6747,32 +6919,24 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Verify that convert_messages never produces adjacent messages with the
         // same role, regardless of input ordering.
         let messages = vec![
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-            },
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: serde_json::json!({
+            ChatMessage::user("Hello".to_string()),
+            ChatMessage::assistant(
+                serde_json::json!({
                     "content": "I'll run a command",
                     "tool_calls": [
                         {"id": "tc1", "name": "shell", "arguments": "{\"command\":\"echo hi\"}"}
                     ]
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "tool".to_string(),
-                content: serde_json::json!({
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
                     "tool_call_id": "tc1",
                     "content": "hi"
                 })
                 .to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: "Thanks!".to_string(),
-            },
+            ),
+            ChatMessage::user("Thanks!".to_string()),
         ];
 
         let (_system, native_msgs) =
@@ -10729,7 +10893,8 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         }
         server.abort();
         match saw_error.expect("the SSE error frame must surface an error") {
-            StreamError::ModelProvider(message) => {
+            StreamError::ProtocolFailure(cause) => {
+                let message = cause.to_string();
                 assert!(
                     message.contains("failed to resolve backend"),
                     "the frame text must stay in the message: {message}"

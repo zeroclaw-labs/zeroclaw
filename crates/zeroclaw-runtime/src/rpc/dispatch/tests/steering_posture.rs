@@ -98,6 +98,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SessionToolsAfterSteering {
             },
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
