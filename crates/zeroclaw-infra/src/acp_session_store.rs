@@ -13,7 +13,7 @@ use zeroclaw_log::{Action, EventOutcome};
 
 const MAX_PERSISTED_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
-/// A session already owns the requested ACP session ID.
+/// The requested ACP session ID is already in use or reserved for import.
 #[derive(Debug)]
 pub struct AcpSessionIdConflict;
 
@@ -250,6 +250,8 @@ impl AcpSessionStore {
     /// one transaction. Existing ACP rows take precedence, including killed
     /// sessions. Deleting a destination row does not make the key eligible
     /// for import again.
+    /// Unreadable transcripts are logged and leave their IDs reserved until a
+    /// later import succeeds.
     pub fn import_legacy_gateway_sessions(
         &self,
         legacy: &dyn crate::session_backend::SessionBackend,
@@ -263,20 +265,66 @@ impl AcpSessionStore {
             let mut conn = self.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let marked = tx.execute(
-                "INSERT INTO acp_legacy_gateway_imports (legacy_key)
-                 VALUES (?1) ON CONFLICT(legacy_key) DO NOTHING",
+                "INSERT INTO acp_legacy_gateway_imports (legacy_key, pending)
+                 VALUES (?1, 0)
+                 ON CONFLICT(legacy_key) DO UPDATE SET pending = 0 WHERE pending = 1",
                 params![metadata.key],
             )?;
             if marked == 0 {
                 continue;
             }
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM acp_sessions WHERE session_uuid = ?1)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if exists {
+                tx.commit()?;
+                continue;
+            }
+            let transcript = (|| -> Result<_> {
+                let messages = legacy.try_load(&metadata.key)?;
+                let timestamped = legacy.load_with_timestamps(&metadata.key);
+                anyhow::ensure!(
+                    messages.len() == timestamped.len()
+                        && messages.iter().zip(&timestamped).all(|(message, row)| {
+                            message.role == row.message.role
+                                && message.content == row.message.content
+                        }),
+                    "Legacy transcript reads did not agree"
+                );
+                // ACP reserves NULL for old ACP rows with inferred provenance.
+                let breadcrumb = legacy
+                    .get_session_trim_breadcrumb(&metadata.key)?
+                    .unwrap_or(false);
+                Ok((timestamped, breadcrumb))
+            })();
+            let (timestamped, breadcrumb) = match transcript {
+                Ok(transcript) => transcript,
+                Err(error) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(
+                                serde_json::json!({"session_id": id, "error": error.to_string()})
+                            ),
+                        "Legacy WebChat transcript could not be imported"
+                    );
+                    tx.execute(
+                        "UPDATE acp_legacy_gateway_imports SET pending = 1 WHERE legacy_key = ?1",
+                        [&metadata.key],
+                    )?;
+                    tx.commit()?;
+                    continue;
+                }
+            };
             let (alias, workspace) = resolve_agent(metadata.agent_alias.as_deref());
-            let changed = tx.execute(
+            tx.execute(
                 "INSERT INTO acp_sessions
                     (session_uuid, agent_alias, workspace_dir, name, interaction_surface,
-                     created_at, last_activity, principal_id)
-                 VALUES (?1, ?2, ?3, ?4, 'webchat', ?5, ?6, ?7)
-                 ON CONFLICT(session_uuid) DO NOTHING",
+                     created_at, last_activity, principal_id, trim_breadcrumb)
+                 VALUES (?1, ?2, ?3, ?4, 'webchat', ?5, ?6, ?7, ?8)",
                 params![
                     id,
                     alias,
@@ -285,27 +333,10 @@ impl AcpSessionStore {
                     metadata.created_at.to_rfc3339(),
                     metadata.last_activity.to_rfc3339(),
                     metadata.principal_id,
+                    breadcrumb,
                 ],
             )?;
-            if changed == 0 {
-                tx.commit()?;
-                continue;
-            }
             let session_row = tx.last_insert_rowid();
-            let messages = legacy.try_load(&metadata.key)?;
-            let timestamped = legacy.load_with_timestamps(&metadata.key);
-            anyhow::ensure!(
-                messages.len() == timestamped.len()
-                    && messages.iter().zip(&timestamped).all(|(message, row)| {
-                        message.role == row.message.role && message.content == row.message.content
-                    }),
-                "Legacy transcript changed or could not be read for session {id}"
-            );
-            // Legacy WebChat restores an unrecorded flag as false. ACP reserves NULL
-            // for old ACP rows whose provenance must be inferred from message text.
-            let breadcrumb = legacy
-                .get_session_trim_breadcrumb(&metadata.key)?
-                .unwrap_or(false);
             for row in timestamped {
                 let timestamp = row
                     .created_at
@@ -322,10 +353,6 @@ impl AcpSessionStore {
                     ],
                 )?;
             }
-            tx.execute(
-                "UPDATE acp_sessions SET trim_breadcrumb = ?1 WHERE id = ?2",
-                params![breadcrumb, session_row],
-            )?;
             tx.commit()?;
             imported += 1;
         }
@@ -337,7 +364,7 @@ impl AcpSessionStore {
         std::fs::create_dir_all(&sessions_dir).context("Failed to create sessions directory")?;
         let db_path = sessions_dir.join("acp-sessions.db");
 
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open ACP session DB: {}", db_path.display()))?;
 
         conn.execute_batch(
@@ -370,7 +397,8 @@ impl AcpSessionStore {
              CREATE INDEX IF NOT EXISTS idx_acp_sessions_alias ON acp_sessions(agent_alias);
 
              CREATE TABLE IF NOT EXISTS acp_legacy_gateway_imports (
-                 legacy_key TEXT PRIMARY KEY NOT NULL
+                 legacy_key TEXT PRIMARY KEY NOT NULL,
+                 pending INTEGER NOT NULL DEFAULT 0
              );
 
              CREATE TABLE IF NOT EXISTS acp_messages (
@@ -440,10 +468,30 @@ impl AcpSessionStore {
 
         Self::ensure_retained_context_columns(&conn)
             .context("Failed to migrate ACP retained context columns")?;
+        Self::ensure_legacy_import_pending_column(&mut conn)
+            .context("Failed to migrate ACP legacy import ledger")?;
 
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn ensure_legacy_import_pending_column(conn: &mut Connection) -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pragma_table_info('acp_legacy_gateway_imports') WHERE name = 'pending'
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(
+                "ALTER TABLE acp_legacy_gateway_imports ADD COLUMN pending INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Add the `principal_id` owner column on upgrade (RFC 7141 session
@@ -845,8 +893,8 @@ impl AcpSessionStore {
     }
 
     /// Record a session with an optional host-validated interaction surface,
-    /// stamped with its owning principal (RFC 7141). A duplicate ID returns
-    /// [`AcpSessionIdConflict`].
+    /// stamped with its owning principal (RFC 7141). An ID in use or reserved
+    /// for legacy import returns [`AcpSessionIdConflict`].
     pub fn create_session_with_interaction_surface(
         &self,
         session_uuid: &str,
@@ -860,7 +908,11 @@ impl AcpSessionStore {
         let inserted = conn.execute(
             "INSERT INTO acp_sessions
                (session_uuid, agent_alias, workspace_dir, interaction_surface, token_count, created_at, last_activity, trim_breadcrumb, principal_id)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, 0, ?6)
+             SELECT ?1, ?2, ?3, ?4, 0, ?5, ?5, 0, ?6
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM acp_legacy_gateway_imports
+                 WHERE legacy_key = 'gw_' || ?1 AND pending = 1
+             )
              ON CONFLICT(session_uuid) DO NOTHING",
             params![
                 session_uuid,
@@ -1415,7 +1467,8 @@ impl AcpSessionStore {
         Self::load_restorable_session(&conn, session_uuid)
     }
 
-    /// `None` means the row belongs to another principal. A missing row is
+    /// `None` means restore is denied because the row belongs to another
+    /// principal or the ID is reserved for legacy import. A missing row is
     /// reported separately so callers can safely decide whether to create it.
     pub fn load_session_for_restore_owned(
         &self,
@@ -1432,7 +1485,17 @@ impl AcpSessionStore {
             )
             .optional()?;
         let result = match owner {
-            None => Some(AcpSessionRestore::Missing),
+            None => {
+                let reserved: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM acp_legacy_gateway_imports
+                        WHERE legacy_key = 'gw_' || ?1 AND pending = 1
+                    )",
+                    [session_uuid],
+                    |row| row.get(0),
+                )?;
+                (!reserved).then_some(AcpSessionRestore::Missing)
+            }
             Some(owner) if owner.as_deref() == expected_owner => {
                 Some(Self::load_restorable_session(&tx, session_uuid)?)
             }
@@ -1519,7 +1582,7 @@ impl AcpSessionStore {
     /// Stale projected counts are rescored from the rows first, so the listing
     /// never reports a cache another writer left behind.
     pub fn list_sessions(&self) -> Result<Vec<AcpSessionSummary>> {
-        self.list_live_sessions(None)
+        self.list_live_sessions(None, None)
             .map(|rows| rows.into_iter().map(|(summary, _)| summary).collect())
     }
 
@@ -1527,12 +1590,125 @@ impl AcpSessionStore {
         &self,
         owner: Option<&str>,
     ) -> Result<Vec<(AcpSessionSummary, Option<String>)>> {
-        self.list_live_sessions(Some(owner))
+        self.list_live_sessions(Some(owner), None)
+    }
+
+    /// Live operator dashboard conversations, excluding IDE and principal-owned sessions.
+    pub fn operator_webchats(&self) -> Result<Vec<(AcpSessionSummary, Option<String>)>> {
+        self.list_live_sessions(Some(None), Some("webchat"))
+    }
+
+    /// Resolve an operator WebChat by its ACP ID or its former gateway key.
+    pub fn operator_webchat_id(&self, id: &str) -> Result<Option<String>> {
+        let legacy_id = id.strip_prefix("gw_").unwrap_or(id);
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT session_uuid FROM acp_sessions
+             WHERE session_uuid IN (?1, ?2) AND principal_id IS NULL
+               AND killed_at IS NULL AND interaction_surface = 'webchat'
+             ORDER BY (session_uuid = ?1) DESC LIMIT 1",
+                params![id, legacy_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Append an operator's assistant notification under the WebChat scope
+    /// predicate in the same transaction as the transcript update.
+    pub fn append_operator_webchat_message(&self, id: &str, content: &str) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT id FROM acp_sessions WHERE session_uuid = ?1 AND principal_id IS NULL
+             AND killed_at IS NULL AND interaction_surface = 'webchat'",
+                [id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Self::append_messages(
+            &tx,
+            id,
+            row,
+            &[ConversationMessage::Chat(ChatMessage::assistant(content))],
+            &Utc::now().to_rfc3339(),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Read the visible dashboard transcript in persistence order with its original timestamps.
+    pub fn operator_webchat_history(
+        &self,
+        id: &str,
+    ) -> Result<Vec<crate::session_backend::TimestampedMessage>> {
+        let conn = self.conn.lock();
+        let mut query = conn.prepare(
+            "SELECT m.role, m.content, m.created_at
+             FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
+             WHERE s.session_uuid = ?1 AND s.principal_id IS NULL AND s.killed_at IS NULL
+               AND s.interaction_surface = 'webchat'
+               AND (m.role = 'user' OR (m.role = 'assistant' AND m.content <> ''))
+             ORDER BY m.id",
+        )?;
+        let rows = query.query_map([id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (role, content, ts) = row?;
+            Ok(crate::session_backend::TimestampedMessage {
+                message: if role == "user" {
+                    ChatMessage::user(content)
+                } else {
+                    ChatMessage::assistant(content)
+                },
+                created_at: Some(parse_ts(&ts, "created_at", id)),
+            })
+        })
+        .collect()
+    }
+
+    /// Rename only an active operator WebChat in the same statement that checks its scope.
+    pub fn rename_operator_webchat(&self, id: &str, name: &str) -> Result<bool> {
+        Ok(self.conn.lock().execute("UPDATE acp_sessions SET name=?2 WHERE session_uuid=?1 AND principal_id IS NULL AND killed_at IS NULL AND interaction_surface='webchat'",params![id,name])? == 1)
+    }
+
+    /// Erase the transcript and its operator-owned legacy copy, if present.
+    /// A failed legacy delete leaves the ACP transcript available for retry.
+    /// Reserve the ACP ID against stale clients after a successful delete.
+    pub fn delete_operator_webchat(
+        &self,
+        id: &str,
+        legacy: Option<&dyn crate::session_backend::SessionBackend>,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted=tx.execute("DELETE FROM acp_sessions WHERE session_uuid=?1 AND principal_id IS NULL AND killed_at IS NULL AND interaction_surface='webchat'",[id])?;
+        if deleted == 1 {
+            let now = Utc::now().to_rfc3339();
+            tx.execute("INSERT INTO acp_sessions(session_uuid,agent_alias,workspace_dir,killed_at,created_at,last_activity) VALUES(?1,'','',?2,?2,?2)", params![id,now])?;
+            if let Some(legacy) = legacy {
+                legacy
+                    .delete_session_authorized(&format!("gw_{id}"), None, &|_| Ok(Box::new(())))?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted == 1)
     }
 
     fn list_live_sessions(
         &self,
         owner_filter: Option<Option<&str>>,
+        surface: Option<&str>,
     ) -> Result<Vec<(AcpSessionSummary, Option<String>)>> {
         let mut conn = self.conn.lock();
         Self::refresh_stale_projected_counts(&mut conn, ProjectedCountScope::Live)?;
@@ -1548,14 +1724,14 @@ impl AcpSessionStore {
                         s.principal_id,
                         s.name
                  FROM acp_sessions s
-                 WHERE s.killed_at IS NULL AND (NOT ?1 OR s.principal_id IS ?2)
+                 WHERE s.killed_at IS NULL AND (NOT ?1 OR s.principal_id IS ?2) AND (?3 IS NULL OR s.interaction_surface = ?3)
                  ORDER BY s.last_activity DESC, s.session_uuid",
             )
             .context("Failed to prepare ACP session list query")?;
 
         let rows = stmt
             .query_map(
-                params![owner_filter.is_some(), owner_filter.flatten()],
+                params![owner_filter.is_some(), owner_filter.flatten(), surface],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -4663,6 +4839,11 @@ mod tests {
         assert_eq!(store.delete_sessions_by_agent("alpha").unwrap(), 1);
         drop(store);
 
+        // Simulate upgrading a ledger written before it tracked pending imports.
+        Connection::open(dir.path().join("sessions/acp-sessions.db"))
+            .unwrap()
+            .execute_batch("ALTER TABLE acp_legacy_gateway_imports DROP COLUMN pending")
+            .unwrap();
         let reopened = AcpSessionStore::new(dir.path()).unwrap();
         assert_eq!(
             reopened
@@ -4773,74 +4954,133 @@ mod tests {
     }
 
     #[test]
-    fn legacy_gateway_import_rolls_back_session_row_when_transcript_load_fails() {
-        use crate::session_backend::{SessionBackend, SessionMetadata, TimestampedMessage};
-        struct FailingLegacyBackend;
-        impl SessionBackend for FailingLegacyBackend {
-            fn load(&self, _session_id: &str) -> Vec<ChatMessage> {
-                Vec::new()
-            }
-            fn try_load(&self, _session_id: &str) -> std::io::Result<Vec<ChatMessage>> {
-                Err(std::io::Error::other("simulated legacy read failure"))
-            }
-            fn load_with_timestamps(&self, _session_id: &str) -> Vec<TimestampedMessage> {
-                Vec::new()
-            }
-            fn append(&self, _session_id: &str, _message: &ChatMessage) -> std::io::Result<()> {
-                Ok(())
-            }
-            fn remove_last(&self, _session_id: &str) -> std::io::Result<bool> {
-                Ok(false)
-            }
-            fn delete_session(&self, _session_id: &str) -> std::io::Result<bool> {
-                Ok(false)
-            }
-            fn list_sessions(&self) -> Vec<String> {
-                vec!["gw_broken".into()]
-            }
-            fn list_sessions_with_metadata(&self) -> Vec<SessionMetadata> {
-                let now = chrono::Utc::now();
-                vec![SessionMetadata {
-                    key: "gw_broken".into(),
-                    created_at: now,
-                    last_activity: now,
-                    message_count: 1,
-                    name: Some("Broken".into()),
-                    agent_alias: Some("alpha".into()),
-                    channel_id: None,
-                    room_id: None,
-                    sender_id: None,
-                    principal_id: None,
-                }]
-            }
-            fn cleanup_stale(&self, _max_age_hours: u32) -> std::io::Result<usize> {
-                Ok(0)
-            }
-        }
-
+    fn legacy_gateway_import_reserves_an_unreadable_session_until_repaired() {
         let (dir, store) = open_store();
-        let err = store
-            .import_legacy_gateway_sessions(&FailingLegacyBackend, |alias| {
-                (alias.unwrap_or("alpha").to_owned(), "/workspace".into())
-            })
-            .expect_err("failed legacy read must fail the import");
-        assert!(err.to_string().contains("simulated legacy read failure"));
-        assert!(
-            store.load_session("broken").unwrap().is_none(),
-            "transaction rollback must leave no partial acp_sessions row"
-        );
-
-        let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
+        let legacy = crate::session_store::SessionStore::new(dir.path()).unwrap();
+        let id = "a11b1111-1111-4111-8111-111111111111";
+        let transcript = dir.path().join("sessions").join(format!("gw_{id}.jsonl"));
+        std::fs::write(&transcript, "{broken\n").unwrap();
         legacy
-            .append("gw_broken", &ChatMessage::user("readable on retry"))
+            .append("gw_readable", &ChatMessage::user("readable"))
             .unwrap();
+        let resolve = |_: Option<&str>| ("alpha".into(), dir.path().into());
+
         assert_eq!(
             store
-                .import_legacy_gateway_sessions(&legacy, |_| ("alpha".into(), dir.path().into()))
+                .import_legacy_gateway_sessions(&legacy, resolve)
                 .unwrap(),
-            1,
-            "the failed transaction must not mark the legacy key processed"
+            1
         );
+        assert!(store.load_session("readable").unwrap().is_some());
+        assert!(store.load_session(id).unwrap().is_none());
+        drop(store);
+
+        let reopened = AcpSessionStore::new(dir.path()).unwrap();
+        assert!(
+            reopened
+                .load_session_for_restore_owned(id, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            reopened
+                .load_session_for_restore_owned("genuinely-missing", None)
+                .unwrap(),
+            Some(AcpSessionRestore::Missing)
+        ));
+        assert!(
+            reopened
+                .create_session_with_interaction_surface(
+                    id,
+                    "alpha",
+                    "/workspace",
+                    Some("webchat"),
+                    None
+                )
+                .expect_err("the browser must not be able to claim the pending ID")
+                .is::<AcpSessionIdConflict>()
+        );
+
+        std::fs::write(
+            &transcript,
+            serde_json::to_vec(&ChatMessage::user("recovered legacy history")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .import_legacy_gateway_sessions(&legacy, resolve)
+                .unwrap(),
+            1
+        );
+        let Some(AcpSessionRestore::Restorable(session)) =
+            reopened.load_session_for_restore_owned(id, None).unwrap()
+        else {
+            panic!("the repaired transcript should restore through the original ID");
+        };
+        assert!(matches!(
+            session.messages.as_slice(),
+            [ConversationMessage::Chat(message)] if message.content == "recovered legacy history"
+        ));
+        assert_eq!(
+            reopened
+                .import_legacy_gateway_sessions(&legacy, resolve)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn operator_webchat_routes_ignore_other_sessions_and_empty_assistant_steps() {
+        let (_tmp, store) = open_store();
+        for (id, surface, owner) in [
+            ("operator", Some("webchat"), None),
+            ("scoped", Some("webchat"), Some("principal")),
+            ("ide", None, None),
+        ] {
+            store
+                .create_session_with_interaction_surface(
+                    id,
+                    "alpha",
+                    "/tmp/project",
+                    surface,
+                    owner,
+                )
+                .unwrap();
+        }
+        assert!(
+            store
+                .append_operator_webchat_message("operator", "")
+                .unwrap()
+        );
+        assert!(
+            store
+                .append_operator_webchat_message("operator", "reply")
+                .unwrap()
+        );
+        let rows = store.operator_webchat_history("operator").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.content, "reply");
+        let sessions = store.operator_webchats().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].0.session_uuid, "operator");
+
+        for id in ["scoped", "ide"] {
+            store
+                .append_turn(
+                    id,
+                    &[ConversationMessage::Chat(ChatMessage::user("private"))],
+                )
+                .unwrap();
+            assert!(store.operator_webchat_id(id).unwrap().is_none());
+            assert!(store.operator_webchat_history(id).unwrap().is_empty());
+            assert!(
+                !store
+                    .append_operator_webchat_message(id, "forbidden")
+                    .unwrap()
+            );
+            assert!(!store.rename_operator_webchat(id, "forbidden").unwrap());
+            assert!(!store.delete_operator_webchat(id, None).unwrap());
+        }
     }
 
     #[test]

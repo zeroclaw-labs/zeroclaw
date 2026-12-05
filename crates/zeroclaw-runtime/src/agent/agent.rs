@@ -2235,7 +2235,7 @@ impl Agent {
 
     /// Apply fresh principal grants through the same monotonic tool posture
     /// for prompt admission and steering, including its post-write recheck.
-    pub(crate) fn apply_principal_tool_posture(&mut self, posture: crate::agent::SteeringPosture) {
+    pub fn apply_principal_tool_posture(&mut self, posture: crate::agent::SteeringPosture) {
         self.narrow_to_principal_tools(posture.tool_ceiling.as_deref());
         if posture.disable_principal_unaware_nested_tools {
             self.disable_principal_unaware_nested_tools();
@@ -3061,6 +3061,7 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         capabilities: &crate::composition::RuntimeCapabilities,
+        principal_allowed_tools: Option<Vec<String>>,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
         canvas: Option<tools::CanvasStore>,
@@ -3086,7 +3087,7 @@ impl Agent {
             store,
             live_config,
             None,
-            None,
+            principal_allowed_tools,
             execution,
         )
         .await
