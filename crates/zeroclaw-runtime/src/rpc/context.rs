@@ -846,8 +846,6 @@ impl RpcContext {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
-    #[cfg(test)]
-    use zeroclaw_api::channel::ChannelApprovalResponse;
     use zeroclaw_api::channel::{ApprovalReplyResult, ChannelApprovalResponse};
 
     #[test]

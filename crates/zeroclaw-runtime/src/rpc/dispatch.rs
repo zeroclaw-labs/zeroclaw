@@ -32292,6 +32292,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_approve_persists_original_authenticated_reply_before_delivery() {
+        const RPC_TEST_DEADLOCK_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
         use zeroclaw_api::channel::ChannelApprovalResponse;
         use zeroclaw_api::session_events::EventActor;
         use zeroclaw_api::session_events::capture::{
