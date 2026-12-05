@@ -1672,10 +1672,9 @@ mod tests {
     #[test]
     fn convert_messages_parses_native_assistant_tool_calls() {
         let model_provider = OllamaModelProvider::builder("test").build();
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"}]}"#.into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"}]}"#,
+        )];
 
         let converted = model_provider.convert_messages(&messages);
 
@@ -1696,14 +1695,10 @@ mod tests {
     fn convert_messages_maps_tool_result_call_id_to_tool_name() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let messages = vec![
-            ChatMessage {
-                role: "assistant".into(),
-                content: r#"{"content":null,"tool_calls":[{"id":"call_7","name":"file_read","arguments":"{\"path\":\"README.md\"}"}]}"#.into(),
-            },
-            ChatMessage {
-                role: "tool".into(),
-                content: r#"{"tool_call_id":"call_7","content":"ok"}"#.into(),
-            },
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"call_7","name":"file_read","arguments":"{\"path\":\"README.md\"}"}]}"#,
+            ),
+            ChatMessage::tool(r#"{"tool_call_id":"call_7","content":"ok"}"#),
         ];
 
         let converted = model_provider.convert_messages(&messages);
@@ -1718,10 +1713,9 @@ mod tests {
     #[test]
     fn convert_messages_extracts_images_from_user_marker() {
         let model_provider = OllamaModelProvider::builder("test").build();
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "Inspect this screenshot [IMAGE:data:image/png;base64,abcd==]".into(),
-        }];
+        let messages = vec![ChatMessage::user(
+            "Inspect this screenshot [IMAGE:data:image/png;base64,abcd==]",
+        )];
 
         let converted = model_provider.convert_messages(&messages);
         assert_eq!(converted.len(), 1);
