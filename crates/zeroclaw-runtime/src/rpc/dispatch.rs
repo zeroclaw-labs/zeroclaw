@@ -32417,21 +32417,31 @@ mod tests {
                 drop(rx.take());
             }
             if case == "revoked" {
-                // An invalid published roster installs deny-all, including for
-                // the shared operator admitted before the capture wait.
+                // Publishing a valid roster revokes the compatibility identity
+                // admitted before the capture wait.
                 let mut revoked = context.config.read().clone();
+                revoked.permission_profiles.insert(
+                    "fixture-read-only".into(),
+                    zeroclaw_config::schema::PermissionProfileConfig {
+                        grants: std::collections::HashMap::from([(
+                            zeroclaw_api::grants::Resource::Sessions,
+                            vec![zeroclaw_api::grants::Verb::Read],
+                        )]),
+                        ..Default::default()
+                    },
+                );
                 revoked.users.insert(
                     "fixture-revoked".into(),
                     zeroclaw_config::schema::UserConfig {
                         principal_id: None,
                         uid: Some(4242),
-                        permission_profiles: vec!["fixture-missing-profile".into()],
+                        permission_profiles: vec!["fixture-read-only".into()],
                     },
                 );
                 context
                     .auth
                     .refresh_from_config(&revoked)
-                    .expect("install deny-all authority");
+                    .expect("publish valid roster authority");
             }
             audit.release.notify_one();
             let result = tokio::time::timeout(RPC_TEST_DEADLOCK_GUARD, task)
