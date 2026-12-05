@@ -5,8 +5,7 @@ use std::sync::{Arc, LazyLock};
 use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 use zeroclaw_api::channel::{
-    ApprovalPromptOutcome, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
-    ChannelMessage, SendMessage, await_approval_prompt_send,
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
 };
 
 struct PendingApproval {
@@ -80,7 +79,7 @@ where
         PendingApproval {
             sender: tx_approval,
             registration_id: uuid::Uuid::new_v4(),
-
+            audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
             alias: alias.to_string(),
             destination: WhatsAppChannel::canonical_approval_destination(destination),
         },

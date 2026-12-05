@@ -295,6 +295,84 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn unavailable_tool_proposal_is_recorded_without_granting_execution() {
+    struct ToolDenied;
+    impl PermissionResolver for ToolDenied {
+        fn authorize_context(&self, _: &SessionStreamId, _: &BranchId) -> Result<(), SessionError> {
+            Ok(())
+        }
+        fn authorize(&self, _: &EffectIntent) -> Result<(), SessionError> {
+            Ok(())
+        }
+        fn tool_authority_evidence(
+            &self,
+            _: &SessionStreamId,
+            _: &str,
+        ) -> Result<serde_json::Value, SessionError> {
+            Err(SessionError::PermissionDenied("tool unavailable".into()))
+        }
+        fn authorize_tool(
+            &self,
+            _: &EffectIntent,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<(), SessionError> {
+            Err(SessionError::PermissionDenied("tool unavailable".into()))
+        }
+    }
+    for backend in ["sqlite", "jsonl"] {
+        let h = Harness::new(backend);
+        let _ = h.prepare(false).await;
+        let tools = h.owner.tool_capture(
+            h.stream,
+            h.branch.clone(),
+            h.turn.clone(),
+            Arc::new(ToolDenied),
+        );
+        let prepared = tools
+            .prepare(ToolPreparationIntent {
+                proposed_name: "shell".into(),
+                tool_call_id: "call-1".into(),
+                proposal_index: 0,
+                name: "shell".into(),
+                arguments: serde_json::json!({"command":"true"}),
+                approval_requirement: "not_required".into(),
+                trusted_route: serde_json::json!({}),
+            })
+            .await
+            .expect("a rejected proposal is still history");
+        let policy = h
+            .events()
+            .into_iter()
+            .rev()
+            .find_map(|event| match event.body.data {
+                EventData::PolicyDecisionRecorded {
+                    authority_evidence_ref,
+                    ..
+                } => Some(authority_evidence_ref),
+                _ => None,
+            })
+            .expect("denial evidence");
+        let PayloadRead::Present(evidence) =
+            h.store.read_payload(&policy.payload_id).expect("read")
+        else {
+            panic!("evidence missing");
+        };
+        let evidence: serde_json::Value = serde_json::from_slice(&evidence.body).expect("json");
+        assert_eq!(evidence["admission"]["decision"], "denied");
+        assert!(
+            prepared.start().await.is_err(),
+            "observation cannot authorize a side effect"
+        );
+        assert!(
+            !h.events()
+                .iter()
+                .any(|event| event.body.kind() == EventKind::ToolEffectStarted)
+        );
+    }
+}
+
+#[tokio::test]
 async fn recovered_arguments_preserve_origin_and_execute_after_approval() {
     for backend in ["sqlite", "jsonl"] {
         for text_protocol in [false, true] {

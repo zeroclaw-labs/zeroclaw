@@ -181,7 +181,15 @@ impl ToolAdmissionPort for ToolScope {
                 let proposal = work_scope.event(&invocation,EventData::ToolCallProposed {provider_result_event_id,block_index})?;
                 let arguments = PayloadRecord::json("session.tool-arguments/v1",&intent.arguments)?;
                 let action = PayloadRecord::json("session.tool-call/v1",&serde_json::json!({"name":intent.name,"tool_call_id":intent.tool_call_id,"arguments_ref":StoredPayloadRef::from(&arguments)}))?;
-                let current=work_scope.resolver.tool_authority_evidence(&work_scope.stream,&intent.name)?;
+                // A proposal is an observation, including when this tool is
+                // unavailable to the caller. Execution still reauthorizes the
+                // final action in start(); recording a denial grants nothing.
+                work_scope.resolver.authorize_context(&work_scope.stream, &work_scope.branch)?;
+                let current = match work_scope.resolver.tool_authority_evidence(&work_scope.stream, &intent.name) {
+                    Ok(evidence) => evidence,
+                    Err(SessionError::PermissionDenied(reason)) => serde_json::json!({"decision":"denied","reason":reason}),
+                    Err(error) => return Err(error.into()),
+                };
                 let authority = PayloadRecord::json("session.authority/v1",&serde_json::json!({"approval_observation":{"requirement":intent.approval_requirement,"source":"current_approval_manager"},"admission":current}))?;
                 let route = PayloadRecord::json("session.route/v1",&intent.trusted_route)?;
                 let policy = work_scope.event(&invocation,EventData::PolicyDecisionRecorded {

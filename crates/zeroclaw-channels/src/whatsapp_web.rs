@@ -890,7 +890,7 @@ impl WhatsAppWebChannel {
         info: &wacore::types::message::MessageInfo,
         client: &whatsapp_rust::Client,
         context: &WhatsAppInboundContext,
-    ) {
+    ) -> Result<()> {
         use wacore::proto_helpers::MessageExt;
         use wacore_binary::jid::JidExt as _;
 
@@ -939,7 +939,7 @@ impl WhatsAppWebChannel {
                     .with_attrs(::serde_json::json!({"chat": chat, "sender": sender})),
                 "ignoring fromMe delivery mirror in business mode"
             );
-            return;
+            return Ok(());
         }
 
         // ── Approval-reply interception ──
@@ -979,7 +979,7 @@ impl WhatsAppWebChannel {
                             .with_attrs(::serde_json::json!({"chat": reply_target})),
                         "approval reply accepted"
                     );
-                    return;
+                    return Ok(());
                 }
                 Ok(Err(ApprovalRefusal::UnknownToken)) => {}
                 Ok(Err(refusal)) => {
@@ -989,7 +989,7 @@ impl WhatsAppWebChannel {
                             .with_attrs(::serde_json::json!({"denial": format!("{:?}", refusal), "chat": reply_target, "is_group": is_group})),
                         "rejecting unauthorized approval reply"
                     );
-                    return;
+                    return Ok(());
                 }
                 Err(error) => {
                     // The original waiter also receives this sourceful error.
@@ -1000,7 +1000,7 @@ impl WhatsAppWebChannel {
                             .with_attrs(::serde_json::json!({"error": error.to_string()})),
                         "WhatsApp Web approval reply capture failed"
                     );
-                    return;
+                    return Err(error);
                 }
             }
         }
@@ -1013,7 +1013,7 @@ impl WhatsAppWebChannel {
                     .with_attrs(::serde_json::json!({ "chat": chat })),
                 "dropping group message: chat not in allowed_groups"
             );
-            return;
+            return Ok(());
         }
 
         // ── Personal-mode sender semantics ──
@@ -1030,7 +1030,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "ignoring self-chat message (self_chat_mode=false)"
                 );
-                return;
+                return Ok(());
             }
             if self_chat == SelfChatVerdict::NotSelfChat
                 && info.source.is_from_me
@@ -1047,7 +1047,7 @@ impl WhatsAppWebChannel {
                         .with_attrs(::serde_json::json!({"chat": chat, "sender": sender})),
                     "ignoring fromMe message outside self-chat thread (chat=, sender=)"
                 );
-                return;
+                return Ok(());
             }
         }
 
@@ -1071,7 +1071,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "ignoring group message (group_policy=ignore)"
                 );
-                return;
+                return Ok(());
             }
             ChatPolicyDecision::DropDmIgnored => {
                 ::zeroclaw_log::record!(
@@ -1079,7 +1079,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "ignoring DM (dm_policy=ignore)"
                 );
-                return;
+                return Ok(());
             }
             ChatPolicyDecision::DropUnrecognizedSender => {
                 let lid_diag = Self::lid_rejection_diagnostic(&sender_jid, mapped_phone.as_deref());
@@ -1093,7 +1093,7 @@ impl WhatsAppWebChannel {
                         lid_diag
                     )
                 );
-                return;
+                return Ok(());
             }
         }
 
@@ -1103,7 +1103,7 @@ impl WhatsAppWebChannel {
         // below. It is answered here, against the poll this channel posted.
         if let Some(update) = msg.poll_update_message.as_option() {
             Self::handle_poll_vote(update, info, client, context, &normalized, &reply_target).await;
-            return;
+            return Ok(());
         }
 
         let conversation_scope = Self::group_context_scope(context.passive_group_context, is_group);
@@ -1146,7 +1146,7 @@ impl WhatsAppWebChannel {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                         "ignoring group message not addressed to bot"
                     );
-                    return;
+                    return Ok(());
                 }
             } else {
                 ::zeroclaw_log::record!(
@@ -1154,7 +1154,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "mention_only active but bot identity unknown, skipping group msg"
                 );
-                return;
+                return Ok(());
             }
         }
 
@@ -1182,7 +1182,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     &format!("ignoring empty passive group context from {}", normalized)
                 );
-                return;
+                return Ok(());
             }
             Self::send_inbound_channel_message(
                 &context.tx,
@@ -1195,7 +1195,7 @@ impl WhatsAppWebChannel {
                 conversation_scope,
             )
             .await;
-            return;
+            return Ok(());
         }
 
         let voice_text = if let Some(audio) = msg.audio_message.as_option() {
@@ -1240,7 +1240,7 @@ impl WhatsAppWebChannel {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 &format!("ignoring empty or non-text message from {}", normalized)
             );
-            return;
+            return Ok(());
         }
 
         if !passive_from_mention_gating_possible {
@@ -1258,7 +1258,7 @@ impl WhatsAppWebChannel {
                             .with_attrs(::serde_json::json!({"normalized": normalized})),
                         "message from did not match mention patterns, dropping"
                     );
-                    return;
+                    return Ok(());
                 }
             };
         }
@@ -1281,6 +1281,7 @@ impl WhatsAppWebChannel {
             conversation_scope,
         )
         .await;
+        Ok(())
     }
 
     #[cfg(feature = "whatsapp-web")]
@@ -8716,7 +8717,7 @@ mod tests {
             .expect("reply capture")
             .response;
         assert_eq!(
-            decision.response,
+            decision,
             ChannelApprovalResponse::Approve,
             "a `<token> yes` reply must approve the pending request"
         );
