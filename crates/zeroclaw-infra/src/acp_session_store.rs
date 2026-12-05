@@ -8383,7 +8383,9 @@ mod tests {
                 zeroclaw_api::model_provider::ToolResultMessage {
                     tool_call_id: "call-1".into(),
                     content: output.into(),
+                    success: None,
                     tool_name: "tool_a".into(),
+                    attachments: Vec::new(),
                 },
             ]),
         ]
@@ -8951,7 +8953,9 @@ mod tests {
                 zeroclaw_api::model_provider::ToolResultMessage {
                     tool_call_id: "nope".into(),
                     content: "x".into(),
+                    success: None,
                     tool_name: "t".into(),
+                    attachments: Vec::new(),
                 },
             ]),
         ];
