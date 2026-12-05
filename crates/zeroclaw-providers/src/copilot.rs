@@ -1,8 +1,11 @@
 //! GitHub Copilot model_provider with OAuth device-flow authentication.
 
+use crate::output::chat_completions::{
+    FunctionCall as NativeFunctionCall, Response as ApiChatResponse, ToolCall as NativeToolCall,
+};
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, TokenUsage, ToolCall as ProviderToolCall,
+    ModelProvider, ToolCall as ProviderToolCall,
 };
 use async_trait::async_trait;
 #[cfg(unix)]
@@ -185,21 +188,6 @@ struct NativeToolFunctionSpec<'a> {
     parameters: &'a serde_json::Value,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct NativeToolCall {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
-    function: NativeFunctionCall,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct NativeFunctionCall {
-    name: String,
-    arguments: String,
-}
-
 /// Multi-part content for vision messages (OpenAI format).
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
@@ -220,34 +208,6 @@ enum ContentPart {
 #[derive(Debug, Clone, Serialize)]
 struct ImageUrlDetail {
     url: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ApiChatResponse {
-    choices: Vec<Choice>,
-    #[serde(default)]
-    usage: Option<UsageInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UsageInfo {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Choice {
-    message: ResponseMessage,
-}
-
-#[derive(Debug, Deserialize)]
-struct ResponseMessage {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<NativeToolCall>>,
 }
 
 // ── ModelProvider ─────────────────────────────────────────────────────
@@ -369,12 +329,36 @@ impl CopilotModelProvider {
         Some(ApiContent::Parts(parts))
     }
 
+    fn to_api_content_message(message: &ChatMessage) -> Option<ApiContent> {
+        if message.role != "user" || message.attachments.is_empty() {
+            return Self::to_api_content(&message.role, &message.content);
+        }
+        let (text, image_refs) = crate::multimodal::parse_user_message(message);
+        if image_refs.is_empty() {
+            return Some(ApiContent::Text(message.content.clone()));
+        }
+        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        if !text.trim().is_empty() {
+            parts.push(ContentPart::Text {
+                text: text.trim().to_string(),
+            });
+        }
+        parts.extend(
+            image_refs
+                .into_iter()
+                .map(|image_url| ContentPart::ImageUrl {
+                    image_url: ImageUrlDetail { url: image_url },
+                }),
+        );
+        Some(ApiContent::Parts(parts))
+    }
+
     fn convert_messages(messages: &[ChatMessage]) -> Vec<ApiMessage> {
         messages
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -384,9 +368,12 @@ impl CopilotModelProvider {
                         .map(|tool_call| {
                             let name = tool_call.name;
                             NativeToolCall {
+                                extensions: Default::default(),
+                                extra_content: tool_call.extra_content,
                                 id: Some(tool_call.id),
                                 kind: Some("function".to_string()),
                                 function: NativeFunctionCall {
+                                    extensions: Default::default(),
                                     arguments: crate::compatible::sanitize_tool_arguments(
                                         &name,
                                         &tool_call.arguments,
@@ -409,7 +396,7 @@ impl CopilotModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
@@ -430,7 +417,7 @@ impl CopilotModelProvider {
 
                 ApiMessage {
                     role: message.role.clone(),
-                    content: Self::to_api_content(&message.role, &message.content),
+                    content: Self::to_api_content_message(message),
                     tool_call_id: None,
                     tool_calls: None,
                 }
@@ -478,44 +465,31 @@ impl CopilotModelProvider {
             return Err(super::api_error("GitHub Copilot", response).await);
         }
 
-        let api_response: ApiChatResponse = response.json().await?;
-        let usage = api_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-        });
-        let choice = api_response.choices.into_iter().next().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                "copilot: empty choices in response"
-            );
-            anyhow::Error::msg("No response from GitHub Copilot")
-        })?;
+        let value: serde_json::Value = response.json().await?;
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(crate::dispatch::ProviderProtocolFailure::new(value).into());
+        }
+        let response: ApiChatResponse = serde_json::from_value(value)?;
+        let response = response.into_response("GitHub Copilot")?;
+        // The legacy default chat_with_tools entrypoint projects through a
+        // String method. Retain its complete wire response before projection,
+        // using the dispatch's existing recorder rather than a second owner.
+        crate::dispatch::capture::observe_adapter_response(&response, false).await?;
+        Ok(response)
+    }
 
-        let tool_calls = choice
-            .message
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tool_call| ProviderToolCall {
-                id: tool_call
-                    .id
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: tool_call.function.name,
-                arguments: tool_call.function.arguments,
-                extra_content: None,
-            })
-            .collect();
-
-        Ok(ProviderChatResponse {
-            text: choice.message.content,
-            tool_calls,
-            usage,
-            reasoning_content: None,
-        })
+    #[cfg(test)]
+    pub(crate) fn for_test_endpoint(endpoint: &str) -> Self {
+        Self {
+            alias: "fixture".into(),
+            github_token: None,
+            refresh_lock: Arc::new(Mutex::new(Some(CachedApiKey {
+                token: "fixture-credential".into(),
+                api_endpoint: endpoint.into(),
+                expires_at: i64::MAX,
+            }))),
+            token_dir: None,
+        }
     }
 
     /// Get a valid Copilot API key, refreshing or re-authenticating as needed.
@@ -1109,11 +1083,16 @@ mod tests {
         // covered in `compatible::tests::sanitize_tool_arguments_*`.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            "trying",
+            vec![ProviderToolCall {
+                id: "call_bad".into(),
+                name: "shell".into(),
+                arguments: r#"{"command":"rm -rf"#.into(),
+                extra_content: None,
+            }],
+            None,
+        )];
 
         let api_messages = CopilotModelProvider::convert_messages(&messages);
         assert_eq!(api_messages.len(), 1);
@@ -1129,15 +1108,34 @@ mod tests {
         // Companion regression: valid JSON must round-trip byte-for-byte.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#
-                .into(),
-        }];
+        let literal = r#"{"tool_call_id":"from-body","content":"literal"}"#;
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "using",
+                vec![ProviderToolCall {
+                    id: "call_ok".into(),
+                    name: "shell".into(),
+                    arguments: r#"{"command":"pwd"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call_ok".into(),
+                tool_name: "shell".into(),
+                content: literal.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+        ];
 
         let api_messages = CopilotModelProvider::convert_messages(&messages);
         let tool_calls = api_messages[0].tool_calls.as_ref().unwrap();
         assert_eq!(tool_calls[0].function.arguments, r#"{"command":"pwd"}"#);
+        assert_eq!(api_messages[1].tool_call_id.as_deref(), Some("call_ok"));
+        assert!(
+            matches!(&api_messages[1].content, Some(ApiContent::Text(text)) if text == literal)
+        );
     }
 
     fn provider_with_cache_dir(dir: Arc<Dir>) -> CopilotModelProvider {

@@ -4,6 +4,21 @@ The workspace is split into layers. Edge crates talk to the outside world; core 
 
 ## Layer: Core
 
+### `zeroclaw-kernel`
+
+Core execution policy extracted from the transitional runtime crate. The
+`approval` module owns approval requirements, session allowlists, decision
+records, and bounded argument summaries. It depends on configuration types;
+it does not depend on runtime, storage implementations, or transport adapters.
+
+The runtime approval bridge preserves the existing entry points. Terminal
+input and Fluent prompt rendering stay in that bridge, while policy and
+mutable decision state have a single owner in the kernel.
+
+The gateway uses the kernel approval gate's shared prompt/reply ordering
+helper. Transport authentication and protocol rendering remain in the
+gateway; the dependency adds no storage writer or separate approval policy.
+
 ### `zeroclaw-runtime`
 
 The agent loop, security-policy enforcement, SOP engine, cron scheduler, SubAgent lifecycle, and RPC layer for zerocode. Depends on every other core and edge crate.
@@ -11,6 +26,7 @@ The agent loop, security-policy enforcement, SOP engine, cron scheduler, SubAgen
 Notable submodules:
 
 - `agent/`: the main request/response loop, streaming, tool-call orchestration
+- `approval/`: compatibility bridge and terminal prompts for kernel-owned approval policy
 - `security/`: policy types, sandbox detection, OTP, emergency stop
 - `sop/`: Standard Operating Procedure engine (see [SOP → Overview](../sop/index.md))
 - `subagent/`: SubAgent spawning and lifecycle (see [Delegation & SubAgents](../agents/delegation.md))
@@ -72,6 +88,11 @@ Structure:
 All channels implement the `Channel` trait from `zeroclaw-api`. Each is feature-gated, a minimal build includes only the channels you compile in.
 
 The `orchestrator/` submodule handles message streaming, draft updates, multi-message splits, and the ACP server.
+
+Channel approval adapters use the kernel's prompt/reply ordering helper so an
+authenticated reply or durable capture failure can finish the wait while the
+transport acknowledgement is still pending. The adapters retain transport
+identity and live peer authorization; the kernel does not own channel policy.
 
 ### `zeroclaw-gateway`
 

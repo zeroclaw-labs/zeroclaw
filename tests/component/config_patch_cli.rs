@@ -118,6 +118,9 @@ fn test_state(config: Config) -> AppState {
         path_prefix: String::new(),
         web_dist_dir: None,
         session_backend: None,
+        native_session_hub: std::sync::Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            authority.live_handle(),
+        )),
         session_queue: Arc::new(gateway::session_queue::SessionActorQueue::new(8, 30, 600)),
         device_registry: None,
         canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),

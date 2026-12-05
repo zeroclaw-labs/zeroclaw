@@ -1,5 +1,7 @@
 //! Tool execution helpers extracted from `loop_`.
 
+mod capture;
+
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -301,32 +303,7 @@ fn unavailable_tool_outcome(
 
 // ── Outcome ──────────────────────────────────────────────────────────────
 
-pub struct ToolExecutionOutcome {
-    /// Text handed to the model and persisted to provider history. The
-    /// success path carries raw bytes; the failure paths of `execute_one_tool`
-    /// fold a tool's detailed error body (which can reflect a token or signed
-    /// URL) into this text and credential-scrub it before storing it here.
-    pub output: String,
-    /// Attachments the tool declared for this result (`ToolOutput::attachments`).
-    /// They reach history through the carrier grammar and are never recovered
-    /// by scanning `output`.
-    pub attachments: Vec<zeroclaw_api::media::RenderedMarker>,
-    /// Structured output when the tool declared one (`ToolOutput::data`).
-    /// Feeds SOP step capture and data-flow surfaces; the LLM sees only
-    /// `output`. Stored raw — consumers scrub at their own rendering boundary.
-    pub output_data: Option<serde_json::Value>,
-    pub success: bool,
-    /// Raw, unscrubbed failure text for trusted in-process consumers (SOP step
-    /// capture, data-flow surfaces). Credential scrubbing is a rendering
-    /// concern applied at each human-facing surface (observer events,
-    /// post-execution log line, CLI progress) and, unlike this field, on the
-    /// model-visible `output`.
-    pub error_reason: Option<String>,
-    pub duration: Duration,
-    /// Cryptographic HMAC receipt proving this tool actually executed.
-    /// Present only when tool receipts are enabled in config.
-    pub receipt: Option<String>,
-}
+pub use zeroclaw_kernel::tool_execution::ToolExecutionOutcome;
 
 // ── Single tool execution ────────────────────────────────────────────────
 
@@ -463,11 +440,18 @@ async fn execute_one_tool_with_provenance(
     let execute = context
         .run(tool.execute_with_context(call_arguments.clone(), &context))
         .instrument(tool_span.clone());
-    let tool_result = if let Some(model_switch_callback) = dispatch.model_switch_callback {
-        scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
-    } else {
-        execute.await
-    };
+    // The tool future captures the full execution context (provider route,
+    // cancellation and model-switch state). Keep that state on the heap so
+    // the existing 2 MiB test workers and production task stacks do not grow
+    // with the capture adapter's additional scopes.
+    let execute = Box::pin(async {
+        if let Some(model_switch_callback) = dispatch.model_switch_callback {
+            scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
+        } else {
+            execute.await
+        }
+    });
+    let tool_result = capture::execute(call_name, tool_call_id, &call_arguments, execute).await?;
     if tool_result
         .as_ref()
         .is_err_and(|error| error.is::<ToolExecutionCancelled>())
@@ -2347,13 +2331,10 @@ mod tests {
 
     /// End-to-end: a failed tool whose detailed body carries a credential must
     /// reach the model's tool-result message scrubbed, in both the native
-    /// (`role=tool`) and the prompt-mode (`[Tool results]`) history shapes —
-    /// the actual "text sent to the model / provider history".
+    /// canonical typed tool-result messages, before provider-edge rendering.
     #[tokio::test]
     async fn failed_tool_credential_is_scrubbed_in_provider_history() {
         use crate::agent::loop_detector::{LoopDetector, LoopDetectorConfig};
-        use crate::agent::turn::history_append::append_tool_round_to_history;
-        use crate::agent::turn::results_collect::ToolRoundResult;
         use crate::agent::turn::results_collect::collect_tool_results;
         use std::collections::HashSet;
         use zeroclaw_providers::ChatMessage;
@@ -2416,30 +2397,19 @@ mod tests {
         )
         .expect("collect_tool_results must succeed");
 
-        assert!(
-            !collected.tool_results.contains(secret)
-                && collected.tool_results.contains("[REDACTED]"),
-            "prompt-mode <tool_result> block must be scrubbed: {}",
-            collected.tool_results
-        );
-        for result in &collected.individual_results {
+        for result in &collected.results {
             assert!(
-                !result.output.contains(secret) && result.output.contains("[REDACTED]"),
-                "native role=tool content must be scrubbed: {}",
-                result.output
+                !result.content.contains(secret) && result.content.contains("[REDACTED]"),
+                "canonical tool content must retain the existing scrubbed error: {}",
+                result.content
             );
         }
 
-        let native_calls: Vec<zeroclaw_providers::ToolCall> = Vec::new();
-        let mut native_history: Vec<ChatMessage> = Vec::new();
-        append_tool_round_to_history(
-            &mut native_history,
-            "assistant text".to_string(),
-            &native_calls,
-            &collected.individual_results,
-            &collected.tool_results,
-            true,
-        );
+        let native_history: Vec<_> = collected
+            .results
+            .into_iter()
+            .map(ChatMessage::tool_result)
+            .collect();
         assert!(
             native_history.iter().all(|m| !m.content.contains(secret)),
             "no native history message may carry the raw credential"
@@ -2451,30 +2421,10 @@ mod tests {
             "the native tool-result message must carry the scrubbed body"
         );
 
-        let prompt_results = vec![ToolRoundResult {
-            tool_call_id: None,
-            output: collected.individual_results[0].output.clone(),
-            attachments: Vec::new(),
-        }];
-        let mut prompt_history: Vec<ChatMessage> = Vec::new();
-        append_tool_round_to_history(
-            &mut prompt_history,
-            "assistant text".to_string(),
-            &native_calls,
-            &prompt_results,
-            &collected.tool_results,
-            false,
-        );
-        assert!(
-            prompt_history.iter().all(|m| !m.content.contains(secret)),
-            "no prompt-mode history message may carry the raw credential"
-        );
-        assert!(
-            prompt_history
-                .iter()
-                .any(|m| m.content.contains("[REDACTED]")),
-            "the prompt-mode [Tool results] message must carry the scrubbed body"
-        );
+        let metadata = native_history[0].tool_result.as_ref().unwrap();
+        assert_eq!(metadata.tool_call_id, "call-1");
+        assert_eq!(metadata.tool_name, "configurable_failing_tool");
+        assert_eq!(metadata.success, Some(false));
     }
 
     use super::should_execute_tools_in_parallel;

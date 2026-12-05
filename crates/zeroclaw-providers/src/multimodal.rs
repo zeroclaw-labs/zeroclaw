@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroclaw_api::media::{
-    MarkerKind, PROVIDER_IMAGE_MIME_TYPES, RenderedMarker, image_mime_from_extension,
+    AttachmentKind, AttachmentReference, PROVIDER_IMAGE_MIME_TYPES, image_mime_from_extension,
     image_mime_from_magic, is_provider_image_mime,
 };
 use zeroclaw_api::model_provider::ChatMessage;
@@ -892,6 +892,12 @@ pub fn image_marker_summary(content: &str) -> ImageMarkerSummary {
 /// Every other message falls back to the text-level [`image_marker_summary`]
 /// scan of its content.
 pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
+        return ImageMarkerSummary {
+            text_bytes: message.content.len(),
+            image_refs: message_image_count(message),
+        };
+    }
     let Some(parts) = classify(&message.role, &message.content) else {
         return image_marker_summary(&message.content);
     };
@@ -914,10 +920,10 @@ pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
             // The user arm's delivered text: image attachment lines lift out
             // as image parts, non-image lines stay, and the count header
             // re-renders with the retained attachments.
-            let retained: Vec<RenderedMarker> = parts
+            let retained: Vec<AttachmentReference> = parts
                 .attachments
                 .iter()
-                .filter(|marker| marker.kind != MarkerKind::Image)
+                .filter(|marker| marker.kind != AttachmentKind::Image)
                 .cloned()
                 .collect();
             ImageMarkerSummary {
@@ -981,10 +987,8 @@ pub fn contains_image_markers(messages: &[ChatMessage]) -> bool {
 pub fn count_user_image_markers(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
-        .filter(|message| {
-            message.role == "user" && !is_tool_result_carrier(&message.role, &message.content)
-        })
-        .map(|message| parse_image_markers_inner(&message.content, ParseMode::Scan).loadable_count)
+        .filter(|message| message.role == "user" && !is_tool_result_message(message))
+        .map(message_image_count)
         .sum()
 }
 
@@ -992,10 +996,8 @@ pub fn count_latest_user_image_markers(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
         .rev()
-        .find(|message| {
-            message.role == "user" && !is_tool_result_carrier(&message.role, &message.content)
-        })
-        .map(|message| parse_image_markers_inner(&message.content, ParseMode::Scan).loadable_count)
+        .find(|message| message.role == "user" && !is_tool_result_message(message))
+        .map(message_image_count)
         .unwrap_or(0)
 }
 
@@ -1056,9 +1058,11 @@ pub async fn count_latest_user_resolvable_image_markers(
     remote_allowed: bool,
     path_allowed: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
 ) -> usize {
-    let Some(message) = messages.iter().rev().find(|message| {
-        message.role == "user" && !is_tool_result_carrier(&message.role, &message.content)
-    }) else {
+    let Some(message) = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user" && !is_tool_result_message(message))
+    else {
         return 0;
     };
     // Inline, I/O-free classification: `inline` counts references that
@@ -1067,7 +1071,7 @@ pub async fn count_latest_user_resolvable_image_markers(
     let mut inline = 0;
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut overflow = 0;
-    for reference in parse_image_markers(&message.content).1 {
+    for reference in message_image_references(message) {
         if reference.starts_with("data:") {
             if split_base64_image_data_uri(&reference, MAX_ENCODED_IMAGE_PAYLOAD_BYTES).is_ok() {
                 inline += 1;
@@ -1168,20 +1172,26 @@ pub const MEDIA_PLACEHOLDER: &str = "(media attachment omitted)";
 /// its media markers replaced with the placeholder as before, through the
 /// model-visible rewrite so signed envelope fields replay byte-for-byte.
 pub fn strip_message_media(message: &ChatMessage) -> ChatMessage {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
+        return ChatMessage {
+            attachments: Vec::new(),
+            ..message.clone()
+        };
+    }
     if let Some(parts) = classify(&message.role, &message.content) {
         if parts.declared {
-            let emptied: Vec<RenderedMarker> = Vec::new();
+            let emptied: Vec<AttachmentReference> = Vec::new();
             return ChatMessage {
-                role: message.role.clone(),
                 content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
+                ..message.clone()
             };
         }
         // Legacy carrier: the body is text; nothing to degrade.
         return message.clone();
     }
     ChatMessage {
-        role: message.role.clone(),
         content: strip_media_markers_model_visible(message),
+        ..message.clone()
     }
 }
 
@@ -1345,19 +1355,24 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
     // ordinary message carrying audio marker syntax, or a declared carrier
     // whose attachment list names an audio kind. A legacy carrier is cloned
     // unchanged, so it never fires the pass.
-    if !messages
-        .iter()
-        .any(|m| match classify(&m.role, &m.content) {
+    if !messages.iter().any(|m| {
+        if !m.attachments.is_empty() || m.tool_result.is_some() {
+            return m
+                .attachments
+                .iter()
+                .any(|attachment| attachment.kind == AttachmentKind::Audio);
+        }
+        match classify(&m.role, &m.content) {
             Some(parts) => {
                 parts.declared
                     && parts
                         .attachments
                         .iter()
-                        .any(|marker| marker.kind == MarkerKind::Audio)
+                        .any(|marker| marker.kind == AttachmentKind::Audio)
             }
             None => AUDIO_MARKER_RE.is_match(&m.content),
-        })
-    {
+        }
+    }) {
         return Cow::Borrowed(messages);
     }
 
@@ -1365,6 +1380,22 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
     let rebuilt: Vec<ChatMessage> = messages
         .iter()
         .map(|m| {
+            if !m.attachments.is_empty() || m.tool_result.is_some() {
+                let retained: Vec<AttachmentReference> = m
+                    .attachments
+                    .iter()
+                    .filter(|attachment| attachment.kind != AttachmentKind::Audio)
+                    .cloned()
+                    .collect();
+                if retained.len() != m.attachments.len() {
+                    stripped += m.attachments.len() - retained.len();
+                    return ChatMessage {
+                        attachments: retained,
+                        ..m.clone()
+                    };
+                }
+                return m.clone();
+            }
             // A declared carrier handles audio as metadata. Its marker lines
             // are the declaration the strict parser counts: rewriting one
             // with the regex broke the count, degraded the whole carrier to
@@ -1379,17 +1410,17 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                     // body.
                     return m.clone();
                 }
-                let retained: Vec<RenderedMarker> = parts
+                let retained: Vec<AttachmentReference> = parts
                     .attachments
                     .iter()
-                    .filter(|marker| marker.kind != MarkerKind::Audio)
+                    .filter(|marker| marker.kind != AttachmentKind::Audio)
                     .cloned()
                     .collect();
                 if retained.len() != parts.attachments.len() {
                     stripped += parts.attachments.len() - retained.len();
                     return ChatMessage {
-                        role: m.role.clone(),
                         content: rebuild_carrier(&m.role, &m.content, &parts, &retained),
+                        ..m.clone()
                     };
                 }
                 return m.clone();
@@ -1397,8 +1428,8 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
             let (content, n) = rewrite_model_visible_text(m, strip_unplayable_audio_markers);
             stripped += n;
             ChatMessage {
-                role: m.role.clone(),
                 content,
+                ..m.clone()
             }
         })
         .collect();
@@ -1494,21 +1525,26 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
     // ordinary message carrying marker syntax, or a declared carrier whose
     // attachment list names an image this seam cannot deliver. A legacy
     // carrier is cloned unchanged, so it never fires the pass.
-    if !messages
-        .iter()
-        .any(|m| match classify(&m.role, &m.content) {
+    if !messages.iter().any(|m| {
+        if !m.attachments.is_empty() || m.tool_result.is_some() {
+            return m.attachments.iter().any(|attachment| {
+                attachment.kind == AttachmentKind::Image
+                    && is_undeliverable_image_reference(&attachment.target)
+            });
+        }
+        match classify(&m.role, &m.content) {
             Some(parts) => {
                 parts.declared
                     && parts.attachments.iter().any(|marker| {
-                        marker.kind == MarkerKind::Image
+                        marker.kind == AttachmentKind::Image
                             && is_undeliverable_image_reference(&collapse_wrapped_marker(
                                 &marker.target,
                             ))
                     })
             }
             None => IMAGE_MARKER_RE.is_match(&m.content),
-        })
-    {
+        }
+    }) {
         return Cow::Borrowed(messages);
     }
 
@@ -1516,6 +1552,22 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
     let rebuilt: Vec<ChatMessage> = messages
         .iter()
         .map(|m| {
+            if !m.attachments.is_empty() || m.tool_result.is_some() {
+                let attachments: Vec<_> = m
+                    .attachments
+                    .iter()
+                    .filter(|attachment| {
+                        attachment.kind != AttachmentKind::Image
+                            || !is_undeliverable_image_reference(&attachment.target)
+                    })
+                    .cloned()
+                    .collect();
+                stripped += m.attachments.len() - attachments.len();
+                return ChatMessage {
+                    attachments,
+                    ..m.clone()
+                };
+            }
             // A declared carrier handles images as metadata, mirroring
             // `sanitize_audio_markers`: its marker lines are the declaration
             // the strict parser counts, so sweeping the body with the regex
@@ -1530,11 +1582,11 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                     // body.
                     return m.clone();
                 }
-                let retained: Vec<RenderedMarker> = parts
+                let retained: Vec<AttachmentReference> = parts
                     .attachments
                     .iter()
                     .filter(|marker| {
-                        marker.kind != MarkerKind::Image
+                        marker.kind != AttachmentKind::Image
                             || !is_undeliverable_image_reference(&collapse_wrapped_marker(
                                 &marker.target,
                             ))
@@ -1544,8 +1596,8 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                 if retained.len() != parts.attachments.len() {
                     stripped += parts.attachments.len() - retained.len();
                     return ChatMessage {
-                        role: m.role.clone(),
                         content: rebuild_carrier(&m.role, &m.content, &parts, &retained),
+                        ..m.clone()
                     };
                 }
                 return m.clone();
@@ -1557,8 +1609,8 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
             let (content, n) = rewrite_model_visible_text(m, strip_undeliverable_image_markers);
             stripped += n;
             ChatMessage {
-                role: m.role.clone(),
                 content,
+                ..m.clone()
             }
         })
         .collect();
@@ -1600,6 +1652,60 @@ fn count_message_images(message: &ChatMessage) -> usize {
     message_image_marker_counts(message).0
 }
 
+/// A structured tool result is a first-class media carrier. The serialized
+/// carrier check remains only for old histories and migration fixtures.
+fn is_tool_result_message(message: &ChatMessage) -> bool {
+    if message.tool_result.is_some() {
+        return true;
+    }
+    if !message.attachments.is_empty() {
+        return message.role == "tool";
+    }
+    is_tool_result_carrier(&message.role, &message.content)
+}
+
+/// Return the image references owned by a message without interpreting its
+/// visible body. Explicit attachments are authoritative; carrier parsing is
+/// the compatibility path for pre-typed histories.
+fn message_image_references(message: &ChatMessage) -> Vec<String> {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
+        return message
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.kind == AttachmentKind::Image)
+            .map(|attachment| attachment.target.clone())
+            .collect();
+    }
+    if let Some(parts) = classify(&message.role, &message.content) {
+        return if parts.declared {
+            image_refs(&parts)
+        } else {
+            Vec::new()
+        };
+    }
+    // Ordinary untyped user messages are the only compatibility path that
+    // still scans body markers. Tool-result bodies are deliberately excluded.
+    if message.role == "user" {
+        parse_image_markers(&message.content).1
+    } else {
+        Vec::new()
+    }
+}
+
+fn message_image_count(message: &ChatMessage) -> usize {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
+        return message
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.kind == AttachmentKind::Image)
+            .count();
+    }
+    if is_tool_result_message(message) {
+        return message_image_references(message).len();
+    }
+    parse_image_markers_inner(&message.content, ParseMode::Scan).loadable_count
+}
+
 /// The `(images, rejected-markers)` pair a message contributes to the counts
 /// [`scan_image_marker_counts_with_current_turn_tool_results`] collects:
 /// the counting twin of [`count_message_images`]. A carrier counts its
@@ -1610,6 +1716,9 @@ fn count_message_images(message: &ChatMessage) -> usize {
 /// markers included (`ParseMode::Scan` owns no candidate bodies); every
 /// other message counts zero.
 fn message_image_marker_counts(message: &ChatMessage) -> (usize, usize) {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
+        return (message_image_count(message), 0);
+    }
     if let Some(parts) = classify(&message.role, &message.content) {
         return (image_refs(&parts).len(), 0);
     }
@@ -1640,7 +1749,7 @@ pub fn parse_user_message_image_refs(content: &str) -> (String, Vec<String>) {
         let mut refs = Vec::new();
         let mut retained = Vec::new();
         for marker in &parts.attachments {
-            if marker.kind == MarkerKind::Image {
+            if marker.kind == AttachmentKind::Image {
                 refs.push(marker.target.clone());
             } else {
                 retained.push(marker.clone());
@@ -1650,6 +1759,25 @@ pub fn parse_user_message_image_refs(content: &str) -> (String, Vec<String>) {
         return (text, refs);
     }
     parse_image_markers(content)
+}
+
+/// Typed counterpart used by provider adapters that still need to split a
+/// user message into text and image parts. It never scans the body when the
+/// message already carries explicit attachments; the string helper above is
+/// retained for legacy serialized histories only.
+pub fn parse_user_message(message: &ChatMessage) -> (String, Vec<String>) {
+    if !message.attachments.is_empty() || message.tool_result.is_some() {
+        return (
+            message.content.clone(),
+            message
+                .attachments
+                .iter()
+                .filter(|attachment| attachment.kind == AttachmentKind::Image)
+                .map(|attachment| attachment.target.clone())
+                .collect(),
+        );
+    }
+    parse_user_message_image_refs(&message.content)
 }
 
 /// Emit one warning per request when a legacy-shaped carrier body carries
@@ -1702,16 +1830,16 @@ fn warn_on_legacy_carrier_markers(messages: &[ChatMessage]) {
 /// arrives, so a tool image is never replayed on every later request
 /// forever.
 fn current_turn_tool_result_indices(messages: &[ChatMessage]) -> HashSet<usize> {
-    let current_turn_start = messages.iter().rposition(|message| {
-        message.role == "user" && !is_tool_result_carrier(&message.role, &message.content)
-    });
+    let current_turn_start = messages
+        .iter()
+        .rposition(|message| message.role == "user" && !is_tool_result_message(message));
 
     let mut indices = HashSet::new();
     for (index, message) in messages.iter().enumerate() {
         if current_turn_start.is_some_and(|start| index < start) {
             continue;
         }
-        if is_tool_result_carrier(&message.role, &message.content) {
+        if is_tool_result_message(message) {
             indices.insert(index);
         }
     }
@@ -1723,7 +1851,7 @@ fn should_normalize_message_images(
     message: &ChatMessage,
     current_turn_tool_result_indices: &HashSet<usize>,
 ) -> bool {
-    if is_tool_result_carrier(&message.role, &message.content) {
+    if is_tool_result_message(message) {
         return current_turn_tool_result_indices.contains(&index);
     }
 
@@ -1758,7 +1886,7 @@ pub fn image_marker_dispositions(messages: &[ChatMessage]) -> Vec<ImageMarkerDis
         .map(|(index, message)| {
             if should_normalize_message_images(index, message, &current_turn_indices) {
                 ImageMarkerDisposition::Normalized
-            } else if is_tool_result_carrier(&message.role, &message.content) {
+            } else if is_tool_result_message(message) {
                 ImageMarkerDisposition::Stripped
             } else {
                 ImageMarkerDisposition::Literal
@@ -1777,10 +1905,10 @@ fn strip_tool_result_image_markers(message: &ChatMessage) -> ChatMessage {
     else {
         return message.clone();
     };
-    let emptied: Vec<RenderedMarker> = Vec::new();
+    let emptied: Vec<AttachmentReference> = Vec::new();
     ChatMessage {
-        role: message.role.clone(),
         content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
+        ..message.clone()
     }
 }
 
@@ -1789,9 +1917,18 @@ fn replay_message_without_stale_tool_images(
     message: &ChatMessage,
     current_turn_tool_result_indices: &HashSet<usize>,
 ) -> ChatMessage {
-    if is_tool_result_carrier(&message.role, &message.content)
-        && !current_turn_tool_result_indices.contains(&index)
-    {
+    if is_tool_result_message(message) && !current_turn_tool_result_indices.contains(&index) {
+        if !message.attachments.is_empty() || message.tool_result.is_some() {
+            return ChatMessage {
+                attachments: message
+                    .attachments
+                    .iter()
+                    .filter(|attachment| attachment.kind != AttachmentKind::Image)
+                    .cloned()
+                    .collect(),
+                ..message.clone()
+            };
+        }
         strip_tool_result_image_markers(message)
     } else {
         message.clone()
@@ -1815,6 +1952,9 @@ async fn normalize_carrier_attachments(
     cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
 ) -> Option<(ChatMessage, bool)> {
+    if message.tool_result.is_some() {
+        return None;
+    }
     let parts = classify(&message.role, &message.content)?;
     if !parts.declared {
         return None;
@@ -1837,15 +1977,15 @@ async fn normalize_carrier_attachments(
     // Non-image attachments carry through untouched; image entries become the
     // successfully normalized URIs (in declaration order). Entries that could
     // not be loaded drop out of the list and are reported in the body note.
-    let mut rebuilt: Vec<RenderedMarker> = parts
+    let mut rebuilt: Vec<AttachmentReference> = parts
         .attachments
         .iter()
-        .filter(|marker| marker.kind != MarkerKind::Image)
+        .filter(|marker| marker.kind != AttachmentKind::Image)
         .cloned()
         .collect();
-    rebuilt.extend(normalized.data_uris.iter().map(|uri| RenderedMarker {
+    rebuilt.extend(normalized.data_uris.iter().map(|uri| AttachmentReference {
         target: uri.clone(),
-        kind: MarkerKind::Image,
+        kind: AttachmentKind::Image,
     }));
     let text = if normalized.skipped_count > 0 {
         append_skipped_image_note(&parts.text, normalized.skipped_count, refs.len())
@@ -1860,16 +2000,66 @@ async fn normalize_carrier_attachments(
     };
     Some((
         ChatMessage {
-            role: message.role.clone(),
             content: rebuild_carrier(
                 &message.role,
                 &message.content,
                 &rebuilt_parts,
                 &rebuilt_parts.attachments,
             ),
+            ..message.clone()
         },
         !normalized.data_uris.is_empty(),
     ))
+}
+
+async fn normalize_structured_attachments(
+    message: &ChatMessage,
+    config: &MultimodalConfig,
+    max_bytes: usize,
+    nat64_prefixes: &[String],
+    ctx: &ImageNormalizeCtx<'_>,
+    cache: Option<&mut LocalImageCache>,
+    remaining_budget: &mut u64,
+) -> ChatMessage {
+    let refs: Vec<String> = message_image_references(message);
+    if refs.is_empty() {
+        return message.clone();
+    }
+    let normalized = normalize_image_references(
+        &refs,
+        config,
+        max_bytes,
+        nat64_prefixes,
+        ctx,
+        cache,
+        remaining_budget,
+    )
+    .await;
+    let mut attachments: Vec<AttachmentReference> = message
+        .attachments
+        .iter()
+        .filter(|attachment| attachment.kind != AttachmentKind::Image)
+        .cloned()
+        .collect();
+    attachments.extend(
+        normalized
+            .data_uris
+            .into_iter()
+            .map(|target| AttachmentReference {
+                target,
+                kind: AttachmentKind::Image,
+            }),
+    );
+    let content = if normalized.skipped_count > 0 {
+        append_skipped_image_note(&message.content, normalized.skipped_count, refs.len())
+    } else {
+        message.content.clone()
+    };
+    ChatMessage {
+        content,
+        attachments,
+        ..message.clone()
+    }
 }
 
 /// Borrow the image limits and the installation's outbound address policy
@@ -2074,7 +2264,26 @@ async fn prepare_messages_inner(
             continue;
         }
 
-        if is_tool_result_carrier(&message.role, &message.content) {
+        if !message.attachments.is_empty() {
+            normalized_messages.push(
+                normalize_structured_attachments(
+                    message,
+                    config,
+                    max_bytes,
+                    policy.nat64_prefixes,
+                    &ImageNormalizeCtx {
+                        message_index: index,
+                        role: &message.role,
+                    },
+                    cache.as_deref_mut(),
+                    &mut remaining_decode_budget,
+                )
+                .await,
+            );
+            continue;
+        }
+
+        if is_tool_result_message(message) {
             // Current-turn carrier: normalize the declared attachments at the
             // fixed position. Legacy and text-only carriers pass through with
             // the body untouched — a carrier body is never scanned for
@@ -2118,8 +2327,8 @@ async fn prepare_messages_inner(
                 cleaned_text
             };
             normalized_messages.push(ChatMessage {
-                role: message.role.clone(),
                 content,
+                ..message.clone()
             });
             continue;
         }
@@ -2144,8 +2353,8 @@ async fn prepare_messages_inner(
             refs.len(),
         );
         normalized_messages.push(ChatMessage {
-            role: message.role.clone(),
             content,
+            ..message.clone()
         });
     }
 
@@ -2162,9 +2371,7 @@ async fn prepare_messages_inner(
     let newest_user_image_ids = normalized_messages
         .iter()
         .rev()
-        .find(|message| {
-            message.role == "user" && !is_tool_result_carrier(&message.role, &message.content)
-        })
+        .find(|message| message.role == "user" && !is_tool_result_message(message))
         .map(provider_image_ids_in_message)
         .unwrap_or_default();
 
@@ -2177,10 +2384,7 @@ async fn prepare_messages_inner(
 }
 
 fn provider_image_ids_in_message(message: &ChatMessage) -> Vec<ProviderImageId> {
-    let references = match classify(&message.role, &message.content) {
-        Some(parts) => image_refs(&parts),
-        None => parse_image_markers(&message.content).1,
-    };
+    let references = message_image_references(message);
     references
         .iter()
         .map(|reference| ProviderImageId::from_reference(reference))
@@ -2245,12 +2449,29 @@ pub fn omit_provider_image_ids(
                 return message.clone();
             }
 
+            if !message.attachments.is_empty() {
+                let attachments: Vec<AttachmentReference> = message
+                    .attachments
+                    .iter()
+                    .filter(|attachment| {
+                        attachment.kind != AttachmentKind::Image
+                            || !omitted
+                                .contains(&ProviderImageId::from_reference(&attachment.target))
+                    })
+                    .cloned()
+                    .collect();
+                return ChatMessage {
+                    attachments,
+                    ..message.clone()
+                };
+            }
+
             if let Some(parts) = classify(&message.role, &message.content) {
-                let retained: Vec<RenderedMarker> = parts
+                let retained: Vec<AttachmentReference> = parts
                     .attachments
                     .iter()
                     .filter(|marker| {
-                        marker.kind != MarkerKind::Image
+                        marker.kind != AttachmentKind::Image
                             || !omitted.contains(&ProviderImageId::from_reference(&marker.target))
                     })
                     .cloned()
@@ -2259,14 +2480,14 @@ pub fn omit_provider_image_ids(
                     return message.clone();
                 }
                 return ChatMessage {
-                    role: message.role.clone(),
                     content: rebuild_carrier(&message.role, &message.content, &parts, &retained),
+                    ..message.clone()
                 };
             }
 
             ChatMessage {
-                role: message.role.clone(),
                 content: omit_provider_image_ids_from_content(&message.content, omitted),
+                ..message.clone()
             }
         })
         .collect()
@@ -2281,7 +2502,7 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
     let mut user_turn_count = 0usize;
     let mut cutoff = 0usize; // messages at index < cutoff are "too old"
     for (i, m) in messages.iter().enumerate().rev() {
-        if m.role == "user" && !is_tool_result_carrier(&m.role, &m.content) {
+        if m.role == "user" && !is_tool_result_message(m) {
             user_turn_count += 1;
             if user_turn_count > max_turns {
                 // Everything up to and including this index is too old.
@@ -2299,7 +2520,23 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            if i < cutoff && m.role == "user" && !is_tool_result_carrier(&m.role, &m.content) {
+            if i < cutoff && m.role == "user" && !is_tool_result_message(m) {
+                if !m.attachments.is_empty() {
+                    return ChatMessage {
+                        content: if m.content.trim().is_empty() {
+                            IMAGE_REMOVED_PLACEHOLDER.to_string()
+                        } else {
+                            format!("{}\n\n{IMAGE_REMOVED_PLACEHOLDER}", m.content)
+                        },
+                        attachments: m
+                            .attachments
+                            .iter()
+                            .filter(|attachment| attachment.kind != AttachmentKind::Image)
+                            .cloned()
+                            .collect(),
+                        ..m.clone()
+                    };
+                }
                 let parsed = parse_image_markers_inner(&m.content, ParseMode::RewriteOnly);
                 // An empty candidate list is not "no change": a rejected
                 // marker rewrites the text without ever producing a
@@ -2313,8 +2550,8 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
                     parsed.cleaned
                 };
                 ChatMessage {
-                    role: m.role.clone(),
                     content: text,
+                    ..m.clone()
                 }
             } else {
                 m.clone()
@@ -2413,7 +2650,9 @@ fn trim_old_images(messages: &[ChatMessage], max_images: usize) -> Vec<ChatMessa
 /// a grown `images_evicted` marks the request whose new image moved the
 /// eviction frontier, while an unchanged pair means no new rewrite.
 fn trimmed_span(before: &[ChatMessage], after: &[ChatMessage]) -> Option<(usize, usize)> {
-    let differs = |(a, b): (&ChatMessage, &ChatMessage)| a.role != b.role || a.content != b.content;
+    let differs = |(a, b): (&ChatMessage, &ChatMessage)| {
+        a.role != b.role || a.content != b.content || a.attachments != b.attachments
+    };
     before
         .iter()
         .zip(after.iter())
@@ -2466,18 +2705,13 @@ fn trim_image_markers(text: &str, drop_here: usize) -> String {
 /// mirroring [`strip_tool_result_image_markers`] and
 /// [`normalize_carrier_attachments`].
 fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
-    // A declared carrier drops its oldest image attachments at the fixed
-    // position; the body is never touched. Non-image attachments always
-    // survive the image cap.
-    if let Some(parts) = classify(&message.role, &message.content)
-        && parts.declared
-    {
-        let mut dropped = 0usize;
-        let retained: Vec<RenderedMarker> = parts
+    if !message.attachments.is_empty() {
+        let mut dropped = 0;
+        let attachments = message
             .attachments
             .iter()
-            .filter(|marker| {
-                if marker.kind == MarkerKind::Image && dropped < drop_here {
+            .filter(|attachment| {
+                if attachment.kind == AttachmentKind::Image && dropped < drop_here {
                     dropped += 1;
                     false
                 } else {
@@ -2487,8 +2721,33 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
             .cloned()
             .collect();
         return ChatMessage {
-            role: message.role.clone(),
+            attachments,
+            ..message.clone()
+        };
+    }
+    // A declared carrier drops its oldest image attachments at the fixed
+    // position; the body is never touched. Non-image attachments always
+    // survive the image cap.
+    if let Some(parts) = classify(&message.role, &message.content)
+        && parts.declared
+    {
+        let mut dropped = 0usize;
+        let retained: Vec<AttachmentReference> = parts
+            .attachments
+            .iter()
+            .filter(|marker| {
+                if marker.kind == AttachmentKind::Image && dropped < drop_here {
+                    dropped += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        return ChatMessage {
             content: rebuild_carrier(&message.role, &message.content, &parts, &retained),
+            ..message.clone()
         };
     }
 
@@ -2500,14 +2759,14 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
         let trimmed = trim_image_markers(&inner, drop_here);
         obj.insert("content".to_string(), serde_json::Value::String(trimmed));
         return ChatMessage {
-            role: message.role.clone(),
             content: serde_json::Value::Object(obj).to_string(),
+            ..message.clone()
         };
     }
 
     ChatMessage {
-        role: message.role.clone(),
         content: trim_image_markers(&message.content, drop_here),
+        ..message.clone()
     }
 }
 
@@ -2686,7 +2945,7 @@ fn note_text_only_followups(input: &[ChatMessage], prepared: &mut [ChatMessage])
     debug_assert_eq!(input.len(), prepared.len());
     let mut earlier_image = false;
     for (message, prepared) in input.iter().zip(prepared.iter_mut()) {
-        if message.role != "user" || is_tool_result_carrier(&message.role, &message.content) {
+        if message.role != "user" || is_tool_result_message(message) {
             continue;
         }
         if message_image_marker_counts(message) != (0, 0) {
@@ -5402,10 +5661,10 @@ mod tests {
         assert_eq!(message_image_summary(&ordinary).image_refs, 1);
     }
 
-    fn image_marker(target: impl Into<String>) -> zeroclaw_api::media::RenderedMarker {
-        zeroclaw_api::media::RenderedMarker {
+    fn image_marker(target: impl Into<String>) -> zeroclaw_api::media::AttachmentReference {
+        zeroclaw_api::media::AttachmentReference {
             target: target.into(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         }
     }
 
@@ -5436,7 +5695,7 @@ mod tests {
                 parsed
                     .attachments
                     .into_iter()
-                    .filter(|m| m.kind == zeroclaw_api::media::MarkerKind::Image)
+                    .filter(|m| m.kind == zeroclaw_api::media::AttachmentKind::Image)
                     .map(|m| m.target)
                     .collect()
             })
@@ -6370,7 +6629,7 @@ mod tests {
         assert_eq!(parsed.attachments[0].target, inline_target);
         assert_eq!(
             parsed.attachments[0].kind,
-            zeroclaw_api::media::MarkerKind::Image
+            zeroclaw_api::media::AttachmentKind::Image
         );
         assert_eq!(parsed.text, body, "the body is byte-identical");
         assert!(
@@ -6412,13 +6671,13 @@ mod tests {
         // and a bare audio path is not actionable. (A legacy carrier's
         // body keeps its bytes verbatim, audio markers included.)
         let attachments = vec![
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: "/tmp/report.pdf".to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Document,
+                kind: zeroclaw_api::media::AttachmentKind::Document,
             },
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: "/tmp/note.wav".to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Audio,
+                kind: zeroclaw_api::media::AttachmentKind::Audio,
             },
         ];
         let envelope = serde_json::json!({
@@ -6449,7 +6708,7 @@ mod tests {
         );
         assert_eq!(
             parsed.attachments[0].kind,
-            zeroclaw_api::media::MarkerKind::Document
+            zeroclaw_api::media::AttachmentKind::Document
         );
         assert_eq!(parsed.text, "generated", "the body is verbatim");
         assert!(
@@ -11155,10 +11414,7 @@ mod tests {
 
         let messages = vec![
             ChatMessage::tool(native_tool_content),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
+            ChatMessage::assistant("I generated the screenshot.".to_string()),
             ChatMessage::user("What happened next?".to_string()),
         ];
 
@@ -11204,10 +11460,7 @@ mod tests {
         let body = "<tool_result name=\"image_gen\">Generated</tool_result>";
         let messages = vec![
             ChatMessage::user(prompt_carrier(body, &[image_path.display().to_string()])),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
+            ChatMessage::assistant("I generated the screenshot.".to_string()),
             ChatMessage::user("Continue.".to_string()),
         ];
 
@@ -11389,10 +11642,7 @@ mod tests {
 
         let messages = vec![
             ChatMessage::tool(native_tool_content),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
+            ChatMessage::assistant("I generated the screenshot.".to_string()),
             ChatMessage::user(format!("Now inspect this [IMAGE:{}]", fresh_path.display())),
         ];
 
@@ -11602,7 +11852,7 @@ mod tests {
         let refs: Vec<String> = parsed
             .attachments
             .into_iter()
-            .filter(|m| m.kind == zeroclaw_api::media::MarkerKind::Image)
+            .filter(|m| m.kind == zeroclaw_api::media::AttachmentKind::Image)
             .map(|m| m.target)
             .collect();
         assert_eq!(refs.len(), 1);
@@ -11706,15 +11956,9 @@ mod tests {
     fn trim_images_by_age_still_strips_real_user_images_past_the_limit() {
         let messages = vec![
             ChatMessage::user("[IMAGE:/old/user-image.png]".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Done.".to_string(),
-            },
+            ChatMessage::assistant("Done.".to_string()),
             ChatMessage::user("Next question".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Answered.".to_string(),
-            },
+            ChatMessage::assistant("Answered.".to_string()),
             ChatMessage::user("Follow-up".to_string()),
         ];
 
@@ -11731,18 +11975,12 @@ mod tests {
     fn trim_images_by_age_ignores_prompt_mode_carriers_when_counting() {
         let messages = vec![
             ChatMessage::user("Inspect this screenshot.".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "On it.".to_string(),
-            },
+            ChatMessage::assistant("On it.".to_string()),
             ChatMessage::user(prompt_carrier(
                 "<tool_result name=\"image_gen\">Generated</tool_result>",
                 &["/tmp/tool-image.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Checked.".to_string(),
-            },
+            ChatMessage::assistant("Checked.".to_string()),
             ChatMessage::user(prompt_carrier(
                 "<tool_result name=\"weather\">Sunny, 25C</tool_result>",
                 &[],
@@ -11764,10 +12002,7 @@ mod tests {
                 "Generated",
                 &["/tmp/stale-tool.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Done.".to_string(),
-            },
+            ChatMessage::assistant("Done.".to_string()),
             ChatMessage::user("Next question".to_string()),
         ];
 
@@ -11796,10 +12031,7 @@ mod tests {
                 "Generated",
                 &["/tmp/same-turn-tool.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Checking the weather next.".to_string(),
-            },
+            ChatMessage::assistant("Checking the weather next.".to_string()),
             ChatMessage::tool(native_carrier("tc2", "Sunny, 25C", &[])),
         ];
 
@@ -11815,10 +12047,7 @@ mod tests {
         // sent it; the vision router surfaces a capability error).
         let just_sent = vec![
             ChatMessage::user("hi".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "hello".to_string(),
-            },
+            ChatMessage::assistant("hello".to_string()),
             ChatMessage::user("look at this [IMAGE:/tmp/a.png]".to_string()),
         ];
         assert_eq!(count_latest_user_image_markers(&just_sent), 1);
@@ -12343,10 +12572,7 @@ mod tests {
     fn trim_old_images_skips_assistant_messages() {
         // Assistant messages with image markers should not be counted or stripped.
         let messages = vec![
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "[IMAGE:/tmp/assistant.png]\nAssistant generated".to_string(),
-            },
+            ChatMessage::assistant("[IMAGE:/tmp/assistant.png]\nAssistant generated".to_string()),
             ChatMessage::user("[IMAGE:/tmp/user1.png]\nFirst".to_string()),
             ChatMessage::user("[IMAGE:/tmp/user2.png]\nSecond".to_string()),
         ];
@@ -12426,15 +12652,9 @@ mod tests {
         // another image, etc. Only user messages should be candidates for trimming.
         let messages = vec![
             ChatMessage::user("[IMAGE:/tmp/1.png]\nLook at this".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I see a photo.".to_string(),
-            },
+            ChatMessage::assistant("I see a photo.".to_string()),
             ChatMessage::user("[IMAGE:/tmp/2.png]\nWhat about this?".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "That's a chart.".to_string(),
-            },
+            ChatMessage::assistant("That's a chart.".to_string()),
             ChatMessage::user("[IMAGE:/tmp/3.png]\nAnd this one".to_string()),
         ];
 
@@ -13097,8 +13317,8 @@ mod tests {
         let first = "data:image/png;base64,AAAA";
         let second = "data:image/png;base64,BBBB";
         let body = format!("quoted [IMAGE:{first}] and [IMAGE:{second}]\n  keep indentation\n");
-        let audio = RenderedMarker {
-            kind: MarkerKind::Audio,
+        let audio = AttachmentReference {
+            kind: AttachmentKind::Audio,
             target: "/tmp/clip.wav".to_string(),
         };
         let attachments = vec![image_marker(first), image_marker(second), audio.clone()];
@@ -13546,9 +13766,9 @@ mod tests {
             "<tool_result name=\"shell\">ls\n</tool_result>",
             &[
                 image_marker("/tmp/a.png"),
-                zeroclaw_api::media::RenderedMarker {
+                zeroclaw_api::media::AttachmentReference {
                     target: "/tmp/clip.ogg".to_string(),
-                    kind: zeroclaw_api::media::MarkerKind::Audio,
+                    kind: zeroclaw_api::media::AttachmentKind::Audio,
                 },
             ],
         );
@@ -13557,9 +13777,9 @@ mod tests {
         // The image line lifts; the audio line stays as a carried, non-image
         // attachment line, and the header count reflects what is left.
         let audio_line =
-            zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::AttachmentReference {
                 target: "/tmp/clip.ogg".to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Audio,
+                kind: zeroclaw_api::media::AttachmentKind::Audio,
             });
         assert_eq!(
             text.lines().take(3).collect::<Vec<_>>(),
@@ -13598,9 +13818,9 @@ mod tests {
         std::fs::write(&image_path, valid_png()).unwrap();
         let attachments = vec![
             image_marker(image_path.display().to_string()),
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: "/tmp/clip.ogg".to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Audio,
+                kind: zeroclaw_api::media::AttachmentKind::Audio,
             },
         ];
         let body = "tool text body";
@@ -13626,7 +13846,7 @@ mod tests {
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(
             parsed.attachments[0].kind,
-            zeroclaw_api::media::MarkerKind::Image
+            zeroclaw_api::media::AttachmentKind::Image
         );
         assert!(parsed.attachments[0].target.starts_with("data:image/"));
     }
@@ -14091,5 +14311,129 @@ mod tests {
             .unwrap();
         assert_eq!(body, "direct-ok");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn typed_user_attachment_is_normalized_without_scanning_literal_body() {
+        let temp = tempfile::tempdir().unwrap();
+        let image = temp.path().join("typed.png");
+        std::fs::write(&image, valid_png()).unwrap();
+        let message =
+            ChatMessage::user("literal [IMAGE:/tmp/not-an-attachment]").with_attachments(vec![
+                AttachmentReference {
+                    target: image.display().to_string(),
+                    kind: AttachmentKind::Image,
+                },
+            ]);
+
+        let prepared = prepare_messages_for_provider(&[message], &MultimodalConfig::default())
+            .await
+            .unwrap();
+        let output = &prepared.messages[0];
+        assert!(prepared.contains_images);
+        assert_eq!(output.content, "literal [IMAGE:/tmp/not-an-attachment]");
+        assert_eq!(output.attachments.len(), 1);
+        assert!(
+            output.attachments[0]
+                .target
+                .starts_with("data:image/png;base64,")
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_tool_result_attachment_is_counted_and_stale_images_are_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let image = temp.path().join("tool.png");
+        std::fs::write(&image, valid_png()).unwrap();
+        let result = ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+            tool_call_id: "tc1".into(),
+            tool_name: "inspect".into(),
+            success: Some(true),
+            content: "tool body [IMAGE:/tmp/literal]".into(),
+            attachments: vec![AttachmentReference {
+                target: image.display().to_string(),
+                kind: AttachmentKind::Image,
+            }],
+        });
+        let messages = vec![ChatMessage::user("next turn"), result.clone()];
+        assert_eq!(count_image_markers(&messages), 1);
+        let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(prepared.messages[1].content, result.content);
+        assert!(
+            prepared.messages[1].attachments[0]
+                .target
+                .starts_with("data:image/png;base64,")
+        );
+
+        let stale = vec![result, ChatMessage::user("new turn")];
+        let prepared = prepare_messages_for_provider(&stale, &MultimodalConfig::default())
+            .await
+            .unwrap();
+        assert!(prepared.messages[0].attachments.is_empty());
+        assert_eq!(
+            prepared.messages[0].content,
+            "tool body [IMAGE:/tmp/literal]"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_image_cap_keeps_newest_attachment_without_scanning_tool_body() {
+        let temp = tempfile::tempdir().unwrap();
+        let image = temp.path().join("newest.png");
+        std::fs::write(&image, valid_png()).unwrap();
+        let message = ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+            tool_call_id: "tc1".into(),
+            tool_name: "inspect".into(),
+            success: Some(true),
+            content: "literal [IMAGE:/tmp/not-owned]".into(),
+            attachments: vec![
+                image_marker("/tmp/absent-old-attachment.png"),
+                image_marker(image.display().to_string()),
+            ],
+        });
+        let config = MultimodalConfig {
+            max_images: 1,
+            ..MultimodalConfig::default()
+        };
+        let prepared = prepare_messages_for_provider(&[message], &config)
+            .await
+            .unwrap();
+        assert!(prepared.contains_images);
+        assert_eq!(
+            prepared.messages[0].content,
+            "literal [IMAGE:/tmp/not-owned]"
+        );
+        assert_eq!(prepared.messages[0].attachments.len(), 1);
+        assert!(
+            prepared.messages[0].attachments[0]
+                .target
+                .starts_with("data:image/png;base64,")
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_empty_tool_attachments_do_not_parse_a_json_looking_body() {
+        let body = serde_json::json!({
+            "content": "quoted text",
+            "attachments": [{ "kind": "image", "target": "/tmp/not-owned.png" }],
+        })
+        .to_string();
+        let message = ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+            tool_call_id: "tc1".into(),
+            tool_name: "inspect".into(),
+            success: Some(true),
+            content: body.clone(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(count_image_markers(std::slice::from_ref(&message)), 0);
+        assert_eq!(strip_message_media(&message).content, body);
+        let prepared = prepare_messages_for_provider(&[message], &MultimodalConfig::default())
+            .await
+            .unwrap();
+        assert!(!prepared.contains_images);
+        assert_eq!(prepared.messages[0].content, body);
+        assert!(prepared.messages[0].attachments.is_empty());
     }
 }

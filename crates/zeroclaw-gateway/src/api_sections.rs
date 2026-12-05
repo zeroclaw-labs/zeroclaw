@@ -1683,6 +1683,9 @@ mod tests {
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: std::sync::Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),

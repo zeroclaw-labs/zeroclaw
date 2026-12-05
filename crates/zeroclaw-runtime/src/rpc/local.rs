@@ -2169,7 +2169,7 @@ mod tests {
         let (mut reader, mut writer) = do_initialize(&sock_path).await;
 
         let (pending_tx, mut pending_rx) =
-            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ChannelApprovalResponse>();
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         ctx.approval_pending
             .insert("test-req-1".to_string(), "unused".to_string(), pending_tx);
 
@@ -2186,7 +2186,11 @@ mod tests {
         let (_frame, result): (_, serde_json::Value) = read_result(&mut reader).await;
         assert_eq!(result["acknowledged"], true);
 
-        let decision = pending_rx.try_recv().expect("decision should be resolved");
+        let decision = pending_rx
+            .try_recv()
+            .expect("decision should be resolved")
+            .unwrap()
+            .response;
         assert_eq!(
             decision,
             zeroclaw_api::channel::ChannelApprovalResponse::Approve
@@ -2623,7 +2627,7 @@ mod tests {
         let ctx1 = RpcContext::for_persistence_tests(
             config1,
             sessions1,
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             None,
         );
 
@@ -2739,7 +2743,7 @@ mod tests {
             let ctx2 = RpcContext::for_persistence_tests(
                 config2,
                 sessions2,
-                Some(chat_backend2 as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+                Some(chat_backend2 as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
                 None,
             );
 

@@ -172,37 +172,55 @@ impl RpcApprovalChannel {
         timeout: Duration,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let request_id = Uuid::new_v4().to_string();
-        let (tx, rx) = tokio::sync::oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, mut rx) =
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         // Bind the approval to this channel's session so session/approve is
         // authorized against the session's owner.
         let mut pending_request =
             self.pending
                 .register(request_id.clone(), self.session_id.clone(), tx);
 
-        self.rpc
-            .notify(
-                "session/update",
-                json!({
-                    "type": "approval_request",
-                    "session_id": self.session_id,
-                    "request_id": request_id,
-                    "tool_name": request.tool_name,
-                    "arguments_summary": request.arguments_summary,
-                    "timeout_secs": timeout.as_secs(),
-                }),
-            )
-            .await;
+        let response = async {
+            let send_prompt = async {
+                self.rpc
+                    .notify(
+                        "session/update",
+                        json!({
+                            "type": "approval_request",
+                            "session_id": self.session_id,
+                            "request_id": request_id,
+                            "tool_name": request.tool_name,
+                            "arguments_summary": request.arguments_summary,
+                            "timeout_secs": timeout.as_secs(),
+                        }),
+                    )
+                    .await;
+                anyhow::Ok(())
+            };
+            match zeroclaw_kernel::approval_gate::await_approval_prompt_send(send_prompt, &mut rx)
+                .await
+            {
+                Ok(zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(())) => {}
+                Ok(zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(response)) => {
+                    return Some(Ok(response));
+                }
+                Err(error) => return Some(Err(error)),
+            }
+            tokio::select! {
+                biased;
+                response = &mut rx => response.ok(),
+                () = self.rpc.closed() => rx.try_recv().ok(),
+            }
+        };
 
         // Only the answered arm is an operator decision. The other two deny
         // because the client went away or never answered, and say so.
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(response)) => {
+        match tokio::time::timeout(timeout, response).await {
+            Ok(Some(response)) => {
                 pending_request.disarm();
-                Ok(Some(
-                    zeroclaw_api::channel::AttributedApprovalResponse::operator(response),
-                ))
+                response.map(Some)
             }
-            Ok(Err(_)) => Ok(Some(
+            Ok(None) => Ok(Some(
                 zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     zeroclaw_api::channel::ApprovalSource::Unreachable,
@@ -367,7 +385,13 @@ mod tests {
         assert_eq!(v["params"]["tool_name"], "shell");
 
         let request_id = v["params"]["request_id"].as_str().unwrap().to_string();
-        pending_for_resolve.resolve(&request_id, "sess-1", ChannelApprovalResponse::Approve);
+        pending_for_resolve.resolve(
+            &request_id,
+            "sess-1",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Approve,
+            )),
+        );
 
         let result = task.await.unwrap().unwrap();
         assert_eq!(result, Some(ChannelApprovalResponse::Approve));
@@ -401,7 +425,13 @@ mod tests {
             "timed-out approval request must be removed from the pending map"
         );
         assert!(
-            !pending.resolve(&request_id, "sess-1", ChannelApprovalResponse::Approve),
+            !pending.resolve(
+                &request_id,
+                "sess-1",
+                Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                    ChannelApprovalResponse::Approve
+                ))
+            ),
             "late approval after timeout must be a no-op"
         );
     }

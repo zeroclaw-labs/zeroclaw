@@ -5,13 +5,13 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
+use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
 use zeroclaw_infra::acp_session_store::{
     AcpSessionAccess, AcpSessionData, AcpSessionStore, AcpSessionSummary,
 };
-use zeroclaw_infra::session_backend::SessionBackend;
 
 static SESSIONS_SEND_DESCRIPTION: OnceLock<String> = OnceLock::new();
 
@@ -1104,7 +1104,7 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
     use zeroclaw_api::model_provider::ChatMessage;
-    use zeroclaw_infra::session_backend::SessionMetadata;
+    use zeroclaw_api::session_backend::SessionMetadata;
     use zeroclaw_infra::session_store::SessionStore;
 
     fn test_security() -> Arc<SecurityPolicy> {

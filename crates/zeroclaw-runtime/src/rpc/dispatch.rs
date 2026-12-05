@@ -7206,7 +7206,7 @@ impl RpcDispatcher {
                         // the mutable Agent through this local cell, not a cache.
                         let admit = std::cell::RefCell::new(admit);
                         backend.set_session_state_authorized(&format!("rpc_{preparation_sid}"), "running", Some(&preparation_turn_id), expected_owner.as_deref(),
-                            &|owner| admit.borrow_mut()(owner).map(|lease| Box::new(lease) as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>).map_err(session_effect_io_error))
+                            &|owner| admit.borrow_mut()(owner).map(|lease| Box::new(lease) as Box<dyn zeroclaw_api::session_backend::SessionEffectGuard>).map_err(session_effect_io_error))
                             .map_err(anyhow::Error::new)
                     } else {
                         let _authority = admit(expected_owner.as_deref())?;
@@ -8556,7 +8556,7 @@ impl RpcDispatcher {
                     self.durable_effect_lease(Method::SessionAppend, expected_owner, owner)
                         .map(|lease| {
                             Box::new(lease)
-                                as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+                                as Box<dyn zeroclaw_api::session_backend::SessionEffectGuard>
                         })
                         .map_err(session_effect_io_error)
                 };
@@ -8624,7 +8624,7 @@ impl RpcDispatcher {
         let authorize = |owner: Option<&str>| {
             self.durable_effect_lease(Method::SessionRename, expected_owner, owner)
                 .map(|lease| {
-                    Box::new(lease) as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+                    Box::new(lease) as Box<dyn zeroclaw_api::session_backend::SessionEffectGuard>
                 })
                 .map_err(session_effect_io_error)
         };
@@ -8813,7 +8813,7 @@ impl RpcDispatcher {
             if keyword.trim().is_empty() {
                 backend.list_sessions_with_metadata()
             } else {
-                use zeroclaw_infra::session_backend::SessionQuery;
+                use zeroclaw_api::session_backend::SessionQuery;
                 backend.search(&SessionQuery {
                     keyword: Some(keyword.clone()),
                     limit: req.limit,
@@ -9501,7 +9501,7 @@ impl RpcDispatcher {
                             )
                             .map(|lease| {
                                 Box::new(lease)
-                                    as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+                                    as Box<dyn zeroclaw_api::session_backend::SessionEffectGuard>
                             })
                             .map_err(session_effect_io_error)
                         })
@@ -9555,16 +9555,70 @@ impl RpcDispatcher {
         })
     }
 
+    async fn record_session_approval_rejection(
+        &self,
+        registration: Option<&Arc<super::context::ApprovalRegistration>>,
+        session_id: &str,
+        request_id: Option<&str>,
+        classification: &str,
+    ) -> Result<(), JsonRpcError> {
+        if let Some(registration) = registration {
+            registration
+                .record_rejection(
+                    classification,
+                    serde_json::json!({
+                        "transport": "rpc",
+                        "request_id": request_id,
+                        "claimed_session_id": session_id,
+                        "classification": classification,
+                    }),
+                )
+                .await
+                .map_err(|error| rpc_err(INTERNAL_ERROR, format!("{error:#}")))?;
+        }
+        Ok(())
+    }
+
     async fn handle_session_approve(&self, params: &Value) -> RpcResult {
-        let p: SessionApproveParams = parse_params(params)?;
+        use super::context::ApprovalResolution;
+        let p: SessionApproveParams = match parse_params(params) {
+            Ok(params) => params,
+            Err(error) => {
+                let request_id = params.get("request_id").and_then(Value::as_str);
+                let registration =
+                    request_id.and_then(|id| self.ctx.approval_pending.registration_for(id));
+                self.record_session_approval_rejection(
+                    registration.as_ref(),
+                    params
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    request_id,
+                    "malformed_reply",
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+        let registration = self.ctx.approval_pending.registration_for(&p.request_id);
 
         // Authorize against the session the approval was RAISED for (the
         // registered binding), never the client-supplied session_id. An
         // unknown request_id falls through to the no-op resolve below,
         // identically for every caller.
-        if let Some(bound_session) = self.ctx.approval_pending.session_for(&p.request_id) {
-            self.authorize_session_owner(&bound_session, Method::SessionApprove)
-                .await?;
+        if let Some(registration) = &registration
+            && let Err(error) = self
+                .authorize_session_owner(registration.session_id(), Method::SessionApprove)
+                .await
+        {
+            self.record_session_approval_rejection(
+                Some(registration),
+                &p.session_id,
+                Some(&p.request_id),
+                "unauthorized_responder",
+            )
+            .await?;
+            return Err(error);
         }
 
         let response = match p.decision.as_str() {
@@ -9576,6 +9630,13 @@ impl RpcDispatcher {
                 zeroclaw_api::channel::ChannelApprovalResponse::DenyWithEdit { replacement }
             }
             other => {
+                self.record_session_approval_rejection(
+                    registration.as_ref(),
+                    &p.session_id,
+                    Some(&p.request_id),
+                    "invalid_decision",
+                )
+                .await?;
                 return Err(rpc_err(
                     INVALID_PARAMS,
                     format!("unknown decision: {other}"),
@@ -9583,10 +9644,91 @@ impl RpcDispatcher {
             }
         };
 
-        let acknowledged =
-            self.ctx
-                .approval_pending
-                .resolve(&p.request_id, &p.session_id, response);
+        let resolution = if let Some(registration) = &registration {
+            match self.ctx.approval_pending.take_registered(
+                &p.request_id,
+                &p.session_id,
+                registration,
+            ) {
+                Ok(tx) if tx.is_closed() => ApprovalResolution::ReceiverClosed,
+                Ok(tx) => {
+                    let actor = self.auth.as_ref().map_or_else(
+                        || zeroclaw_api::session_events::EventActor::System {
+                            component: "approval_identity_unavailable".into(),
+                        },
+                        |auth| zeroclaw_api::session_events::EventActor::Principal {
+                            principal_id: auth.principal.id.0.clone(),
+                        },
+                    );
+                    let reply_event_id = match registration.record_reply(actor, response.clone(), serde_json::json!({
+                        "transport":"rpc", "request_id":p.request_id,
+                        "identity_unavailable_reason":self.auth.is_none().then_some("rpc_principal_not_bound"),
+                    })).await {
+                        Ok(reply_event_id) => reply_event_id,
+                        Err(error) => {
+                            let (handler_error, waiter_error) = zeroclaw_api::session_events::capture::share_capture_failure(error);
+                            let _ = tx.send(Err(waiter_error));
+                            return Err(rpc_err(INTERNAL_ERROR, format!("{handler_error:#}")));
+                        }
+                    };
+                    if tx.is_closed() {
+                        ApprovalResolution::ReceiverClosed
+                    } else {
+                        let record = self
+                            .authorize_session_owner(
+                                registration.session_id(),
+                                Method::SessionApprove,
+                            )
+                            .await?;
+                        let lease = self.ctx.auth.hold_authority();
+                        let grants = self
+                            .auth
+                            .as_ref()
+                            .map(|auth| {
+                                current_authority_under(&lease, auth, Method::SessionApprove)
+                                    .map_err(|denied| {
+                                        self.audit_auth_denial(Method::SessionApprove, &denied);
+                                        rpc_err(denied.code, denied.message)
+                                    })
+                            })
+                            .transpose()?;
+                        self.require_ownership_under(grants.as_ref(), record.as_ref())?;
+                        if tx
+                            .send(Ok(
+                                zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                                    response,
+                                )
+                                .with_reply_event_id(reply_event_id),
+                            ))
+                            .is_ok()
+                        {
+                            ApprovalResolution::Resolved
+                        } else {
+                            ApprovalResolution::ReceiverClosed
+                        }
+                    }
+                }
+                Err(resolution) => resolution,
+            }
+        } else {
+            ApprovalResolution::StaleRegistration
+        };
+        let classification = match resolution {
+            ApprovalResolution::Resolved => None,
+            ApprovalResolution::StaleRegistration => Some("unknown_or_expired_request"),
+            ApprovalResolution::WrongSession => Some("wrong_session"),
+            ApprovalResolution::ReceiverClosed => Some("receiver_closed"),
+        };
+        if let Some(classification) = classification {
+            self.record_session_approval_rejection(
+                registration.as_ref(),
+                &p.session_id,
+                Some(&p.request_id),
+                classification,
+            )
+            .await?;
+        }
+        let acknowledged = resolution == ApprovalResolution::Resolved;
 
         to_result(SessionApproveResult {
             session_id: p.session_id,
@@ -14282,6 +14424,9 @@ fn checkpoint_fragment_for_event(event: &TurnEvent) -> Option<ConversationMessag
                 tool_call_id: id.clone(),
                 content,
                 tool_name: name.clone(),
+
+                success: None,
+                attachments: Vec::new(),
             }]))
         }
         _ => None,
@@ -14787,7 +14932,7 @@ pub(super) async fn forward_turn_event(
 /// letting the session go live against a store that still has the
 /// untrimmed prefix.
 fn replace_rpc_chat_conversation_state(
-    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    backend: &dyn zeroclaw_api::session_backend::SessionBackend,
     session_id: &str,
     session_key: &str,
     durable: &[zeroclaw_providers::ChatMessage],
@@ -16311,7 +16456,7 @@ mod tests {
     /// boundary.
     struct FailingReplaceBackend;
 
-    impl zeroclaw_infra::session_backend::SessionBackend for FailingReplaceBackend {
+    impl zeroclaw_api::session_backend::SessionBackend for FailingReplaceBackend {
         fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
             Vec::new()
         }
@@ -16368,7 +16513,7 @@ mod tests {
         struct DeletedBackend {
             rewrites: std::sync::Mutex<usize>,
         }
-        impl zeroclaw_infra::session_backend::SessionBackend for DeletedBackend {
+        impl zeroclaw_api::session_backend::SessionBackend for DeletedBackend {
             fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
                 Vec::new()
             }
@@ -18699,7 +18844,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             sessions,
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(Arc::clone(&acp_store)),
         );
         (ctx, chat_backend, acp_store)
@@ -23163,6 +23308,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(zeroclaw_providers::ChatResponse {
@@ -23175,6 +23321,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -25142,7 +25289,7 @@ mod tests {
                     .durable_effect_lease(method, Some("user:bob"), actual)
                     .map(|lease| {
                         Box::new(lease)
-                            as Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>
+                            as Box<dyn zeroclaw_api::session_backend::SessionEffectGuard>
                     })
                     .map_err(session_effect_io_error)
             };
@@ -26768,7 +26915,7 @@ mod tests {
     /// caller authorize against one and read another.
     #[tokio::test]
     async fn colliding_session_records_with_different_owners_are_refused_not_read() {
-        use zeroclaw_infra::session_backend::SessionBackend as _;
+        use zeroclaw_api::session_backend::SessionBackend as _;
         let tmp = tempfile::TempDir::new().unwrap();
         let config = two_user_config(&tmp);
         let data_dir = config.data_dir.clone();
@@ -27048,8 +27195,8 @@ mod tests {
     /// ACP and Chat modes, and a legacy NULL-owner row must stay unowned.
     #[tokio::test]
     async fn session_new_restoration_by_admin_preserves_the_durable_owner() {
+        use zeroclaw_api::session_backend::SessionBackend as _;
         use zeroclaw_config::schema::{PermissionProfileConfig, UserConfig};
-        use zeroclaw_infra::session_backend::SessionBackend as _;
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = two_user_config(&tmp);
         config.permission_profiles.insert(
@@ -27200,7 +27347,7 @@ mod tests {
     /// the row intact.
     #[tokio::test]
     async fn delete_destroys_exactly_the_authorized_durable_record() {
-        use zeroclaw_infra::session_backend::SessionBackend as _;
+        use zeroclaw_api::session_backend::SessionBackend as _;
         let tmp = tempfile::TempDir::new().unwrap();
         let config = two_user_config(&tmp);
         let data_dir = config.data_dir.clone();
@@ -27286,7 +27433,7 @@ mod tests {
     /// A chat backend that keeps transcripts but cannot record an owner.
     struct OwnerlessChatBackend;
 
-    impl zeroclaw_infra::session_backend::SessionBackend for OwnerlessChatBackend {
+    impl zeroclaw_api::session_backend::SessionBackend for OwnerlessChatBackend {
         fn load(&self, _key: &str) -> Vec<zeroclaw_api::model_provider::ChatMessage> {
             Vec::new()
         }
@@ -27320,7 +27467,7 @@ mod tests {
             config,
             Arc::clone(&sessions),
             Some(Arc::new(OwnerlessChatBackend)
-                as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+                as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             None,
         );
         let alice = scoped_dispatcher(&ctx, 4242).await;
@@ -27427,7 +27574,7 @@ mod tests {
             .expect("alice creates her session");
 
         let (tx, mut rx) =
-            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ChannelApprovalResponse>();
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         ctx.approval_pending
             .insert("req-appr".to_string(), "alice-appr".to_string(), tx);
 
@@ -27454,7 +27601,7 @@ mod tests {
             .await
             .expect("the owner resolves her own approval");
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap().unwrap().response,
             zeroclaw_api::channel::ChannelApprovalResponse::Approve
         );
     }
@@ -27590,7 +27737,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
-            Some(chat_backend as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(acp_store),
         );
         let mut ctx = Arc::try_unwrap(ctx)
@@ -32026,10 +32173,354 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_approve_audits_rejected_replies_through_the_registered_request() {
+        use zeroclaw_api::session_events::capture::{
+            PreparedToolPort, ToolObservationPort, scope_tool_preparation,
+        };
+        #[derive(Default)]
+        struct Audit {
+            records: std::sync::Mutex<Vec<(String, Value)>>,
+            fail: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl PreparedToolPort for Audit {
+            async fn verify_action(&self, _: &str, _: &Value) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn request_approval(
+                &self,
+                _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn resolve_approval(
+                &self,
+                _: zeroclaw_api::channel::ChannelApprovalResponse,
+                _: &str,
+                _: Option<zeroclaw_api::session_events::EventId>,
+                _: Value,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn start(&self) -> anyhow::Result<Arc<dyn ToolObservationPort>> {
+                unreachable!()
+            }
+            async fn record_approval_reply_rejected(
+                &self,
+                classification: String,
+                evidence: Value,
+            ) -> anyhow::Result<()> {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    anyhow::bail!("fixture_rejection_append_failed");
+                }
+                self.records
+                    .lock()
+                    .expect("records")
+                    .push((classification, evidence));
+                Ok(())
+            }
+        }
+        let dispatcher = make_approval_test_dispatcher();
+        let audit = Arc::new(Audit::default());
+        let capture: Arc<dyn PreparedToolPort> = audit.clone();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let guard = scope_tool_preparation(capture, async {
+            dispatcher
+                .ctx
+                .approval_pending
+                .register("captured".into(), "owner".into(), tx)
+        })
+        .await;
+        for (decision, session, classification) in [
+            (json!(true), "owner", "malformed_reply"),
+            (json!("invalid"), "owner", "invalid_decision"),
+            (json!("allow_once"), "foreign", "wrong_session"),
+        ] {
+            let result = dispatcher
+                .handle_session_approve(&json!({
+                    "request_id":"captured", "session_id":session, "decision":decision,
+                }))
+                .await;
+            if classification == "wrong_session" {
+                assert_eq!(result.expect("refused reply")["acknowledged"], false);
+            } else {
+                assert_eq!(result.expect_err("invalid reply").code, INVALID_PARAMS);
+            }
+            let records = audit.records.lock().expect("records");
+            let (actual, evidence) = records.last().expect("captured rejection");
+            assert_eq!(actual, classification);
+            assert_eq!(evidence["request_id"], "captured");
+            assert_eq!(evidence["claimed_session_id"], session);
+            assert!(dispatcher.ctx.approval_pending.contains("captured"));
+            assert!(rx.try_recv().is_err());
+        }
+        audit.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = dispatcher
+            .handle_session_approve(&json!({
+                "request_id":"captured", "session_id":"owner", "decision":"invalid",
+            }))
+            .await
+            .expect_err("audit failure must propagate");
+        assert_eq!(failed.code, INTERNAL_ERROR);
+        assert!(failed.message.contains("fixture_rejection_append_failed"));
+        assert!(dispatcher.ctx.approval_pending.contains("captured"));
+        audit.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(rx);
+        let result = dispatcher
+            .handle_session_approve(&json!({
+                "request_id":"captured", "session_id":"owner", "decision":"allow_once",
+            }))
+            .await
+            .expect("closed receiver is a refused reply");
+        assert_eq!(result["acknowledged"], false);
+        assert_eq!(
+            audit
+                .records
+                .lock()
+                .expect("records")
+                .last()
+                .expect("rejection")
+                .0,
+            "receiver_closed"
+        );
+        assert!(!dispatcher.ctx.approval_pending.contains("captured"));
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn session_approve_persists_original_authenticated_reply_before_delivery() {
+        const RPC_TEST_DEADLOCK_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+        use zeroclaw_api::session_events::EventActor;
+        use zeroclaw_api::session_events::capture::{
+            PreparedToolPort, ToolObservationPort, scope_tool_preparation,
+        };
+
+        struct Audit {
+            arrived: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            fail: bool,
+            replies: std::sync::Mutex<Vec<(EventActor, ChannelApprovalResponse, Value)>>,
+            rejections: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl PreparedToolPort for Audit {
+            async fn verify_action(&self, _: &str, _: &Value) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn request_approval(
+                &self,
+                _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn resolve_approval(
+                &self,
+                _: zeroclaw_api::channel::ChannelApprovalResponse,
+                _: &str,
+                _: Option<zeroclaw_api::session_events::EventId>,
+                _: Value,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn start(&self) -> anyhow::Result<Arc<dyn ToolObservationPort>> {
+                unreachable!()
+            }
+            async fn record_approval_reply(
+                &self,
+                actor: EventActor,
+                response: ChannelApprovalResponse,
+                evidence: Value,
+            ) -> anyhow::Result<zeroclaw_api::session_events::EventId> {
+                self.arrived.notify_one();
+                self.release.notified().await;
+                if self.fail {
+                    return Err(anyhow::Error::new(std::io::Error::other(
+                        "reply_observation_failed",
+                    )));
+                }
+                self.replies
+                    .lock()
+                    .expect("replies")
+                    .push((actor, response, evidence));
+                Ok(zeroclaw_api::session_events::EventId::parse(
+                    "fixture-recorded-reply",
+                )?)
+            }
+            async fn record_approval_reply_rejected(
+                &self,
+                classification: String,
+                _: Value,
+            ) -> anyhow::Result<()> {
+                self.rejections
+                    .lock()
+                    .expect("rejections")
+                    .push(classification);
+                Ok(())
+            }
+        }
+        for case in [
+            "delivered",
+            "failed",
+            "receiver_closed",
+            "replacement",
+            "revoked",
+        ] {
+            let directory = tempfile::TempDir::new().expect("directory");
+            let (dispatcher, _) = make_acp_test_dispatcher(make_acp_test_config(&directory));
+            let pending = dispatcher.ctx.approval_pending.clone();
+            let context = Arc::clone(&dispatcher.ctx);
+            let audit = Arc::new(Audit {
+                arrived: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail: case == "failed",
+                replies: Default::default(),
+                rejections: Default::default(),
+            });
+            let capture: Arc<dyn PreparedToolPort> = audit.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut rx = Some(rx);
+            let guard = scope_tool_preparation(capture, async {
+                pending.register("observed-reply".into(), "owner".into(), tx)
+            })
+            .await;
+            let task = zeroclaw_spawn::spawn!(async move {
+                dispatcher.handle_session_approve(&json!({
+                    "request_id":"observed-reply", "session_id":"owner", "decision":"allow_once",
+                })).await
+            });
+            tokio::time::timeout(RPC_TEST_DEADLOCK_GUARD, audit.arrived.notified())
+                .await
+                .expect("audit reached");
+            assert!(matches!(
+                rx.as_mut().expect("receiver").try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(!pending.contains("observed-reply"));
+            let replacement = if case == "replacement" {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                Some((
+                    pending.register("observed-reply".into(), "owner".into(), tx),
+                    rx,
+                ))
+            } else {
+                None
+            };
+            if case == "receiver_closed" {
+                drop(rx.take());
+            }
+            if case == "revoked" {
+                // Publishing a valid roster revokes the compatibility identity
+                // admitted before the capture wait.
+                let mut revoked = context.config.read().clone();
+                revoked.permission_profiles.insert(
+                    "fixture-read-only".into(),
+                    zeroclaw_config::schema::PermissionProfileConfig {
+                        grants: std::collections::HashMap::from([(
+                            zeroclaw_api::grants::Resource::Sessions,
+                            vec![zeroclaw_api::grants::Verb::Read],
+                        )]),
+                        ..Default::default()
+                    },
+                );
+                revoked.users.insert(
+                    "fixture-revoked".into(),
+                    zeroclaw_config::schema::UserConfig {
+                        principal_id: None,
+                        uid: Some(4242),
+                        permission_profiles: vec!["fixture-read-only".into()],
+                    },
+                );
+                context
+                    .auth
+                    .refresh_from_config(&revoked)
+                    .expect("publish valid roster authority");
+            }
+            audit.release.notify_one();
+            let result = tokio::time::timeout(RPC_TEST_DEADLOCK_GUARD, task)
+                .await
+                .expect("reply completed")
+                .expect("task");
+            if case == "failed" {
+                assert_eq!(result.expect_err("audit error").code, INTERNAL_ERROR);
+                let error = rx
+                    .take()
+                    .expect("receiver")
+                    .await
+                    .expect("typed failure delivered")
+                    .expect_err("audit failure");
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &error
+                ));
+                assert!(error.chain().any(|source| {
+                    source
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.to_string() == "reply_observation_failed")
+                }));
+                assert!(audit.replies.lock().expect("replies").is_empty());
+            } else if case == "revoked" {
+                let error = result.expect_err("revoked authority cannot deliver an approval");
+                assert!(matches!(error.code, FORBIDDEN | AUTH_REQUIRED));
+                assert!(rx.take().expect("receiver").await.is_err());
+                assert_eq!(audit.replies.lock().expect("replies").len(), 1);
+            } else {
+                assert_eq!(
+                    result.expect("response")["acknowledged"],
+                    case != "receiver_closed"
+                );
+                if let Some(rx) = rx.take() {
+                    let delivered = rx.await.expect("delivered").expect("approval reply");
+                    assert_eq!(delivered.response, ChannelApprovalResponse::Approve);
+                    assert_eq!(
+                        delivered.reply_event_id.as_ref().map(|id| id.as_str()),
+                        Some("fixture-recorded-reply")
+                    );
+                }
+                let replies = audit.replies.lock().expect("replies");
+                assert_eq!(replies.len(), 1);
+                assert_eq!(
+                    replies[0].0,
+                    EventActor::Principal {
+                        principal_id: zeroclaw_api::principal::PrincipalId::shared_operator().0
+                    }
+                );
+                assert_eq!(replies[0].1, ChannelApprovalResponse::Approve);
+                assert_eq!(replies[0].2["transport"], "rpc");
+                let expected_rejections = if case == "receiver_closed" {
+                    vec!["receiver_closed".to_owned()]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    audit.rejections.lock().expect("rejections").as_slice(),
+                    expected_rejections.as_slice()
+                );
+            }
+            drop(guard);
+            if let Some((replacement, mut rx)) = replacement {
+                assert!(pending.contains("observed-reply"));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                drop(replacement);
+            }
+            assert!(!pending.contains("observed-reply"));
+        }
+    }
+
+    #[tokio::test]
     async fn session_approve_resolves_pending_request() {
         let dispatcher = make_approval_test_dispatcher();
         let (tx, mut rx) =
-            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ChannelApprovalResponse>();
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         dispatcher
             .ctx
             .approval_pending
@@ -32048,7 +32539,7 @@ mod tests {
         assert_eq!(result["request_id"], "req-allow");
         assert_eq!(result["acknowledged"], true);
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap().unwrap().response,
             zeroclaw_api::channel::ChannelApprovalResponse::Approve
         );
         assert!(!dispatcher.ctx.approval_pending.contains("req-allow"));
@@ -32077,7 +32568,7 @@ mod tests {
     async fn session_approve_cannot_resolve_another_sessions_request() {
         let dispatcher = make_approval_test_dispatcher();
         let (tx, mut rx) =
-            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ChannelApprovalResponse>();
+            tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         dispatcher.ctx.approval_pending.insert(
             "req-owner".to_string(),
             "sess-owner".to_string(),
@@ -32107,7 +32598,7 @@ mod tests {
             .unwrap();
         assert_eq!(owner_result["acknowledged"], true);
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap().unwrap().response,
             zeroclaw_api::channel::ChannelApprovalResponse::Deny
         );
     }
@@ -34343,7 +34834,7 @@ mod tests {
     // chat_mode persistence routing: ACP vs Chat must not cross stores
     // -----------------------------------------------------------------------
 
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
 
     fn make_persistence_test_dispatcher(
         config: zeroclaw_config::schema::Config,
@@ -34364,7 +34855,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(Arc::clone(&acp_store)),
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -34401,7 +34892,7 @@ mod tests {
         let mut ctx_inner = Arc::try_unwrap(RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
-            Some(chat_backend as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(Arc::clone(&acp_store)),
         ))
         .unwrap_or_else(|_| panic!("freshly constructed ctx must be uniquely owned"));
@@ -34862,7 +35353,7 @@ mod tests {
 
     struct PrincipalHistoryProbe {
         calls: std::sync::atomic::AtomicUsize,
-        results: Arc<std::sync::Mutex<Vec<String>>>,
+        results: Arc<std::sync::Mutex<Vec<zeroclaw_providers::ChatMessage>>>,
     }
 
     impl zeroclaw_api::attribution::Attributable for PrincipalHistoryProbe {
@@ -34906,7 +35397,7 @@ mod tests {
                     .rev()
                     .filter(|message| message.role == "tool")
                     .take(4)
-                    .map(|message| message.content.clone())
+                    .cloned()
                     .collect();
             }
             Ok(zeroclaw_providers::ChatResponse {
@@ -34932,13 +35423,14 @@ mod tests {
                 },
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
 
     async fn install_principal_history_probe(
         agent: &Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>,
-    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+    ) -> Arc<std::sync::Mutex<Vec<zeroclaw_providers::ChatMessage>>> {
         let results = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut guard = agent.lock().await;
         guard.set_tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher));
@@ -35056,20 +35548,23 @@ mod tests {
                 assert_eq!(
                     output
                         .iter()
-                        .filter(|text| text.contains("foreign-history-marker"))
+                        .filter(|message| message.content.contains("foreign-history-marker"))
                         .count(),
                     if demote { 0 } else { 2 },
                     "{boundary}: {output:?}"
                 );
                 assert!(
-                    output.iter().any(|text| {
-                        let result: serde_json::Value = serde_json::from_str(text).unwrap();
-                        result["tool_call_id"] == "probe-2" && result["content"] == "4"
+                    output.iter().any(|message| {
+                        message.tool_result.as_ref().is_some_and(|result| {
+                            result.tool_call_id == "probe-2" && message.content == "4"
+                        })
                     }),
                     "calculator remains executable: {output:?}"
                 );
                 assert!(
-                    output.iter().any(|text| text.contains("actor")),
+                    output
+                        .iter()
+                        .any(|message| message.content.contains("actor")),
                     "sessions_current remains executable: {output:?}"
                 );
                 assert_eq!(
@@ -35091,7 +35586,7 @@ mod tests {
                             .lock()
                             .unwrap()
                             .iter()
-                            .any(|text| text.contains("foreign-history-marker"))
+                            .any(|message| message.content.contains("foreign-history-marker"))
                     );
                     assert_session_data_tools_withheld(&agent, "rpc_victim").await;
                     sessions.remove("actor").await;
@@ -35110,7 +35605,7 @@ mod tests {
                             .lock()
                             .unwrap()
                             .iter()
-                            .filter(|text| text.contains("foreign-history-marker"))
+                            .filter(|message| message.content.contains("foreign-history-marker"))
                             .count(),
                         2
                     );
@@ -35135,7 +35630,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             sessions,
-            Some(chat_backend as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(acp_store),
         );
         let (mut owner, mut owner_rx) = make_remote_dispatcher(Arc::clone(&ctx), "tui-owner");
@@ -35527,11 +36022,17 @@ mod tests {
                     tool_call_id: "shared".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "shared".into(),
                     content: "duplicate result".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
             ConversationMessage::AssistantToolCalls {
@@ -35554,16 +36055,25 @@ mod tests {
                     tool_call_id: "solo".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "shared".into(),
                     content: "second fold".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ]
@@ -36859,6 +37369,9 @@ mod tests {
                 tool_call_id: "call-1".into(),
                 tool_name: "shell".into(),
                 content: "/tmp".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::system("turn-stream-interrupted")),
         ];
@@ -38136,16 +38649,25 @@ mod tests {
                     tool_call_id: "call-2".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "call-1".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ]);
@@ -38207,11 +38729,17 @@ mod tests {
                     tool_call_id: "duplicate".into(),
                     content: "first result".into(),
                     tool_name: "first".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
                 ToolResultMessage {
                     tool_call_id: "duplicate".into(),
                     content: "second result".into(),
                     tool_name: "second".into(),
+
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ]);
@@ -38243,6 +38771,9 @@ mod tests {
                 tool_call_id: "old-call".into(),
                 content: "/tmp".into(),
                 tool_name: "shell".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("old answer")),
             ConversationMessage::Chat(ChatMessage::user("new question")),
@@ -38311,10 +38842,7 @@ mod tests {
             .append_turn(
                 sid,
                 &[
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "user".into(),
-                        content: "hello from prior turn".into(),
-                    }),
+                    ConversationMessage::Chat(ChatMessage::user("hello from prior turn")),
                     ConversationMessage::AssistantToolCalls {
                         text: Some("let me check the logs".into()),
                         tool_calls: vec![ToolCall {
@@ -38329,6 +38857,9 @@ mod tests {
                         tool_call_id: "tc-1".into(),
                         content: "log contents".into(),
                         tool_name: String::new(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     }]),
                     ConversationMessage::AssistantToolCalls {
                         text: None,
@@ -38344,11 +38875,11 @@ mod tests {
                         tool_call_id: "tc-2".into(),
                         content: "no errors".into(),
                         tool_name: String::new(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     }]),
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "assistant".into(),
-                        content: "ack from prior turn".into(),
-                    }),
+                    ConversationMessage::Chat(ChatMessage::assistant("ack from prior turn")),
                 ],
             )
             .expect("append turn");
@@ -38890,16 +39421,25 @@ mod tests {
                             tool_call_id: "duplicate".into(),
                             content: "first result".into(),
                             tool_name: "first".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                         ToolResultMessage {
                             tool_call_id: "orphan".into(),
                             content: "orphan result".into(),
                             tool_name: "shell".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                         ToolResultMessage {
                             tool_call_id: "duplicate".into(),
                             content: "second result".into(),
                             tool_name: "second".into(),
+
+                            success: None,
+                            attachments: Vec::new(),
                         },
                     ]),
                 ],
@@ -39504,7 +40044,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
-            Some(chat_backend as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(Arc::clone(&acp_store)),
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -41214,6 +41754,7 @@ mod tests {
             channel_generation_control: Some(control),
             config_commit_pause: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -46740,6 +47281,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -46793,6 +47335,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -46982,6 +47525,7 @@ mod tests {
             agent_lifecycle: test_authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions: Arc::clone(&sessions),
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -48285,6 +48829,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -48352,6 +48897,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -48395,12 +48941,14 @@ mod tests {
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolCall {
                         name: "read".into(),
                         args: "{}".into(),
+                        provider_call_id: None,
                     },
                 ));
                 initial.push(Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolResult {
                         name: "read".into(),
                         output: "streamed tool result".into(),
+                        provider_call_id: None,
                     },
                 ));
             }
@@ -48460,6 +49008,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -48556,6 +49105,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             let history = request
@@ -48766,7 +49316,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             zeroclaw_config::schema::Config::default(),
             Arc::clone(&sessions),
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             None,
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -48850,7 +49400,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             zeroclaw_config::schema::Config::default(),
             sessions,
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             None,
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -48924,7 +49474,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             zeroclaw_config::schema::Config::default(),
             sessions,
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             None,
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -49144,7 +49694,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             zeroclaw_config::schema::Config::default(),
             Arc::clone(&sessions),
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             None,
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -49223,7 +49773,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             zeroclaw_config::schema::Config::default(),
             Arc::clone(&sessions),
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             None,
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -49307,7 +49857,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             zeroclaw_config::schema::Config::default(),
             Arc::clone(&sessions),
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(acp_store),
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -49414,7 +49964,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             zeroclaw_config::schema::Config::default(),
             Arc::clone(&sessions),
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(acp_store),
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -49968,7 +50518,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
-            Some(chat_backend as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             Some(Arc::clone(&acp_store)),
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
@@ -50069,8 +50619,7 @@ mod tests {
             let ctx = RpcContext::for_persistence_tests(
                 zeroclaw_config::schema::Config::default(),
                 Arc::clone(&sessions),
-                Some(chat_backend.clone()
-                    as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+                Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
                 None,
             );
             let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -50164,7 +50713,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             zeroclaw_config::schema::Config::default(),
             Arc::clone(&sessions),
-            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
             None,
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
@@ -51952,6 +52501,7 @@ mod tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -52235,7 +52785,7 @@ mod tests {
         )
         .await;
         assert_eq!(appended["result"]["message_count"], json!(1), "{appended}");
-        let durable = zeroclaw_infra::session_backend::SessionBackend::load(
+        let durable = zeroclaw_api::session_backend::SessionBackend::load(
             backend.as_ref(),
             &format!("rpc_{sid}"),
         );
@@ -52536,7 +53086,7 @@ mod tests {
                         .await
                         .is_none()
                 );
-                use zeroclaw_infra::session_backend::SessionBackend;
+                use zeroclaw_api::session_backend::SessionBackend;
                 assert!(!backend.session_exists("rpc_no-cleanup-grant"));
                 assert!(server.received_requests().await.unwrap().is_empty());
                 republish_session_scoped(&ctx, |profile| {
@@ -52570,7 +53120,7 @@ mod tests {
                     .expect("run-once reaches its real close boundary");
                 let generation = ctx.sessions.get_generation("s-once").await.unwrap();
                 let agent = ctx.sessions.get_agent("s-once").await.unwrap();
-                use zeroclaw_infra::session_backend::SessionBackend;
+                use zeroclaw_api::session_backend::SessionBackend;
                 let transcript = backend.load("rpc_s-once");
                 assert!(
                     transcript
@@ -52613,7 +53163,7 @@ mod tests {
                     &ctx.sessions.get_agent("s-once").await.unwrap(),
                     &agent
                 ));
-                use zeroclaw_infra::session_backend::SessionBackend;
+                use zeroclaw_api::session_backend::SessionBackend;
                 assert_eq!(
                     serde_json::to_value(backend.load("rpc_s-once")).unwrap(),
                     serde_json::to_value(transcript).unwrap(),
@@ -52642,7 +53192,7 @@ mod tests {
                 "run-once closes its transient session"
             );
             assert!(
-                !zeroclaw_infra::session_backend::SessionBackend::load(
+                !zeroclaw_api::session_backend::SessionBackend::load(
                     backend.as_ref(),
                     &format!("rpc_{sid}")
                 )
@@ -52652,7 +53202,7 @@ mod tests {
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 1, "{requests:?}");
             if remote {
-                use zeroclaw_infra::session_backend::SessionBackend;
+                use zeroclaw_api::session_backend::SessionBackend;
                 assert_eq!(
                     backend
                         .get_session_metadata(&format!("rpc_{sid}"))
@@ -52689,7 +53239,7 @@ mod tests {
         backend: &Arc<zeroclaw_infra::session_sqlite::SqliteSessionBackend>,
         sid: &str,
     ) -> Option<String> {
-        zeroclaw_infra::session_backend::SessionBackend::get_session_state(
+        zeroclaw_api::session_backend::SessionBackend::get_session_state(
             backend.as_ref(),
             &format!("rpc_{sid}"),
         )
@@ -52980,7 +53530,7 @@ mod tests {
         key: &str,
         text: &str,
     ) -> bool {
-        zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key)
+        zeroclaw_api::session_backend::SessionBackend::load(backend.as_ref(), key)
             .iter()
             .any(|message| message.content.contains(text))
     }
@@ -53015,7 +53565,7 @@ mod tests {
     #[tokio::test]
     async fn append_rechecks_authority_after_admitted_lookup() {
         use zeroclaw_api::grants::{Resource, Verb};
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         for (owner, revoke_update, allowed) in [
             ("user:bob", false, false),
@@ -53141,7 +53691,7 @@ mod tests {
     /// same TUI reconnecting keeps it.
     #[tokio::test]
     async fn remote_mutations_refuse_same_generation_tui_transfer() {
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
         for method in [Method::SessionAbort, Method::SessionRename] {
             for transfer in [true, false] {
                 let tmp = tempfile::TempDir::new().unwrap();
@@ -53266,7 +53816,7 @@ mod tests {
     /// unrelated publication or the same TUI reconnecting does not.
     #[tokio::test]
     async fn append_rechecks_authority_and_owner_after_the_real_agent_lock() {
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
         for change in [
             "revoke",
             "demote",
@@ -53487,7 +54037,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let (ctx, backend, _handles) = turn_parity_fixture(&tmp, "s-unrelated", None).await;
         let gateway_key = "gw_web-chat";
-        zeroclaw_infra::session_backend::SessionBackend::set_session_agent_alias(
+        zeroclaw_api::session_backend::SessionBackend::set_session_agent_alias(
             backend.as_ref(),
             gateway_key,
             "test-agent",
@@ -53810,6 +54360,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -53988,13 +54539,13 @@ mod tests {
         }
         ctx.sessions.insert(sid.to_string(), session).await.unwrap();
         let key = format!("rpc_{sid}");
-        zeroclaw_infra::session_backend::SessionBackend::set_session_agent_alias(
+        zeroclaw_api::session_backend::SessionBackend::set_session_agent_alias(
             backend.as_ref(),
             &key,
             "test-agent",
         )
         .unwrap();
-        zeroclaw_infra::session_backend::SessionBackend::set_session_principal(
+        zeroclaw_api::session_backend::SessionBackend::set_session_principal(
             backend.as_ref(),
             &key,
             owner,
@@ -56267,7 +56818,7 @@ mod tests {
         /// such as the gateway's delete route would) right after handing out
         /// its next transcript snapshot, and counts the writes made through it.
         struct DeletedAfterReadBackend {
-            inner: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+            inner: Arc<dyn zeroclaw_api::session_backend::SessionBackend>,
             delete_after_next_read: std::sync::atomic::AtomicBool,
             deleted: std::sync::atomic::AtomicBool,
             writes: std::sync::atomic::AtomicUsize,
@@ -56291,7 +56842,7 @@ mod tests {
             }
         }
 
-        impl zeroclaw_infra::session_backend::SessionBackend for DeletedAfterReadBackend {
+        impl zeroclaw_api::session_backend::SessionBackend for DeletedAfterReadBackend {
             fn load(&self, session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
                 let snapshot = self.inner.load(session_key);
                 self.after_read(session_key);
@@ -56381,7 +56932,7 @@ mod tests {
                         config,
                         Arc::clone(&sessions),
                         Some(backend.clone()
-                            as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+                            as Arc<dyn zeroclaw_api::session_backend::SessionBackend>),
                         None,
                     );
                     let mut client = remote(&ctx, "tui_deleted");

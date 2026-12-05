@@ -595,6 +595,20 @@ pub fn extract_tool_calls_from_history(
             continue;
         }
 
+        // The runtime keeps tool calls as typed fields.  Read those fields
+        // first; the content parsers below are retained only for legacy and
+        // provider-edge projections.
+        if !msg.tool_calls.is_empty() {
+            records.extend(msg.tool_calls.iter().filter_map(|call| {
+                let name = (!call.name.is_empty()).then_some(call.name.clone())?;
+                Some(ToolCallRecord {
+                    name,
+                    args: serde_json::from_str(&call.arguments).unwrap_or_default(),
+                })
+            }));
+            continue;
+        }
+
         // Try parsing as JSON (native tool_calls format).
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&msg.content)
             && let Some(tool_calls) = value.get("tool_calls").and_then(|v| v.as_array())

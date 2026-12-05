@@ -12,6 +12,9 @@ use crate::config_application::{
     ConfigApplicationLedger, ConfigApplicationStatus, ConfigApplicationTarget,
 };
 
+mod history;
+pub use history::{AgentHistoryAdmission, AgentHistoryAuthority};
+
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -2954,7 +2957,7 @@ mod tests {
 
     fn store_with_running_turn(
         data_dir: &Path,
-    ) -> Arc<dyn zeroclaw_infra::session_backend::SessionBackend> {
+    ) -> Arc<dyn zeroclaw_api::session_backend::SessionBackend> {
         use zeroclaw_api::model_provider::ChatMessage;
         let backend = zeroclaw_infra::make_session_backend(data_dir, "sqlite").unwrap();
         backend.append("s1", &ChatMessage::user("hello")).unwrap();
