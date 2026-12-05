@@ -239,4 +239,32 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[1]["value"]["response"], original);
     }
+
+    #[tokio::test]
+    async fn abandoned_rpc_request_is_left_for_owner_loss_recovery() {
+        let audit = Arc::new(Audit::default());
+        let (writer, mut frames) = tokio::sync::mpsc::channel(1);
+        let rpc = crate::jsonrpc::RpcOutbound::new(writer);
+        {
+            let interaction = scope_session_execution(
+                audit.clone(),
+                observe_elicitation(
+                    "Choose",
+                    &Value::Null,
+                    Duration::from_secs(5),
+                    rpc.request("elicitation/create", json!({"message":"Choose"})),
+                ),
+            );
+            tokio::pin!(interaction);
+            tokio::select! {
+                result = &mut interaction => panic!("request ended before reply: {result:?}"),
+                frame = frames.recv() => assert!(frame.is_some()),
+            }
+            assert_eq!(rpc.pending_count(), 1);
+        }
+        assert_eq!(rpc.pending_count(), 0);
+        let records = audit.observations.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["kind"], "request");
+    }
 }
