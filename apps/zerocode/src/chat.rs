@@ -34275,7 +34275,9 @@ mod tests {
                             "tool_result" => params["raw_output"].as_str().unwrap(),
                             _ => unreachable!(),
                         };
-                        if !token.contains(notice) {
+                        // Whitespace-only chunks are separator boundaries; the
+                        // rendered whitespace collapse cannot retain them.
+                        if !token.contains(notice) && !token.trim().is_empty() {
                             ordered.push(token);
                         }
                         let rendered = overlay_text(&terminal, area);
