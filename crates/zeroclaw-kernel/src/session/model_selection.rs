@@ -62,7 +62,8 @@ impl ResolvedModelSelection {
                     },
                     outcome,
                 )
-                .await?;
+                .await
+                .map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
         }
         Ok(())
     }

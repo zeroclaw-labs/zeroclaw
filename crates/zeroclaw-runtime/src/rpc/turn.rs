@@ -456,7 +456,9 @@ fn outcome_from_task_result(
                     user_message,
                 });
             }
-            Err(TurnError::AgentError(error.to_string()))
+            Err(TurnError::AgentError(Agent::session_execution_diagnostic(
+                &error,
+            )))
         }
     }
 }

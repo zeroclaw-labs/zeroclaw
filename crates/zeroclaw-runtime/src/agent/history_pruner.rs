@@ -136,7 +136,13 @@ pub(crate) fn strip_orphaned_tool_calls_from_assistants(messages: &mut Vec<ChatM
             }
             continue;
         }
-        if messages[idx].role != "assistant" || messages[idx].tool_calls.is_empty() {
+        if messages[idx].role != "assistant" {
+            if messages[idx].role != "tool" {
+                seen_tool_ids.clear();
+            }
+            continue;
+        }
+        if messages[idx].tool_calls.is_empty() {
             continue;
         }
         let orphan_ids: Vec<String> = messages[idx]
@@ -146,6 +152,7 @@ pub(crate) fn strip_orphaned_tool_calls_from_assistants(messages: &mut Vec<ChatM
             .map(|call| call.id.clone())
             .collect();
         if orphan_ids.is_empty() {
+            seen_tool_ids.clear();
             continue;
         }
         messages[idx]
@@ -158,6 +165,7 @@ pub(crate) fn strip_orphaned_tool_calls_from_assistants(messages: &mut Vec<ChatM
         {
             messages.remove(idx);
         }
+        seen_tool_ids.clear();
         stripped += 1;
         ::zeroclaw_log::record!(
             WARN,
