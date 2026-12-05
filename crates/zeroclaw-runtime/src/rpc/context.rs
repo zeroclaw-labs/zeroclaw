@@ -168,6 +168,11 @@ pub struct RpcContext {
     /// In-memory session store for active RPC sessions.
     pub sessions: Arc<SessionStore>,
 
+    /// Generation-owned native session composition, supplied by the daemon.
+    /// RPC consumes the source contract; backend selection and ownership stay
+    /// with session-host. Injection alone does not open or migrate storage.
+    pub native_sessions: Option<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>>,
+
     /// Persistent session backend (SQLite / JSONL) for history and
     /// session metadata. `None` when persistence is disabled.
     pub session_backend: Option<Arc<dyn SessionBackend>>,
@@ -289,6 +294,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -330,6 +336,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -362,6 +369,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -403,6 +411,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -485,6 +494,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -521,6 +531,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -563,6 +574,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,
@@ -598,6 +610,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: Some(memory),
             cost_tracker: None,
@@ -634,6 +647,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: Some(cost_tracker),
@@ -671,6 +685,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend,
             memory: None,
             cost_tracker: None,
@@ -708,6 +723,7 @@ impl RpcContext {
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
+            native_sessions: None,
             session_backend: None,
             memory: None,
             cost_tracker: None,

@@ -807,6 +807,9 @@ pub async fn run_with_authority(
     // through either surface therefore binds the other before the writer
     // returns, not at the next daemon reload.
     let live_config = live_config_authority.live_handle();
+    let native_session_hub = std::sync::Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+        live_config.clone(),
+    ));
     // The daemon owns the live-pricing refresher, so it runs whether or not the
     // gateway is enabled. It follows this generation's live configuration, the
     // one the RPC context and the supervised gateway both write in place, so
@@ -862,9 +865,7 @@ pub async fn run_with_authority(
             inbound_auth: std::sync::Arc::clone(&inbound_auth),
             config: live_config.clone(),
             cert_audit: cert_audit.clone(),
-            native_session_hub: std::sync::Arc::new(zeroclaw_session_host::NativeSessionHub::new(
-                live_config.clone(),
-            )),
+            native_session_hub: native_session_hub.clone(),
         };
         let gateway_host = host.clone();
         let gateway_event_bus = event_bus.clone();
@@ -953,6 +954,9 @@ pub async fn run_with_authority(
             let cancel_for_supervisor = channels_cancel.clone();
             let generation_control = channel_generation_control.clone();
             let channels_live_config_authority = live_config_authority.clone();
+            let channels_session_source: std::sync::Arc<
+                dyn zeroclaw_kernel::session::engine::EngineSessionSource,
+            > = native_session_hub.clone();
             channels_handle = Some(spawn_component_supervisor(
                 "channels",
                 initial_backoff,
@@ -963,6 +967,7 @@ pub async fn run_with_authority(
                     let cancel = cancel_for_supervisor.clone();
                     let generation_control = generation_control.clone();
                     let live_config_authority = channels_live_config_authority.clone();
+                    let session_source = channels_session_source.clone();
                     async move {
                         let Some(attempt) = generation_control.begin_attempt(&cancel) else {
                             // A retired generation must never retry the old
@@ -972,7 +977,11 @@ pub async fn run_with_authority(
                             return Ok(());
                         };
                         let attempt_cancel = attempt.cancel();
-                        let result = start(live_config_authority, attempt_cancel).await;
+                        let result = zeroclaw_kernel::session::engine::scope_engine_session_source(
+                            session_source,
+                            async move { start(live_config_authority, attempt_cancel).await },
+                        )
+                        .await;
                         drop(attempt);
                         result
                     }
@@ -1119,6 +1128,7 @@ pub async fn run_with_authority(
             agent_lifecycle: live_config_authority.agent_lifecycle(),
             channel_generation_control: Some(channel_generation_control.clone()),
             sessions,
+            native_sessions: Some(native_session_hub.clone()),
             session_backend,
             memory: rpc_memory,
             // Process-global tracker shared with the gateway and channel
@@ -3561,7 +3571,11 @@ mod tests {
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn supervised_channel_retry_reads_latest_published_config() {
+    async fn supervised_channel_retry_shares_native_source_and_reads_latest_config() {
+        use zeroclaw_kernel::session::engine::{
+            EngineSessionSource, current_engine_session_source,
+        };
+
         let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp);
@@ -3585,13 +3599,24 @@ mod tests {
         let published_rx = std::sync::Arc::new(parking_lot::Mutex::new(Some(published_rx)));
         let (reload_tx, reload_rx) = tokio::sync::oneshot::channel();
         let reload_rx = std::sync::Arc::new(parking_lot::Mutex::new(Some(reload_rx)));
+        let (source_tx, mut source_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            &'static str,
+            std::sync::Arc<dyn EngineSessionSource>,
+        )>();
+        let channel_source_tx = source_tx.clone();
+        let gateway_source_tx = source_tx.clone();
 
         let mut registry = DaemonRegistry::new();
         registry.register_channels(Box::new(move |authority, cancel| {
             let attempt_tx = attempt_tx.clone();
+            let source_tx = channel_source_tx.clone();
+            let source = current_engine_session_source().expect("native source at construction");
             let attempt = attempts_for_channels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let published_rx = (attempt == 0).then(|| published_rx.lock().take().unwrap());
             Box::pin(async move {
+                source_tx
+                    .send(("channel", source))
+                    .unwrap_or_else(|_| panic!("source receiver dropped"));
                 attempt_tx
                     .send(authority.snapshot_config().gateway.port)
                     .unwrap();
@@ -3604,7 +3629,12 @@ mod tests {
             })
         }));
         registry.register_gateway(Box::new(
-            move |_host, _port, _config, _authority, _events, controls, _tui, _pairing, _ready| {
+            move |_host, _port, _config, _authority, _events, controls, _tui, inbound, _ready| {
+                let source: std::sync::Arc<dyn EngineSessionSource> =
+                    inbound.expect("daemon authority").native_session_hub;
+                gateway_source_tx
+                    .send(("gateway", source))
+                    .unwrap_or_else(|_| panic!("source receiver dropped"));
                 let reload_rx = reload_rx.lock().take().unwrap();
                 Box::pin(async move {
                     reload_rx.await.unwrap();
@@ -3613,6 +3643,16 @@ mod tests {
                 })
             },
         ));
+        registry.register_wss(Box::new(move |context, cancel, _count| {
+            let source = context.native_sessions.clone().expect("RPC native source");
+            source_tx
+                .send(("rpc", source))
+                .unwrap_or_else(|_| panic!("source receiver dropped"));
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Ok(())
+            })
+        }));
 
         let daemon = zeroclaw_spawn::spawn!(run_with_authority(
             authority,
@@ -3629,6 +3669,23 @@ mod tests {
                 .unwrap(),
             Some(41_001)
         );
+        let first = tokio::time::timeout(Duration::from_secs(2), source_rx.recv())
+            .await
+            .unwrap()
+            .expect("first source");
+        let mut entrances = std::collections::BTreeSet::from([first.0]);
+        for _ in 0..2 {
+            let (entrance, source) = tokio::time::timeout(Duration::from_secs(2), source_rx.recv())
+                .await
+                .unwrap()
+                .expect("shared source");
+            assert!(std::sync::Arc::ptr_eq(&first.1, &source));
+            entrances.insert(entrance);
+        }
+        assert_eq!(
+            entrances,
+            std::collections::BTreeSet::from(["channel", "gateway", "rpc"])
+        );
         let mut updated = publisher.snapshot_config();
         updated.gateway.port = 41_002;
         publisher.publish_for_test(updated);
@@ -3639,6 +3696,17 @@ mod tests {
                 .unwrap(),
             Some(41_002),
             "the retry must resolve the config published after the failed attempt"
+        );
+        let (entrance, retried) = tokio::time::timeout(Duration::from_secs(2), source_rx.recv())
+            .await
+            .unwrap()
+            .expect("retry source");
+        assert_eq!(entrance, "channel");
+        assert!(std::sync::Arc::ptr_eq(&first.1, &retried));
+        assert!(
+            !tmp.path()
+                .join("data/sessions/session-format.json")
+                .exists()
         );
 
         reload_tx.send(()).unwrap();
