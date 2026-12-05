@@ -91,6 +91,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         file_read_allowed_patterns: vec![],
+        computer_use: crate::schema::ComputerUseToolConfig::default(),
     }
 }
 
@@ -118,6 +119,7 @@ fn balanced_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         file_read_allowed_patterns: vec![],
+        computer_use: crate::schema::ComputerUseToolConfig::default(),
     }
 }
 
@@ -145,6 +147,7 @@ fn yolo_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         file_read_allowed_patterns: vec![],
+        computer_use: crate::schema::ComputerUseToolConfig::default(),
     }
 }
 

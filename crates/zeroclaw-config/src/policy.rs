@@ -6615,6 +6615,7 @@ mod tests {
             firejail_args: vec!["--net=none".into()],
             file_read_allowed_patterns: vec!["**/SKILL.md".into()],
             sandbox_image: None,
+            computer_use: crate::schema::ComputerUseToolConfig::default(),
         };
 
         let policy = SecurityPolicy::from_profiles(&rp, None, Path::new("/ws"));
