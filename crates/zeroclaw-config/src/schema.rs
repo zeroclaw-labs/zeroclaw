@@ -22627,12 +22627,12 @@ pub fn ftl_locale_dir(locale: &str) -> Result<PathBuf> {
 pub const FTL_CATALOGS: &[(&str, &str, &str)] = &[
     (
         "cli",
-        "crates/zeroclaw-runtime/locales/{locale}/cli.ftl",
+        "crates/zeroclaw-i18n/locales/{locale}/cli.ftl",
         "cli.ftl",
     ),
     (
         "tools",
-        "crates/zeroclaw-runtime/locales/{locale}/tools.ftl",
+        "crates/zeroclaw-i18n/locales/{locale}/tools.ftl",
         "tools.ftl",
     ),
     (
