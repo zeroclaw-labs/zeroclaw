@@ -454,6 +454,34 @@ pub trait SessionBackend: Send + Sync {
         Ok(())
     }
 
+    /// Persist a turn's session state, logging failures and retrying a
+    /// terminal state (`idle`, `error`) once.
+    ///
+    /// The terminal write is the only thing that clears a `running` row. When
+    /// it is lost — a SQLite connection that stays busy past its timeout, for
+    /// example — nothing retries it, nothing logs it, and every client that
+    /// reads the state keeps treating the session as busy until the next
+    /// start recovers the row. So the failure is logged instead of being
+    /// discarded, and a terminal state gets one more attempt.
+    fn record_session_state(
+        &self,
+        session_key: &str,
+        state: &str,
+        turn_id: Option<&str>,
+    ) -> std::io::Result<()> {
+        let terminal = matches!(state, "idle" | "error");
+        match self.set_session_state(session_key, state, turn_id) {
+            Ok(()) => Ok(()),
+            Err(first) => {
+                log_session_state_failure(session_key, state, &first, terminal);
+                if !terminal {
+                    return Err(first);
+                }
+                self.set_session_state(session_key, state, turn_id)
+            }
+        }
+    }
+
     /// Get the current session state. Returns `None` if the backend doesn't track state.
     fn get_session_state(&self, _session_key: &str) -> std::io::Result<Option<SessionState>> {
         Ok(None)
@@ -468,6 +496,23 @@ pub trait SessionBackend: Send + Sync {
     fn list_stuck_sessions(&self, _threshold_secs: u64) -> Vec<SessionMetadata> {
         Vec::new()
     }
+}
+
+/// Report a failed session-state write. A lost terminal write leaves the row
+/// at `running`, so the state and whether a retry follows belong in the log.
+fn log_session_state_failure(session_key: &str, state: &str, error: &std::io::Error, retry: bool) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "session_key": session_key,
+                "state": state,
+                "retry": retry,
+                "error": error.to_string(),
+            })),
+        "session state write failed"
+    );
 }
 
 /// Session state information.
@@ -508,5 +553,96 @@ mod tests {
         let q = SessionQuery::default();
         assert!(q.keyword.is_none());
         assert!(q.limit.is_none());
+    }
+
+    /// A backend whose state writes fail a fixed number of times before one
+    /// succeeds, so the retry path can be observed without a real SQLite file.
+    struct FlakyStateBackend {
+        failures_left: std::sync::Mutex<usize>,
+        writes: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl FlakyStateBackend {
+        fn new(failures: usize) -> Self {
+            Self {
+                failures_left: std::sync::Mutex::new(failures),
+                writes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn write_count(&self) -> usize {
+            self.writes.lock().unwrap().len()
+        }
+    }
+
+    impl SessionBackend for FlakyStateBackend {
+        fn load(&self, _session_key: &str) -> Vec<ChatMessage> {
+            Vec::new()
+        }
+        fn append(&self, _session_key: &str, _message: &ChatMessage) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn set_session_state(
+            &self,
+            session_key: &str,
+            state: &str,
+            turn_id: Option<&str>,
+        ) -> std::io::Result<()> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((state.to_string(), turn_id.map(str::to_owned)));
+            let mut failures = self.failures_left.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(std::io::Error::other(format!(
+                    "busy writing {state} for {session_key}"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn terminal_state_write_is_retried_once_after_a_failure() {
+        let backend = FlakyStateBackend::new(1);
+        backend
+            .record_session_state("gw_retry", "idle", None)
+            .expect("the retry succeeds");
+        assert_eq!(
+            backend.write_count(),
+            2,
+            "one failed attempt plus one retry"
+        );
+    }
+
+    #[test]
+    fn terminal_state_write_gives_up_after_the_retry() {
+        let backend = FlakyStateBackend::new(2);
+        assert!(
+            backend
+                .record_session_state("gw_stuck", "error", Some("turn-1"))
+                .is_err(),
+            "a terminal write that fails twice must not report success"
+        );
+        assert_eq!(backend.write_count(), 2, "exactly one retry, not a loop");
+    }
+
+    #[test]
+    fn running_state_write_is_not_retried() {
+        let backend = FlakyStateBackend::new(1);
+        assert!(
+            backend
+                .record_session_state("gw_start", "running", Some("turn-2"))
+                .is_err(),
+            "a lost running write leaves no stale row to recover"
+        );
+        assert_eq!(backend.write_count(), 1, "the start path is not retried");
     }
 }
