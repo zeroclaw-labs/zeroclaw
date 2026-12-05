@@ -1004,6 +1004,16 @@ impl HailoOllamaModelProvider {
         let body = response.bytes().await?;
 
         if let Some(mut http_failure) = http_failure {
+            // New diagnostic fields follow this adapter's existing error
+            // policy, including response headers that reflect configured auth.
+            http_failure.request_id = http_failure
+                .request_id
+                .take()
+                .map(|value| self.sanitize_response_body(&value));
+            http_failure.retry_after = http_failure
+                .retry_after
+                .take()
+                .map(|value| self.sanitize_response_body(&value));
             let raw = String::from_utf8_lossy(&body);
             let sanitized = self.sanitize_response_body(&raw);
             ::zeroclaw_log::record!(
