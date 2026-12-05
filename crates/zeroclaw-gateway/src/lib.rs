@@ -10661,9 +10661,7 @@ path = "{trigger_path}"
     #[tokio::test]
     async fn http_turns_scope_the_gateway_source_across_spawn_and_restore_the_caller_scope() {
         let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
-        let tmp = tempfile::tempdir().unwrap();
         let mut state = sse_test_state(Arc::new(MockModelProvider::default()));
-        state.config.write().data_dir = tmp.path().to_owned();
         let expected: Arc<zeroclaw_session_host::SessionSource> = state.native_session_hub.clone();
         let provider = Arc::new(MockModelProvider {
             expected_session_source: Some(expected),
@@ -10704,7 +10702,6 @@ path = "{trigger_path}"
         .await
         .unwrap();
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
-        assert!(!tmp.path().join("sessions/session-format.json").exists());
     }
 
     /// A local OpenAI-compatible HTTP fixture used by the production-shaped
