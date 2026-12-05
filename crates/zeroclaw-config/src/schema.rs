@@ -9813,6 +9813,11 @@ pub struct WebSearchConfig {
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
+    /// Absolute path to a PEM CA bundle trusted for the SearXNG instance, in addition to the built-in
+    /// roots (e.g. a self-hosted instance behind a private CA). Requires an `https://` instance URL;
+    /// redirects to plaintext are refused. Chain and hostname verification stay on.
+    #[serde(default)]
+    pub searxng_tls_ca_cert_path: Option<String>,
     /// Maximum results per search (1-10)
     #[serde(default = "default_web_search_max_results")]
     pub max_results: usize,
@@ -9847,6 +9852,7 @@ impl Default for WebSearchConfig {
             keenable_api_key: None,
             firecrawl_api_key: None,
             searxng_instance_url: None,
+            searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
             timeout_secs: default_web_search_timeout_secs(),
         }
