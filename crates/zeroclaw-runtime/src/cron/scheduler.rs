@@ -3676,13 +3676,21 @@ mod tests {
         let (success, output) = crate::security::ingress::with_test_policy_probe(
             Arc::clone(&seen),
             None,
-            Box::pin(run_agent_job_with_capabilities(
-                &config,
-                &capabilities,
-                &security,
-                TEST_AGENT,
-                &job,
-            )),
+            Box::pin(async {
+                run_agent_job_for_occurrence(
+                    &config,
+                    Some(&capabilities),
+                    &security,
+                    TEST_AGENT,
+                    &job,
+                    None,
+                    &CronOccurrence::Manual {
+                        invocation_id: "origin-probe".into(),
+                    },
+                )
+                .await
+                .expect("the characterization has no prior execution")
+            }),
         )
         .await;
 

@@ -9590,7 +9590,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     output_blocks: Vec::new(),
@@ -9603,7 +9602,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     output_blocks: Vec::new(),
@@ -9611,7 +9609,6 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     output_blocks: Vec::new(),
@@ -9619,7 +9616,6 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
             ];
             if !native {
@@ -10033,7 +10029,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     output_blocks: Vec::new(),
@@ -10041,7 +10036,6 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
             ]))),
             offered: Arc::clone(&offered),
@@ -14381,7 +14375,7 @@ This is an example, not an invocation."#;
                     }],
                     usage: None,
                     reasoning_content: Some("provider reasoning".into()),
-                    output_blocks: Vec::new(),
+
                 },
                 ChatResponse {
                     output_blocks: Vec::new(),
@@ -14389,7 +14383,7 @@ This is an example, not an invocation."#;
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: Some("terminal reasoning".into()),
-                    output_blocks: Vec::new(),
+
                 },
             ]))),
             capabilities: ProviderCapabilities {

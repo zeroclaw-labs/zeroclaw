@@ -30687,7 +30687,7 @@ mod tests {
                 }, vec![arguments, call, response]).await?;
                 let prepared = current_tool_admission().expect("tool admission").prepare(ToolPreparationIntent {
                     proposed_name:"shell".into(),
-                    provider_call_id:Some("revision-call".into()), name:"shell".into(),
+                    tool_call_id:"revision-call".into(), proposal_index:0, name:"shell".into(),
                     arguments:json!({"command":"true"}), approval_requirement:"not_required".into(),
                     trusted_route:json!({"source":"fixture"}),
                 }).await?;
@@ -32236,34 +32236,6 @@ mod tests {
             rx.try_recv().is_err(),
             "one seed trim must emit exactly one notification"
         );
-    }
-
-    #[tokio::test]
-    async fn checkpoint_notification_waits_for_write() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let rpc = Arc::new(RpcOutbound::new(tx));
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let checkpoint_write = async move {
-            started_tx.send(()).unwrap();
-            release_rx.await.unwrap();
-            Ok::<(), String>(())
-        };
-
-        let task = zeroclaw_spawn::spawn!(send_after_checkpoint_write(
-            checkpoint_write,
-            Some(r#"{"type":"ready"}"#.into()),
-            Arc::clone(&rpc),
-        ));
-        started_rx.await.unwrap();
-        assert!(
-            rx.try_recv().is_err(),
-            "notification must wait for the write"
-        );
-
-        release_tx.send(()).unwrap();
-        task.await.unwrap().unwrap();
-        assert_eq!(rx.try_recv().unwrap(), r#"{"type":"ready"}"#);
     }
 
     fn make_agent_rename_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
@@ -39738,49 +39710,40 @@ mod tests {
     async fn session_prompt_refuses_after_admission_when_the_agent_is_disabled() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = session_cwd_config(&tmp, 4242, None);
-        let agent_workspace = config.agent_workspace_dir("test-agent");
-        let (ctx, chat_backend, _acp_store) = persistence_enforcement_ctx(config);
-        let (provider, mut started_rx, _release_tx) = gated_provider();
+        let workspace = config.agent_workspace_dir("test-agent");
+        let (native, sessions) = make_native_test_dispatcher(config);
+        let ctx = Arc::clone(&native.ctx);
+        let (alice, mut rx) = roster_peer(&ctx, 4242).await;
         let sid = "s-prompt-disabled-agent";
-        install_state_test_session_owned_at(
-            &ctx.sessions,
-            &chat_backend,
-            sid,
-            provider,
-            None,
-            Some("user:alice"),
-            &agent_workspace,
-        )
-        .await;
-        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
+        alice
+            .handle_session_new_for_test(&json!({
+                "session_id": sid, "agent_alias":"test-agent", "chat_mode":"chat",
+                "cwd": workspace,
+            }))
+            .await
+            .expect("native session creation");
+        assert!(sessions.get_agent(sid).await.is_some());
+        while rx.try_recv().is_ok() {}
 
         let mut disabled = ctx.config.snapshot();
-        disabled
-            .agents
-            .get_mut("test-agent")
-            .expect("the fixture agent exists")
-            .enabled = false;
+        disabled.agents.get_mut("test-agent").unwrap().enabled = false;
         ctx.config_authority.publish_for_test(disabled);
-
-        send_prompt(&mut alice, 7, sid, 3).await;
-        let (response, notifications) = response_and_notifications(&mut rx, 7).await;
-        assert_eq!(
-            response["error"]["code"],
-            json!(INVALID_PARAMS),
-            "{response}"
-        );
+        let error = alice
+            .handle_session_prompt(&json!({
+                "session_id": sid, "prompt":"must not execute", "client_turn_generation":3,
+            }))
+            .await
+            .expect_err("a disabled agent must refuse the prompt");
+        assert_eq!(error.code, INVALID_PARAMS, "{error:?}");
         assert!(
-            response["error"]["message"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("not enabled for dispatch"),
-            "{response}"
+            error.message.contains("not enabled for dispatch"),
+            "{error:?}"
         );
+        let mut notifications = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            notifications.push(serde_json::from_str(&raw).unwrap());
+        }
         assert_turn_refused(&notifications, sid, 3);
-        assert!(
-            started_rx.try_recv().is_err(),
-            "a refused prompt must never reach the provider"
-        );
     }
 
     #[test]

@@ -1,21 +1,16 @@
-//! Session key normalization shared across infra and memory backends.
+//! Normalization for memory lookup keys and legacy session import.
 //!
-//! Channel orchestration uses two identifiers derived from a `ChannelMessage`:
-//! one ends up as a JSONL filename (via `SessionStore::session_path`) and as
-//! an in-memory HashMap key for the conversation history cache, while the
-//! same identifier is also passed to `Memory::store`/`Memory::recall` as the
-//! `session_id` filter. Because filesystem-safe sanitization is applied when
-//! writing the JSONL file, every other layer must use the same sanitized form
-//! to keep lookups consistent across daemon restarts and persisted backends.
+//! Native history uses opaque session identities. Memory backends retain
+//! their existing normalized lookup keys, and migration uses this helper
+//! to recognize filenames written by the previous storage implementation.
 
 /// Maximum number of Unicode scalar values in a session display name.
 pub const MAX_SESSION_NAME_CHARS: usize = 200;
 
 /// Replace every character outside `[A-Za-z0-9_-]` with `_`. Idempotent.
 ///
-/// Callers building session keys must pre-apply this so the runtime HashMap
-/// key, the on-disk JSONL filename, and the `session_id` column in memory
-/// backends all agree.
+/// Memory callers use this to keep lookup filters consistent with existing
+/// memory records. This does not normalize a native history session identity.
 pub fn sanitize_session_key(key: &str) -> String {
     key.chars()
         .map(|c| {

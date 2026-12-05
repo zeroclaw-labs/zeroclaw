@@ -159,15 +159,6 @@ mod tests {
             ApprovalResponse::Always
         );
     }
-    pub fn for_non_interactive(profile: &RiskProfileConfig) -> Self {
-        Self(zeroclaw_kernel::approval::ApprovalManager::for_non_interactive(profile))
-    }
-    pub fn for_non_interactive_backchannel(profile: &RiskProfileConfig) -> Self {
-        Self(zeroclaw_kernel::approval::ApprovalManager::for_non_interactive_backchannel(profile))
-    }
-    pub(crate) fn for_bounded_non_interactive(profile: &RiskProfileConfig) -> Self {
-        Self(zeroclaw_kernel::approval::ApprovalManager::for_bounded_non_interactive(profile))
-    }
 
     #[cfg(unix)]
     #[test]

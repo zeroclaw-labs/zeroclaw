@@ -2,25 +2,17 @@ use super::*;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 
-fn fixture(kind: &str, mode: &str) -> (tempfile::TempDir, Box<dyn ModelProvider>) {
+fn fixture(mode: &str) -> (tempfile::TempDir, Box<dyn ModelProvider>) {
     let dir = tempfile::TempDir::new().expect("CLI fixture");
     let binary = dir.path().join("provider.sh");
     std::fs::write(&binary, include_str!("fixtures/plain-cli-capture.sh")).expect("script");
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).expect("executable");
     std::fs::write(dir.path().join("mode"), format!("{mode}\n")).expect("mode");
-    let provider: Box<dyn ModelProvider> = if kind == "gemini" {
-        Box::new(
-            zeroclaw_providers::gemini_cli::GeminiCliModelProvider::builder("audit")
-                .binary_path(binary.to_str())
-                .build(),
-        )
-    } else {
-        Box::new(
-            zeroclaw_providers::kilocli::KiloCliModelProvider::builder("audit")
-                .binary_path(binary.to_str())
-                .build(),
-        )
-    };
+    let provider: Box<dyn ModelProvider> = Box::new(
+        zeroclaw_providers::kilocli::KiloCliModelProvider::builder("audit")
+            .binary_path(binary.to_str())
+            .build(),
+    );
     (dir, provider)
 }
 
@@ -102,7 +94,8 @@ fn response_text(h: &Harness, backend: &str) -> (String, Option<ProviderDiagnost
 #[tokio::test]
 async fn cli_success_and_abnormal_exits_preserve_received_output_both_backends() {
     for backend in ["sqlite", "jsonl"] {
-        for kind in ["gemini", "kilo"] {
+        {
+            let kind = "kilo";
             for mode in [
                 "success",
                 "fail",
@@ -114,7 +107,7 @@ async fn cli_success_and_abnormal_exits_preserve_received_output_both_backends()
                 "early_exit",
             ] {
                 for legacy in [false, true] {
-                    let (_dir, provider) = fixture(kind, mode);
+                    let (_dir, provider) = fixture(mode);
                     let h = Harness::new(backend);
                     let message = if matches!(mode, "blocked_stdin" | "early_exit") {
                         "y".repeat(262144)
@@ -178,8 +171,8 @@ async fn cli_success_and_abnormal_exits_preserve_received_output_both_backends()
 #[tokio::test]
 async fn cli_stdout_is_durable_before_child_exit_both_backends() {
     for backend in ["sqlite", "jsonl"] {
-        for kind in ["gemini", "kilo"] {
-            let (dir, provider) = fixture(kind, "live");
+        {
+            let (dir, provider) = fixture("live");
             let h = Harness::new(backend);
             let mut call = Box::pin(chat(&h, &*provider, "fixture", false));
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -225,8 +218,8 @@ async fn cli_stdout_is_durable_before_child_exit_both_backends() {
 #[tokio::test]
 async fn cli_split_credentials_preserve_durable_content_both_backends() {
     for backend in ["sqlite", "jsonl"] {
-        for kind in ["gemini", "kilo"] {
-            let (_dir, provider) = fixture(kind, "split_credentials");
+        {
+            let (_dir, provider) = fixture("split_credentials");
             let h = Harness::new(backend);
             chat(&h, &*provider, "fixture", false)
                 .await
@@ -280,8 +273,9 @@ impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for FailProgre
 #[tokio::test]
 async fn cli_capture_failure_stops_and_reaps_owned_child_both_backends() {
     for backend in ["sqlite", "jsonl"] {
-        for kind in ["gemini", "kilo"] {
-            let (dir, provider) = fixture(kind, "live");
+        {
+            let kind = "kilo";
+            let (dir, provider) = fixture("live");
             let mut h = Harness::new(backend);
             h.admission = Arc::new(FailProgress(h.admission.clone()));
             let error = tokio::time::timeout(

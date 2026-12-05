@@ -20,9 +20,9 @@ use std::sync::Arc;
 use zeroclaw_api::ingress::IngressDecision;
 use zeroclaw_config::schema::Config;
 use zeroclaw_memory::{self, Memory, MemoryCategory};
-#[cfg(test)]
-use zeroclaw_providers::ChatRequest;
 use zeroclaw_providers::{self, ChatMessage, ConversationMessage, ModelProvider};
+#[cfg(test)]
+use zeroclaw_providers::{ChatRequest, ToolResultMessage};
 
 #[path = "session_adapter.rs"]
 mod session_adapter;
@@ -6719,7 +6719,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(native_memory_registry(Arc::clone(&memory), Arc::clone(&security), &[]).await)
@@ -9061,7 +9060,6 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
-                            output_blocks: Vec::new(),
                         }]),
                     }) as Box<dyn ModelProvider>,
                 ),
@@ -10878,7 +10876,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     output_blocks: Vec::new(),
@@ -10886,7 +10883,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -11575,7 +11571,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         });
 
@@ -11617,7 +11612,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         });
 
@@ -12799,7 +12793,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     output_blocks: Vec::new(),
@@ -12807,7 +12800,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -12859,7 +12851,6 @@ mod tests {
                     output_tokens: Some(20),
                 }),
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
             seen_models: seen_models.clone(),
         });
@@ -13881,9 +13872,6 @@ mod tests {
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
-
-                success: None,
-                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];
@@ -13971,9 +13959,6 @@ mod tests {
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
-
-                success: None,
-                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("new answer")),
         ]);
@@ -14151,7 +14136,7 @@ mod tests {
                 agent.prompt_builder =
                     SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
             }
-            let result = agent.compact_native_context(&native).await;
+            let result = agent.compact_native_context(Arc::new(native)).await;
             if fail_prompt {
                 assert!(
                     result
@@ -14992,7 +14977,6 @@ mod tests {
                         provider_call_id: None,
                         name: "file_read".into(),
                         args: "{\"path\":\"a.txt\"}".into(),
-                        provider_call_id: None,
                     },
                 ),
                 Ok(
@@ -15000,7 +14984,6 @@ mod tests {
                         provider_call_id: None,
                         name: "shell".into(),
                         args: "{\"command\":\"pwd\"}".into(),
-                        provider_call_id: None,
                     },
                 ),
                 Ok(
@@ -15008,7 +14991,6 @@ mod tests {
                         provider_call_id: None,
                         name: "file_read".into(),
                         output: "a".into(),
-                        provider_call_id: None,
                     },
                 ),
                 Ok(
@@ -15016,7 +14998,6 @@ mod tests {
                         provider_call_id: None,
                         name: "shell".into(),
                         output: "b".into(),
-                        provider_call_id: None,
                     },
                 ),
                 Ok(zeroclaw_providers::traits::StreamEvent::TextDelta(
@@ -15344,9 +15325,6 @@ mod tests {
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),
-
-                success: None,
-                attachments: Vec::new(),
             }]));
     }
 
@@ -15923,7 +15901,6 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         });
 
@@ -16137,7 +16114,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
             seen_messages: seen_a.clone(),
         });
@@ -16149,7 +16125,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
             seen_messages: seen_b.clone(),
         });
@@ -16233,7 +16208,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }]),
                 seen_messages: seed_seen,
             }))
@@ -16269,7 +16243,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }]),
                 seen_messages: guarded_seen.clone(),
             }))
@@ -16763,7 +16736,6 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
-                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -17281,7 +17253,6 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     }]),
                     seen_messages: seen,
                 }))
@@ -17362,7 +17333,6 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
-                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }),
@@ -17457,7 +17427,6 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
-                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -17538,7 +17507,6 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
-                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -17704,7 +17672,6 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     }]),
                     seen_messages: seen,
                 });
@@ -18420,7 +18387,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
             ]),
             seen_messages: seen.clone(),
@@ -20093,7 +20059,6 @@ mod tests {
                         output_tokens: Some(5),
                     }),
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20123,7 +20088,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20184,7 +20148,6 @@ mod tests {
                         output_tokens: Some(5),
                     }),
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20292,7 +20255,6 @@ mod tests {
                         output_tokens: Some(200),
                     }),
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20397,7 +20359,6 @@ mod tests {
                         output_tokens: Some(200),
                     }),
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20511,7 +20472,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         });
         let capturing = Arc::new(CapturingObserver::default());
@@ -20561,7 +20521,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         });
         let capturing = Arc::new(CapturingObserver::default());
@@ -20619,7 +20578,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         });
         let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
@@ -20695,7 +20653,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: Some(zeroclaw_providers::traits::TokenUsage::default()),
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         });
         let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
@@ -20762,7 +20719,6 @@ mod tests {
                         output_tokens: Some(20),
                     }),
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     output_blocks: Vec::new(),
@@ -20770,7 +20726,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -22779,6 +22734,7 @@ model_provider = "custom.only"
                         let switched = agent
                             .apply_observed_model_switch(
                                 &current,
+                                None,
                                 provider.into(),
                                 model.into(),
                                 None,
@@ -23189,8 +23145,8 @@ model_provider = "custom.only"
         assert_eq!(agent.model_name, "shared-name");
     }
 
-    #[test]
-    fn model_switch_re_resolves_context_limits_for_new_route() {
+    #[tokio::test]
+    async fn model_switch_re_resolves_context_limits_for_new_route() {
         let switch_cfg = ProviderSwitchConfig {
             config: Some(std::sync::Arc::new(
                 zeroclaw_config::schema::Config::default(),

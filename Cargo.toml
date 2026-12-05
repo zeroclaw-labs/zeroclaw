@@ -155,6 +155,7 @@ zeroclaw-eval = { workspace = true, optional = true }
 zeroclaw-plugins = { workspace = true, optional = true }
 zeroclaw-gateway = { workspace = true, optional = true }
 zeroclaw-session-host = { workspace = true, optional = true }
+zeroclaw-kernel = { workspace = true, optional = true }
 zeroclaw-hardware = { workspace = true, optional = true }
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-macros.workspace = true
@@ -356,7 +357,7 @@ default = [
 # or individual `channel-*` features.
 agent-runtime = [
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
-    "dep:zeroclaw-session-host",
+    "dep:zeroclaw-session-host", "dep:zeroclaw-kernel",
     "dep:rusqlite",
     "dep:which",
     "dep:crossterm",

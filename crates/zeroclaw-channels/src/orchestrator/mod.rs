@@ -8171,7 +8171,6 @@ async fn process_channel_message_with_delivery_id(
     let agent_alias = Arc::clone(&ctx.agent_alias);
     let sender = msg.sender.clone();
     let message_id = msg.id.clone();
-    let composite_for_body = channel_composite.clone();
     zeroclaw_log::scope!(
         category: "channel",
         agent_alias: agent_alias.as_str(),
@@ -8183,7 +8182,6 @@ async fn process_channel_message_with_delivery_id(
                 ctx,
                 msg,
                 cancellation_token,
-                composite_for_body,
                 delivery_message_id,
                 inbound_content,
                 turn_lease,
@@ -9031,7 +9029,6 @@ async fn process_channel_message_body(
     ctx: Arc<ChannelRuntimeContext>,
     msg: zeroclaw_api::channel::ChannelMessage,
     cancellation_token: CancellationToken,
-    channel_composite: String,
     delivery_message_id: String,
     inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
@@ -9102,12 +9099,13 @@ async fn process_channel_message_body(
                 let recovered_composite = channel_scope(&recovered);
                 let recovered_message_id = recovered.id.clone();
                 let recovered_sender = recovered.sender.clone();
+                let recovered_inbound_content = recovered.content.clone();
                 let engine = Box::pin(process_channel_message_body_inner(
                     ctx.clone(),
                     recovered,
                     cancellation_token.clone(),
-                    recovered_composite.clone(),
                     recovered_message_id.clone(),
+                    recovered_inbound_content,
                     turn_lease.clone(),
                     Some(recovered_port.clone()),
                 ));
@@ -9141,8 +9139,8 @@ async fn process_channel_message_body(
             ctx,
             msg,
             cancellation_token,
-            channel_composite,
             delivery_message_id,
+            inbound_content,
             turn_lease,
             native.clone(),
         ));
@@ -9163,11 +9161,12 @@ async fn process_channel_message_body_inner(
     ctx: Arc<ChannelRuntimeContext>,
     msg: zeroclaw_api::channel::ChannelMessage,
     cancellation_token: CancellationToken,
-    channel_composite: String,
     delivery_message_id: String,
+    inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     native_history: Option<Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>>,
 ) -> anyhow::Result<String> {
+    let channel_composite = channel_scope(&msg);
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Inbound).with_attrs(
@@ -31435,6 +31434,7 @@ api_key = "other-key"
                     startup_uri,
                     config.reliability.clone(),
                     zeroclaw_providers::ModelProviderRuntimeOptions::default(),
+                    None,
                 )
                 .await
                 .expect("startup provider must build"),

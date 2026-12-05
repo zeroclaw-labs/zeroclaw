@@ -218,7 +218,7 @@ impl Agent {
     /// The kernel records the frozen source, actual attempt and ordered result.
     pub async fn compact_native_context(
         &mut self,
-        native: Arc<dyn zeroclaw_api::session_events::capture::SessionExecutionPort>,
+        native: Arc<dyn zeroclaw_api::session_events::capture::SessionContextPort>,
     ) -> Result<usize> {
         // Finish fallible local preparation before the durable operation, so
         // a committed summary can always replace this Agent's projection.

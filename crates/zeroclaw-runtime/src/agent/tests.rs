@@ -897,7 +897,6 @@ async fn turn_rejects_empty_text_response() {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
-        output_blocks: Vec::new(),
     }]));
 
     let mut agent = build_agent_with(model_provider, vec![], Box::new(NativeToolDispatcher));
@@ -920,7 +919,6 @@ async fn turn_rejects_none_text_response() {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
-        output_blocks: Vec::new(),
     }]));
 
     let mut agent = build_agent_with(model_provider, vec![], Box::new(NativeToolDispatcher));
@@ -953,7 +951,6 @@ async fn turn_rejects_think_tag_only_response_and_records_usage() {
             cache_creation_input_tokens: None,
         }),
         reasoning_content: None,
-        output_blocks: Vec::new(),
     }]));
     let mut agent = build_agent_with(model_provider, vec![], Box::new(NativeToolDispatcher));
     let cost_context = ToolLoopCostTrackingContext::usage_only();
@@ -994,7 +991,6 @@ async fn turn_preserves_text_alongside_tool_calls() {
             }],
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         },
         text_response("Here are the results"),
     ]));
@@ -1429,9 +1425,6 @@ fn conversation_message_serialization_roundtrip() {
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
-
-            success: None,
-            attachments: Vec::new(),
         }]),
         ConversationMessage::Chat(ChatMessage::assistant("done")),
     ];
@@ -1495,9 +1488,6 @@ fn xml_dispatcher_converts_history_to_provider_messages() {
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
-
-            success: None,
-            attachments: Vec::new(),
         }]),
         ConversationMessage::Chat(ChatMessage::assistant("done")),
     ];
@@ -1528,9 +1518,6 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {}", image_path.display().to_string()),
             tool_name: String::new(),
-
-            success: None,
-            attachments: Vec::new(),
         },
         ToolResultMessage {
             success: None,
@@ -1538,9 +1525,6 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
             tool_call_id: "tc2".into(),
             content: "output2".into(),
             tool_name: String::new(),
-
-            success: None,
-            attachments: Vec::new(),
         },
     ])];
 

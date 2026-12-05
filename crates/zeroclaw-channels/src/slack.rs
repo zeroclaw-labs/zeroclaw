@@ -12,8 +12,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use zeroclaw_api::channel::{
-    ApprovalPromptOutcome, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
-    ChannelMessage, ProgressEvent, SendMessage, await_approval_prompt_send,
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, ProgressEvent,
+    SendMessage,
 };
 use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_api::model_provider::ChatMessage;
@@ -4456,7 +4456,7 @@ impl SlackChannel {
                 // to authorize tool calls.
                 if !sender_is_bot
                     && let Some((token, response)) =
-                        crate::util::parse_approval_reply(&normalized_text)
+                        SlackChannel::parse_approval_reply(&normalized_text)
                     && crate::approval::resolve_pending_approval(
                         &self.pending_approvals,
                         crate::approval::PendingApprovalReply {
@@ -5906,7 +5906,7 @@ impl Channel for SlackChannel {
                         // must never consume a pending human approval token.
                         if !sender_is_bot
                             && let Some((token, response)) =
-                                crate::util::parse_approval_reply(&normalized_text)
+                                SlackChannel::parse_approval_reply(&normalized_text)
                             && crate::approval::resolve_pending_approval(
                                 &self.pending_approvals,
                                 crate::approval::PendingApprovalReply {
@@ -6030,7 +6030,7 @@ impl Channel for SlackChannel {
                     // never consume a pending human approval token.
                     if !sender_is_bot
                         && let Some((token, response)) =
-                            crate::util::parse_approval_reply(&normalized_text)
+                            SlackChannel::parse_approval_reply(&normalized_text)
                         && crate::approval::resolve_pending_approval(
                             &self.pending_approvals,
                             crate::approval::PendingApprovalReply {
@@ -6133,6 +6133,7 @@ impl Channel for SlackChannel {
             Arc::clone(&self.pending_approvals),
             token.clone(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -6831,6 +6832,7 @@ mod tests {
         channel.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -6842,7 +6844,7 @@ mod tests {
         // The exact escalation shape from review: token + decision + a trailing
         // mention, which also satisfies mention-only mode.
         let text = "abc123 approve <@U_SELF>";
-        let parsed = crate::util::parse_approval_reply(text);
+        let parsed = SlackChannel::parse_approval_reply(text);
         assert!(parsed.is_some(), "fixture must be a valid approval reply");
 
         let bot = serde_json::json!({"subtype": "bot_message", "bot_id": "B_APP", "text": text});
@@ -6854,7 +6856,7 @@ mod tests {
         // Same shape as each receive path: the `!is_bot` gate short-circuits
         // before `resolve_pending_approval` is ever reached.
         if !sender.is_bot
-            && let Some((token, response)) = crate::util::parse_approval_reply(text)
+            && let Some((token, response)) = SlackChannel::parse_approval_reply(text)
         {
             let _ = crate::approval::resolve_pending_approval(
                 &channel.pending_approvals,
@@ -6900,6 +6902,7 @@ mod tests {
         channel.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -6917,7 +6920,7 @@ mod tests {
         // Same shape as each receive path: the `!is_bot` gate short-circuits
         // before `resolve_pending_approval` is ever reached.
         if !sender.is_bot
-            && let Some((token, response)) = crate::util::parse_approval_reply(text)
+            && let Some((token, response)) = SlackChannel::parse_approval_reply(text)
         {
             let _ = crate::approval::resolve_pending_approval(
                 &channel.pending_approvals,
@@ -9371,6 +9374,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -9454,6 +9458,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "def456".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: approve_tx,
@@ -9960,6 +9965,7 @@ mod tests {
             approvals.insert(
                 "auth01".into(),
                 crate::approval::PendingApproval {
+                    audit: None,
                     registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000003")
                         .unwrap(),
 
@@ -9971,6 +9977,7 @@ mod tests {
             approvals.insert(
                 "wrong1".into(),
                 crate::approval::PendingApproval {
+                    audit: None,
                     registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000004")
                         .unwrap(),
 
@@ -9982,6 +9989,7 @@ mod tests {
             approvals.insert(
                 "other1".into(),
                 crate::approval::PendingApproval {
+                    audit: None,
                     registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000005")
                         .unwrap(),
 

@@ -1,11 +1,42 @@
 use super::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zeroclaw_api::attribution::{Attributable, Role};
 use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
 use zeroclaw_api::session_events::*;
+use zeroclaw_infra::session_events::open_event_store;
+use zeroclaw_kernel::session::SessionCoordinator;
 use zeroclaw_kernel::session::execution::UserTurnCommand;
 use zeroclaw_kernel::session::query::{SessionAccess, SessionAccessPolicy};
 use zeroclaw_kernel::session::{EffectIntent, PermissionResolver, SessionError};
+
+/// This bridge borrows the already-composed engine. It does not create a
+/// second loop, config authority, provider factory or persistent transcript.
+struct EmbeddedTurnExecutor<'a> {
+    agent: &'a mut zeroclaw_runtime::agent::Agent,
+}
+impl<'a> EmbeddedTurnExecutor<'a> {
+    fn new(agent: &'a mut zeroclaw_runtime::agent::Agent) -> Self {
+        Self { agent }
+    }
+}
+#[async_trait::async_trait]
+impl zeroclaw_kernel::session::execution::TurnExecutorPort for EmbeddedTurnExecutor<'_> {
+    fn diagnostic(&self, error: &anyhow::Error) -> Option<String> {
+        Some(zeroclaw_runtime::agent::Agent::session_execution_diagnostic(error))
+    }
+    async fn execute(
+        &mut self,
+        text: &str,
+        admission: std::sync::Arc<dyn zeroclaw_api::session_events::capture::ProviderAdmissionPort>,
+    ) -> anyhow::Result<String> {
+        zeroclaw_api::session_events::capture::scope_provider_capture(
+            admission,
+            self.agent.turn(text),
+        )
+        .await
+    }
+}
 
 struct Access;
 impl SessionAccessPolicy for Access {

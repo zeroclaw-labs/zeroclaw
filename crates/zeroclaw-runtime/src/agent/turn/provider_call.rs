@@ -1668,13 +1668,11 @@ mod streaming_fallback_tests {
                     provider_call_id: None,
                     name: "provider_tool".to_string(),
                     args: "{}".to_string(),
-                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::PreExecutedToolResult {
                     provider_call_id: None,
                     name: "provider_tool".to_string(),
                     output: "completed".to_string(),
-                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::Final),
             ]))
@@ -2883,6 +2881,7 @@ mod streaming_fallback_tests {
                 .into());
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,

@@ -2192,7 +2192,7 @@ mod tests {
             .unwrap()
             .response;
         assert_eq!(
-            decision.expect("approval reply").response,
+            decision,
             zeroclaw_api::channel::ChannelApprovalResponse::Approve
         );
 

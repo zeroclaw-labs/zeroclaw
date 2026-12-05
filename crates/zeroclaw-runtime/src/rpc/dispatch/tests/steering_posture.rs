@@ -63,7 +63,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SessionToolsAfterSteering {
                 .messages
                 .iter()
                 .filter(|m| m.role == "tool")
-                .map(|m| json!({"tool_call_id": m.tool_result.as_ref().unwrap().tool_call_id, "content": m.content}).to_string())
+                .cloned()
                 .collect();
         }
         Ok(zeroclaw_providers::ChatResponse {
@@ -273,7 +273,7 @@ async fn session_tools_after_steering(demotion: Demotion, wildcard: bool) {
         assert!(
             output
                 .iter()
-                .any(|text| text.contains("cannot mutate native event history")),
+                .any(|text| text.content.contains("cannot mutate native event history")),
             "admin control reaches the native mutation refusal: {output:?}"
         );
         assert!(

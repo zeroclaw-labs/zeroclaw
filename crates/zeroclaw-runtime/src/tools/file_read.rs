@@ -1419,7 +1419,6 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             },
             ChatResponse {
                 output_blocks: Vec::new(),
@@ -1427,7 +1426,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             },
         ]);
 

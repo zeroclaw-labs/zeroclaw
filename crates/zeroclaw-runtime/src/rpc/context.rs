@@ -962,15 +962,21 @@ mod tests {
         let old = map.registration_for("reused").expect("old registration");
         let (new_tx, mut new_rx) = oneshot::channel();
         let new_guard = map.register("reused".into(), "owner".into(), new_tx);
-        assert_eq!(
-            map.resolve_registered("reused", "owner", &old, ChannelApprovalResponse::Approve),
-            ApprovalResolution::StaleRegistration
-        );
+        assert!(matches!(
+            map.take_registered("reused", "owner", &old),
+            Err(ApprovalResolution::StaleRegistration)
+        ));
         drop(old_guard);
         drop(old_rx);
         assert!(map.contains("reused"));
         assert!(new_rx.try_recv().is_err());
-        assert!(map.resolve("reused", "owner", ChannelApprovalResponse::Deny));
+        assert!(map.resolve(
+            "reused",
+            "owner",
+            Ok(zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Deny
+            ))
+        ));
         assert_eq!(
             new_rx
                 .try_recv()

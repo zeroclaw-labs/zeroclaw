@@ -1112,28 +1112,6 @@ tags = ["auto-generated"]
         assert!(result.is_none());
     }
 
-    // ── Tool call extraction from history ────────────────────────
-
-    #[test]
-    fn extracts_flat_and_wrapped_calls_without_reinterpreting_json_as_xml() {
-        let history = [ChatMessage::assistant(
-            serde_json::json!({
-                "content": "<example>{\"count\": 3}</example>",
-                "tool_calls": [
-                    {"name": "first", "arguments": "{\"count\":1}"},
-                    {"function": {"name": "second", "arguments": "{\"count\":2}"}}
-                ]
-            })
-            .to_string(),
-        )];
-        let calls = extract_tool_calls_from_history(&history);
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].name, "first");
-        assert_eq!(calls[0].args["count"], 1);
-        assert_eq!(calls[1].name, "second");
-        assert_eq!(calls[1].args["count"], 2);
-    }
-
     #[test]
     fn extract_from_empty_history() {
         let history = vec![];

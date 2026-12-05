@@ -12508,7 +12508,6 @@ mod tool_lifecycle_abandonment_tests {
                 ],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         };
         let registry = registry_with(vec![
@@ -12564,7 +12563,6 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         };
         let registry = registry_with(vec![Box::new(FailingTool {
@@ -12613,7 +12611,6 @@ mod tool_lifecycle_abandonment_tests {
                 ],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         };
         let registry = registry_with(vec![
@@ -12785,7 +12782,6 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         };
         let registry = registry_with(vec![Box::new(HangingTool {

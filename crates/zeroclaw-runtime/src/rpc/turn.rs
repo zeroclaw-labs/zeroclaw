@@ -1322,6 +1322,7 @@ mod tests {
                     ..zeroclaw_config::schema::CostConfig::default()
                 },
                 workspace.path(),
+                "jsonl",
             )
             .expect("cost tracker should initialize"),
         );
@@ -1356,7 +1357,7 @@ mod tests {
         let pending = execute_turn(
             Arc::new(Mutex::new(agent)),
             TurnRequest {
-                prompt: "hello".to_string(),
+                prompt: ChatMessage::user("hello"),
                 attribution: TurnAttribution {
                     session_key: Some("s1".into()),
                     agent_alias: "rpc-agent".into(),
@@ -1528,7 +1529,7 @@ mod tests {
         let outcome = execute_turn(
             Arc::new(Mutex::new(agent)),
             TurnRequest {
-                prompt: "hello".to_string(),
+                prompt: ChatMessage::user("hello"),
                 attribution: TurnAttribution {
                     session_key: Some("drain-test".into()),
                     agent_alias: "rpc-agent".into(),
@@ -1703,7 +1704,7 @@ mod tests {
             let outcome = execute_turn(
                 Arc::new(Mutex::new(agent)),
                 TurnRequest {
-                    prompt: "matrix".to_string(),
+                    prompt: ChatMessage::user("matrix"),
                     attribution: TurnAttribution {
                         session_key: Some("drain-matrix-test".into()),
                         agent_alias: "rpc-matrix".into(),
@@ -1969,7 +1970,7 @@ mod tests {
         let outcome = execute_turn(
             Arc::new(Mutex::new(agent)),
             TurnRequest {
-                prompt: "w1".to_string(),
+                prompt: ChatMessage::user("w1"),
                 attribution: TurnAttribution {
                     session_key: Some("w1-test".into()),
                     agent_alias: "rpc-w1".into(),
@@ -2246,7 +2247,7 @@ mod tests {
             let _ = execute_turn(
                 Arc::new(Mutex::new(agent)),
                 TurnRequest {
-                    prompt: "hold".to_string(),
+                    prompt: ChatMessage::user("hold"),
                     cancel: turn_cancel,
                     attribution: TurnAttribution {
                         session_key: Some("forced-drop".into()),

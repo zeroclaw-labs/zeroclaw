@@ -2003,20 +2003,6 @@ fn attachment_kind(
     }
 }
 
-fn format_attachment_content(
-    attachment: &zeroclaw_api::media::MediaAttachment,
-    local_path: &Path,
-) -> String {
-    match attachment_marker_kind(attachment) {
-        zeroclaw_api::media::AttachmentKind::Image => format!("[IMAGE:{}]", local_path.display()),
-        _ => format!(
-            "[Document: {}] {}",
-            attachment.file_name,
-            local_path.display()
-        ),
-    }
-}
-
 fn safe_attachment_filename(raw: &str) -> String {
     Path::new(raw)
         .file_name()
@@ -8005,20 +7991,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 )
                 .await
             }
-            TelegramAttachmentKind::Voice => {
-                self.send_media_bytes(
-                    chat_id,
-                    thread_id,
-                    opened.bytes,
-                    &opened.file_name,
-                    "voice",
-                    "sendVoice",
-                    None,
-                )
-                .await
-            }
-            TelegramAttachmentKind::Video => self.send_video(chat_id, thread_id, path, None).await,
-            TelegramAttachmentKind::Audio => self.send_audio(chat_id, thread_id, path, None).await,
         }
     }
 
@@ -10487,6 +10459,7 @@ impl TelegramChannel {
             Arc::clone(&self.pending_approvals),
             approval_id.clone(),
             crate::approval::PendingApproval {
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -19909,6 +19882,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "trusted-approval".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -23382,6 +23356,7 @@ mod tests {
             ch.pending_approvals.lock().await.insert(
                 format!("approval-{i}"),
                 crate::approval::PendingApproval {
+                    audit: None,
                     registration_id: uuid::Uuid::new_v4(),
 
                     sender,
@@ -27639,6 +27614,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -27723,6 +27699,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "approve-id".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: approve_tx,
@@ -27849,6 +27826,7 @@ mod tests {
         channel.pending_approvals.lock().await.insert(
             "approval-id".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: approval_tx,
@@ -27964,6 +27942,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -28233,6 +28212,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: resp_tx,
@@ -28640,6 +28620,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "a1".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -28677,6 +28658,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "a2".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,

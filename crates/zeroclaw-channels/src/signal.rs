@@ -14,8 +14,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 use zeroclaw_api::channel::{
-    ApprovalPromptOutcome, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
-    ChannelMessage, SendMessage, await_approval_prompt_send,
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
 };
 use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaAttachment};
 
@@ -1024,7 +1023,7 @@ impl SignalAttachmentError {
 /// payload is only an image when the provider loader accepts it; otherwise it
 /// renders as a document so the shared pipeline never re-inlines bytes the
 /// provider rejects (the same rule as Discord's `marker_kind_for`).
-fn inbound_marker_kind(content_type: &str, file_name: &str, data: &[u8]) -> AttachmentKind {
+fn inbound_attachment_kind(content_type: &str, file_name: &str, data: &[u8]) -> AttachmentKind {
     if content_type.starts_with("image/") {
         if zeroclaw_api::media::provider_loadable_image_mime_for(file_name, data).is_some() {
             AttachmentKind::Image
@@ -1040,14 +1039,17 @@ fn inbound_marker_kind(content_type: &str, file_name: &str, data: &[u8]) -> Atta
     }
 }
 
-/// The `[KIND:target]` label rendered for a disposition.
-fn marker_label(kind: AttachmentKind) -> &'static str {
-    match kind {
-        AttachmentKind::Image => "IMAGE",
-        AttachmentKind::Audio => "AUDIO",
-        AttachmentKind::Video => "VIDEO",
-        AttachmentKind::Document => "DOCUMENT",
-    }
+fn encode_signal_attachment(media: &MediaAttachment) -> String {
+    let mime = media
+        .mime_type
+        .as_deref()
+        .unwrap_or("application/octet-stream");
+    let mut uri = format!(
+        "data:{mime};filename={};base64,",
+        data_uri_file_name(Path::new(&media.file_name))
+    );
+    base64::engine::general_purpose::STANDARD.encode_string(&media.data, &mut uri);
+    uri
 }
 
 /// Write inbound attachment bytes under the workspace. `file_name` must
@@ -1574,6 +1576,7 @@ impl Channel for SignalChannel {
             Arc::clone(&self.pending_approvals),
             token.clone(),
             crate::approval::PendingApproval {
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -2680,6 +2683,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -2724,6 +2728,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: approval_tx,
@@ -2769,6 +2774,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "direct".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,

@@ -10,8 +10,8 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 use zeroclaw_api::channel::{
-    ApprovalPromptOutcome, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
-    ChannelGatePrompt, ChannelMessage, GateChoiceEmphasis, SendMessage, await_approval_prompt_send,
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelGatePrompt, ChannelMessage,
+    GateChoiceEmphasis, SendMessage,
 };
 use zeroclaw_api::media::{
     AttachmentKind, AttachmentReference, MediaAttachment, provider_loadable_image_mime_for,
@@ -788,12 +788,27 @@ impl DiscordChannel {
         recipient.split(':').next().unwrap_or(recipient).to_string()
     }
 
-    fn take_authorized_component(
+    async fn take_authorized_component(
         components: &parking_lot::Mutex<pending::PendingComponents>,
+        approvals: &AsyncMutex<HashMap<String, crate::approval::PendingApproval>>,
         custom_id: &str,
+        destination: &str,
     ) -> Option<ComponentIntent> {
-        components.lock().take_if(custom_id, |intent| {
-            !matches!(intent, ComponentIntent::Approval { .. })
+        let destination = Self::canonical_approval_destination(destination);
+        // Acquire the async lock first so no synchronous guard crosses an await.
+        // Checking and consuming the intent stays atomic for every component kind.
+        let approvals = approvals.lock().await;
+        components.lock().take_if(custom_id, |intent| match intent {
+            ComponentIntent::Approval {
+                token,
+                registration_id,
+                ..
+            } => approvals.get(token).is_none_or(|pending| {
+                pending.registration_id == *registration_id
+                    && !destination.is_empty()
+                    && pending.destination == destination
+            }),
+            _ => true,
         })
     }
 
@@ -896,22 +911,7 @@ impl DiscordChannel {
         // Register every button's intent first. Single-use is enforced by the
         // registry's `take`; the per-click `interaction_gate` is enforced by the
         // type-3 dispatch before any `take`.
-        let row = {
-            let approvals = self.pending_approvals.lock().await;
-            let registration_id = approvals
-                .get(token)
-                .ok_or_else(|| {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
-                        "discord_approval_registration_missing"
-                    );
-                    anyhow::Error::msg("discord_approval_registration_missing")
-                })?
-                .registration_id;
-            // Old cards must not acquire new authority when a short reply token
-            // is reused. The wire key belongs to this registration alone.
-            let (row, bindings) = approval::build_approval_row(&registration_id.to_string());
+        {
             let mut reg = self.pending_components.lock();
             for (cid, decision) in &bindings {
                 if let Some(wire) = cid.encode() {
@@ -925,8 +925,7 @@ impl DiscordChannel {
                     );
                 }
             }
-            row
-        };
+        }
 
         let text = build_buttoned_approval_text(
             &request.tool_name,
@@ -1468,7 +1467,7 @@ fn is_discord_audio_attachment(content_type: &str, filename: &str) -> bool {
 /// Telegram path keeps out of `[IMAGE:]` markers render as documents here too,
 /// so the shared pipeline never reclassifies them into an `[IMAGE:data:...]`
 /// copy the provider rejects.
-fn marker_kind_for(
+fn attachment_kind_for(
     content_type: &str,
     file_name: &str,
     data: &[u8],
@@ -1486,17 +1485,6 @@ fn marker_kind_for(
         AttachmentKind::Video
     } else {
         AttachmentKind::Document
-    }
-}
-
-/// The uppercase `[KIND:target]` label Discord renders for a disposition. The
-/// label format is Discord's own; `AttachmentKind` stays channel-agnostic.
-fn discord_marker_label(kind: AttachmentKind) -> &'static str {
-    match kind {
-        AttachmentKind::Image => "IMAGE",
-        AttachmentKind::Audio => "AUDIO",
-        AttachmentKind::Video => "VIDEO",
-        AttachmentKind::Document => "DOCUMENT",
     }
 }
 
@@ -4011,6 +3999,7 @@ impl Channel for DiscordChannel {
             Arc::clone(&self.pending_approvals),
             token.clone(),
             crate::approval::PendingApproval {
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 registration_id: uuid::Uuid::new_v4(),
 
                 sender: tx,
@@ -7190,27 +7179,27 @@ mod tests {
     #[test]
     fn attachment_kind_for_classifies_each_mime_family() {
         assert_eq!(
-            marker_kind_for("image/png", "photo.png", b"", false),
+            attachment_kind_for("image/png", "photo.png", b"", false),
             AttachmentKind::Image
         );
         assert_eq!(
-            marker_kind_for("image/jpeg", "photo.jpg", b"", false),
+            attachment_kind_for("image/jpeg", "photo.jpg", b"", false),
             AttachmentKind::Image
         );
         assert_eq!(
-            marker_kind_for("video/mp4", "clip.mp4", b"", false),
+            attachment_kind_for("video/mp4", "clip.mp4", b"", false),
             AttachmentKind::Video
         );
         assert_eq!(
-            marker_kind_for("application/pdf", "doc.pdf", b"", false),
+            attachment_kind_for("application/pdf", "doc.pdf", b"", false),
             AttachmentKind::Document
         );
         assert_eq!(
-            marker_kind_for("application/zip", "archive.zip", b"", false),
+            attachment_kind_for("application/zip", "archive.zip", b"", false),
             AttachmentKind::Document
         );
         assert_eq!(
-            marker_kind_for("", "blob", b"", false),
+            attachment_kind_for("", "blob", b"", false),
             AttachmentKind::Document
         );
     }
@@ -7221,11 +7210,11 @@ mod tests {
         // content type in one of those formats must render as a document
         // rather than an image the shared pipeline would try to re-inline.
         assert_eq!(
-            marker_kind_for("image/heic", "photo.heic", b"", false),
+            attachment_kind_for("image/heic", "photo.heic", b"", false),
             AttachmentKind::Document
         );
         assert_eq!(
-            marker_kind_for("image/tiff", "scan.tiff", b"", false),
+            attachment_kind_for("image/tiff", "scan.tiff", b"", false),
             AttachmentKind::Document
         );
         // A recognized-but-rejected extension wins over the payload: BMP bytes
@@ -7263,11 +7252,11 @@ mod tests {
         // Filename-detected audio with no content_type should still classify
         // as AUDIO, matching the unified inbound pipeline.
         assert_eq!(
-            marker_kind_for("", "clip.ogg", b"", true),
+            attachment_kind_for("", "clip.ogg", b"", true),
             AttachmentKind::Audio
         );
         assert_eq!(
-            marker_kind_for("application/octet-stream", "clip.ogg", b"", true),
+            attachment_kind_for("application/octet-stream", "clip.ogg", b"", true),
             AttachmentKind::Audio
         );
     }
@@ -7278,7 +7267,7 @@ mod tests {
         // a loadable image MIME wins so vision-capable providers still receive
         // image bytes through the MediaAttachment path.
         assert_eq!(
-            marker_kind_for("image/png", "photo.png", b"", true),
+            attachment_kind_for("image/png", "photo.png", b"", true),
             AttachmentKind::Image
         );
     }
@@ -7857,6 +7846,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::from_u128(1),
 
                 sender: tx,
@@ -8015,6 +8005,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::from_u128(1),
 
                 sender: tx,
@@ -8054,6 +8045,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::from_u128(1),
 
                 sender: tx,
@@ -8102,6 +8094,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "tok123".to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::from_u128(1),
 
                 sender: tx,
@@ -8260,6 +8253,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::from_u128(1),
 
                 sender: tx,
@@ -8311,6 +8305,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::approval::PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::from_u128(1),
 
                 sender: tx,
