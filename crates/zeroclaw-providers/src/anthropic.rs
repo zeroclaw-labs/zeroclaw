@@ -6157,11 +6157,15 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test]
-    fn convert_messages_with_image_marker_data_uri() {
-        let messages = vec![ChatMessage::user(
-            "Check this image: [IMAGE:data:image/jpeg;base64,/9j/4AAQ] What do you see?"
-                .to_string(),
-        )];
+    fn convert_messages_with_image_attachment_data_uri() {
+        let messages = vec![
+            ChatMessage::user("Check this image: What do you see?").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/jpeg;base64,/9j/4AAQ".into(),
+                },
+            ]),
+        ];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6199,9 +6203,12 @@ data: {\"type\":\"message_stop\"}\n\n";
         // Payload is the canonical 1x1 PNG. The 11-character `iVBORw0KGgo`
         // this fixture used before is not a multiple of four, so it is not
         // canonical base64 and Anthropic's decoder would reject it.
-        let messages = vec![ChatMessage::user(format!(
-            "[IMAGE:data:image/png;base64,{CANONICAL_PNG_B64}]"
-        ))];
+        let messages = vec![ChatMessage::user("").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: format!("data:image/png;base64,{CANONICAL_PNG_B64}"),
+            },
+        ])];
 
         let (_, native_msgs) =
             AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -6345,14 +6352,14 @@ data: {\"type\":\"message_stop\"}\n\n";
         // synthesize a stub tool_result so the history stays well-formed.
         let messages = vec![
             ChatMessage::user("Do a thing.".to_string()),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "orphan_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"}
-                    ]
-                })
-                .to_string(),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ProviderToolCall {
+                    id: "orphan_1".into(),
+                    name: "shell".into(),
+                    arguments: r#"{"command":"ls"}"#.into(),
+                }],
+                None,
             ),
             ChatMessage::user("Actually, never mind.".to_string()),
         ];
@@ -6394,14 +6401,14 @@ data: {\"type\":\"message_stop\"}\n\n";
         // following message at all. A tool_result message must be appended.
         let messages = vec![
             ChatMessage::user("Do a thing.".to_string()),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "trailing_1", "name": "shell", "arguments": "{}"}
-                    ]
-                })
-                .to_string(),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ProviderToolCall {
+                    id: "trailing_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                }],
+                None,
             ),
         ];
 

@@ -1543,9 +1543,12 @@ mod tests {
             .expect("vision provider");
         assert!(provider.capabilities().vision);
         assert_eq!(
-            provider.acp_prompt_content(&ChatMessage::user(
-                "Describe [IMAGE:data:image/png;base64,cG5n]"
-            )),
+            provider.acp_prompt_content(&ChatMessage::user("Describe").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,cG5n".into(),
+                },
+            ])),
             vec![
                 acp::AcpPromptContent::Text("Describe".to_string()),
                 acp::AcpPromptContent::Image {

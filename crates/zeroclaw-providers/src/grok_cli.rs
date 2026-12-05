@@ -1239,7 +1239,12 @@ mod tests {
         assert_eq!(
             model_provider.acp_prompt_content(
                 None,
-                &ChatMessage::user("Describe [IMAGE:data:image/png;base64,cG5n]")
+                &ChatMessage::user("Describe").with_attachments(vec![
+                    zeroclaw_api::media::AttachmentReference {
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
+                        target: "data:image/png;base64,cG5n".into(),
+                    },
+                ])
             ),
             vec![
                 acp::AcpPromptContent::Text("Describe".to_string()),

@@ -1846,9 +1846,14 @@ mod tests {
     #[test]
     fn convert_messages_extracts_images_from_user_attachment() {
         let model_provider = OllamaModelProvider::builder("test").build();
-        let messages = vec![ChatMessage::user(
-            "Inspect this screenshot [IMAGE:data:image/png;base64,abcd==]",
-        )];
+        let messages = vec![
+            ChatMessage::user("Inspect this screenshot").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,QUJD".into(),
+                },
+            ]),
+        ];
 
         let converted = model_provider.convert_messages(&messages);
         assert_eq!(converted.len(), 1);
@@ -1861,7 +1866,7 @@ mod tests {
             .images
             .as_ref()
             .expect("images should be present");
-        assert_eq!(images, &vec!["abcd==".to_string()]);
+        assert_eq!(images, &vec!["QUJD".to_string()]);
     }
 
     #[test]

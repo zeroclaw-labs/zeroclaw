@@ -14008,7 +14008,10 @@ mod tests {
         std::fs::write(&path, png).expect("write pixel.png");
         let path_str = path.to_string_lossy().into_owned();
 
-        let msg = ChatMessage::user(format!("Caption please [IMAGE:{}]", path_str));
+        let msg = ChatMessage::user("Caption please").with_attachments(vec![AttachmentReference {
+            kind: AttachmentKind::Image,
+            target: path_str.clone(),
+        }]);
 
         // Omit-policy tool-result stripping must not touch user-message
         // normalization: this user image still rewrites to a data URI with
