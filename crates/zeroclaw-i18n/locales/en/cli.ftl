@@ -1715,6 +1715,11 @@ tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-cleanup-prepare-failed = Failed to prepare runtime cleanup: { $error }
+tool-shell-worker-failed = Shell execution task failed: { $error }
+tool-shell-cancelled = Command was cancelled
+tool-shell-cleanup-timed-out = Runtime cleanup did not finish within { $seconds } seconds
+tool-shell-cleanup-failed = Shell command ended without confirmed runtime cleanup; its resource may still be running: { $error }
 
 # ── Tool arguments a tool's schema does not declare ──
 # Returned to the model when a call carries a top-level argument the tool does
@@ -1860,3 +1865,5 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+tool-shell-cleanup-sandbox-unsupported = This host sandbox cannot preserve runtime cleanup authority; shell execution was refused.
