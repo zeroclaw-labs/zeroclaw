@@ -6,6 +6,7 @@ members = [
   "crates/zeroclaw-rpc-proto",
   "crates/zeroclaw-rpc-client",
   "crates/zeroclaw-infra",
+  "crates/zeroclaw-i18n",
   "crates/zeroclaw-config",
   "crates/zeroclaw-dist",
   "crates/zeroclaw-log",
@@ -66,6 +67,7 @@ zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.0" }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.0" }
 zeroclaw-session-host = { path = "crates/zeroclaw-session-host", version = "0.9.0" }
 zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.0" }
+zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.0" }
 zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.0", default-features = false }
 zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.0" }
 zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.0" }
@@ -143,6 +145,7 @@ zeroclaw-buildinfo.workspace = true
 zeroclaw-api.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-i18n = { workspace = true, optional = true }
 zeroclaw-config = { workspace = true, features = ["clap"] }
 zeroclaw-log.workspace = true
 zeroclaw-providers.workspace = true
@@ -355,6 +358,7 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
+    "dep:zeroclaw-i18n",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:zeroclaw-session-host",
     "dep:rusqlite",
