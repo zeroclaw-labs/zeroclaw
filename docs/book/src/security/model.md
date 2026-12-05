@@ -32,8 +32,8 @@ Beyond the workspace, `forbidden_paths` has platform-specific defaults:
   `/lib`, `/opt`, `/boot`, `/dev`, `/proc`, `/sys`, `/var`, and `/tmp`.
 - Unix user credential paths: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`,
   `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.docker`, `~/.kube`,
-  `~/.cargo/credentials.toml`, `~/.pypirc`, `~/.gem`, `~/.terraform.d`,
-  `~/.azure`, `~/.zsh_history`, and `~/.bash_history`.
+  `~/.cargo/credentials.toml`, `~/.cargo/credentials`, `~/.pypirc`, `~/.gem`,
+  `~/.terraform.d`, `~/.azure`, `~/.zsh_history`, and `~/.bash_history`.
 - Unix macOS user-state roots: `~/Library/Keychains`, `~/Library/Cookies`,
   `~/Library/Application Support`, `~/Library/Group Containers`,
   `~/Library/Containers`, `~/Library/Messages`, `~/Library/Safari`,
