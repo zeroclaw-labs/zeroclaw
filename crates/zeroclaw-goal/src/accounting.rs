@@ -13,7 +13,7 @@ use crate::task::GoalDispatchStart;
 /// execution outcome. This includes a budget-exhaustion pause committed by the
 /// accountant itself. Failed pause transitions and other admission failures
 /// must not use this marker.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GoalOperationFenced {
     message: &'static str,
 }
@@ -54,6 +54,19 @@ impl GoalOperationFenced {
     pub const BUDGET_EXHAUSTED: Self = Self {
         message: "Goal budget is exhausted",
     };
+
+    /// Recognize the refusal before dispatch, directly or as the sole cause
+    /// of a foreground child error. Additional context may describe a real
+    /// timeout, settlement failure, or integrity error; don't relabel it.
+    #[must_use]
+    pub fn is_unstarted_tool_batch_refusal(error: &anyhow::Error) -> bool {
+        let simple = match error.chain().len() {
+            1 => true,
+            2 => error.is::<zeroclaw_api::tool::GoalChildOperationError>(),
+            _ => false,
+        };
+        simple && error.root_cause().downcast_ref::<Self>() == Some(&Self::TOOL_BATCH_FENCE_LOST)
+    }
 }
 
 impl std::fmt::Display for GoalOperationFenced {
@@ -553,6 +566,36 @@ tokio::task_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_batch_interruption_requires_a_typed_refusal_without_other_failures() {
+        use crate::task::GoalAccountingState;
+        use zeroclaw_api::tool::GoalChildOperationError;
+
+        let refusal = || anyhow::Error::new(GoalOperationFenced::TOOL_BATCH_FENCE_LOST);
+        let interrupted = GoalOperationFenced::is_unstarted_tool_batch_refusal;
+        assert!(interrupted(&refusal()));
+        assert!(interrupted(&refusal().context(GoalChildOperationError)));
+        assert!(!interrupted(&anyhow::Error::msg(refusal().to_string())));
+        assert!(!interrupted(&anyhow::Error::new(
+            GoalOperationFenced::STALE_EPOCH
+        )));
+        assert!(!interrupted(
+            &refusal().context("tool result history failed")
+        ));
+        assert!(!interrupted(
+            &refusal()
+                .context(GoalChildOperationError)
+                .context("turn timed out")
+        ));
+        assert!(!interrupted(&anyhow::Error::new(
+            GoalAccountingFailure::with_operation_source(
+                GoalAccountingState::OutcomeUnknown,
+                true,
+                refusal().context(GoalChildOperationError),
+            ),
+        )));
+    }
 
     #[derive(Debug)]
     struct ForeignSpendWrapper(anyhow::Error);

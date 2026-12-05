@@ -2100,17 +2100,14 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
         "the settled physical attempt must be recorded exactly once"
     );
     let refusal_text = "Goal tool batch lost its execution fence";
-    let refusal_reply = channel_user_error_message(
-        &anyhow::Error::msg(refusal_text),
-        &zeroclaw_providers::sanitize_api_error(refusal_text),
-    );
+    let refusal_reply = channel_runtime_cli_string("goal-mode-tool-batch-interrupted");
     assert_eq!(
         replies
             .iter()
             .filter(|reply| **reply == refusal_reply)
             .count(),
         1,
-        "the ordinary core error must be shown exactly once: {replies:?}"
+        "the unstarted tool batch interruption must be shown exactly once: {replies:?}"
     );
     let failure = channel_runtime_cli_string("goal-mode-failure-executor");
     let terminal = channel_runtime_cli_string("goal-mode-terminal");
@@ -2118,7 +2115,8 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
     assert!(
         replies.iter().all(|reply| *reply != failure
             && !reply.starts_with(&terminal)
-            && *reply != command_failed),
+            && *reply != command_failed
+            && !reply.contains(refusal_text)),
         "no failure notice or terminal response may follow a resumable pause: {replies:?}"
     );
     if control == HeldToolBatchControl::Restart {

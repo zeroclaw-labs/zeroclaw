@@ -1835,6 +1835,7 @@ goal-mode-budget = ℹ️ Goal budget is available.
 goal-mode-budget-updated = 📝 Goal budget updated.
 goal-mode-paused = ⏸️ Goal paused.
 goal-mode-pause-pending = ⏳ Goal pause accepted; waiting for the active operation to settle.
+goal-mode-tool-batch-interrupted = ⏸️ Goal execution was interrupted before the next tool batch started.
 goal-mode-paused-blocked = ⏸️ Goal paused: resolution is required before it can continue.
 goal-mode-paused-blocked-detail = ⏸️ Goal paused. Needed to continue: { $detail }
 goal-mode-paused-context-window = ⏸️ Goal paused: shorten the context or choose a model with a larger window, then run /goal resume.

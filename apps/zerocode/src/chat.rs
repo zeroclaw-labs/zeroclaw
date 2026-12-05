@@ -28992,15 +28992,19 @@ mod tests {
             1,
         );
 
-        for content in [
-            "turn failed: provider returned 429",
-            "turn refused by daemon",
+        for (outcome, content) in [
+            ("failed", "turn failed: provider returned 429"),
+            ("failed", "turn refused by daemon"),
+            (
+                "cancelled",
+                "⏸️ Goal execution was interrupted before the next tool batch started.",
+            ),
         ] {
             chat.rpc.push_notification_for_test(
                 "session/update",
                 serde_json::json!({
                     "type": "turn_complete", "session_id": "sess-1",
-                    "outcome": "failed", "content": content, "goal_owned": true,
+                    "outcome": outcome, "content": content, "goal_owned": true,
                 }),
             );
             chat.drain_notifications();
@@ -39018,6 +39022,9 @@ mod tests {
     async fn goal_current_variants_reach_final_native_terminal_cells() {
         use ratatui::{Terminal, backend::TestBackend};
 
+        const INTERRUPTION: &str =
+            "⏸️ Goal execution was interrupted before the next tool batch started.";
+
         // Exercise the production notification pump, app frame, and chat pane
         // renderer. This proves visible semantic chat output, not socket/TLS
         // transport behavior.
@@ -39032,6 +39039,13 @@ mod tests {
                     "session_id": "sess-1",
                     "response": {"kind": "budget_required"}
                 }}),
+            );
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "turn_complete", "session_id": "sess-1",
+                    "outcome": "cancelled", "content": INTERRUPTION, "goal_owned": true,
+                }),
             );
             chat.rpc.push_notification_for_test(
                 "session/goal_update",
@@ -39080,11 +39094,15 @@ mod tests {
             let failure_at = normalized.find(&persistence_failure).unwrap_or_else(|| {
                 panic!("missing localized persistence failure at width {width}: {rendered}")
             });
+            let interruption_at = normalized.find(INTERRUPTION).unwrap_or_else(|| {
+                panic!("missing Goal interruption notice at width {width}: {rendered}")
+            });
             assert!(
-                budget_at < failure_at,
+                budget_at < interruption_at && interruption_at < failure_at,
                 "Goal notifications reordered: {rendered}"
             );
             assert_eq!(normalized.matches(&budget).count(), 1, "{rendered}");
+            assert_eq!(normalized.matches(INTERRUPTION).count(), 1, "{rendered}");
             assert_eq!(
                 normalized.matches(&persistence_failure).count(),
                 1,

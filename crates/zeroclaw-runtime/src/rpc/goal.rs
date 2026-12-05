@@ -796,6 +796,9 @@ impl ZeroCodeGoalExecutionLease {
 
     async fn publish_parent_turn_failure(&self, error: &anyhow::Error) -> Result<()> {
         let error = zeroclaw_goal::control::GoalLocalStop::native_error(error);
+        if let Some((outcome, notice)) = goal_tool_batch_interruption(error) {
+            return self.publish_turn_end(outcome, notice).await;
+        }
         if error.is::<super::dispatch::GoalRpcRefusal>() {
             return Ok(());
         }
@@ -817,21 +820,30 @@ impl ZeroCodeGoalExecutionLease {
     }
 
     async fn publish_turn_failure(&self, diagnostic: String) -> Result<()> {
+        self.publish_turn_end(crate::rpc::types::TurnCompletionOutcome::Failed, diagnostic)
+            .await
+    }
+
+    async fn publish_turn_end(
+        &self,
+        outcome: crate::rpc::types::TurnCompletionOutcome,
+        diagnostic: String,
+    ) -> Result<()> {
         let session_id = self.raw_session_id()?;
         let frame = super::dispatch::turn_completion_notification(
             session_id,
-            crate::rpc::types::TurnCompletionOutcome::Failed,
+            outcome,
             diagnostic,
             None,
             None,
             super::dispatch::TurnCompleteExtras::for_goal(),
         )
-        .context("render ZeroCode Goal turn failure")?;
+        .context("render ZeroCode Goal turn completion")?;
         ensure!(
             self.publish_frame(session_id, frame, GoalFrameClass::Notice)
                 .await
                 == GoalFrameDelivery::Delivered,
-            "ZeroCode Goal turn failure could not be delivered"
+            "ZeroCode Goal turn completion could not be delivered"
         );
         Ok(())
     }
@@ -911,6 +923,19 @@ fn run_session_write<T>(write: impl FnOnce() -> T) -> T {
     } else {
         write()
     }
+}
+
+fn goal_tool_batch_interruption(
+    error: &anyhow::Error,
+) -> Option<(crate::rpc::types::TurnCompletionOutcome, String)> {
+    zeroclaw_goal::accounting::GoalOperationFenced::is_unstarted_tool_batch_refusal(error).then(
+        || {
+            (
+                crate::rpc::types::TurnCompletionOutcome::Cancelled,
+                crate::i18n::get_required_cli_string("goal-mode-tool-batch-interrupted"),
+            )
+        },
+    )
 }
 
 #[async_trait]
@@ -1958,6 +1983,33 @@ mod tests {
 
     use super::*;
     use crate::rpc::session::SessionStore;
+
+    #[test]
+    fn goal_tool_batch_interruption_uses_a_native_cancelled_turn_not_a_failure() {
+        use crate::rpc::dispatch::{TurnCompleteExtras, turn_completion_notification};
+        use zeroclaw_goal::accounting::GoalOperationFenced;
+
+        let error = anyhow::Error::new(GoalOperationFenced::TOOL_BATCH_FENCE_LOST)
+            .context(zeroclaw_api::tool::GoalChildOperationError);
+        let (outcome, notice) = goal_tool_batch_interruption(&error).unwrap();
+        let frame = turn_completion_notification(
+            "fixture-session",
+            outcome,
+            notice,
+            None,
+            None,
+            TurnCompleteExtras::for_goal(),
+        )
+        .unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["params"]["outcome"], "cancelled");
+        assert_eq!(frame["params"]["goal_owned"], true);
+        assert_eq!(
+            frame["params"]["content"],
+            "⏸️ Goal execution was interrupted before the next tool batch started."
+        );
+        assert!(goal_tool_batch_interruption(&error.context("pairing failed")).is_none());
+    }
 
     #[tokio::test]
     async fn help_without_a_goal_control_plane_is_unavailable() {

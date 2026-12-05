@@ -196,7 +196,9 @@ state, and accounting totals. A paused Goal stays paused until explicitly resume
 
 An immediate pause during a Goal turn leaves the Goal paused and resumable
 when that turn's usage and tool results have settled. The interrupted
-operation's error may be shown once. Work the interrupted turn performed
+operation's error may be shown once. A tool batch refused before dispatch
+solely because execution was interrupted gets an interruption notice, not
+an error. Work the interrupted turn performed
 after its last delivered reply is not carried into the resumed turn. A pause
 with unsettled usage or unpaired tool results still fails the Goal.
 

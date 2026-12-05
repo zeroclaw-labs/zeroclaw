@@ -882,6 +882,11 @@ fn matrix_goal_core_error_text(
     message: &ChannelMessage,
     error: &anyhow::Error,
 ) -> Option<String> {
+    if zeroclaw_goal::accounting::GoalOperationFenced::is_unstarted_tool_batch_refusal(error) {
+        let notice =
+            zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-tool-batch-interrupted");
+        return Some(matrix_goal_safe_outbound_text(context, message, &notice));
+    }
     let heading = if matrix_goal_observed_timeout(error) {
         zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout")
     } else {
@@ -5471,6 +5476,27 @@ mod tests {
             .await;
 
         assert_eq!(channel.messages.lock().await.as_slice(), [expected]);
+    }
+
+    #[test]
+    fn matrix_goal_renders_a_foreground_child_fence_as_an_interruption() {
+        use zeroclaw_goal::accounting::GoalOperationFenced;
+        let message = ChannelMessage::new("event", "alice", "!room", "/goal start", "matrix", 1);
+        let error = anyhow::Error::new(GoalOperationFenced::TOOL_BATCH_FENCE_LOST)
+            .context(zeroclaw_api::tool::GoalChildOperationError);
+        let context = matrix_error_context();
+        assert_eq!(
+            matrix_goal_core_error_text(context.as_ref(), &message, &error),
+            Some(zeroclaw_runtime::i18n::get_required_cli_string(
+                "goal-mode-tool-batch-interrupted"
+            ))
+        );
+        let failure = error.context("fixture tool result persistence failure");
+        assert!(
+            matrix_goal_core_error_text(context.as_ref(), &message, &failure)
+                .unwrap()
+                .contains("fixture tool result persistence failure")
+        );
     }
 
     async fn matrix_original_error_lease(
