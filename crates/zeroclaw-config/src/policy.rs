@@ -8516,6 +8516,65 @@ mod tests {
         assert!(!p.is_path_allowed("~/.gnupg/pubring.kbx"));
     }
 
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn credential_paths_blocked_under_home_allowed_root() {
+        let home = home_dir().expect("HOME must be set for Unix policy tests");
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home],
+            forbidden_paths: default_forbidden_paths(),
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/.netrc",
+            "~/.git-credentials",
+            "~/.npmrc",
+            "~/.docker/config.json",
+            "~/.kube/config",
+            "~/.cargo/credentials.toml",
+            "~/.pypirc",
+            "~/.gem/credentials",
+            "~/.terraform.d/credentials.tfrc.json",
+            "~/.azure/profile.json",
+            "~/.zsh_history",
+            "~/.bash_history",
+        ] {
+            assert!(!p.is_path_allowed(path), "{path} should be forbidden");
+        }
+        assert!(p.is_path_allowed("~/project/src/main.rs"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn macos_library_secret_paths_blocked_under_home_allowed_root() {
+        let home = home_dir().expect("HOME must be set for Unix policy tests");
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home],
+            forbidden_paths: default_forbidden_paths(),
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/Library/Keychains/login.keychain-db",
+            "~/Library/Cookies/Cookies.binarycookies",
+            "~/Library/Application Support/example/token.json",
+            "~/Library/Group Containers/example/container.plist",
+            "~/Library/Containers/example/Data/container.plist",
+            "~/Library/Messages/chat.db",
+            "~/Library/Safari/History.db",
+            "~/Library/Mail/V10/MailData/Envelope Index",
+            "~/Library/LaunchAgents/com.example.agent.plist",
+        ] {
+            assert!(!p.is_path_allowed(path), "{path} should be forbidden");
+        }
+        assert!(p.is_path_allowed("~/project/src/main.rs"));
+    }
+
     // ── deny-before-allow with most-specific-match wins ─────────────────
     //
     // `forbidden_paths` must apply even when a path also falls under the
