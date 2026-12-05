@@ -479,9 +479,7 @@ impl OpenAiModelProvider {
                                         &tc.arguments,
                                     ),
                                     name,
-                                    extensions: Default::default(),
                                 },
-                                extensions: Default::default(),
                             }
                         })
                         .collect::<Vec<_>>();
@@ -1824,7 +1822,6 @@ mod tool_round_policy_tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
         fn stream_chat_with_tool_round_policy(

@@ -358,48 +358,6 @@ impl ChatMessage {
         self
     }
 
-    pub fn append_note(&mut self, note: &str) {
-        if !self.content.is_empty() {
-            self.content.push_str("\n\n");
-        }
-        self.content.push_str(note);
-    }
-
-    /// Text population used by context budgeting, including typed tool fields.
-    pub fn context_text_bytes(&self) -> usize {
-        self.content.len()
-            // Reserve an approximate provider-rendered date envelope while
-            // keeping its text out of durable context.
-            + if self.role == "user" && self.timestamp.is_some() { 64 } else { 0 }
-            + self.reasoning_content.as_ref().map_or(0, String::len)
-            + self
-                .tool_calls
-                .iter()
-                .map(|call| {
-                    call.id.len()
-                        + call.name.len()
-                        + call.arguments.len()
-                        + call
-                            .extra_content
-                            .as_ref()
-                            .map_or(0, |value| value.to_string().len())
-                })
-                .sum::<usize>()
-            + self.tool_result.as_ref().map_or(0, |result| {
-                result.tool_call_id.len() + result.tool_name.len()
-            })
-    }
-
-    pub fn with_attachments(mut self, attachments: Vec<crate::media::AttachmentReference>) -> Self {
-        self.attachments = attachments;
-        self
-    }
-
-    pub fn with_timestamp(mut self, timestamp: i64) -> Self {
-        self.timestamp = Some(timestamp);
-        self
-    }
-
     pub fn pruned_tool_exchange_summary(tool_count: usize) -> String {
         format!(
             "{PRUNED_TOOL_EXCHANGE_SUMMARY_PREFIX} {tool_count} tool call(s) — {PRUNED_TOOL_EXCHANGE_SUMMARY_SUFFIX}"
@@ -1072,13 +1030,6 @@ impl StreamEvent {
     }
 }
 
-/// Native protocol coordinates, distinct from final response array indices.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ProviderContentPosition {
-    pub output_index: u64,
-    pub content_index: Option<u64>,
-}
-
 /// Options for streaming chat requests.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamOptions {
@@ -1656,7 +1607,6 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             };
             return (!response.is_semantically_empty_terminal())
                 .then_some(response)
@@ -1672,7 +1622,6 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
         (!response.is_semantically_empty_terminal())
             .then_some(response)
@@ -1710,7 +1659,6 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
         (!response.is_semantically_empty_terminal())
             .then_some(response)
@@ -1846,14 +1794,6 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
             options,
             policy,
         )
-    }
-
-    fn dispatch_reference(&self) -> &str {
-        self.as_ref().dispatch_reference()
-    }
-
-    fn is_dispatch_composite(&self) -> bool {
-        self.as_ref().is_dispatch_composite()
     }
 
     async fn chat_with_system_with_sampling(
@@ -2235,7 +2175,6 @@ mod sampling_input_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -2344,7 +2283,6 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: Some("internal reasoning".to_string()),
-            output_blocks: Vec::new(),
         };
 
         assert!(response.is_semantically_empty_terminal());
@@ -2358,7 +2296,6 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
 
         assert!(response.is_semantically_empty_terminal());
@@ -2377,7 +2314,6 @@ mod turn_order_tests {
             }],
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());
@@ -2391,7 +2327,6 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());
@@ -2410,7 +2345,6 @@ mod turn_order_tests {
             }],
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());
@@ -2521,7 +2455,6 @@ mod projected_entry_count_tests {
             content: "out".into(),
             tool_name: "shell".into(),
 
-            success: None,
             attachments: Vec::new(),
         }
     }

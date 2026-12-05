@@ -584,7 +584,6 @@ impl OllamaModelProvider {
                 tool_calls,
                 usage,
                 reasoning_content,
-                output_blocks,
             };
         }
 
@@ -603,7 +602,6 @@ impl OllamaModelProvider {
             tool_calls: vec![],
             usage,
             reasoning_content,
-            output_blocks,
         }
     }
 

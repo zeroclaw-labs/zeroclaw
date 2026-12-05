@@ -1286,7 +1286,6 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     });
                 }
                 Ok(guard.remove(0))
@@ -1347,7 +1346,6 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
             .chain(std::iter::once(ChatResponse {
                 output_blocks: Vec::new(),
@@ -1355,7 +1353,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }))
             .collect();
         let (provider, requests) = RecordingModelProvider::new(responses);

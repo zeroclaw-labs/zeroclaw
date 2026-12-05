@@ -3870,26 +3870,6 @@ impl SlackChannel {
         if payload.get("type").and_then(|v| v.as_str())? != "block_actions" {
             return None;
         }
-        let action_id = payload
-            .get("actions")
-            .and_then(|a| a.as_array())
-            .and_then(|a| a.first())
-            .and_then(|a| a.get("action_id"))
-            .and_then(|v| v.as_str())?;
-        let (token, action) = action_id.strip_prefix("approval_")?.rsplit_once('_')?;
-        if uuid::Uuid::parse_str(token).is_err() {
-            return None;
-        }
-        Some((payload, token, action))
-    }
-
-    /// Try to parse a Socket Mode `interactive` envelope as an approval button tap.
-    /// Returns the token, response, responder, and channel when the first
-    /// action matches `"approval_{REGISTRATION_UUID}_{approve|deny|always}"`.
-    fn try_parse_approval_block_action(
-        envelope: &serde_json::Value,
-    ) -> Option<(String, ChannelApprovalResponse, String, String)> {
-        let (payload, token, action) = Self::approval_block_action_parts(envelope)?;
         let responder = payload
             .pointer("/user/id")
             .and_then(|v| v.as_str())

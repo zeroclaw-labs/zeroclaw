@@ -63,7 +63,6 @@ impl ModelProvider for ScriptedModelProvider {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             });
         }
         Ok(guard.remove(0))
@@ -396,7 +395,6 @@ fn tool_response(calls: Vec<ToolCall>) -> ChatResponse {
         tool_calls: calls,
         usage: None,
         reasoning_content: None,
-        output_blocks: Vec::new(),
     }
 }
 
@@ -408,7 +406,6 @@ fn text_response(text: &str) -> ChatResponse {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
-        output_blocks: Vec::new(),
     }
 }
 
@@ -422,7 +419,6 @@ fn xml_tool_response(name: &str, args: &str) -> ChatResponse {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
-        output_blocks: Vec::new(),
     }
 }
 

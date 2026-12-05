@@ -195,9 +195,26 @@ pub struct AttributedApprovalResponse {
     pub source: ApprovalSource,
 }
 
-/// A reply waiter must preserve a durable-capture failure instead of reporting
-/// a closed transport as an ordinary runtime denial.
-pub type ApprovalReplyResult = anyhow::Result<AttributedApprovalResponse>;
+/// A structured question's observed outcome, before legacy option projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelChoiceOutcome {
+    Answered(String),
+    Declined,
+    Cancelled,
+    TimedOut,
+    /// No native result is available; only free-form channels may fall back.
+    Unavailable,
+}
+
+impl ChannelChoiceOutcome {
+    pub fn into_legacy_response(self) -> anyhow::Result<Option<String>> {
+        match self {
+            Self::Answered(answer) => Ok(Some(answer)),
+            Self::Declined | Self::Cancelled | Self::Unavailable => Ok(None),
+            Self::TimedOut => anyhow::bail!("structured choice timed out"),
+        }
+    }
+}
 
 /// The original reply receiver remains authoritative while its prompt is
 /// being sent. An authenticated early answer can precede a transport ACK.

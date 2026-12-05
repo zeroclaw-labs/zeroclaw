@@ -560,7 +560,6 @@ mod tests {
                 output_blocks: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }

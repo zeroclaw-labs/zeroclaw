@@ -497,7 +497,6 @@ pub(crate) mod test_support {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -825,7 +824,6 @@ pub(crate) mod test_support {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }

@@ -845,7 +845,6 @@ impl ModelProvider for GrokCliModelProvider {
             // ACP one-shot path does not surface reliable token accounting.
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         })
     }
 }

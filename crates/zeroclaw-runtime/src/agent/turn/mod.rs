@@ -7310,7 +7310,6 @@ mod active_route_context_tests {
                 cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
         let specs = IterationToolSpecs {
             tool_specs: Vec::new(),
@@ -7541,7 +7540,6 @@ vision_model_provider = "custom.vision"
                         }],
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     })
                 } else {
                     Ok(ChatResponse {
@@ -7550,7 +7548,6 @@ vision_model_provider = "custom.vision"
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     })
                 }
             }
@@ -8662,7 +8659,6 @@ mod sop_step_reassembly_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -8737,7 +8733,6 @@ mod sop_step_reassembly_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -8804,7 +8799,6 @@ mod sop_step_reassembly_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -9136,7 +9130,6 @@ mod sop_step_reassembly_tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 });
             }
 
@@ -9151,7 +9144,6 @@ mod sop_step_reassembly_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -9426,7 +9418,6 @@ mod sop_step_reassembly_tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -11541,7 +11532,6 @@ mod sop_step_reassembly_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -11899,7 +11889,6 @@ mod tool_lifecycle_abandonment_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         }
     }
 

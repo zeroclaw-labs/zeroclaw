@@ -188,7 +188,7 @@ mod approval {
         pub(super) fn register(
             &mut self,
             sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
-
+            audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
             destination: String,
             registration: Arc<()>,
             mut generate: impl FnMut() -> String,
@@ -201,7 +201,6 @@ mod approval {
                 self.pending.insert(
                     token.clone(),
                     Pending {
-                        audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                         sender,
                         audit,
                         destination,

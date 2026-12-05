@@ -75,7 +75,7 @@
           - "crates/zeroclaw-channels/src/acp_channel.rs"
           - "crates/zeroclaw-channels/src/orchestrator/acp_server.rs"
           - "crates/zeroclaw-gateway/src/acp.rs"
-          - "crates/zeroclaw-infra/src/acp_session_store.rs"
+          - "crates/zeroclaw-infra/src/session_events/upgrade/legacy_acp.rs"
 
 "channel:bluesky":
   - changed-files:

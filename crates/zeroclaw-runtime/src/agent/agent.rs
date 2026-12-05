@@ -5634,9 +5634,6 @@ pub async fn run(
     Ok(())
 }
 
-#[path = "session_adapter.rs"]
-mod session_adapter;
-
 // safety net (child module so fixtures can reach Agent internals the
 // same way `mod tests` does).
 #[cfg(test)]
@@ -5934,7 +5931,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 });
             }
             Ok(guard.remove(0))
@@ -5995,7 +5991,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -8778,7 +8773,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -9160,7 +9154,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -9192,7 +9185,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -9302,7 +9294,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 });
             }
             Ok(guard.remove(0))
@@ -9365,7 +9356,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -9535,7 +9525,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 });
             }
             Ok(responses.remove(0))
@@ -9630,7 +9619,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -9724,7 +9712,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -9905,7 +9892,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -9975,7 +9961,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -10088,7 +10073,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -10165,7 +10149,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -10392,7 +10375,6 @@ mod tests {
                 ..Default::default()
             }),
             reasoning_content: None,
-            output_blocks: Vec::new(),
         }
     }
 
@@ -11014,7 +10996,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 });
             }
             Err(anyhow::Error::msg("provider unavailable after tool"))
@@ -11175,7 +11156,6 @@ mod tests {
                 .collect(),
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
         let done = || zeroclaw_providers::ChatResponse {
             output_blocks: Vec::new(),
@@ -11183,7 +11163,6 @@ mod tests {
             tool_calls: vec![],
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
         let mut agent = Agent::builder()
             .model_provider(Box::new(PrincipalNativeProvider(MockModelProvider {
@@ -11869,7 +11848,6 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     });
                 }
                 Ok(guard.remove(0))
@@ -12020,7 +11998,6 @@ mod tests {
             let captured_specs = Arc::new(Mutex::new(Vec::new()));
             let tool_response = |name: &str, arguments: serde_json::Value| {
                 zeroclaw_providers::ChatResponse {
-                    output_blocks: vec![],
                     text: (!supports_native).then(|| {
                         format!("<tool_call>{{\"name\":\"{name}\",\"arguments\":{arguments}}}</tool_call>")
                     }),
@@ -14432,7 +14409,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -14441,7 +14417,6 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -14823,7 +14798,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -14995,7 +14969,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -16018,7 +15991,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -16379,7 +16351,6 @@ mod tests {
                         output_tokens: Some(200),
                     }),
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -18436,7 +18407,6 @@ mod tests {
             }],
             usage: None,
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
         let seen = Arc::new(Mutex::new(Vec::new()));
         let model_provider = Box::new(TranscriptCaptureModelProvider {
@@ -18597,7 +18567,6 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     });
                 }
                 let estimated = crate::agent::history::estimate_history_tokens(request.messages)
@@ -18620,7 +18589,6 @@ mod tests {
                         output_tokens: Some(1),
                     }),
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -20975,7 +20943,6 @@ vision_model_provider = "custom.vision"
                         output_tokens: Some(20),
                     }),
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -21303,7 +21270,6 @@ model_provider = "custom.primary"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
             fn supports_streaming(&self) -> bool {
@@ -21520,7 +21486,6 @@ model_provider = "custom.only"
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     });
                 }
                 anyhow::bail!("large-model is down")
@@ -23369,7 +23334,6 @@ model_provider = "custom.only"
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             } else {
                 // Should not be reached: after the switch, the next call goes
@@ -23380,7 +23344,6 @@ model_provider = "custom.only"
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }

@@ -1233,7 +1233,6 @@ impl HailoOllamaModelProvider {
             tool_calls: Vec::new(),
             usage,
             reasoning_content: response.message.thinking,
-            output_blocks,
         })
     }
 

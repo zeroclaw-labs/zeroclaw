@@ -95,8 +95,6 @@ pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&trait
             })
         })
 }
-mod message_time;
-mod tool_protocol;
 
 #[cfg(test)]
 pub(crate) static RUNTIME_PROXY_TEST_LOCK: tokio::sync::Mutex<()> =
@@ -1228,19 +1226,6 @@ pub(crate) fn stream_read_error(
     idle_timeout: StreamIdleBound,
 ) -> traits::StreamError {
     let message = stream_idle_error_message(error, idle_timeout);
-    if error.is_timeout() {
-        traits::StreamError::ResponseTimeout(message)
-    } else {
-        traits::StreamError::Http(message)
-    }
-}
-
-/// Build a sanitized model_provider error from a failed HTTP response.
-pub(crate) fn stream_read_error(
-    error: &reqwest::Error,
-    bound: StreamIdleBound,
-) -> traits::StreamError {
-    let message = stream_idle_error_message(error, bound);
     if error.is_timeout() {
         traits::StreamError::ResponseTimeout(message)
     } else {

@@ -1046,7 +1046,6 @@ mod tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -1094,7 +1093,6 @@ mod tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -1137,7 +1135,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
