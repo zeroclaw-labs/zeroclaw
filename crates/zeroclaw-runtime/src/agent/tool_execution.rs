@@ -310,7 +310,7 @@ pub struct ToolExecutionOutcome {
     /// Attachments the tool declared for this result (`ToolOutput::attachments`).
     /// They reach history through the carrier grammar and are never recovered
     /// by scanning `output`.
-    pub attachments: Vec<zeroclaw_api::media::RenderedMarker>,
+    pub attachments: Vec<zeroclaw_api::media::AttachmentReference>,
     /// Structured output when the tool declared one (`ToolOutput::data`).
     /// Feeds SOP step capture and data-flow surfaces; the LLM sees only
     /// `output`. Stored raw — consumers scrub at their own rendering boundary.
@@ -2453,7 +2453,9 @@ mod tests {
 
         let prompt_results = vec![ToolRoundResult {
             tool_call_id: None,
+            tool_name: "configurable_failing_tool".into(),
             output: collected.individual_results[0].output.clone(),
+            success: false,
             attachments: Vec::new(),
         }];
         let mut prompt_history: Vec<ChatMessage> = Vec::new();

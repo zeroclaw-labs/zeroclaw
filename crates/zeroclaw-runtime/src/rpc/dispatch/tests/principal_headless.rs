@@ -199,6 +199,7 @@ impl zeroclaw_api::model_provider::ModelProvider for HeadlessToolProbe {
             tool_calls: calls,
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

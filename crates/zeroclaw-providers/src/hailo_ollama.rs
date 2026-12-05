@@ -33,28 +33,6 @@ enum QuarantineReason {
     WorkerTerminated,
 }
 
-#[derive(Debug)]
-enum IncompleteHailoResponseError {
-    MissingCompletion { done: Option<bool> },
-    MalformedJson,
-}
-
-impl std::fmt::Display for IncompleteHailoResponseError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingCompletion { done } => write!(
-                formatter,
-                "Hailo-Ollama returned an incomplete non-streaming response (done={done:?})",
-            ),
-            Self::MalformedJson => formatter.write_str(
-                "Hailo-Ollama returned a malformed successful response before completion could be verified",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for IncompleteHailoResponseError {}
-
 impl QuarantineReason {
     fn as_str(self) -> &'static str {
         match self {
@@ -402,10 +380,13 @@ impl HailoOllamaModelProvider {
     }
 
     fn quarantine_reason(error: &anyhow::Error) -> Option<QuarantineReason> {
-        if error
-            .chain()
-            .any(|source| source.is::<IncompleteHailoResponseError>())
-        {
+        if error.chain().any(|source| {
+            source.is::<serde_json::Error>()
+                || matches!(
+                    source.downcast_ref::<crate::traits::StreamError>(),
+                    Some(crate::traits::StreamError::MissingFinal(_))
+                )
+        }) {
             return Some(QuarantineReason::IncompleteResponse);
         }
         error.chain().find_map(|source| {
@@ -549,6 +530,18 @@ impl HailoOllamaModelProvider {
         (content, Some(images))
     }
 
+    fn convert_user_message(message: &ChatMessage) -> (Option<String>, Option<Vec<String>>) {
+        if message.attachments.is_empty() {
+            return Self::convert_user_message_content(&message.content);
+        }
+        let (text, refs) = multimodal::parse_user_message(message);
+        let images = refs
+            .iter()
+            .filter_map(|reference| multimodal::extract_ollama_image_payload(reference))
+            .collect::<Vec<_>>();
+        (Some(text), (!images.is_empty()).then_some(images))
+    }
+
     fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<Message> {
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
 
@@ -556,7 +549,7 @@ impl HailoOllamaModelProvider {
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ToolCall>>(tool_calls_value.clone())
@@ -588,10 +581,11 @@ impl HailoOllamaModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                 {
                     let tool_name = value
-                        .get("tool_name")
+                        .get("name")
+                        .or_else(|| value.get("tool_name"))
                         .and_then(serde_json::Value::as_str)
                         .map(ToString::to_string)
                         .or_else(|| {
@@ -618,7 +612,7 @@ impl HailoOllamaModelProvider {
                 }
 
                 if message.role == "user" {
-                    let (content, images) = Self::convert_user_message_content(&message.content);
+                    let (content, images) = Self::convert_user_message(message);
                     return Message {
                         role: "user".to_string(),
                         content,
@@ -1016,9 +1010,12 @@ impl HailoOllamaModelProvider {
             .send()
             .await?;
         let status = response.status();
+        let http_failure = (!status.is_success()).then(|| {
+            crate::dispatch::ProviderHttpFailure::from_response("Hailo-Ollama", &response)
+        });
         let body = response.bytes().await?;
 
-        if !status.is_success() {
+        if let Some(mut http_failure) = http_failure {
             let raw = String::from_utf8_lossy(&body);
             let sanitized = self.sanitize_response_body(&raw);
             ::zeroclaw_log::record!(
@@ -1033,12 +1030,9 @@ impl HailoOllamaModelProvider {
                     })),
                 "Hailo-Ollama API error response"
             );
-            anyhow::bail!(
-                "Hailo-Ollama API error ({}): {}. Check that Hailo-Ollama is running and the \
-                 model is loaded",
-                status,
-                sanitized
-            );
+            http_failure.detail =
+                format!("{sanitized}. Check that Hailo-Ollama is running and the model is loaded");
+            return Err(http_failure.into());
         }
 
         let parsed: ApiChatResponse = serde_json::from_slice(&body).map_err(|error| {
@@ -1058,19 +1052,9 @@ impl HailoOllamaModelProvider {
             );
             anyhow::Error::new(NonRetryableProviderError::with_source(
                 format!("Failed to parse Hailo-Ollama response: {error}"),
-                IncompleteHailoResponseError::MalformedJson,
+                error,
             ))
         })?;
-        if parsed.done != Some(true) {
-            let incomplete = IncompleteHailoResponseError::MissingCompletion { done: parsed.done };
-            return Err(anyhow::Error::new(NonRetryableProviderError::with_source(
-                format!(
-                    "Hailo-Ollama rejected an incomplete non-streaming response (done={:?})",
-                    parsed.done
-                ),
-                incomplete,
-            )));
-        }
         Ok(parsed)
     }
 
@@ -1158,7 +1142,14 @@ impl HailoOllamaModelProvider {
             let result = provider
                 .send_request_inner(&messages, &model, temperature)
                 .await;
-            if let Err(error) = &result
+            if result
+                .as_ref()
+                .is_ok_and(|response| response.done != Some(true))
+            {
+                // The worker must quarantine the device before releasing its
+                // permit. The parent retains the received response for capture.
+                in_flight.quarantine(QuarantineReason::IncompleteResponse);
+            } else if let Err(error) = &result
                 && let Some(reason) = Self::quarantine_reason(error)
             {
                 in_flight.quarantine(reason);
@@ -1171,7 +1162,21 @@ impl HailoOllamaModelProvider {
         let result = worker
             .await
             .map_err(|error| self.request_worker_failure(&gate, &error))?;
-        result.map_err(|error| self.redact_transport_error(error))
+        let response = result.map_err(|error| self.redact_transport_error(error))?;
+        if response.done != Some(true) {
+            let message = format!(
+                "Hailo-Ollama rejected an incomplete non-streaming response (done={:?})",
+                response.done
+            );
+            let observed = Self::response_to_chat_response(response)?;
+            crate::dispatch::capture::observe_adapter_response(&observed, false).await?;
+            return Err(NonRetryableProviderError::with_source(
+                message.clone(),
+                crate::traits::StreamError::MissingFinal(message),
+            )
+            .into());
+        }
+        Ok(response)
     }
 
     fn strip_think_tags(content: &str) -> String {
@@ -1190,11 +1195,8 @@ impl HailoOllamaModelProvider {
     }
 
     fn response_text(response: &ApiChatResponse) -> anyhow::Result<String> {
-        // Hailo advertises no extended-thinking capability. The native
-        // service can nevertheless place its only non-empty output in the
-        // optional `thinking` field, so this compatibility fallback is
-        // deliberately returned as ordinary text and not reported as
-        // `reasoning_content`.
+        // Preserve the existing visible-text fallback independently of the
+        // original wire observations retained by the shared decoder.
         let content = Self::strip_think_tags(&response.message.content);
         if !content.trim().is_empty() {
             return Ok(content);
@@ -1223,11 +1225,13 @@ impl HailoOllamaModelProvider {
         // ReliableModelProvider can classify it as semantic-empty and retain
         // any provider-reported usage before retry/fallback.
         let text = Self::response_text(&response).unwrap_or_default();
+        let output_blocks = response.output_blocks(&[]);
         Ok(ChatResponse {
             text: Some(text),
             tool_calls: Vec::new(),
             usage,
-            reasoning_content: None,
+            reasoning_content: response.message.thinking,
+            output_blocks,
         })
     }
 
@@ -1373,6 +1377,44 @@ impl Attributable for HailoOllamaModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_messages_preserves_structured_tools_and_literal_body() {
+        let provider = HailoOllamaModelProvider::new(
+            "fixture",
+            Some("http://localhost:8000"),
+            5,
+            5,
+            OllamaTuning::default(),
+        )
+        .expect("provider");
+        let literal = r#"{"tool_call_id":"from-body","content":"literal"}"#;
+        let messages = vec![
+            ChatMessage::assistant_tool_calls(
+                "working",
+                vec![ToolCall {
+                    id: "call-structured".into(),
+                    name: "file_read".into(),
+                    arguments: r#"{"path":"README.md"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-structured".into(),
+                tool_name: "file_read".into(),
+                content: literal.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+        ];
+        let converted = provider.convert_messages(&messages);
+        let calls = converted[0].tool_calls.as_ref().expect("tool calls");
+        assert_eq!(calls[0].function.name, "file_read");
+        assert_eq!(calls[0].function.arguments["path"], "README.md");
+        assert_eq!(converted[1].tool_name.as_deref(), Some("file_read"));
+        assert_eq!(converted[1].content.as_deref(), Some(literal));
+    }
 
     #[test]
     fn constructor_normalizes_request_and_gate_url_identity() {

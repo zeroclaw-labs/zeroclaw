@@ -615,6 +615,7 @@ mod graceful_summary_metering_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -655,6 +656,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -889,6 +891,7 @@ mod graceful_summary_metering_tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: Some("internal reasoning".to_string()),
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -990,6 +993,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1462,9 +1466,9 @@ mod graceful_summary_metering_tests {
             vision: false,
             ..Default::default()
         };
-        let attachments = vec![zeroclaw_api::media::RenderedMarker {
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
             target: "/tmp/clip.wav".to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Audio,
+            kind: zeroclaw_api::media::AttachmentKind::Audio,
         }];
         let tool_content = serde_json::json!({
             "content": "recorded 3:00 PM",
@@ -1536,9 +1540,9 @@ mod graceful_summary_metering_tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let bogus_image = temp.path().join("shot.txt");
         std::fs::write(&bogus_image, b"not an image").expect("write text bytes");
-        let attachments = vec![zeroclaw_api::media::RenderedMarker {
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
             target: bogus_image.display().to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         }];
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1635,13 +1639,13 @@ mod graceful_summary_metering_tests {
         .expect("write PNG fixture");
         let inline_uri = format!("data:image/png;base64,{PNG_B64}");
         let attachments = vec![
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: png_path.display().to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             },
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: inline_uri.to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             },
         ];
 
@@ -2215,6 +2219,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

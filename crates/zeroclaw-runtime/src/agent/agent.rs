@@ -1880,20 +1880,24 @@ impl Agent {
         self.history_trim_generation
     }
 
-    fn encode_response_cache_transcript(messages: &[ChatMessage]) -> String {
-        let mut transcript = String::new();
-        for message in messages {
-            transcript.push_str("role=");
-            transcript.push_str(&message.role.len().to_string());
-            transcript.push(':');
-            transcript.push_str(&message.role);
-            transcript.push_str(";content=");
-            transcript.push_str(&message.content.len().to_string());
-            transcript.push(':');
-            transcript.push_str(&message.content);
-            transcript.push('\n');
-        }
-        transcript
+    fn encode_response_cache_transcript(messages: &[ChatMessage]) -> serde_json::Result<String> {
+        // Borrow the semantic fields from canonical messages. Deliberately
+        // exclude timestamps: replaying the same request at another time must
+        // remain cacheable. New request-affecting fields belong in this view.
+        let transcript: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                (
+                    &message.role,
+                    &message.content,
+                    &message.attachments,
+                    &message.tool_calls,
+                    &message.tool_result,
+                    &message.reasoning_content,
+                )
+            })
+            .collect();
+        serde_json::to_string(&transcript)
     }
 
     fn memory_injection_active(&self) -> bool {
@@ -1940,15 +1944,15 @@ impl Agent {
             return None;
         }
 
-        if messages
-            .iter()
-            .filter(|message| message.role != "system")
-            .any(|message| message.content.contains("[IMAGE:"))
-        {
+        if messages.iter().any(|message| {
+            !message.attachments.is_empty()
+                || (message.role != "system" && message.content.contains("[IMAGE:"))
+        }) {
             return None;
         }
 
-        let transcript = Self::encode_response_cache_transcript(messages);
+        // An unavailable cache key bypasses caching, never the model request.
+        let transcript = Self::encode_response_cache_transcript(messages).ok()?;
         let provider_model_identity = format!(
             "provider={}:{};alias={}:{};model={}:{}",
             provider_name.len(),
@@ -4346,6 +4350,24 @@ impl Agent {
             }
         };
         for (index, msg) in loop_messages.iter().enumerate() {
+            if matches!(msg.role.as_str(), "assistant" | "tool")
+                && (!msg.tool_calls.is_empty()
+                    || msg.tool_result.is_some()
+                    || msg.reasoning_content.is_some())
+            {
+                if msg.role == "assistant" {
+                    for call in &msg.tool_calls {
+                        tool_names.insert(call.id.clone(), call.name.clone());
+                    }
+                }
+                match msg.clone().into_conversation() {
+                    ConversationMessage::ToolResults(results) => {
+                        push_tool_results(&mut replayed, results);
+                    }
+                    message => replayed.push(message),
+                }
+                continue;
+            }
             if msg.role == "assistant"
                 && let Ok(serde_json::Value::Object(obj)) =
                     serde_json::from_str::<serde_json::Value>(&msg.content)
@@ -4409,6 +4431,9 @@ impl Agent {
                                     .get(v.get("tool_call_id")?.as_str()?)
                                     .cloned()
                                     .unwrap_or_default(),
+
+                                success: None,
+                                attachments: Vec::new(),
                             })
                         })
                         .collect();
@@ -4435,6 +4460,9 @@ impl Agent {
                             .and_then(|id| tool_names.get(id))
                             .cloned()
                             .unwrap_or_default(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     };
                     push_tool_results(&mut replayed, vec![result]);
                     continue;
@@ -6123,6 +6151,50 @@ mod tests {
         assert_eq!(model, "gpt-4o-mini");
     }
 
+    #[test]
+    fn native_history_replay_preserves_structured_metadata_and_literal_bodies() {
+        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+
+        let call = zeroclaw_providers::ToolCall {
+            id: "actual-call".into(),
+            name: "fixture".into(),
+            arguments: " { \"path\" : \"a.txt\" } ".into(),
+            extra_content: Some(serde_json::json!({"signature": "opaque-fixture"})),
+        };
+        let assistant = ChatMessage::assistant_tool_calls(
+            r#"{"content":"literal body","tool_calls":[{"id":"body-only","name":"fake"}]}"#,
+            vec![call],
+            Some("signed reasoning".into()),
+        );
+        let result = ChatMessage::tool_result(ToolResultMessage {
+            tool_call_id: "actual-call".into(),
+            tool_name: "fixture".into(),
+            success: Some(false),
+            content: r#"{"tool_call_id":"body-only","content":"literal [IMAGE:example.png]"}"#
+                .into(),
+            attachments: vec![AttachmentReference {
+                target: "declared.png".into(),
+                kind: AttachmentKind::Image,
+            }],
+        });
+        let mut dated = result.clone();
+        dated.timestamp = Some(42);
+        let messages = vec![assistant, result, dated];
+        let replayed = Agent::replay_loop_messages(&messages, None);
+        assert!(matches!(
+            replayed[0],
+            ConversationMessage::AssistantToolCalls { .. }
+        ));
+        assert!(matches!(replayed[1], ConversationMessage::ToolResults(_)));
+        assert!(matches!(replayed[2], ConversationMessage::Chat(_)));
+        let restored = NativeToolDispatcher.to_provider_messages(&replayed);
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(messages).unwrap(),
+            "history replay must preserve typed fields and never parse the literal body"
+        );
+    }
+
     /// Regression: trim write-back must never persist the provider-only
     /// recalled-memory preamble the turn engine injects onto the last user
     /// message. `replay_loop_messages` feeds every durable-history write-back
@@ -6356,6 +6428,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(guard.remove(0))
@@ -6415,6 +6488,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -7145,6 +7219,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(native_memory_registry(Arc::clone(&memory), Arc::clone(&security), &[]).await)
@@ -9196,6 +9271,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -9485,6 +9561,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                     }) as Box<dyn ModelProvider>,
                 ),
@@ -9574,6 +9651,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -9604,6 +9682,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -9712,6 +9791,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(guard.remove(0))
@@ -9773,6 +9853,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9941,6 +10022,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(responses.remove(0))
@@ -10034,6 +10116,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -10126,6 +10209,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -10305,6 +10389,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -10373,6 +10458,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -10484,6 +10570,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -10559,6 +10646,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -10784,6 +10872,7 @@ mod tests {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }
     }
 
@@ -11288,12 +11377,14 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     text: Some("final answer".into()),
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -11400,6 +11491,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Err(anyhow::Error::msg("provider unavailable after tool"))
@@ -11559,12 +11651,14 @@ mod tests {
                 .collect(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let done = || zeroclaw_providers::ChatResponse {
             text: Some("done".into()),
             tool_calls: vec![],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let mut agent = Agent::builder()
             .model_provider(Box::new(PrincipalNativeProvider(MockModelProvider {
@@ -11823,7 +11917,7 @@ mod tests {
     #[tokio::test]
     async fn withholding_session_data_tools_removes_aliases_and_nested_executors() {
         let session_dir = tempfile::TempDir::new().unwrap();
-        let sessions: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+        let sessions: Arc<dyn zeroclaw_api::session_backend::SessionBackend> =
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(session_dir.path()).unwrap());
         let history_calls = Arc::new(AtomicUsize::new(0));
         let history: Arc<dyn Tool> = Arc::new(SessionHistoryProbe {
@@ -11986,6 +12080,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
 
@@ -12026,6 +12121,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
 
@@ -12253,6 +12349,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     });
                 }
                 Ok(guard.remove(0))
@@ -12418,6 +12515,7 @@ mod tests {
                     },
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }
             };
             let search_response = tool_response(
@@ -13204,12 +13302,14 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -13260,6 +13360,7 @@ mod tests {
                     output_tokens: Some(20),
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             seen_models: seen_models.clone(),
         });
@@ -13502,16 +13603,20 @@ mod tests {
         let call = second_turn
             .iter()
             .filter(|message| message.role == "assistant")
-            .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
-            .find(|message| message["tool_calls"][0]["id"] == "local-call")
+            .flat_map(|message| &message.tool_calls)
+            .find(|call| call.id == "local-call")
             .expect("the next turn must retain the structured assistant tool call");
         let result = second_turn
             .iter()
             .find(|message| message.role == "tool")
             .expect("the next turn must retain the structured tool result");
-        let result: serde_json::Value = serde_json::from_str(&result.content).unwrap();
-        assert_eq!(result["tool_call_id"], call["tool_calls"][0]["id"]);
-        assert_eq!(result["content"], "tool-out");
+        let metadata = result
+            .tool_result
+            .as_ref()
+            .expect("typed tool result metadata");
+        assert_eq!(metadata.tool_call_id, call.id);
+        assert_eq!(metadata.tool_name, call.name);
+        assert_eq!(result.content, "tool-out");
     }
 
     #[tokio::test]
@@ -14292,6 +14397,9 @@ mod tests {
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];
@@ -14377,6 +14485,9 @@ mod tests {
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("new answer")),
         ]);
@@ -14568,6 +14679,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -14575,6 +14687,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -14955,6 +15068,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -15125,6 +15239,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -15149,24 +15264,28 @@ mod tests {
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolCall {
                         name: "file_read".into(),
                         args: "{\"path\":\"a.txt\"}".into(),
+                        provider_call_id: None,
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolCall {
                         name: "shell".into(),
                         args: "{\"command\":\"pwd\"}".into(),
+                        provider_call_id: None,
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolResult {
                         name: "file_read".into(),
                         output: "a".into(),
+                        provider_call_id: None,
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolResult {
                         name: "shell".into(),
                         output: "b".into(),
+                        provider_call_id: None,
                     },
                 ),
                 Ok(zeroclaw_providers::traits::StreamEvent::TextDelta(
@@ -15481,6 +15600,9 @@ mod tests {
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]));
     }
 
@@ -16056,6 +16178,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
 
@@ -16120,6 +16243,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -16267,6 +16391,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             seen_messages: seen_a.clone(),
         });
@@ -16277,6 +16402,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             seen_messages: seen_b.clone(),
         });
@@ -16359,6 +16485,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
                 seen_messages: seed_seen,
             }))
@@ -16393,6 +16520,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
                 seen_messages: guarded_seen.clone(),
             }))
@@ -16471,6 +16599,7 @@ mod tests {
                         output_tokens: Some(200),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -16879,6 +17008,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -17395,6 +17525,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }]),
                     seen_messages: seen,
                 }))
@@ -17474,6 +17605,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }),
@@ -17567,6 +17699,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -17646,6 +17779,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -17810,6 +17944,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }]),
                     seen_messages: seen,
                 });
@@ -17908,7 +18043,7 @@ mod tests {
     }
 
     #[test]
-    fn response_cache_key_skips_multimodal_image_markers() {
+    fn response_cache_key_preserves_semantics_and_bypasses_unsafe_requests() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let cache = Arc::new(
             zeroclaw_memory::response_cache::ResponseCache::new(tmp.path(), 60, 100)
@@ -17963,6 +18098,90 @@ mod tests {
             agent.response_cache_key_for_messages(&structurally_distinct_b, "test-model", None),
             "structurally distinct provider requests must not share a cache key"
         );
+
+        let structured = vec![
+            ChatMessage::user("fixture"),
+            ChatMessage::assistant_tool_calls(
+                "working",
+                vec![zeroclaw_providers::ToolCall {
+                    id: "call-1".into(),
+                    name: "fixture".into(),
+                    arguments: r#"{"query":"first"}"#.into(),
+                    extra_content: Some(serde_json::json!({"provider_token":"fixture"})),
+                }],
+                Some("signed reasoning".into()),
+            ),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "fixture".into(),
+                content: r#"{"tool_call_id":"literal body"}"#.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+        ];
+        let structured_key = agent
+            .response_cache_key_for_messages(&structured, "test-model", None)
+            .expect("restored tool history is cacheable with tools disabled");
+        for (pointer, replacement) in [
+            (
+                "/1/tool_calls/0/arguments",
+                serde_json::json!(r#"{"query":"second"}"#),
+            ),
+            ("/1/tool_calls/0/id", serde_json::json!("other-call")),
+            ("/1/tool_calls/0/name", serde_json::json!("other-tool")),
+            (
+                "/1/tool_calls/0/extra_content",
+                serde_json::json!({"provider_token":"other"}),
+            ),
+            (
+                "/1/reasoning_content",
+                serde_json::json!("other signed reasoning"),
+            ),
+            (
+                "/2/tool_result/tool_call_id",
+                serde_json::json!("other-call"),
+            ),
+            ("/2/tool_result/tool_name", serde_json::json!("other-tool")),
+            ("/2/tool_result/success", serde_json::json!(false)),
+            ("/2/tool_result/success", serde_json::Value::Null),
+        ] {
+            let mut changed = serde_json::to_value(&structured).expect("fixture");
+            *changed.pointer_mut(pointer).expect("semantic field") = replacement;
+            let changed =
+                serde_json::from_value::<Vec<ChatMessage>>(changed).expect("typed history");
+            assert_ne!(
+                agent
+                    .response_cache_key_for_messages(&changed, "test-model", None)
+                    .expect("cache key"),
+                structured_key,
+                "changing {pointer} must not reuse a response for another request"
+            );
+        }
+        let dated: Vec<_> = structured
+            .iter()
+            .cloned()
+            .map(|message| message.with_timestamp(1_800_000_000_000))
+            .collect();
+        assert_eq!(
+            agent.response_cache_key_for_messages(&dated, "test-model", None),
+            Some(structured_key),
+            "timestamps alone must preserve cache hits"
+        );
+        for index in 0..structured.len() {
+            let mut with_attachment = structured.clone();
+            with_attachment[index]
+                .attachments
+                .push(zeroclaw_api::media::AttachmentReference {
+                    target: "fixture.png".into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                });
+            assert!(
+                agent
+                    .response_cache_key_for_messages(&with_attachment, "test-model", None)
+                    .is_none(),
+                "explicit attachments bypass caching in every message role"
+            );
+        }
 
         let mut activated = crate::tools::ActivatedToolSet::new();
         activated.activate("echo".into(), Arc::new(MockTool));
@@ -18430,6 +18649,7 @@ mod tests {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let seen = Arc::new(Mutex::new(Vec::new()));
         let model_provider = Box::new(TranscriptCaptureModelProvider {
@@ -18444,6 +18664,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
             seen_messages: seen.clone(),
@@ -18587,6 +18808,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     });
                 }
                 let estimated = crate::agent::history::estimate_history_tokens(request.messages)
@@ -18608,6 +18830,7 @@ mod tests {
                         output_tokens: Some(1),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -20113,6 +20336,7 @@ mod tests {
                         output_tokens: Some(5),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20141,6 +20365,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20200,6 +20425,7 @@ mod tests {
                         output_tokens: Some(5),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20305,6 +20531,7 @@ mod tests {
                         output_tokens: Some(200),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20407,6 +20634,7 @@ mod tests {
                         output_tokens: Some(200),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -20519,6 +20747,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
         let capturing = Arc::new(CapturingObserver::default());
@@ -20567,6 +20796,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
         let capturing = Arc::new(CapturingObserver::default());
@@ -20623,6 +20853,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
         let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
@@ -20697,6 +20928,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: Some(zeroclaw_providers::traits::TokenUsage::default()),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
         let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
@@ -20762,12 +20994,14 @@ mod tests {
                         output_tokens: Some(20),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     text: Some("final answer".into()),
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -20937,6 +21171,7 @@ vision_model_provider = "custom.vision"
                         output_tokens: Some(20),
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -20971,9 +21206,9 @@ vision_model_provider = "custom.vision"
                 // The producer declares its image; under the attachment
                 // contract nothing in the result text is promoted.
                 Ok(crate::tools::ToolResult::ok("here it is").with_attachment(
-                    zeroclaw_api::media::RenderedMarker {
+                    zeroclaw_api::media::AttachmentReference {
                         target: self.path.clone(),
-                        kind: zeroclaw_api::media::MarkerKind::Image,
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
                     },
                 ))
             }
@@ -21263,6 +21498,7 @@ model_provider = "custom.primary"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
             fn supports_streaming(&self) -> bool {
@@ -21478,6 +21714,7 @@ model_provider = "custom.only"
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     });
                 }
                 anyhow::bail!("large-model is down")
@@ -22575,6 +22812,7 @@ model_provider = "custom.only"
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 // Should not be reached: after the switch, the next call goes
@@ -22584,6 +22822,7 @@ model_provider = "custom.only"
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
