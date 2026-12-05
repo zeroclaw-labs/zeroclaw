@@ -127,9 +127,60 @@ impl SessionRepository {
         session_uuid: &str,
         owner_principal_id: &str,
     ) -> Result<bool> {
-        let native = self.view()?;
+        self.delete_session_authorized(session_uuid, Some(owner_principal_id), |_| Ok(()))
+    }
 
-        native.delete(session_uuid, Some(owner_principal_id))
+    /// Hold the installation's mutation boundary and the caller's live grant
+    /// through the title change. Protocol adapters supply authority; storage
+    /// only compares the canonical owner with the expected owner.
+    pub fn rename_session_authorized<G>(
+        &self,
+        session_id: &str,
+        title: &str,
+        expected_owner: Option<&str>,
+        authorize: impl FnOnce(Option<&str>) -> Result<G>,
+    ) -> Result<bool> {
+        let native = self.view()?;
+        let Some(record) = native.record(session_id)? else {
+            return Ok(false);
+        };
+        let owner = record
+            .owner_principal_id
+            .as_ref()
+            .map(|owner| owner.0.as_str());
+        let _authority = authorize(owner)?;
+        if owner != expected_owner || record.closed {
+            return Ok(false);
+        }
+        native
+            .0
+            .commands()
+            .change(&record, vec![("title", serde_json::json!(title))])?;
+        Ok(true)
+    }
+
+    /// Exact-owner deletion, including the unscoped owner. `None` never
+    /// grants an unscoped entrance access to a principal-owned session.
+    pub fn delete_session_authorized<G>(
+        &self,
+        session_id: &str,
+        expected_owner: Option<&str>,
+        authorize: impl FnOnce(Option<&str>) -> Result<G>,
+    ) -> Result<bool> {
+        let native = self.view()?;
+        let Some(record) = native.record(session_id)? else {
+            return Ok(false);
+        };
+        let owner = record
+            .owner_principal_id
+            .as_ref()
+            .map(|owner| owner.0.as_str());
+        let _authority = authorize(owner)?;
+        if owner != expected_owner {
+            return Ok(false);
+        }
+        native.0.commands().close(&record, "session_deleted")?;
+        Ok(true)
     }
 
     // Distinguish a missing session from an existing unscoped session.
@@ -265,6 +316,35 @@ impl SessionRepository {
         })
     }
 
+    /// Distinguish foreign ownership from a missing or terminal session while
+    /// holding the same catalog boundary used by metadata mutations.
+    pub fn load_session_for_restore_owned(
+        &self,
+        session_id: &str,
+        expected_owner: Option<&str>,
+    ) -> Result<Option<SessionRestore>> {
+        let native = self.view()?;
+        let Some(record) = native.record(session_id)? else {
+            return Ok(Some(SessionRestore::Missing));
+        };
+        if record
+            .owner_principal_id
+            .as_ref()
+            .map(|owner| owner.0.as_str())
+            != expected_owner
+        {
+            return Ok(None);
+        }
+        Ok(Some(if record.closed {
+            SessionRestore::Killed
+        } else {
+            let detail = native
+                .detail(session_id)?
+                .context("session disappeared while holding the catalog boundary")?;
+            SessionRestore::Restorable(Box::new(native.data(session_id, &detail)?))
+        }))
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<SessionListEntry>> {
         let native = self.view()?;
 
@@ -273,6 +353,31 @@ impl SessionRepository {
             .into_iter()
             .filter(|(_, record)| !record.closed)
             .map(|(id, record)| view::RepositoryView::summary(id, record))
+            .collect()
+    }
+
+    /// Return live summaries and their canonical titles for one exact owner.
+    /// An unscoped owner is a filter, rather than an administrator wildcard.
+    pub fn list_sessions_owned(
+        &self,
+        owner: Option<&str>,
+    ) -> Result<Vec<(SessionListEntry, Option<String>)>> {
+        let native = self.view()?;
+        native
+            .summaries()?
+            .into_iter()
+            .filter(|(_, record)| {
+                !record.closed
+                    && record
+                        .owner_principal_id
+                        .as_ref()
+                        .map(|value| value.0.as_str())
+                        == owner
+            })
+            .map(|(id, record)| {
+                let title = view::RepositoryView::value(&record, "title", None)?;
+                Ok((view::RepositoryView::summary(id, record)?, title))
+            })
             .collect()
     }
 
@@ -464,6 +569,9 @@ impl SessionRepository {
             .as_ref()
             .map(|owner| owner.0.clone());
         let _authority = authorize(owner.as_deref())?;
+        // Preserve the host's administrative command: an absent owner filter
+        // is allowed only after the caller's guard has inspected the actual
+        // owner. This differs from exact-owner rename and deletion.
         native.kill(session_uuid, owner_principal_id)
     }
 
@@ -502,6 +610,146 @@ impl SessionRepository {
 mod tests {
     use super::*;
     use crate::session_events::{installation::NativeBackend, upgrade::upgrade_installation};
+
+    #[test]
+    fn owner_scoped_commands_and_restore_preserve_the_current_master_boundary() {
+        for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+            let directory = tempfile::tempdir().expect("directory");
+            upgrade_installation(directory.path(), backend, |_| "agent".into()).expect("ready");
+            let repository = SessionRepository::new(directory.path()).expect("repository");
+            repository
+                .create_session("owned", "rpc", "agent", "/workspace", Some("owner"))
+                .unwrap();
+            repository
+                .create_session("unscoped", "cli", "agent", "/workspace", None)
+                .unwrap();
+            assert!(
+                repository
+                    .load_session_for_restore_owned("owned", None)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                repository
+                    .load_session_for_restore_owned("missing", None)
+                    .unwrap(),
+                Some(SessionRestore::Missing)
+            ));
+            assert!(matches!(
+                repository
+                    .load_session_for_restore_owned("owned", Some("owner"))
+                    .unwrap(),
+                Some(SessionRestore::Restorable(_))
+            ));
+            assert_eq!(repository.list_sessions_owned(None).unwrap().len(), 1);
+            assert_eq!(
+                repository.list_sessions_owned(Some("owner")).unwrap()[0]
+                    .0
+                    .session_uuid,
+                "owned"
+            );
+            assert!(
+                !repository
+                    .rename_session_authorized("owned", "foreign title", None, |_| Ok(()))
+                    .unwrap()
+            );
+            assert!(
+                !repository
+                    .delete_session_authorized("owned", None, |_| Ok(()))
+                    .unwrap()
+            );
+            assert_eq!(
+                repository
+                    .mark_session_killed_atomic_for_owner_authorized(
+                        "owned",
+                        Some("another-owner"),
+                        |_| Ok(())
+                    )
+                    .unwrap(),
+                SessionKillTransition::Missing
+            );
+            assert!(
+                repository
+                    .rename_session_authorized(
+                        "owned",
+                        "refused title",
+                        Some("owner"),
+                        |_| -> Result<()> { anyhow::bail!("authority revoked") }
+                    )
+                    .is_err()
+            );
+            assert!(
+                repository
+                    .delete_session_authorized("owned", Some("owner"), |_| -> Result<()> {
+                        anyhow::bail!("authority revoked")
+                    })
+                    .is_err()
+            );
+            assert!(
+                repository
+                    .rename_session_authorized("owned", "renamed", Some("owner"), |owner| {
+                        assert_eq!(owner, Some("owner"));
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            {
+                let catalog = repository.catalog().unwrap();
+                let stream =
+                    zeroclaw_api::session_events::SessionStreamId::from_key("owned").unwrap();
+                let record = catalog.query().summary(&stream).unwrap().unwrap();
+                assert_eq!(record.field("title", String::new()).unwrap(), "renamed");
+            }
+            assert_eq!(
+                repository.list_sessions_owned(Some("owner")).unwrap()[0].1,
+                Some("renamed".into())
+            );
+            assert!(
+                repository
+                    .delete_session_authorized("owned", Some("owner"), |_| Ok(()))
+                    .unwrap()
+            );
+            assert!(
+                repository
+                    .list_sessions_owned(Some("owner"))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(matches!(
+                repository
+                    .load_session_for_restore_owned("unscoped", None)
+                    .unwrap(),
+                Some(SessionRestore::Restorable(_))
+            ));
+            repository
+                .create_session("admin-kill", "rpc", "agent", "/workspace", Some("owner"))
+                .unwrap();
+            assert!(
+                repository
+                    .mark_session_killed_atomic_for_owner_authorized(
+                        "admin-kill",
+                        None,
+                        |_| -> Result<()> { anyhow::bail!("authority revoked") }
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                repository
+                    .mark_session_killed_atomic_for_owner_authorized("admin-kill", None, |owner| {
+                        assert_eq!(owner, Some("owner"));
+                        Ok(())
+                    })
+                    .unwrap(),
+                SessionKillTransition::Marked
+            );
+            assert!(matches!(
+                repository
+                    .load_session_for_restore_owned("admin-kill", Some("owner"))
+                    .unwrap(),
+                Some(SessionRestore::Killed)
+            ));
+        }
+    }
 
     #[test]
     fn native_owner_effect_refusal_preserves_metadata_and_lifecycle() {

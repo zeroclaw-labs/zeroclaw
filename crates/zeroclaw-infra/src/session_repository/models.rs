@@ -14,17 +14,9 @@ pub struct SessionTranscript {
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
     pub messages: Vec<ConversationMessage>,
-    /// Whether `messages`' first non-system entry is the synthetic
-    /// history-trim breadcrumb. Rows written after the `trim_breadcrumb`
-    /// column was added carry this as recorded by the owning turn loop,
-    /// never inferred from text. A row from before that column existed has
-    /// no recorded value (`NULL`); for that one-time legacy case only, it is
-    /// inferred from the first non-system message's text, matching the
-    /// interactive-session JSONL migration contract (see
-    /// `zeroclaw_runtime::agent::history::load_interactive_session_history_with_crumb`).
+    /// The committed context projection identifies its synthetic trim breadcrumb.
     pub trim_breadcrumb: bool,
-    /// Provider-facing retained context written by native RPC trims. `None`
-    /// preserves the legacy provider-safe replay path.
+    /// Provider-facing retained context from the latest committed projection.
     pub retained_context: Option<Vec<ConversationMessage>>,
 }
 
