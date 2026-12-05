@@ -8,7 +8,18 @@
     feature = "channel-slack",
     feature = "channel-telegram"
 ))]
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
+
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-matrix",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
+use std::sync::Arc;
 
 #[cfg(any(
     test,
@@ -213,6 +224,7 @@ impl PendingApprovalResolution {
 /// operation supplied by the receiving adapter, rather than stored policy.
 #[cfg(any(
     test,
+    feature = "channel-matrix",
     feature = "channel-lark",
     feature = "channel-discord",
     feature = "channel-signal",
@@ -229,6 +241,7 @@ pub(crate) struct PendingApprovalReply<'a> {
 
 #[cfg(any(
     test,
+    feature = "channel-matrix",
     feature = "channel-lark",
     feature = "channel-discord",
     feature = "channel-signal",
@@ -376,6 +389,7 @@ pub(crate) async fn resolve_pending_approval(
 
 #[cfg(any(
     test,
+    feature = "channel-matrix",
     feature = "channel-lark",
     feature = "channel-discord",
     feature = "channel-signal",
@@ -391,6 +405,7 @@ pub(crate) struct ApprovalReplySink {
 /// authorization. Each adapter retains ownership of its registry and UI state.
 #[cfg(any(
     test,
+    feature = "channel-matrix",
     feature = "channel-lark",
     feature = "channel-discord",
     feature = "channel-signal",
