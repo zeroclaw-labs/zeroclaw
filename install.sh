@@ -987,6 +987,10 @@ fi
 
 # ── Locate source ─────────────────────────────────────────────────
 
+# Release archives support both setup routes. Source installs resolve their features below.
+WANT_AGENT_RUNTIME=true
+WANT_GATEWAY=true
+
   # >>> generated:source-dispatch-open by `cargo generate installers` - do not edit <<<
 if [ "${PREBUILT_OK:-false}" != true ]; then
   # >>> end generated:source-dispatch-open <<<
@@ -1264,11 +1268,14 @@ See all available features:
   # the dashboard route serves something. Skips silently when the build
   # excluded gateway (`--without-gateway`, `--minimal` without explicit
   # gateway in --features, etc).
-  WANT_GATEWAY=true
   case "$CARGO_FLAGS" in
   *--no-default-features*)
     case ",$USER_FEATURES," in
-    *,gateway,*) ;;
+    *,agent-runtime,* | *,default,* | *,ci-all,*) ;;
+    *) WANT_AGENT_RUNTIME=false ;;
+    esac
+    case ",$USER_FEATURES," in
+    *,gateway,* | *,default,*) ;;
     *) WANT_GATEWAY=false ;;
     esac
     ;;
@@ -1437,15 +1444,14 @@ fi
 # ── Quickstart prompt ─────────────────────────────────────────────
 
   # >>> generated:quickstart-handoff by `cargo generate installers` - do not edit <<<
-if [ "$SKIP_QUICKSTART" = false ] && [ "$DRY_RUN" != true ] && [ -f "$BIN" ]; then
+if [ "$SKIP_QUICKSTART" = false ] && [ "$DRY_RUN" != true ] && [ "$WANT_AGENT_RUNTIME" = true ] && [ -f "$BIN" ]; then
   # Skip the prompt entirely when the operator already has a configured
   # ZeroClaw — re-installs should not re-prompt.
   if ! quickstart_needed; then
     info "Existing ZeroClaw config detected at $PREFIX/.zeroclaw/config.toml — skipping setup prompt."
     info "Run '$QUICKSTART_COMMAND' to reconfigure."
-  elif [ "$GUIDED_QUICKSTART_MODE" = "offer" ] && [ -t 0 ] && [ "$PRESET" = "cli-only" ]; then
-    # A CLI-only build has no dashboard to finish setup in, so it offers the
-    # CLI quickstart alone. Bare Enter accepts it.
+  elif [ "$GUIDED_QUICKSTART_MODE" = "offer" ] && [ -t 0 ] && [ "$WANT_GATEWAY" = false ]; then
+    # A build without the gateway offers CLI quickstart. Bare Enter accepts it.
     echo
     printf "%s" "$(bold "ZeroClaw installed. Run the CLI quickstart ($QUICKSTART_COMMAND) now? [Y/n] ")"
     read -r quickstart_choice
@@ -1501,11 +1507,12 @@ echo
 # fall back to a one-off CLI agent run.
 if [ -f "$CARGO_HOME/bin/$TUI_BIN_NAME" ]; then
   info "Done. Run $(bold "$TUI_BIN_NAME") to launch the terminal UI and start working."
-elif [ "$PRESET" = "cli-only" ] && [ -f "$CARGO_HOME/bin/zeroclaw" ]; then
-  info "Done. Run $(bold "zeroclaw daemon") for the always-on daemon (this build has no dashboard),"
-  info "or $(bold "zeroclaw agent") for a one-off CLI chat."
-elif [ -f "$CARGO_HOME/bin/zeroclaw" ] && "$CARGO_HOME/bin/zeroclaw" --help 2>/dev/null | grep -q '\bdaemon\b'; then
-  info "Done. Run $(bold "zeroclaw daemon") for the always-on daemon + web dashboard,"
+elif [ "$WANT_AGENT_RUNTIME" = true ] && [ -f "$BIN" ] && "$BIN" --help 2>/dev/null | grep -q '\bdaemon\b'; then
+  if [ "$WANT_GATEWAY" = true ]; then
+    info "Done. Run $(bold "zeroclaw daemon") for the always-on daemon + web dashboard,"
+  else
+    info "Done. Run $(bold "zeroclaw daemon") for the always-on daemon (this build has no dashboard),"
+  fi
   info "or $(bold "zeroclaw agent") for a one-off CLI chat."
 else
   info "Done. Run $(bold "zeroclaw agent") to start chatting."
