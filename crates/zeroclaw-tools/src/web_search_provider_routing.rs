@@ -11,6 +11,7 @@ pub enum WebSearchProviderRoute {
     Keenable,
     Parallel,
     Firecrawl,
+    SpecStream,
 }
 
 /// Provider HTTP-failure status surfaced to the agent via the error message's
@@ -53,6 +54,7 @@ const ANYSEARCH_PROVIDER: &str = "anysearch";
 const SERPLY_PROVIDER: &str = "serply";
 const KEENABLE_PROVIDER: &str = "keenable";
 const FIRECRAWL_PROVIDER: &str = "firecrawl";
+const SPECSTREAM_PROVIDER: &str = "specstream";
 
 pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProviderResolution {
     let normalized = raw_model_provider.trim().to_ascii_lowercase();
@@ -116,6 +118,11 @@ pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProvide
         "firecrawl" | "firecrawl-search" | "firecrawl_search" => WebSearchProviderResolution {
             route: WebSearchProviderRoute::Firecrawl,
             canonical_provider: FIRECRAWL_PROVIDER,
+            used_fallback: false,
+        },
+        "specstream" | "specstream-search" | "specstream_search" => WebSearchProviderResolution {
+            route: WebSearchProviderRoute::SpecStream,
+            canonical_provider: SPECSTREAM_PROVIDER,
             used_fallback: false,
         },
         // Warns for unknown model_providers, falls back to default.
@@ -258,6 +265,22 @@ mod tests {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::Firecrawl);
             assert_eq!(resolved.canonical_provider, FIRECRAWL_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_specstream() {
+        let specstream_aliases = [
+            "specstream",
+            "SpecStream",
+            "specstream-search",
+            "specstream_search",
+        ];
+        for alias in specstream_aliases {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::SpecStream);
+            assert_eq!(resolved.canonical_provider, SPECSTREAM_PROVIDER);
             assert!(!resolved.used_fallback);
         }
     }
