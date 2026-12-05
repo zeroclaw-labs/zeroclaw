@@ -7232,19 +7232,21 @@ impl RpcDispatcher {
         };
         let turn = crate::rpc::turn::execute_turn_prepared(
             agent,
-            prompt.clone(),
-            cancel.clone(),
-            TurnAttribution {
-                session_key: Some(sid.to_string()),
-                agent_alias,
-                model_provider,
-                model,
-                channel: "rpc",
+            crate::rpc::turn::TurnRequest {
+                prompt: prompt.clone(),
+                cancel: cancel.clone(),
+                attribution: TurnAttribution {
+                    session_key: Some(sid.to_string()),
+                    agent_alias,
+                    model_provider,
+                    model,
+                    channel: "rpc",
+                },
+                cost_context,
+                connection_activity: self.connection_activity.clone(),
+                steering_rx: Some(steering_rx),
+                admission: None,
             },
-            cost_context,
-            self.connection_activity.clone(),
-            Some(steering_rx),
-            None,
             (prepare, move |event| {
                 let rpc = rpc.clone();
                 let sid = sid_owned.clone();

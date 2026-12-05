@@ -97,44 +97,34 @@ pub struct TurnAttribution {
     pub channel: &'static str,
 }
 
+/// The entrance-owned command transferred to the turn task. These fields are
+/// the inputs to that execution, not a second source of live authorization.
+#[derive(Default)]
+pub struct TurnRequest {
+    pub prompt: String,
+    pub cancel: CancellationToken,
+    pub attribution: TurnAttribution,
+    pub cost_context: Option<ToolLoopCostTrackingContext>,
+    pub connection_activity: Option<crate::rpc::ConnectionActivity>,
+    pub steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
+    pub admission: Option<TurnAdmission>,
+}
+
 pub async fn execute_turn<F, Fut>(
     agent: Arc<Mutex<Agent>>,
-    prompt: String,
-    cancel: CancellationToken,
-    attribution: TurnAttribution,
-    cost_context: Option<ToolLoopCostTrackingContext>,
-    connection_activity: Option<crate::rpc::ConnectionActivity>,
-    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
-    admission: Option<TurnAdmission>,
+    request: TurnRequest,
     on_event: F,
 ) -> Result<TurnOutcome, TurnError>
 where
     F: Fn(TurnEvent) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
-    execute_turn_prepared(
-        agent,
-        prompt,
-        cancel,
-        attribution,
-        cost_context,
-        connection_activity,
-        steering_rx,
-        admission,
-        (|guard| async { Ok(guard) }, on_event),
-    )
-    .await
+    execute_turn_prepared(agent, request, (|guard| async { Ok(guard) }, on_event)).await
 }
 
 pub async fn execute_turn_prepared<F, Fut, P, Prep>(
     agent: Arc<Mutex<Agent>>,
-    prompt: String,
-    cancel: CancellationToken,
-    attribution: TurnAttribution,
-    cost_context: Option<ToolLoopCostTrackingContext>,
-    connection_activity: Option<crate::rpc::ConnectionActivity>,
-    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
-    admission: Option<TurnAdmission>,
+    request: TurnRequest,
     callbacks: (P, F),
 ) -> Result<TurnOutcome, TurnError>
 where
@@ -144,6 +134,15 @@ where
     Prep: std::future::Future<Output = Result<tokio::sync::OwnedMutexGuard<Agent>, StreamedTurnError>>
         + Send,
 {
+    let TurnRequest {
+        prompt,
+        cancel,
+        attribution,
+        cost_context,
+        connection_activity,
+        steering_rx,
+        admission,
+    } = request;
     let (prepare, on_event) = callbacks;
     // Transfer the host's pending command before spawning. Tokio task locals
     // do not propagate; the spawned owner must retain native admission through
@@ -1317,19 +1316,18 @@ mod tests {
 
         let pending = execute_turn(
             Arc::new(Mutex::new(agent)),
-            "hello".to_string(),
-            CancellationToken::new(),
-            TurnAttribution {
-                session_key: Some("s1".into()),
-                agent_alias: "rpc-agent".into(),
-                model_provider: "mock-provider".into(),
-                model: "test-model".into(),
-                channel: "rpc",
+            TurnRequest {
+                prompt: "hello".to_string(),
+                attribution: TurnAttribution {
+                    session_key: Some("s1".into()),
+                    agent_alias: "rpc-agent".into(),
+                    model_provider: "mock-provider".into(),
+                    model: "test-model".into(),
+                    channel: "rpc",
+                },
+                cost_context: Some(cost_context),
+                ..Default::default()
             },
-            Some(cost_context),
-            None,
-            None,
-            None,
             noop,
         );
         let outcome = scope_session_execution(
@@ -1490,19 +1488,17 @@ mod tests {
 
         let outcome = execute_turn(
             Arc::new(Mutex::new(agent)),
-            "hello".to_string(),
-            CancellationToken::new(),
-            TurnAttribution {
-                session_key: Some("drain-test".into()),
-                agent_alias: "rpc-agent".into(),
-                model_provider: "openai.default".into(),
-                model: "test-model".into(),
-                channel: "rpc",
+            TurnRequest {
+                prompt: "hello".to_string(),
+                attribution: TurnAttribution {
+                    session_key: Some("drain-test".into()),
+                    agent_alias: "rpc-agent".into(),
+                    model_provider: "openai.default".into(),
+                    model: "test-model".into(),
+                    channel: "rpc",
+                },
+                ..Default::default()
             },
-            None,
-            None,
-            None,
-            None,
             move |event| {
                 let cfg = Arc::clone(&cfg_for_cb);
                 let uc = Arc::clone(&uc);
@@ -1667,19 +1663,17 @@ mod tests {
 
             let outcome = execute_turn(
                 Arc::new(Mutex::new(agent)),
-                "matrix".to_string(),
-                CancellationToken::new(),
-                TurnAttribution {
-                    session_key: Some("drain-matrix-test".into()),
-                    agent_alias: "rpc-matrix".into(),
-                    model_provider: cell.provider_ref.into(),
-                    model: "matrix-model".into(),
-                    channel: "rpc",
+                TurnRequest {
+                    prompt: "matrix".to_string(),
+                    attribution: TurnAttribution {
+                        session_key: Some("drain-matrix-test".into()),
+                        agent_alias: "rpc-matrix".into(),
+                        model_provider: cell.provider_ref.into(),
+                        model: "matrix-model".into(),
+                        channel: "rpc",
+                    },
+                    ..Default::default()
                 },
-                None,
-                None,
-                None,
-                None,
                 move |event| {
                     let cfg = Arc::clone(&cfg_arc);
                     let dc = Arc::clone(&dc);
@@ -1935,19 +1929,17 @@ mod tests {
         let rpc_for_drop = Arc::clone(&rpc);
         let outcome = execute_turn(
             Arc::new(Mutex::new(agent)),
-            "w1".to_string(),
-            CancellationToken::new(),
-            TurnAttribution {
-                session_key: Some("w1-test".into()),
-                agent_alias: "rpc-w1".into(),
-                model_provider: "openai.default".into(),
-                model: "w1-model".into(),
-                channel: "rpc",
+            TurnRequest {
+                prompt: "w1".to_string(),
+                attribution: TurnAttribution {
+                    session_key: Some("w1-test".into()),
+                    agent_alias: "rpc-w1".into(),
+                    model_provider: "openai.default".into(),
+                    model: "w1-model".into(),
+                    channel: "rpc",
+                },
+                ..Default::default()
             },
-            None,
-            None,
-            None,
-            None,
             move |event| {
                 let rpc = Arc::clone(&rpc);
                 async move {
@@ -2214,19 +2206,19 @@ mod tests {
         let prompt_task = zeroclaw_spawn::spawn!(async move {
             let _ = execute_turn(
                 Arc::new(Mutex::new(agent)),
-                "hold".to_string(),
-                turn_cancel,
-                TurnAttribution {
-                    session_key: Some("forced-drop".into()),
-                    agent_alias: "rpc-agent".into(),
-                    model_provider: "held-provider".into(),
-                    model: "test-model".into(),
-                    channel: "rpc",
+                TurnRequest {
+                    prompt: "hold".to_string(),
+                    cancel: turn_cancel,
+                    attribution: TurnAttribution {
+                        session_key: Some("forced-drop".into()),
+                        agent_alias: "rpc-agent".into(),
+                        model_provider: "held-provider".into(),
+                        model: "test-model".into(),
+                        channel: "rpc",
+                    },
+                    connection_activity: Some(activity),
+                    ..Default::default()
                 },
-                None,
-                Some(activity),
-                None,
-                None,
                 noop,
             )
             .await;
