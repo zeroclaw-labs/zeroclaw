@@ -32016,8 +32016,10 @@ api_key = "other-key"
                 for literal_model in ["pinned", "TEST-MODEL"] {
                     port.observe_model_change(
                         ModelOverrideSelection::Set {
+                            provider_ref: "openai.primary".into(),
                             model: literal_model.into(),
-                            ..explicit.clone()
+                            thinking: Some("high".into()),
+                            route_mode: ModelRouteMode::Automatic,
                         },
                         ModelChangeDisposition::Applied,
                     )
