@@ -1159,6 +1159,9 @@ pub struct ModelProviderConfig {
     /// Set this only after confirming the configured endpoint and model
     /// accept the native tool schema. Providers routed through
     /// `wire_api = "responses"` are inherently native and ignore this setting.
+    /// Groq and Custom chat-completions aliases default to text-fallback;
+    /// set `native_tools = true` for endpoints and models that support it.
+    /// Hailo-Ollama has no native tool calling and rejects `Some(true)`.
     #[tab(Advanced)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_tools: Option<bool>,
@@ -6195,7 +6198,7 @@ fn mcp_required_by_transport() -> serde_json::Value {
 }
 
 /// Configuration for a single external MCP server.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema-export",
@@ -6266,6 +6269,43 @@ pub struct McpServerConfig {
     /// plaintext URLs and downgrade redirects are rejected. Ignored by stdio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_cert_path: Option<String>,
+    /// Optional working directory for `stdio` transport child processes.
+    /// Must be an existing absolute directory path (no `~` expansion or relative
+    /// paths). When unset, stdio servers inherit ZeroClaw's process working
+    /// directory. Ignored by HTTP/SSE transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    /// Enforce `SecurityPolicy` filesystem and shell path checks on tool,
+    /// resource, and prompt arguments routed to this server (default: `true`).
+    /// Set to `false` for non-filesystem servers (e.g., REST, browser,
+    /// database, or remote-shell integrations) whose arguments carry URL
+    /// paths, XPaths, or remote commands rather than local filesystem paths.
+    #[serde(default = "default_mcp_enforce_path_policy")]
+    pub enforce_path_policy: bool,
+}
+
+fn default_mcp_enforce_path_policy() -> bool {
+    true
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            transport: McpTransport::default(),
+            url: None,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            tool_timeout_secs: None,
+            max_response_bytes: None,
+            pinned_resources: Vec::new(),
+            tls_ca_cert_path: None,
+            working_dir: None,
+            enforce_path_policy: default_mcp_enforce_path_policy(),
+        }
+    }
 }
 
 /// External MCP client configuration (`[mcp]` section).
@@ -12067,6 +12107,21 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         "mcp.servers[{i}] with transport=stdio requires non-empty command"
                     );
                 }
+                if let Some(dir) = server.working_dir.as_deref() {
+                    let trimmed = dir.trim();
+                    if trimmed.is_empty() {
+                        validation_bail!(
+                            RequiredFieldEmpty,
+                            format!("mcp.servers[{i}].working_dir"),
+                            "mcp.servers[{i}].working_dir must not be empty"
+                        );
+                    }
+                    if !std::path::Path::new(trimmed).is_absolute() {
+                        anyhow::bail!(
+                            "mcp.servers[{i}].working_dir must be an absolute path (got {trimmed:?}; '~' is not expanded)"
+                        );
+                    }
+                }
             }
             McpTransport::Http | McpTransport::Sse => {
                 let url = server
@@ -15860,7 +15915,14 @@ pub struct RuntimeProfileConfig {
     /// Enable pre-turn tool-elicitation hints (prefilter + ephemeral hint).
     /// `None` inherits (default off).
     pub tool_elicitation: Option<bool>,
-    /// Tool dispatch strategy (e.g. `"auto"`). `None` inherits.
+    /// Tool dispatch strategy: `"auto"` (default), `"native"`, or `"xml"`.
+    /// `"auto"` selects the native dispatcher only when the provider reports
+    /// native tool calling, while `"native"` and `"xml"` force one strategy
+    /// regardless of provider capability. Forcing `"native"` on a provider
+    /// whose factory disabled native tool calling (for example a
+    /// chat-completions `custom` alias without `native_tools = true`) sends no
+    /// `tools` in the request, so the model cannot emit native tool calls.
+    /// `None` inherits.
     pub tool_dispatcher: Option<String>,
     /// Tools exempt from within-turn dedup check.
     pub tool_call_dedup_exempt: Vec<String>,
@@ -22575,12 +22637,12 @@ pub fn ftl_locale_dir(locale: &str) -> Result<PathBuf> {
 pub const FTL_CATALOGS: &[(&str, &str, &str)] = &[
     (
         "cli",
-        "crates/zeroclaw-runtime/locales/{locale}/cli.ftl",
+        "crates/zeroclaw-i18n/locales/{locale}/cli.ftl",
         "cli.ftl",
     ),
     (
         "tools",
-        "crates/zeroclaw-runtime/locales/{locale}/tools.ftl",
+        "crates/zeroclaw-i18n/locales/{locale}/tools.ftl",
         "tools.ftl",
     ),
     (
@@ -46086,6 +46148,22 @@ high_entropy_tokens = false
         };
         let err = validate_mcp_config(&cfg).expect_err("invalid url should fail");
         assert!(err.to_string().contains("valid URL"), "got: {err}");
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_non_absolute_working_dir() {
+        for bad_dir in ["~/proj", "relative/dir"] {
+            let mut server = stdio_server("svc", "echo");
+            server.working_dir = Some(bad_dir.to_string());
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![server],
+                ..Default::default()
+            };
+            let err = validate_mcp_config(&cfg)
+                .expect_err(&format!("non-absolute working_dir `{bad_dir}` must fail"));
+            assert!(err.to_string().contains("absolute path"), "got: {err}");
+        }
     }
 
     #[test]

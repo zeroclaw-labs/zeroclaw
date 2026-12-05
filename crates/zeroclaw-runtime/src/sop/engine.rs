@@ -24,6 +24,7 @@ use super::types::{
 use crate::calendar::{CALENDAR_NO_SHOW_TOPIC, CalendarNoShowEvent};
 use crate::live_config_authority::AgentExecutionCapability;
 use crate::security::{ContentSafety, new_marker_id};
+use crate::sop::external_content::SopContentSafetyExt;
 use serde_json::Value;
 use zeroclaw_config::schema::SopConfig;
 
