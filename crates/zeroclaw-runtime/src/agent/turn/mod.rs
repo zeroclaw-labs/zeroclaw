@@ -1724,7 +1724,54 @@ pub fn run_tool_call_loop(
     run_tool_call_loop_impl(p, None, None, None)
 }
 
+/// Scope the conversation's link provenance store over the loop, recording
+/// the turn's opening input first. A nested loop keeps the store its parent
+/// scoped. With `web_fetch.provenance` off no store is scoped, so nothing is
+/// recorded. The loop future is boxed so this wrapper does not add its full
+/// size to the caller's stack.
 async fn run_tool_call_loop_impl<'a>(
+    p: ToolLoop<'a>,
+    initial_ingress: Option<InitialIngressSubject<'a>>,
+    seed_reported_usage: Option<ReportedRequestUsage>,
+    repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+) -> Result<String> {
+    let provenance_off = p.exec.config.is_some_and(|config| {
+        config.web_fetch.provenance == zeroclaw_config::schema::WebFetchProvenanceMode::Off
+    });
+    if provenance_off {
+        return Box::pin(run_tool_call_loop_scoped(
+            p,
+            initial_ingress,
+            seed_reported_usage,
+            repetition_guard,
+        ))
+        .await;
+    }
+    let opening_text = match &initial_ingress {
+        Some(InitialIngressSubject::Original(text)) => Some(*text),
+        Some(InitialIngressSubject::AlreadyAdmitted) => None,
+        None => p
+            .history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.as_str()),
+    };
+    let store = zeroclaw_tools::helpers::link_provenance::store_for_turn(&p.ingress, opening_text);
+    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+        .scope(
+            Some(store),
+            Box::pin(run_tool_call_loop_scoped(
+                p,
+                initial_ingress,
+                seed_reported_usage,
+                repetition_guard,
+            )),
+        )
+        .await
+}
+
+async fn run_tool_call_loop_scoped<'a>(
     mut p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,

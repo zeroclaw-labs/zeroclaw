@@ -2673,6 +2673,10 @@ fn all_tools_with_runtime_on_thread(
             root_config.security.nat64_prefixes.clone(),
         ) {
             Ok(tool) => {
+                let tool = tool.with_provenance(
+                    web_fetch_config.provenance,
+                    web_fetch_config.known_hosts_file.clone(),
+                );
                 tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
             }
             Err(e) => {

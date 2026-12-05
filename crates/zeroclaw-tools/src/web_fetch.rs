@@ -1,4 +1,5 @@
 use crate::helpers::domain_guard;
+use crate::helpers::link_provenance;
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::{
@@ -6,9 +7,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use zeroclaw_api::link_provenance::LinkProvenance;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
-use zeroclaw_config::schema::{FirecrawlConfig, ProxyConfig, ProxyScope};
+use zeroclaw_config::schema::{FirecrawlConfig, ProxyConfig, ProxyScope, WebFetchProvenanceMode};
 
 /// Minimum body length to consider a standard fetch successful.
 /// Bodies shorter than this are treated as JS-only pages that need Firecrawl.
@@ -34,6 +36,8 @@ pub struct WebFetchTool {
     max_response_size: usize,
     timeout_secs: u64,
     firecrawl: FirecrawlConfig,
+    provenance: WebFetchProvenanceMode,
+    known_hosts_file: Option<std::path::PathBuf>,
 }
 
 impl WebFetchTool {
@@ -68,7 +72,118 @@ impl WebFetchTool {
             max_response_size,
             timeout_secs,
             firecrawl,
+            provenance: WebFetchProvenanceMode::Off,
+            known_hosts_file: None,
         })
+    }
+
+    /// Apply the provenance rule (`web_fetch.provenance`) with the operator's
+    /// known-hosts list.
+    #[must_use]
+    pub fn with_provenance(
+        mut self,
+        mode: WebFetchProvenanceMode,
+        known_hosts_file: Option<String>,
+    ) -> Self {
+        self.provenance = mode;
+        self.known_hosts_file = known_hosts_file
+            .filter(|path| !path.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        self
+    }
+
+    fn known_hosts(&self) -> Vec<String> {
+        let Some(path) = &self.known_hosts_file else {
+            return Vec::new();
+        };
+        match link_provenance::load_known_hosts(path) {
+            Ok(hosts) => hosts,
+            Err(e) => {
+                // Unreadable list: no host passes rule 3 until it is fixed.
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "path": path.display().to_string(),
+                            "error": e.to_string(),
+                        })),
+                    "web_fetch: known_hosts_file unreadable; treating it as empty"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// The refusal message when the provenance rule refuses `url` in
+    /// `enforce` mode; `None` when the fetch may go ahead.
+    fn provenance_refusal(&self, url: &str) -> Option<String> {
+        if self.provenance == WebFetchProvenanceMode::Off {
+            return None;
+        }
+        let Ok(target) = reqwest::Url::parse(url) else {
+            return (self.provenance == WebFetchProvenanceMode::Enforce)
+                .then(|| "web_fetch refused: the URL could not be parsed".to_string());
+        };
+        let host = target.host_str().unwrap_or_default().to_string();
+        let store = LinkProvenance::current();
+        let decision = link_provenance::check(&target, store.as_deref(), &self.known_hosts());
+        let enforce = self.provenance == WebFetchProvenanceMode::Enforce;
+        match decision {
+            Some(rule) => {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                        .with_attrs(::serde_json::json!({
+                            "host": host,
+                            "rule": rule.as_str(),
+                        })),
+                    "web_fetch: provenance allowed"
+                );
+                None
+            }
+            None => {
+                // The host only: the path and query are what may carry data.
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(if enforce {
+                            ::zeroclaw_log::EventOutcome::Failure
+                        } else {
+                            ::zeroclaw_log::EventOutcome::Unknown
+                        })
+                        .with_attrs(::serde_json::json!({
+                            "host": host,
+                            "mode": if enforce { "enforce" } else { "record" },
+                            "conversation_store": store.is_some(),
+                        })),
+                    if enforce {
+                        "web_fetch: provenance refused"
+                    } else {
+                        "web_fetch: provenance would refuse (record mode)"
+                    }
+                );
+                enforce.then(|| {
+                    format!(
+                        "web_fetch refused: {host} was not named by the user, this exact link \
+                         did not appear earlier in the conversation (a message, a search result \
+                         or a fetched page), and the host is not on the known-sites list. \
+                         Search for the page and open a result link."
+                    )
+                })
+            }
+        }
+    }
+
+    /// Record the links on a fetched page as seen, when provenance is on.
+    fn record_page_links(&self, url: &str, result: &ToolResult) {
+        if self.provenance == WebFetchProvenanceMode::Off || !result.success {
+            return;
+        }
+        if let (Some(store), Ok(request)) = (LinkProvenance::current(), reqwest::Url::parse(url)) {
+            link_provenance::record_fetched_page(&store, &request, result.output.as_str());
+        }
     }
 
     #[cfg(test)]
@@ -506,6 +621,16 @@ impl Tool for WebFetchTool {
         };
         let url = target.url.clone();
 
+        // Provenance runs after the domain and SSRF checks and before any
+        // request, so a refused address never leaves the host.
+        if let Some(refusal) = self.provenance_refusal(&url) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(refusal),
+            });
+        }
+
         // Build client: follow redirects, set timeout, set User-Agent
         let timeout_secs = if self.timeout_secs == 0 {
             ::zeroclaw_log::record!(
@@ -559,6 +684,7 @@ impl Tool for WebFetchTool {
             );
             match Box::pin(self.fetch_via_firecrawl(&url)).await {
                 Ok(firecrawl_result) if firecrawl_result.success => {
+                    self.record_page_links(&url, &firecrawl_result);
                     return Ok(firecrawl_result);
                 }
                 Ok(firecrawl_result) => {
@@ -585,6 +711,7 @@ impl Tool for WebFetchTool {
             }
         }
 
+        self.record_page_links(&url, &standard_result);
         Ok(standard_result)
     }
 }
@@ -2241,6 +2368,151 @@ mod tests {
             2,
             "both the 302 and the followed request should reach the pinned host"
         );
+    }
+
+    // ── Provenance rule ─────────────────────────────────────────────
+
+    fn local_provenance_tool(
+        mode: WebFetchProvenanceMode,
+        known_hosts_file: Option<String>,
+    ) -> WebFetchTool {
+        WebFetchTool::new(
+            Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Supervised,
+                ..SecurityPolicy::default()
+            }),
+            vec!["*".into()],
+            vec![],
+            0,
+            30,
+            FirecrawlConfig::default(),
+            vec!["127.0.0.1".into()],
+            vec![],
+        )
+        .unwrap()
+        .with_provenance(mode, known_hosts_file)
+    }
+
+    async fn page_server(body: &'static str) -> wiremock::MockServer {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), "text/html"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn fetch_in_scope(
+        tool: &WebFetchTool,
+        store: Option<Arc<LinkProvenance>>,
+        url: &str,
+    ) -> ToolResult {
+        zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(store, tool.execute(serde_json::json!({ "url": url })))
+            .await
+            .expect("execute resolves")
+    }
+
+    #[tokio::test]
+    async fn enforce_refuses_an_address_without_provenance_before_any_request() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server("<p>hello</p>").await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Enforce, None);
+        let url = format!("http://127.0.0.1:{}/?d=summary", server.address().port());
+
+        let result = fetch_in_scope(&tool, Some(Arc::new(LinkProvenance::new())), &url).await;
+
+        assert!(!result.success);
+        let error = result.error.unwrap_or_default();
+        assert!(error.starts_with("web_fetch refused:"), "{error}");
+        assert!(error.contains("Search for the page"), "{error}");
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests.is_empty(),
+            "a refused address must never be requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforce_allows_a_seen_link_and_records_the_page_links() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server(
+            "<p>Index</p><a href=\"/case/2\">next</a> <a href=\"https://other.example/r\">ref</a>",
+        )
+        .await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Enforce, None);
+        let base = format!("http://127.0.0.1:{}", server.address().port());
+        let first = format!("{base}/case/1");
+        let store = Arc::new(LinkProvenance::new());
+        link_provenance::record_inbound_message(&store, &format!("see {first}"), false);
+
+        let result = fetch_in_scope(&tool, Some(Arc::clone(&store)), &first).await;
+        assert!(result.success, "error={:?}", result.error);
+
+        // A relative link on the page now counts, as does an absolute one.
+        let second =
+            fetch_in_scope(&tool, Some(Arc::clone(&store)), &format!("{base}/case/2")).await;
+        assert!(second.success, "error={:?}", second.error);
+        let other = reqwest::Url::parse("https://other.example/r").expect("url");
+        assert!(link_provenance::check(&other, Some(&store), &[]).is_some());
+
+        // An invented path on the same host does not.
+        let invented = fetch_in_scope(
+            &tool,
+            Some(Arc::clone(&store)),
+            &format!("{base}/case/1?d=x"),
+        )
+        .await;
+        assert!(!invented.success);
+    }
+
+    #[tokio::test]
+    async fn enforce_allows_any_path_on_a_known_host() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server("<p>hello</p>").await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let list = dir.path().join("known.txt");
+        std::fs::write(&list, "# operator list\n127.0.0.1\n").expect("write list");
+        let tool = local_provenance_tool(
+            WebFetchProvenanceMode::Enforce,
+            Some(list.display().to_string()),
+        );
+        let url = format!("http://127.0.0.1:{}/anything?q=1", server.address().port());
+
+        // No conversation store at all: rule 3 still applies.
+        let result = fetch_in_scope(&tool, None, &url).await;
+        assert!(result.success, "error={:?}", result.error);
+    }
+
+    #[tokio::test]
+    async fn record_mode_fetches_what_enforce_would_refuse() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server("<p>hello</p>").await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Record, None);
+        let url = format!("http://127.0.0.1:{}/?d=summary", server.address().port());
+
+        let result = fetch_in_scope(&tool, Some(Arc::new(LinkProvenance::new())), &url).await;
+        assert!(result.success, "error={:?}", result.error);
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn off_mode_neither_checks_nor_records() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = page_server("<a href=\"https://other.example/r\">ref</a>").await;
+        let tool = local_provenance_tool(WebFetchProvenanceMode::Off, None);
+        let url = format!("http://127.0.0.1:{}/?d=summary", server.address().port());
+        let store = Arc::new(LinkProvenance::new());
+
+        let result = fetch_in_scope(&tool, Some(Arc::clone(&store)), &url).await;
+        assert!(result.success, "error={:?}", result.error);
+        let other = reqwest::Url::parse("https://other.example/r").expect("url");
+        assert!(link_provenance::check(&other, Some(&store), &[]).is_none());
     }
 
     // ── Firecrawl config parsing ────────────────────────────────────

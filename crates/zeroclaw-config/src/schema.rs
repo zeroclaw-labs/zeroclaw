@@ -9525,6 +9525,38 @@ pub struct WebFetchConfig {
     #[serde(default)]
     #[nested]
     pub firecrawl: FirecrawlConfig,
+    /// Provenance rule for fetch targets. A model-built address can carry
+    /// conversation data in its path or query, so `enforce` allows a URL only
+    /// when it is an exact link seen earlier in the conversation (a principal
+    /// message, a search result, a fetched page), its host was named by the
+    /// trusted principal, or its host is on `known_hosts_file`. `record` logs
+    /// what `enforce` would refuse and changes nothing. `off` (the default)
+    /// skips the rule. Runs after the domain and SSRF checks, never instead.
+    #[serde(default)]
+    pub provenance: WebFetchProvenanceMode,
+    /// Operator-maintained list of hosts reachable with any path and query
+    /// under the provenance rule: one host per line, `#` starts a comment,
+    /// subdomains match. Read on each checked fetch, so edits apply without a
+    /// restart. Leave off hosts that pass data on (archivers, translation
+    /// proxies, URL shorteners, form and paste services, request catchers).
+    #[serde(default)]
+    pub known_hosts_file: Option<String>,
+}
+
+/// How `web_fetch` applies the provenance rule (`web_fetch.provenance`).
+#[derive(
+    Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum WebFetchProvenanceMode {
+    /// No provenance check.
+    #[default]
+    Off,
+    /// Log what `enforce` would refuse; fetch anyway.
+    Record,
+    /// Refuse a URL without provenance before any network call.
+    Enforce,
 }
 
 /// Firecrawl fallback mode: scrape a single page or crawl linked pages.
@@ -9607,6 +9639,8 @@ impl Default for WebFetchConfig {
             max_response_size: default_web_fetch_max_response_size(),
             timeout_secs: default_web_fetch_timeout_secs(),
             firecrawl: FirecrawlConfig::default(),
+            provenance: WebFetchProvenanceMode::default(),
+            known_hosts_file: None,
         }
     }
 }

@@ -2767,6 +2767,12 @@ impl Tool for WebSearchTool {
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
         };
 
+        // Result links count as seen for the fetch provenance rule; the
+        // runtime scopes a store only when that rule is on.
+        if let Some(store) = zeroclaw_api::link_provenance::LinkProvenance::current() {
+            crate::helpers::link_provenance::record_search_results(&store, query, &result);
+        }
+
         Ok(ToolResult {
             success: true,
             output: result.into(),
