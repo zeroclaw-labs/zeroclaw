@@ -163,7 +163,7 @@ async fn hailo_retains_reasoning_and_inline_order_both_backends() {
                 None,
                 vec![
                     ("text", "before"),
-                    ("reasoning", "TAG_THOUGHT"),
+                    ("reasoning", "<think>TAG_THOUGHT</think>"),
                     ("text", "answer"),
                 ],
             ),
@@ -172,7 +172,7 @@ async fn hailo_retains_reasoning_and_inline_order_both_backends() {
                 None,
                 vec![
                     ("text", "answer"),
-                    ("reasoning", "PARTIAL_THOUGHT"),
+                    ("reasoning", "<think>PARTIAL_THOUGHT"),
                     ("text", ""),
                 ],
             ),
@@ -503,11 +503,15 @@ async fn grok_captures_native_activity_and_interrupted_thoughts_both_backends() 
             assert!(!format!("{content:?}").contains("FOREIGN_THOUGHT"));
             let (_, plan) = content
                 .iter()
-                .find(|(kind, _)| kind == "grok_acp.plan")
+                .find(|(kind, _)| kind == "acp.plan")
                 .expect("plan");
             assert_eq!(
-                serde_json::from_slice::<Value>(plan).expect("plan JSON")["token"],
-                "fixture-secret"
+                serde_json::from_slice::<Value>(plan).expect("plan JSON"),
+                json!({
+                    "sessionUpdate":"plan",
+                    "entries":[{"content":"plan item","status":"in_progress"}],
+                    "token":"fixture-secret",
+                })
             );
             if mode != "crash" {
                 assert!(content.contains(&("media".into(), b"png".to_vec())));
