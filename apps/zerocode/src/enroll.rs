@@ -170,7 +170,7 @@ fn cache_confirmed_response(
 }
 
 /// Generate a CSR and its software private key. A mobile build can replace this
-/// call site with a hardware-keystore signer so the key is non-exportable (A5);
+/// call site with a hardware-keystore signer so the key is non-exportable;
 /// the desktop path expects an extractable software key it can persist to
 /// `client.key`.
 fn software_csr(subject_hint: &str) -> Result<(String, zeroize::Zeroizing<String>)> {

@@ -1,4 +1,4 @@
-# GENERATED from crates/zeroclaw-runtime/locales/en/tools.ftl by
+# GENERATED from crates/zeroclaw-i18n/locales/en/tools.ftl by
 # `cargo generate installers` - do not edit by hand. Edit the runtime catalogue
 # instead, then regenerate. CI fails on drift via `cargo generate installers --check`.
 
@@ -67,7 +67,7 @@ tool-cron-update = Patch an existing cron job (schedule, command, prompt, enable
 
 tool-data-management = Shared data directory retention preview and storage statistics
 
-tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; with agentic=true it can iterate with a filtered tool-call loop.
+tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; a target whose runtime profile is agentic can iterate with a filtered tool-call loop.
 
 tool-file-edit = Edit a file by replacing an exact string match with new content
 
