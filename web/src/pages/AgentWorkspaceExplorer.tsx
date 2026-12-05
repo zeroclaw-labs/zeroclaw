@@ -230,10 +230,7 @@ export default function AgentWorkspaceExplorer() {
     setError(null);
     try {
       await deleteAgentWorkspacePath(alias, full);
-      if (selected === full) {
-        setSelected(null);
-        setViewer(null);
-      }
+      setSelected((current) => (current === full ? null : current));
       setReloadTick((n) => n + 1);
     } catch (e) {
       setError(describeError(e));
@@ -284,7 +281,7 @@ export default function AgentWorkspaceExplorer() {
     setError(null);
     try {
       await moveAgentWorkspacePath(alias, from, to);
-      if (selected === from) setSelected(to);
+      setSelected((current) => (current === from ? to : current));
       setReloadTick((n) => n + 1);
     } catch (e) {
       setError(describeError(e));
