@@ -45,6 +45,7 @@ members = [
   "apps/tauri",
   "tools/fill-translations",
   "xtask",
+  "xtask/mcp-echo-fixture",
   "tests/fixtures/runtime-composition-consumer",
 ]
 exclude = ["vendor/crossterm-0.29.0"]
