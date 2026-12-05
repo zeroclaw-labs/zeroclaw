@@ -10500,7 +10500,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 zeroclaw_channels::orchestrator::build_channel_map(config)
             }));
 
-            Box::pin(agent::run(
+            let source = standalone_authority.as_ref().map(|authority| {
+                std::sync::Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                    authority.live_handle(),
+                ))
+            });
+            let run = Box::pin(agent::run(
                 config,
                 &agent_alias,
                 message,
@@ -10518,8 +10523,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         .map(|authority| authority.execution_capability()),
                     ..Default::default()
                 },
-            ))
-            .await
+            ));
+            if let Some(source) = source {
+                zeroclaw_session_host::scope_native_session_source(source, run).await
+            } else {
+                run.await
+            }
             .map(|_| ())
         }
 

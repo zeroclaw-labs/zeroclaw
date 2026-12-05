@@ -18052,13 +18052,17 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     // picker ack registrations are reclaimed.
     #[cfg(feature = "channel-telegram")]
     let _picker_ack_cleanup = ModelPickerAckCleanupGuard;
-    let session_source = zeroclaw_session_host::current_session_source();
+    let session_source = zeroclaw_session_host::current_session_source().unwrap_or_else(|| {
+        Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            config_arc.clone(),
+        ))
+    });
     run_message_dispatch_loop_until_cancelled(
         rx,
         router,
         max_in_flight,
         cancel.clone(),
-        session_source,
+        Some(session_source),
     )
     .await;
 

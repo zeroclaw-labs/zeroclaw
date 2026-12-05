@@ -91,6 +91,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, default_agent: Option
                 output_tx,
                 store,
             )
+            .with_session_source(state.native_session_hub.clone())
             .with_canvas_store(canvas_store)
             .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
             .with_cost_tracker(state.cost_tracker.clone())
@@ -105,6 +106,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, default_agent: Option
                 acp_config,
                 output_tx,
             )
+            .with_session_source(state.native_session_hub.clone())
             .with_canvas_store(canvas_store)
             .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
             .with_cost_tracker(state.cost_tracker.clone())

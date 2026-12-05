@@ -208,6 +208,9 @@ pub struct AcpServer {
     /// The sole authority for `Config`-backed settings. Managed stdio and
     /// gateway ACP resolve their shared authority's config.
     config_source: ConfigSource,
+    /// Generation-owned source handle. Detached workers re-establish its
+    /// scope; authorization still resolves through the live entrance authority.
+    session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
     agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
     acp_config: AcpServerConfig,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<Session>>>>>,
@@ -280,6 +283,9 @@ impl AcpServer {
             Some(writer_rx),
             store,
         )
+        .with_session_source(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            authority.live_handle(),
+        )))
     }
 
     pub fn new(config: Config, acp_config: AcpServerConfig) -> Self {
@@ -392,6 +398,7 @@ impl AcpServer {
     ) -> Self {
         Self {
             config_source,
+            session_source: None,
             agent_lifecycle,
             acp_config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -418,6 +425,15 @@ impl AcpServer {
             ConfigSource::Standalone(config) => config.as_ref().clone(),
             ConfigSource::Live(config) => config.read().clone(),
         }
+    }
+
+    /// Bind the host's existing source without opening a second store.
+    pub fn with_session_source(
+        mut self,
+        source: Arc<zeroclaw_session_host::SessionSource>,
+    ) -> Self {
+        self.session_source = Some(source);
+        self
     }
 
     fn client_elicitation_capabilities(&self) -> ElicitationCapabilities {
@@ -797,8 +813,14 @@ impl AcpServer {
                     return;
                 }
                 let server = Arc::clone(self);
+                let source = self.session_source.clone();
                 ::zeroclaw_spawn::spawn!(async move {
-                    server.handle_request(request).await;
+                    let request = Box::pin(server.handle_request(request));
+                    if let Some(source) = source {
+                        zeroclaw_session_host::scope_session_source(source, request).await;
+                    } else {
+                        request.await;
+                    }
                 });
             }
             Err(e) => {
@@ -2387,7 +2409,8 @@ impl AcpServer {
         let persist_store = self.store.clone();
         let persist_session_id = session_id.clone();
         let user_prompt_for_consolidation = prompt.clone();
-        let turn_handle = zeroclaw_spawn::spawn!(async move {
+        let source = self.session_source.clone();
+        let turn = Box::pin(async move {
             let mut session = session_arc.lock().await;
             let (turn_alias, turn_provider, turn_model) = session.agent.attribution_fields();
             let history_trim_generation_before_turn = session.agent.history_trim_generation();
@@ -2597,6 +2620,13 @@ impl AcpServer {
                         persist_error,
                     }
                 }
+            }
+        });
+        let turn_handle = zeroclaw_spawn::spawn!(async move {
+            if let Some(source) = source {
+                zeroclaw_session_host::scope_session_source(source, turn).await
+            } else {
+                turn.await
             }
         });
 
@@ -4601,6 +4631,7 @@ mod tests {
 
     struct RecordingNativeProvider {
         requests: Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>,
+        expected_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
     }
 
     impl zeroclaw_api::attribution::Attributable for RecordingNativeProvider {
@@ -4642,6 +4673,11 @@ mod tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+            if let Some(expected) = &self.expected_source {
+                let actual = zeroclaw_session_host::current_session_source()
+                    .expect("ACP prompt worker must retain its host source");
+                assert!(Arc::ptr_eq(&actual, expected));
+            }
             self.requests.lock().push(request.messages.to_vec());
             Ok(zeroclaw_api::model_provider::ChatResponse {
                 text: Some("recovered".to_string()),
@@ -4902,6 +4938,67 @@ mod tests {
             !error.message.contains(diagnostic),
             "ACP must not expose the stable diagnostic when Fluent supplies delivery text"
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_workers_preserve_the_hosts_source_across_both_spawns() {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = make_test_config(cwd.path());
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let source: Arc<zeroclaw_session_host::SessionSource> =
+            Arc::new(zeroclaw_session_host::NativeSessionHub::new(live.handle()));
+        let (writer, mut output) = mpsc::channel(32);
+        let server = Arc::new(
+            AcpServer::new_with_live_config_and_writer(
+                live.handle(),
+                Default::default(),
+                AcpServerConfig::default(),
+                writer,
+            )
+            .with_session_source(source.clone()),
+        );
+        let created = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(), "agentAlias": "test-agent"
+            }))
+            .await
+            .unwrap();
+        let id = created["sessionId"].as_str().unwrap();
+        let session = server.sessions.lock().await.get(id).cloned().unwrap();
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests: requests.clone(),
+                expected_source: Some(source),
+            }));
+        assert!(zeroclaw_session_host::current_session_source().is_none());
+        server
+            .process_line(
+                &serde_json::json!({
+                    "jsonrpc": "2.0", "id": 42, "method": "session/prompt",
+                    "params": {"sessionId": id, "prompt": "verify the source"}
+                })
+                .to_string(),
+            )
+            .await;
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(line) = output.recv().await {
+                let value: Value = serde_json::from_str(&line).unwrap();
+                if value["id"] == 42 {
+                    return value;
+                }
+            }
+            panic!("ACP output closed before the response");
+        })
+        .await
+        .unwrap();
+        assert_eq!(response["result"]["stopReason"], "end_turn");
+        assert_eq!(requests.lock().len(), 1);
+        assert!(zeroclaw_session_host::current_session_source().is_none());
+        assert!(!cwd.path().join("sessions/session-format.json").exists());
     }
 
     #[tokio::test]
@@ -8466,6 +8563,7 @@ mod tests {
             .agent
             .set_model_provider(Box::new(RecordingNativeProvider {
                 requests: Arc::clone(&requests),
+                expected_source: None,
             }));
 
         let result = server
@@ -8698,7 +8796,10 @@ mod tests {
             .lock()
             .await
             .agent
-            .set_model_provider(Box::new(RecordingNativeProvider { requests }));
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests,
+                expected_source: None,
+            }));
         server
             .handle_session_prompt(
                 &serde_json::json!({"sessionId": session_id, "prompt": "new request"}),
@@ -9079,6 +9180,7 @@ mod tests {
                 .agent
                 .set_model_provider(Box::new(RecordingNativeProvider {
                     requests: Arc::clone(&requests),
+                    expected_source: None,
                 }));
         }
 
@@ -9188,6 +9290,7 @@ mod tests {
             .agent
             .set_model_provider(Box::new(RecordingNativeProvider {
                 requests: Arc::clone(&requests),
+                expected_source: None,
             }));
 
         server
@@ -9287,6 +9390,7 @@ mod tests {
             .agent
             .set_model_provider(Box::new(RecordingNativeProvider {
                 requests: Arc::clone(&requests),
+                expected_source: None,
             }));
         server
             .handle_session_prompt(
@@ -9376,6 +9480,7 @@ mod tests {
             .agent
             .set_model_provider(Box::new(RecordingNativeProvider {
                 requests: Arc::clone(&requests),
+                expected_source: None,
             }));
         server
             .handle_session_prompt(
@@ -10153,6 +10258,7 @@ mod tests {
             .agent
             .set_model_provider(Box::new(RecordingNativeProvider {
                 requests: Arc::clone(&requests),
+                expected_source: None,
             }));
         server
             .handle_session_prompt(
@@ -10513,6 +10619,7 @@ mod tests {
             .agent
             .set_model_provider(Box::new(RecordingNativeProvider {
                 requests: Arc::clone(&requests),
+                expected_source: None,
             }));
 
         server
@@ -10898,6 +11005,7 @@ mod tests {
                 .agent
                 .set_model_provider(Box::new(RecordingNativeProvider {
                     requests: Arc::clone(&requests),
+                    expected_source: None,
                 }));
         }
 
