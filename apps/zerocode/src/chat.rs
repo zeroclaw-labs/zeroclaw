@@ -583,7 +583,7 @@ pub(crate) struct Chat {
     pick_agent_double_click: crate::mouse::DoubleClickTracker,
     /// Double-click tracker for the session picker: a second click on the same row
     /// resumes that saved session, matching the keyboard Enter.
-    session_list_double_click: crate::mouse::DoubleClickTracker,
+    session_list_double_click: crate::mouse::DoubleClickTracker<String>,
     /// Double-click tracker for normal-mode transcript word selection.
     transcript_double_click: crate::mouse::DoubleClickTracker,
     /// One-shot app-level Help request, set by the `/help` slash command and
@@ -5594,11 +5594,14 @@ impl Chat {
                             sessions.len(),
                         ) {
                             list_state.select(Some(idx));
-                            if self
-                                .session_list_double_click
-                                .click(mouse.column, mouse.row)
+                            if let Some(session) = sessions.get(idx)
+                                && self.session_list_double_click.click_target(
+                                    mouse.column,
+                                    mouse.row,
+                                    session.session_id.clone(),
+                                )
                             {
-                                confirm_session = sessions.get(idx).cloned();
+                                confirm_session = Some(session.clone());
                             }
                         }
                     }
@@ -5723,8 +5726,14 @@ impl Chat {
                                 count,
                             ) {
                                 list_state.select(Some(idx));
-                                if self.session_list_double_click.click(col, row) {
-                                    confirm_session = sessions.get(idx).cloned();
+                                if let Some(session) = sessions.get(idx)
+                                    && self.session_list_double_click.click_target(
+                                        col,
+                                        row,
+                                        session.session_id.clone(),
+                                    )
+                                {
+                                    confirm_session = Some(session.clone());
                                 }
                             }
                         }
@@ -25883,6 +25892,74 @@ mod tests {
         } else {
             panic!("expected PickAgent phase");
         }
+    }
+
+    #[tokio::test]
+    async fn scrolling_a_different_session_under_the_pointer_breaks_double_click() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let area = Rect::new(0, 0, 80, 20);
+        let modal = session_list_overlay_area(area);
+        let sessions: Vec<SessionEntry> = (0..24)
+            .map(|i| SessionEntry {
+                session_id: format!("saved-{i:02}"),
+                session_key: format!("saved-{i:02}"),
+                created_at: "2026-07-07T00:00:00Z".into(),
+                last_activity: "2026-07-07T00:00:00Z".into(),
+                message_count: 1,
+                agent_alias: Some("test".into()),
+                channel_id: None,
+                name: None,
+            })
+            .collect();
+        let mut active = state();
+        active.open_session_list(sessions);
+        chat.phase = ChatPhase::Active(Box::new(active));
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: modal.x + 4,
+            row: modal.bottom() - 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        let draw_row = |term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+                        chat: &mut Chat| {
+            term.draw(|f| chat.draw(f, area)).unwrap();
+            overlay_text(term, Rect::new(modal.x, click.row, modal.width, 1))
+        };
+        let before = draw_row(&mut term, &mut chat);
+        chat.handle_mouse(click, area).await;
+        chat.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                ..click
+            },
+            area,
+        )
+        .await;
+        let after = draw_row(&mut term, &mut chat);
+        assert_ne!(
+            before, after,
+            "scroll puts a different session under the pointer"
+        );
+
+        tokio::select! {
+            biased;
+            request = rx.recv() => panic!("click on a different session tried to resume it: {request:?}"),
+            () = chat.handle_mouse(click, area) => {}
+        }
+        assert_eq!(chat.current_session_id(), Some("sess-1"));
+        assert!(matches!(
+            active_state(&mut chat).session_overlay,
+            SessionOverlay::List { .. }
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
