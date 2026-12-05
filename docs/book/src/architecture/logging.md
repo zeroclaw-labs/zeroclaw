@@ -7,7 +7,7 @@ ZeroClaw has exactly one logging surface: the `zeroclaw_log::record!` macro. Eve
 3. The process-wide broadcast channel for live subscribers such as the dashboard's SSE stream.
 4. The asynchronous JSONL writer for `<workspace>/state/runtime-trace.jsonl` (when `[observability] log_persistence` is `"rolling"`, `"full"`, or `"rotating"`).
 
-When configured, the Observer projection, OTLP queue, and broadcast send happen before the persistence enqueue attempt. Those four destinations have different completeness and durability guarantees; sharing one `LogEvent` does not make them interchangeable.
+Ordinary events are offered to the Observer, OTLP and broadcast before persistence. For shared tool-executor events with policy-gated I/O, the writer admits the event and pins its destinations under the reload guard before invoking any sink callbacks. If the writer changed between capture and admission, only metadata is delivered, even for a replacement with the same policy. Verbose terminal formatting never exposes this gated payload. Those four destinations have different completeness and durability guarantees; sharing one `LogEvent` does not make them interchangeable.
 
 ## Read this first: attribution is not attrs
 
@@ -177,11 +177,13 @@ All four are closed enums defined in `crates/zeroclaw-log/src/event.rs`. Adding 
 
 The central tool executor (`crates/zeroclaw-runtime/src/agent/tool_execution.rs::execute_one_tool`) wraps every `Tool::execute(args)` call with invoke/complete/fail events. Each event's name is `module_path!()` (the executor's own module), not a hardcoded string; the `Action` and severity distinguish them:
 
-1. Before running: `record!(DEBUG, Event::new(module_path!(), Action::Invoke).with_category(EventCategory::Tool).with_attrs(...))` with `tool`, `tool_call_id`, and the full `input` in attrs.
+1. Before running: `record!(DEBUG, Event::new(module_path!(), Action::Invoke).with_category(EventCategory::Tool).with_attrs(...))` with `tool`, `tool_call_id`, and policy-gated `input`.
 2. Runs `execute(args).await`.
 3. On success (`r.success`): `record!(DEBUG, ... Action::Complete)` with `Outcome::Success`, the duration, and `tool` / `tool_call_id` / `input` / `output` in attrs.
 4. On tool-reported failure (`!r.success`): `record!(WARN, ... Action::Fail)` with `Outcome::Failure`, the duration, and `tool` / `tool_call_id` / `input` / `error` / `output` in attrs.
 5. On `Err` from `execute`: `record!(ERROR, ... Action::Fail)` with `Outcome::Failure`, the duration, and the debug-formatted error in attrs.
+
+In all four event shapes, `input`, `output` and `error` are optional payload fields governed by [the tool I/O capture policy](../ops/observability.md#tool-executor-events); the identifiers are metadata.
 
 These events are emitted inside a `scope!`-style span (`target = "zeroclaw_log_internal_scope"`, field `tool = <name>`) opened around the call, so the `tool` field rides on every descendant emission too. Per-tool `Tool::execute` impls add zero logging code.
 
@@ -191,7 +193,7 @@ The layer in `crates/zeroclaw-log/src/layer.rs` is a `tracing-subscriber` Layer 
 
 1. On span creation/record with target `"zeroclaw_log_internal_attribution"` (the target the `attribution_span!` macro opens with): parses the role + alias fields into a `ZeroclawAttribution` snapshot stored on the span's extensions.
 2. On span creation/record with target `"zeroclaw_log_internal_scope"` (`scope!`-opened): parses ad-hoc kvps and stashes them similarly.
-3. On event emission with target `"zeroclaw_log_event"` (the target the `record!` macro fires through): builds a `LogEvent` from the `zc_*` field set, walks the span scope leaf→root merging every attribution snapshot it finds, parses the `zc_attrs` JSON blob into the event `attributes`, attaches `_file`/`_line` from auto-captured source location, and hands the final event to `writer::record_event`, which fans out in this order:
+3. On event emission with target `"zeroclaw_log_event"` (the target the `record!` macro fires through): builds a `LogEvent` from the `zc_*` field set, walks the span scope leaf→root merging every attribution snapshot it finds, parses the `zc_attrs` JSON blob into the event `attributes`, attaches `_file`/`_line` from auto-captured source location, and hands the event to the writer. Ordinary events use `writer::record_event` and fan out in this order:
    - Observer bridge (`observer_bridge.rs`) for mapped Prometheus / OTel typed events when an Observer is bound.
    - Native structured-log bridge (`export_bridge.rs`) for every canonical event when an exporter is installed; the `observability-otel` runtime maps it to an SDK LogRecord and queues OTLP/HTTP protobuf export.
    - Broadcast hook (`broadcast.rs`) for current SSE/dashboard subscribers when a sender is installed.
@@ -229,7 +231,7 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
 
 ## Delivery surfaces have different guarantees
 
-`writer::record_event` builds the persisted value once, then derives the other deliveries from the same `LogEvent`. Each destination has a separate contract:
+The writer delivers the same selected event to the configured sinks. For policy-gated tool records, `writer::record_tool_event` pins the destinations and enqueues persistence before invoking callbacks outside the handoff lock. Each destination has a separate contract:
 
 | Destination | Owner | Contract and loss boundary |
 |---|---|---|

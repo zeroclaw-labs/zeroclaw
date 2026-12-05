@@ -64,9 +64,13 @@ fn report_flush(result: Result<(), String>, operation: &'static str) {
     }
 }
 
+pub(crate) fn current() -> Option<Arc<dyn LogRecordExporter>> {
+    slot().read().clone()
+}
+
 /// Forward without holding the bridge lock while an exporter queues the event.
 pub(crate) fn forward(event: &LogEvent) {
-    let exporter = slot().read().clone();
+    let exporter = current();
     if let Some(exporter) = exporter {
         exporter.emit(event);
     }
