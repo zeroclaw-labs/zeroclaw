@@ -1,4 +1,4 @@
-# GENERATED from crates/zeroclaw-runtime/locales/en/tools.ftl by
+# GENERATED from crates/zeroclaw-i18n/locales/en/tools.ftl by
 # `cargo generate installers` - do not edit by hand. Edit the runtime catalogue
 # instead, then regenerate. CI fails on drift via `cargo generate installers --check`.
 

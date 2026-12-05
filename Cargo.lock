@@ -13947,6 +13947,7 @@ dependencies = [
  "zeroclaw-eval",
  "zeroclaw-gateway",
  "zeroclaw-hardware",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-kernel",
  "zeroclaw-log",
@@ -14093,6 +14094,7 @@ dependencies = [
  "wiremock",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-kernel",
  "zeroclaw-log",
@@ -14257,6 +14259,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-kernel",
  "zeroclaw-log",
@@ -14295,6 +14298,20 @@ dependencies = [
  "zeroclaw-log",
  "zeroclaw-spawn",
  "zeroclaw-tools",
+]
+
+[[package]]
+name = "zeroclaw-i18n"
+version = "0.9.0"
+dependencies = [
+ "directories",
+ "fluent",
+ "serde_json",
+ "sys-locale",
+ "tempfile",
+ "toml 1.1.2+spec-1.1.0",
+ "zeroclaw-config",
+ "zeroclaw-log",
 ]
 
 [[package]]
@@ -14569,7 +14586,6 @@ dependencies = [
  "directories",
  "encoding_rs",
  "filetime",
- "fluent",
  "futures-util",
  "glob",
  "hex",
@@ -14605,7 +14621,6 @@ dependencies = [
  "shellexpand",
  "strum",
  "strum_macros",
- "sys-locale",
  "sysinfo",
  "tar",
  "tempfile",
@@ -14626,6 +14641,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-kernel",
  "zeroclaw-log",
