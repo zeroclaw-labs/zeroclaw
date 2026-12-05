@@ -69,7 +69,7 @@ fn legacy_routing_metadata_is_imported_to_the_native_catalog() {
                 routing_columns.then_some("fixture-owner")
             );
             assert!(
-                !record.metadata.contains_key("principal_id"),
+                record.metadata.get("principal_id").is_none(),
                 "ownership has one canonical field"
             );
             assert_eq!(
