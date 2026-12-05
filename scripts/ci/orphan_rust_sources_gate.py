@@ -2,7 +2,8 @@
 """Fail when a tracked Rust file under a src/ directory is compiled by no target.
 
 Run it after the workspace Clippy step. rustc writes one dep-info file per
-compiled target (under debug/deps, debug/examples and debug/build), listing
+compiled target (under debug/deps, debug/examples and debug/build, including
+Cargo 1.100's debug/build/<package>/<unit>/out directories), listing
 every source file the target read; a file under src/ none of them lists is an
 orphan. Other builds in the same target directory leave dep-info too.
 Usage: orphan_rust_sources_gate.py [repo-root [target-dir]]
@@ -33,7 +34,8 @@ def covers(entry: str, rel: str) -> bool:
 
 
 def find_problems(root: Path, target: Path, allowed: tuple[str, ...]) -> list[str]:
-    dep_infos = [path for pattern in ("deps/*.d", "examples/*.d", "build/*/*.d") for path in target.glob(f"debug/{pattern}")]
+    patterns = ("deps/*.d", "examples/*.d", "build/*/*.d", "build/*/*/out/*.d")
+    dep_infos = [path for pattern in patterns for path in target.glob(f"debug/{pattern}")]
     if not dep_infos:
         raise SystemExit(f"FATAL: no dep-info files under {target}/debug; run {GATE} after the workspace Clippy.")
     compiled = set()
