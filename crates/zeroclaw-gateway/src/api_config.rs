@@ -389,7 +389,7 @@ fn scoped_validate(
 /// Map a config-commit admission/allocate failure (generation closing,
 /// exhausted revision space) to the HTTP error surface. Refused before
 /// any disk state changed, so the message says exactly that.
-fn config_commit_admission_error(
+pub(crate) fn config_commit_admission_error(
     error: zeroclaw_runtime::live_config_authority::ConfigCommitError,
 ) -> ConfigApiError {
     ConfigApiError::new(
