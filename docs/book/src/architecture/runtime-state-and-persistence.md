@@ -148,7 +148,7 @@ Concrete backends, execution recovery, caller wiring, and one-way legacy
 migration remain follow-up layers. Native capture and migration must
 preserve current session isolation and erasure contracts and remain subject to
 the #10526 plaintext-first amendment and Core boundary decisions tracked in
-#12712. This contract alone does not establish crash recovery or enable replay.
+issue #12712. This contract alone does not establish crash recovery or enable replay.
 
 ## Native SQLite implementation (not yet selected)
 
