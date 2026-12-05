@@ -8846,7 +8846,9 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), approved_rx)
                     .await
                     .expect("sync ingress should resolve the authorized approval")
-                    .expect("sync ingress should resolve the authorized approval"),
+                    .expect("sync ingress should resolve the authorized approval")
+                    .expect("approval observation should succeed")
+                    .response,
                 ChannelApprovalResponse::Approve
             );
             assert!(
@@ -9302,7 +9304,9 @@ mod tests {
                     return Err(std::io::Error::other("fixture_reply_append_failed").into());
                 }
                 self.replies.lock().push(actor);
-                zeroclaw_api::session_events::EventId::parse("fixture-matrix-reply")
+                Ok(zeroclaw_api::session_events::EventId::parse(
+                    "fixture-matrix-reply",
+                )?)
             }
             async fn record_approval_reply_rejected(
                 &self,
