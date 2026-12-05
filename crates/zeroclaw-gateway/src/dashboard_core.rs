@@ -571,7 +571,7 @@ pub(crate) struct CoreChat {
     /// The connection the conversation was created or last rebound on: the
     /// one its turns' updates and approval requests reach.
     bound: Arc<RpcClient>,
-    /// How many times [`Self::renew`] has replaced `client`, counted here
+    /// How many times [`Self::renew`] renewed the binding, counted here
     /// and nowhere else. A renewal can wait on the identity provider, so a
     /// caller that checked the session before a call compares this to tell
     /// whether one came between.
@@ -779,10 +779,9 @@ impl CoreChat {
         Arc::clone(&self.bound)
     }
 
-    /// A new connection in place of one whose binding the core no longer
-    /// honours (`AUTH_REQUIRED`), presenting the chat's own identity, so the
-    /// conversation stays the chat's. The old one is not cut off: a turn
-    /// running on it ends normally. A second refusal ends the session.
+    /// Revalidate a live connection in place, so a turn waiting on approval
+    /// observes the same identity's refreshed credential. A lost connection is
+    /// replaced using the chat's identity. A second refusal ends the session.
     ///
     /// Signing out ends the session, not the token kept here, which may
     /// still verify: the wait stops when the session ends. The handshake
@@ -793,6 +792,39 @@ impl CoreChat {
     /// ([`Redial`]), not through this.
     pub(crate) async fn renew(&mut self) -> Result<(), CoreFailure> {
         let ended = self.ended();
+        if self.client.state() == ConnectionState::Connected {
+            let params = serde_json::to_value(
+                ConnectOptions {
+                    auth_token: Some(self.credential.bearer.to_string()),
+                    auth_provider: Some(format!("oidc.{}", self.caller.session.alias)),
+                    tui_id: Some(self.identity.id.clone()),
+                    tui_sig: Some(self.identity.sig.clone()),
+                    ..ConnectOptions::default()
+                }
+                .initialize_params(),
+            )
+            .map_err(|error| CoreFailure::Lost(error.to_string()))?;
+            let published = self.caller.auth.inbound.generation();
+            let revalidate = async {
+                let mut result = self
+                    .client
+                    .request(Method::Initialize, params.clone())
+                    .await;
+                if matches!(&result, Err(ClientError::Rpc(error)) if error.code == AUTH_REQUIRED)
+                    && self.caller.auth.inbound.generation() != published
+                {
+                    result = self.client.request(Method::Initialize, params).await;
+                }
+                result.map_err(|error| self.caller.failure(error))
+            };
+            tokio::select! {
+                biased;
+                () = ended.cancelled() => return Err(CoreFailure::SessionEnded),
+                result = revalidate => { result?; }
+            }
+            self.renewals += 1;
+            return Ok(());
+        }
         let kept = self
             .closing
             .as_ref()

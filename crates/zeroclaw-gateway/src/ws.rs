@@ -773,6 +773,7 @@ async fn handle_socket(
         .await;
 
     let mut first_msg_fallback: Option<String> = None;
+    let mut connect_requested = false;
     let mut requested_cwd = session_cwd;
     let mut ping_interval = websocket_ping_interval(&config);
 
@@ -819,11 +820,7 @@ async fn handle_socket(
                         if cp.cwd.is_some() {
                             requested_cwd = cp.cwd;
                         }
-                        let ack = serde_json::json!({
-                            "type": "connected",
-                            "message": "Connection established"
-                        });
-                        let _ = sender.send(Message::Text(ack.to_string().into())).await;
+                        connect_requested = true;
                     } else {
                         // Not a connect message — fall through to normal processing
                         first_msg_fallback = Some(text.to_string());
@@ -1010,6 +1007,15 @@ async fn handle_socket(
     // Construction is complete. Keep only the generation token for future
     // turns so an idle socket does not block agent deletion.
     drop(construction_reservation);
+    if connect_requested {
+        // The greeting is sent before negotiation, but connected confirms
+        // construction and durable restoration have actually finished.
+        let ack = serde_json::json!({
+            "type": "connected",
+            "message": "Connection established"
+        });
+        let _ = sender.send(Message::Text(ack.to_string().into())).await;
+    }
 
     // Process the first message if it was not a connect frame
     if let Some(ref text) = first_msg_fallback {
@@ -3569,6 +3575,12 @@ data: {\"type\":\"message_stop\"}\n\n",
             .expect("WebSocket upgrade");
             let session_start = next_text_frame(&mut client).await;
             assert_eq!(session_start["type"], "session_start");
+            client
+                .send(ClientMessage::Text(r#"{"type":"connect"}"#.into()))
+                .await
+                .unwrap();
+            let connected = next_text_frame(&mut client).await;
+            assert_eq!(connected["type"], "connected", "{connected}");
             (client, session_start)
         }
 

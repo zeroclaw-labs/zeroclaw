@@ -234,6 +234,9 @@ in-flight approval and its durable capture. The prompt's admitted identity stays
 fixed: changing or clearing the binding cannot transfer its work to another
 principal. Current grants, expiry and revocation still apply at each effect.
 No authentication lock is retained across an await or filesystem operation.
+A dashboard chat revalidates its live RPC connection in place, so an approval
+wait does not strand the executing turn on an expired connection. A disconnected
+connection still uses the existing authenticated reconnect path.
 
 Authenticated approval replies are `ControlInputRecorded` events using
 `session.approval-reply/v1`. The original request owns the capture capability;

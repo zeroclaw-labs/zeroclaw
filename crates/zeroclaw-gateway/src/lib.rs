@@ -10943,17 +10943,17 @@ path = "{trigger_path}"
             session_history::scope_ingress(
                 session_history::IngressProof::Paired { subject: None },
                 zeroclaw_session_host::scope_session_source(caller.clone(), async {
-                    let response = run_gateway_chat_with_tools(
+                    let response = Box::pin(run_gateway_chat_with_tools(
                         &state,
                         "source-scope-http",
                         Some("http"),
                         None,
-                    )
+                    ))
                     .await
                     .unwrap();
                     assert_eq!(response.response, "ok");
                     let (events, mut received) = tokio::sync::mpsc::channel(4);
-                    let response = dispatch_gateway_turn_streaming(
+                    let response = Box::pin(dispatch_gateway_turn_streaming(
                         &state,
                         "source-scope-stream",
                         events,
@@ -10961,7 +10961,7 @@ path = "{trigger_path}"
                         Some("streamed"),
                         None,
                         "streamed",
-                    )
+                    ))
                     .await
                     .unwrap();
                     assert_eq!(response.response, "ok");
