@@ -9923,6 +9923,7 @@ impl RpcDispatcher {
                 submission.response(),
                 objective_egress.as_ref(),
             ),
+            resume_wait: submission.resume_wait(),
         }) {
             Ok(result) => result,
             Err(error) => {

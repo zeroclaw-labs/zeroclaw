@@ -93,6 +93,17 @@ pub enum GoalQueuedControl {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionGoalResult {
     pub response: GoalResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_wait: Option<GoalResumeWait>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalResumeWait {
+    PreviousGoalTurn,
+    BusySession,
+    #[serde(other)]
+    Unrecognized,
 }
 
 #[cfg(test)]

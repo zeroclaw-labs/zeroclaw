@@ -7663,7 +7663,7 @@ async fn assert_matrix_goal_deferred_ingress(
             barrier.release.notify_one();
         }
         let queued = channel_runtime_cli_string(if resume {
-            "goal-mode-queued-resume"
+            "goal-mode-resume-wait-session"
         } else {
             "goal-mode-queued-start"
         });
@@ -9193,7 +9193,7 @@ fn matrix_goal_queued_acknowledgements_name_the_control_boundary() {
         ),
         (
             GoalQueuedControl::Resume,
-            "⏳ Goal resume queued; it continues after the current turn.",
+            "⏳ Goal resume queued; waiting for the session to be ready.",
         ),
         (
             GoalQueuedControl::Pause,

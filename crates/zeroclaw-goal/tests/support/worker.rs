@@ -2036,7 +2036,7 @@ async fn queued_resume_releases_command_while_the_predecessor_drains() {
     ));
     drop(pause);
     let paused_scope = fixture_scope(&registry);
-    let zeroclaw_goal::GoalControlAdmission::Queued { deferred, .. } = supervisor
+    let resume_admission = supervisor
         .admit_control(
             &settings(&config),
             ingress.clone(),
@@ -2044,8 +2044,12 @@ async fn queued_resume_releases_command_while_the_predecessor_drains() {
             GoalCommand::Resume { response: None },
         )
         .await
-        .unwrap()
-    else {
+        .unwrap();
+    assert_eq!(
+        resume_admission.resume_wait(),
+        Some(zeroclaw_goal::GoalResumeWait::PreviousGoalTurn)
+    );
+    let zeroclaw_goal::GoalControlAdmission::Queued { deferred, .. } = resume_admission else {
         panic!("Resume must queue while its predecessor still owns execution");
     };
     let mut resume = Box::pin(deferred.wait());

@@ -342,6 +342,11 @@ still follow the normal failure paths.
 
 ### Verification, events, and presentation
 
+Matrix and ZeroCode resume a paused Goal directly when its previous execution
+has settled and its session is idle. If Resume must wait, the acknowledgement
+distinguishes a previous Goal turn still finishing from a busy session. The
+same ownership, accounting, and session boundary checks apply in both cases.
+
 The verifier is the sole normal authority for Goal completion, continuation,
 or an input-related pause. Its strict structured result is `Complete`,
 `Continue`, or `Blocked`: completion checks the declared Goal's success

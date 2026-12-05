@@ -489,6 +489,7 @@ mod tests {
             let response = goal_response_wire(&response, None);
             let result = SessionGoalResult {
                 response: response.clone(),
+                resume_wait: None,
             };
             let update = SessionGoalUpdate::Lifecycle {
                 session_id: "goal-session".into(),

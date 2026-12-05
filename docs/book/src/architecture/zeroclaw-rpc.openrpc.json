@@ -1870,6 +1870,14 @@
           }
         ]
       },
+      "GoalResumeWaitWire": {
+        "description": "Initial wait boundary of an admitted Resume; not a lifecycle state.",
+        "enum": [
+          "previous_goal_turn",
+          "busy_session"
+        ],
+        "type": "string"
+      },
       "GoalStatusWire": {
         "description": "Read-only Goal status presented to a native RPC client.",
         "properties": {
@@ -4007,6 +4015,17 @@
         "properties": {
           "response": {
             "$ref": "#/components/schemas/GoalResponseWire"
+          },
+          "resume_wait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GoalResumeWaitWire"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only present when the authorized Resume is queued."
           }
         },
         "required": [

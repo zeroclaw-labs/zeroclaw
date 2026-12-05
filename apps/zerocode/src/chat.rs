@@ -1367,7 +1367,21 @@ impl GoalCommandFailure {
 struct GoalCompletion {
     session_id: String,
     releases_launch_barrier: bool,
-    result: Result<crate::wire::GoalResponse, GoalCommandFailure>,
+    result: Result<crate::wire::SessionGoalResult, GoalCommandFailure>,
+}
+
+fn goal_command_result_message(result: &crate::wire::SessionGoalResult) -> String {
+    use crate::wire::{GoalQueuedControl, GoalResponse, GoalResumeWait};
+    match (&result.response, result.resume_wait) {
+        (
+            GoalResponse::Queued(GoalQueuedControl::Resume),
+            Some(GoalResumeWait::PreviousGoalTurn),
+        ) => crate::i18n::t("zc-goal-resume-wait-goal"),
+        (GoalResponse::Queued(GoalQueuedControl::Resume), Some(GoalResumeWait::BusySession)) => {
+            crate::i18n::t("zc-goal-resume-wait-session")
+        }
+        _ => goal_response_message(&result.response),
+    }
 }
 
 fn should_retry_on_entry(phase: &ChatPhase) -> bool {
@@ -3663,7 +3677,7 @@ impl Chat {
         let mut applied = false;
         while let Ok(completion) = self.goal_completion_rx.try_recv() {
             let message = match completion.result {
-                Ok(response) => goal_response_message(&response),
+                Ok(result) => goal_command_result_message(&result),
                 Err(failure) => crate::i18n::t(failure.fluent_key()),
             };
             if let Some(state) = self.state_for_session_mut(&completion.session_id) {
@@ -5474,7 +5488,6 @@ impl Chat {
                         let result = rpc
                             .session_goal(&session_id, &command)
                             .await
-                            .map(|result| result.response)
                             .map_err(|error| GoalCommandFailure::from(&error));
                         let _ = tx
                             .send(GoalCompletion {
@@ -15030,6 +15043,32 @@ mod tests {
     }
 
     #[test]
+    fn goal_resume_wait_reason_renders_or_falls_back_without_changing_reply_shape() {
+        for (reason, expected) in [
+            (
+                Some("previous_goal_turn"),
+                "waiting for the previous Goal turn to finish.",
+            ),
+            (Some("busy_session"), "the session is busy."),
+            (None, "waiting for the session to be ready."),
+            (
+                Some("new_daemon_reason"),
+                "waiting for the session to be ready.",
+            ),
+        ] {
+            let mut frame = serde_json::json!({"response":{"kind":"queued","status":"resume"}});
+            if let Some(reason) = reason {
+                frame["resume_wait"] = serde_json::json!(reason);
+            }
+            let result: crate::wire::SessionGoalResult = serde_json::from_value(frame).unwrap();
+            assert_eq!(
+                goal_command_result_message(&result),
+                format!("⏳ Goal resume queued; {expected}")
+            );
+        }
+    }
+
+    #[test]
     fn goal_queued_controls_round_trip_and_render() {
         for (control, message) in [
             (
@@ -15038,7 +15077,7 @@ mod tests {
             ),
             (
                 "resume",
-                "⏳ Goal resume queued; it continues after the current turn.",
+                "⏳ Goal resume queued; waiting for the session to be ready.",
             ),
             (
                 "pause",
@@ -29360,7 +29399,10 @@ mod tests {
                         },
                         releases_launch_barrier: false,
                         result: if frame == "completion" {
-                            Ok(GoalResponse::BudgetRequired)
+                            Ok(crate::wire::SessionGoalResult {
+                                response: GoalResponse::BudgetRequired,
+                                resume_wait: None,
+                            })
                         } else {
                             Err(GoalCommandFailure::Refused)
                         },
@@ -29941,7 +29983,10 @@ mod tests {
             .try_send(GoalCompletion {
                 session_id: "sess-1".into(),
                 releases_launch_barrier: false,
-                result: Ok(crate::wire::GoalResponse::Help),
+                result: Ok(crate::wire::SessionGoalResult {
+                    response: crate::wire::GoalResponse::Help,
+                    resume_wait: None,
+                }),
             })
             .unwrap();
         chat.drain_goal_completions();
@@ -29953,20 +29998,23 @@ mod tests {
             .try_send(GoalCompletion {
                 session_id: "sess-1".into(),
                 releases_launch_barrier: true,
-                result: Ok(crate::wire::GoalResponse::Started(
-                    crate::wire::GoalStatusProjection {
-                        task_id: "goal-1".into(),
-                        objective: None,
-                        status: "running".into(),
-                        execution_epoch: 1,
-                        token_limit: None,
-                        cost_limit_usd: None,
-                        accounting_state: "complete".into(),
-                        pause_reason: None,
-                        resumable: false,
-                        usage_totals: None,
-                    },
-                )),
+                result: Ok(crate::wire::SessionGoalResult {
+                    resume_wait: None,
+                    response: crate::wire::GoalResponse::Started(
+                        crate::wire::GoalStatusProjection {
+                            task_id: "goal-1".into(),
+                            objective: None,
+                            status: "running".into(),
+                            execution_epoch: 1,
+                            token_limit: None,
+                            cost_limit_usd: None,
+                            accounting_state: "complete".into(),
+                            pause_reason: None,
+                            resumable: false,
+                            usage_totals: None,
+                        },
+                    ),
+                }),
             })
             .unwrap();
         chat.drain_goal_completions();

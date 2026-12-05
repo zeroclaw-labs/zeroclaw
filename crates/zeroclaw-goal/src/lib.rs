@@ -36,10 +36,10 @@ pub use control::{
     GoalHostSettingsSnapshot, GoalHostSettingsSource, GoalIngressContext, GoalIngressPrincipal,
     GoalLaunchFailureReported, GoalOperationScope, GoalParentTurn, GoalParentTurnKind,
     GoalParentTurnResult, GoalPendingAction, GoalPolicyCutover, GoalPolicyFence, GoalQueuedControl,
-    GoalResponse, GoalRuntime, GoalRuntimeSubmission, GoalSessionBinding, GoalSessionDriver,
-    GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease, GoalStatusProjection,
-    GoalSubmission, GoalSupervisorRetired, GoalSurface, GoalTurnBoundary, GoalVerifierAttribution,
-    GoalVerifierResult, GoalVerifierTurn, classify_goal_control,
+    GoalResponse, GoalResumeWait, GoalRuntime, GoalRuntimeSubmission, GoalSessionBinding,
+    GoalSessionDriver, GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease,
+    GoalStatusProjection, GoalSubmission, GoalSupervisorRetired, GoalSurface, GoalTurnBoundary,
+    GoalVerifierAttribution, GoalVerifierResult, GoalVerifierTurn, classify_goal_control,
 };
 pub use task::{
     GoalAccountingState, GoalBlocker, GoalBlockerKind, GoalPauseReason, GoalPauseState,

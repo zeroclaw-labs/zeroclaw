@@ -49,6 +49,8 @@ mod routing;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionScenario {
     Answered,
+    ResumeAfterIdle,
+    ResumeAfterBusy,
     PlainThenAnswered,
     AnswerMatchesObjective,
     PrefixMatchesObjective,
@@ -750,12 +752,62 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     }
 
     channel.events.lock().await.clear();
-    super::process_channel_message(
-        context.clone(),
-        message("resume", &format!("/goal resume {ANSWER}")),
-        CancellationToken::new(),
-    )
-    .await;
+    let resume_message = message("resume", &format!("/goal resume {ANSWER}"));
+    if matches!(
+        scenario,
+        SessionScenario::ResumeAfterIdle | SessionScenario::ResumeAfterBusy
+    ) {
+        // Observe completion without retiring the registered worker, so the
+        // test exercises the idle fast path even with that stale ownership.
+        let slot = super::foreground::goal_supervisor_slot(&context.persist_locks, &history_key);
+        let supervisor = slot.lock().await.clone().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !supervisor.worker_completed_for_session(&history_key).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let foreground = super::foreground::foreground_lock(&context.persist_locks, &history_key);
+        let busy = (scenario == SessionScenario::ResumeAfterBusy)
+            .then(|| foreground.try_lock_owned().unwrap());
+        let release_after_ack = async {
+            if let Some(busy) = busy {
+                wait_for_notice(&channel, "goal-mode-resume-wait-session").await;
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+                let waiting = plane
+                    .goal_store()
+                    .unwrap()
+                    .current_goal_for_session(&history_key)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(waiting.id, task_id);
+                assert_eq!(waiting.status, TaskStatus::Paused);
+                drop(busy);
+            }
+        };
+        tokio::join!(
+            super::process_channel_message(
+                context.clone(),
+                resume_message,
+                CancellationToken::new(),
+            ),
+            release_after_ack,
+        );
+        if scenario == SessionScenario::ResumeAfterIdle {
+            let resumed = fixture_notice("goal-mode-resumed");
+            let events = channel.events.lock().await;
+            assert!(
+                matches!(events.first(), Some((DeliveryKind::Message, text))
+                if text.lines().next() == Some(resumed.as_str())),
+                "{events:?}"
+            );
+        }
+    } else {
+        super::process_channel_message(context.clone(), resume_message, CancellationToken::new())
+            .await;
+    }
     wait_for_notice(&channel, "goal-mode-completed").await;
     assert_turn_delivery(
         &channel,
@@ -896,11 +948,15 @@ async fn assert_turn_delivery(
 ) {
     let events = channel.events.lock().await;
     let admitted = zeroclaw_runtime::i18n::get_required_cli_string(admission);
-    let queued_resume = zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-queued-resume");
+    let queued_resume = [
+        "goal-mode-resume-wait-goal",
+        "goal-mode-resume-wait-session",
+    ]
+    .map(zeroclaw_runtime::i18n::get_required_cli_string);
     let queue_notices = events
         .iter()
         .enumerate()
-        .filter(|(_, (kind, text))| *kind == DeliveryKind::Message && text == &queued_resume)
+        .filter(|(_, (kind, text))| *kind == DeliveryKind::Message && queued_resume.contains(text))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let admission_index = match queue_notices.as_slice() {
@@ -977,6 +1033,26 @@ async fn approval_repeat_local_stop_over_matrix() {
         "orchestrator::goal_conformance_tests::approval_repeat_local_stop_over_matrix",
         MatrixStreamMode::Off,
         SessionScenario::ApprovalStop,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn idle_resume_is_direct_over_matrix() {
+    scenario(
+        "orchestrator::goal_conformance_tests::idle_resume_is_direct_over_matrix",
+        MatrixStreamMode::SingleMessage,
+        SessionScenario::ResumeAfterIdle,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn busy_resume_names_the_session_wait_over_matrix() {
+    scenario(
+        "orchestrator::goal_conformance_tests::busy_resume_names_the_session_wait_over_matrix",
+        MatrixStreamMode::SingleMessage,
+        SessionScenario::ResumeAfterBusy,
     )
     .await;
 }

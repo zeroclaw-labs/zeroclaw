@@ -203,6 +203,19 @@ impl RpcGoalCommandSubmission {
         &self.response
     }
 
+    pub(super) fn resume_wait(&self) -> Option<crate::rpc::types::GoalResumeWaitWire> {
+        use crate::rpc::types::GoalResumeWaitWire as Wire;
+        use zeroclaw_goal::GoalResumeWait;
+        self.post_response
+            .as_ref()?
+            .admission
+            .resume_wait()
+            .map(|wait| match wait {
+                GoalResumeWait::PreviousGoalTurn => Wire::PreviousGoalTurn,
+                GoalResumeWait::BusySession => Wire::BusySession,
+            })
+    }
+
     pub(super) async fn send_issuer_result(
         &self,
         id: serde_json::Value,

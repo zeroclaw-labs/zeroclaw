@@ -159,6 +159,11 @@ channel-only `/stop` shortcut uses the same immediate-pause semantics.
 `resume [RESPONSE]` preserves multiline text in the same durable session when
 execution is acquired, before the next parent prepares its history. Plain
 resume inserts no user response.
+An idle session resumes directly. When Resume must wait, the command result
+includes an optional `resume_wait` reason: `previous_goal_turn` for a
+predecessor still finishing or settling, or `busy_session` when the session
+boundary is occupied. Clients that don't recognize this field still receive
+the existing queued response. Neither reason grants execution admission.
 
 Parent thinking, drafts, text, tool calls, results and errors retain the normal
 `session/update` path. Goal lifecycle notices use the typed

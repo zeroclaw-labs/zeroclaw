@@ -46,7 +46,7 @@ mod failure_delivery;
 mod launch_guard;
 pub use deferred_control::{
     GoalControlAbandonReason, GoalControlAdmission, GoalDeferredClosed, GoalDeferredCommit,
-    GoalDeferredControl, GoalDeferredReady,
+    GoalDeferredControl, GoalDeferredReady, GoalResumeWait,
 };
 use external_stop::GoalExternalStopDuty;
 pub use external_stop::{
@@ -2451,6 +2451,59 @@ impl GoalExecutionSupervisor {
     ) -> Result<Option<GoalExecutionScope>> {
         self.scope_for_session_id(&ingress.session_key().durable_id())
             .await
+    }
+
+    /// Reap only a finished, clean pause under the authenticated command lease.
+    /// Other predecessors still go through the full lifecycle drainer.
+    async fn try_retire_clean_paused_worker(
+        &self,
+        paused: &TaskRecord,
+        scope: &GoalExecutionScope,
+    ) -> Result<bool> {
+        let worker = self.workers.lock().await.get(scope.session_id()).cloned();
+        let Some(worker) = worker else {
+            return Ok(true);
+        };
+        let (finalization, outcome) = {
+            let state = worker.lock().await;
+            if state.task_id != scope.task_id()
+                || state.execution_epoch != scope.execution_epoch()
+                || state.external_stop.active()
+            {
+                return Ok(false);
+            }
+            let outcome = match *state.completion.borrow() {
+                Some(Ok(outcome)) => outcome,
+                _ => return Ok(false),
+            };
+            (Arc::clone(&state.lifecycle_finalization), outcome)
+        };
+        let Ok(_finalization) = finalization.try_lock_owned() else {
+            return Ok(false);
+        };
+        let Some(goal) = self.engine.registry.get_goal_task(scope.task_id()).await? else {
+            return Ok(false);
+        };
+        // Budget refusal and external lifecycle actions both report Fenced.
+        // Only the durable budget pause proves that this was a self-pause.
+        let self_paused = match outcome {
+            GoalExecutionOutcome::VerifierBlocked | GoalExecutionOutcome::PausedForLocalStop => {
+                true
+            }
+            GoalExecutionOutcome::Fenced => {
+                goal.pause_reason == Some(GoalPauseReason::BudgetExhausted)
+            }
+            _ => false,
+        };
+        if !self_paused || !super::goal_is_resumable(paused, &goal) {
+            return Ok(false);
+        }
+        self.remove_worker_if_settled(scope.session_id(), &worker)
+            .await;
+        Ok(self
+            .scope_for_session_id(scope.session_id())
+            .await?
+            .is_none())
     }
 
     async fn failed_predecessor_publication_unsettled(
@@ -5148,6 +5201,110 @@ mod tests {
         ) -> Result<Box<dyn GoalSessionExecutionLease>> {
             bail!("coordinator fixture must never acquire model execution")
         }
+    }
+
+    #[tokio::test]
+    async fn idle_resume_retires_a_completed_verifier_pause_without_queueing() {
+        assert_completed_pause_resume_admission(
+            GoalPauseReason::NeedsUserInput,
+            GoalExecutionOutcome::VerifierBlocked,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn idle_resume_retires_a_completed_budget_pause_without_queueing() {
+        assert_completed_pause_resume_admission(
+            GoalPauseReason::BudgetExhausted,
+            GoalExecutionOutcome::Fenced,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn budget_resume_waits_for_predecessor_finalization() {
+        assert_completed_pause_resume_admission(
+            GoalPauseReason::BudgetExhausted,
+            GoalExecutionOutcome::Fenced,
+            true,
+        )
+        .await;
+    }
+
+    async fn assert_completed_pause_resume_admission(
+        pause_reason: GoalPauseReason,
+        outcome: GoalExecutionOutcome,
+        hold_finalization: bool,
+    ) {
+        use crate::test_support::{NoModelAccounting, Registry};
+
+        let settings = coordinator_config();
+        let settings = GoalHostSettings::from_config(&settings, 1, "fixture-boot").unwrap();
+        let ingress = coordinator_ingress("clean-paused-predecessor");
+        let session = ingress.session_key().durable_id();
+        let driver = Arc::new(CoordinatorDriver(ingress.session_key().clone()));
+        let registry = Arc::new(Registry::default());
+        registry.seed(&session, TaskStatus::Paused);
+        {
+            let mut data = registry.0.lock().unwrap();
+            let task = data.task.as_mut().unwrap();
+            task.originator_route = Some(ingress.route().to_owned());
+            task.execution_epoch = 2;
+            data.goal.as_mut().unwrap().pause_reason = Some(pause_reason);
+        }
+        let supervisor = Arc::new(GoalExecutionSupervisor::new(Arc::new(
+            GoalRuntime::new(registry.clone()).execution_engine(Arc::new(NoModelAccounting)),
+        )));
+        let (completion_tx, completion) = watch::channel(Some(Ok(outcome)));
+        let checkpoint = GoalParentTurnCheckpoint::new();
+        checkpoint.close();
+        let lifecycle_finalization = Arc::new(Mutex::new(()));
+        let held_finalization = if hold_finalization {
+            Some(Arc::clone(&lifecycle_finalization).lock_owned().await)
+        } else {
+            None
+        };
+        supervisor.workers.lock().await.insert(
+            session.clone(),
+            Arc::new(Mutex::new(GoalWorker {
+                task_id: "fixture-goal".into(),
+                execution_epoch: 1,
+                driver: driver.clone(),
+                ingress: ingress.clone(),
+                failure_publication: Arc::new(Mutex::new(GoalFailurePublication::default())),
+                checkpoint,
+                notice_withdrawal: GoalParentTurnCheckpoint::new(),
+                completion,
+                lifecycle_finalization,
+                external_stop: Arc::new(GoalExternalStopDuty::default()),
+                _handle: zeroclaw_spawn::spawn!(async move { drop(completion_tx) }),
+            })),
+        );
+        let result = supervisor
+            .admit_control(
+                &settings,
+                ingress,
+                driver,
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap();
+        if held_finalization.is_some() {
+            assert_eq!(result.resume_wait(), Some(GoalResumeWait::PreviousGoalTurn));
+            assert!(supervisor.workers.lock().await.contains_key(&session));
+            return;
+        }
+        let GoalControlAdmission::Direct(submission) = result else {
+            panic!("a clean, completed worker must not queue an idle resume");
+        };
+        assert!(
+            matches!(submission.response(), GoalResponse::Resumed(projection)
+            if projection.execution_epoch == 3)
+        );
+        assert!(!supervisor.workers.lock().await.contains_key(&session));
+        assert!(registry.0.lock().unwrap().intents.is_empty());
     }
 
     fn coordinator_config() -> zeroclaw_config::schema::Config {

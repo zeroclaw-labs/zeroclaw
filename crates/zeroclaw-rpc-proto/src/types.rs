@@ -280,6 +280,18 @@ rpc_type! {
     /// Typed Goal lifecycle result for both local IPC and WSS clients.
     pub struct SessionGoalResult {
         pub response: GoalResponseWire,
+        /// Only present when the authorized Resume is queued.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub resume_wait: Option<GoalResumeWaitWire>,
+    }
+}
+
+rpc_type! {
+    /// Initial wait boundary of an admitted Resume; not a lifecycle state.
+    #[derive(PartialEq, Eq, Copy)]
+    pub enum GoalResumeWaitWire {
+        PreviousGoalTurn,
+        BusySession,
     }
 }
 

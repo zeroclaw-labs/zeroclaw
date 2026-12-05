@@ -2113,6 +2113,25 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
     }
     turns.push((format!("/goal resume {ANSWER}"), COMPLETION, false));
     for (turn_index, (command, expected_text, blocked)) in turns.into_iter().enumerate() {
+        let expect_direct_resume = turn_index > 0 && scenario == ResumeScenario::PlainThenAnswered;
+        if expect_direct_resume {
+            let key = zeroclaw_goal::GoalSessionKey::zero_code(SESSION_ID)
+                .unwrap()
+                .durable_id();
+            let supervisor = fixture
+                .context
+                .goal_runtime
+                .supervisor(SESSION_ID)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !supervisor.worker_completed_for_session(&key).await {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
         let id = turn_index as u64 + 2;
         transport
             .send(
@@ -2132,6 +2151,11 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
             GoalResponse::Started(projection) if turn_index == 0 => projection,
             GoalResponse::Resumed(projection) if turn_index > 0 => projection,
             GoalResponse::Queued(GoalQueuedControlWire::Resume) if turn_index > 0 => {
+                assert!(
+                    !expect_direct_resume,
+                    "a clean idle Goal must resume directly"
+                );
+                assert!(result.resume_wait.is_some());
                 // The prior worker can still own the turn after publishing its
                 // pause. The queued acknowledgement is not execution admission.
                 let frame = transport.receive().await;

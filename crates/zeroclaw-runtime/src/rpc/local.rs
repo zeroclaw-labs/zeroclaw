@@ -3547,6 +3547,12 @@ mod tests {
                 .await
                 .expect("resume must respond before starting Goal work");
         let mut events = GoalParentPauseEvents::new(case);
+        assert_eq!(
+            resumed.resume_wait,
+            case.queued()
+                .filter(|control| *control == GoalQueuedControl::Resume)
+                .map(|_| crate::rpc::types::GoalResumeWaitWire::BusySession)
+        );
         if let Some(control) = case.queued() {
             assert_eq!(resumed.response, GoalResponse::Queued(control));
             assert_eq!(turn.calls.load(std::sync::atomic::Ordering::Acquire), 0);

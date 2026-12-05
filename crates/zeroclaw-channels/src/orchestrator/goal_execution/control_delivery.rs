@@ -8,17 +8,30 @@ pub(in crate::orchestrator) async fn deliver_matrix_goal_command(
     message: ChannelMessage,
 ) {
     let initial = match (&command, command.response()) {
-        (
-            MatrixGoalCommandSubmission::Deferred {
-                settings_source, ..
-            },
-            response @ (GoalResponse::Objective(_)
-            | GoalResponse::Status(_)
-            | GoalResponse::Terminal(_)),
-        ) => super::super::render_goal_response_for_request(
-            response,
-            Some(settings_source.snapshot().leak_detection()),
-        ),
+        (MatrixGoalCommandSubmission::Deferred { submission, .. }, response) => {
+            match submission.resume_wait() {
+                Some(zeroclaw_goal::GoalResumeWait::PreviousGoalTurn) => {
+                    super::super::channel_runtime_cli_string("goal-mode-resume-wait-goal")
+                }
+                Some(zeroclaw_goal::GoalResumeWait::BusySession) => {
+                    super::super::channel_runtime_cli_string("goal-mode-resume-wait-session")
+                }
+                None => match (&command, response) {
+                    (
+                        MatrixGoalCommandSubmission::Deferred {
+                            settings_source, ..
+                        },
+                        GoalResponse::Objective(_)
+                        | GoalResponse::Status(_)
+                        | GoalResponse::Terminal(_),
+                    ) => super::super::render_goal_response_for_request(
+                        response,
+                        Some(settings_source.snapshot().leak_detection()),
+                    ),
+                    _ => super::super::render_goal_response(response),
+                },
+            }
+        }
         (_, response) => super::super::render_goal_response(response),
     };
     if let Err(error) = send_text(channel.as_ref(), &message, initial).await {

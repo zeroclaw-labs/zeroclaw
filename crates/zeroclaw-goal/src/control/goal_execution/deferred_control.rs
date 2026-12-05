@@ -8,7 +8,9 @@ use chrono::Utc;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::super::{CurrentGoalFailure, GoalControlClass, classify_goal_control};
+use super::super::{
+    CurrentGoalFailure, GoalControlClass, GoalQueuedControl, classify_goal_control,
+};
 use super::*;
 use crate::task::{GoalControlIntent, GoalControlIntentKind, GoalControlIntentSettlement};
 
@@ -21,6 +23,32 @@ pub enum GoalControlAdmission {
         response: GoalResponse,
         deferred: GoalDeferredControl,
     },
+}
+
+/// The initial blocker of an admitted Resume, derived from its owned wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalResumeWait {
+    PreviousGoalTurn,
+    BusySession,
+}
+
+impl GoalControlAdmission {
+    #[must_use]
+    pub fn resume_wait(&self) -> Option<GoalResumeWait> {
+        let Self::Queued {
+            response: GoalResponse::Queued(GoalQueuedControl::Resume),
+            deferred,
+        } = self
+        else {
+            return None;
+        };
+        match deferred.resource.as_ref()? {
+            WaitResource::Predecessor { .. } | WaitResource::Worker(_) => {
+                Some(GoalResumeWait::PreviousGoalTurn)
+            }
+            WaitResource::Boundary { .. } => Some(GoalResumeWait::BusySession),
+        }
+    }
 }
 
 /// Audit-only abandonment; none of these reasons mutates Goal lifecycle state.
@@ -313,6 +341,7 @@ impl GoalExecutionSupervisor {
             && let Some(scope) = self.scope_for_session(&ingress).await?
             && task.id == scope.task_id()
             && is_fenced_lifecycle_epoch(task, &scope)
+            && !self.try_retire_clean_paused_worker(task, &scope).await?
         {
             // A paused row can precede the completion of its admitted worker.
             // Preserve the exact predecessor until accounting is classified

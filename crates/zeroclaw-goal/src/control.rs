@@ -45,7 +45,7 @@ pub use goal_execution::{
     GoalExecutionSupervisor, GoalExternalCancellation, GoalExternalCancellationFence,
     GoalExternalCancellationScope, GoalExternalCancellationTarget, GoalExternalStopDisposition,
     GoalFailureNoticeDelivery, GoalLaunchFailureReported, GoalPolicyCutover, GoalPolicyFence,
-    GoalSessionQuiescence, GoalSupervisorRetired, dispose_unowned_session_goal,
+    GoalResumeWait, GoalSessionQuiescence, GoalSupervisorRetired, dispose_unowned_session_goal,
 };
 pub use parent_input::{GoalParentTurnInput, goal_parent_turn_input};
 pub use policy::{
