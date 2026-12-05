@@ -19150,6 +19150,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_output_limit_next_request_retains_only_delivered_partial() {
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+        use serde_json::{Value, json};
+
+        const FIXTURE_SECRET: &str = "fixture_only_secret_1234";
+        let open = json!({
+            "type": "message_start",
+            "message": {"id": "msg_fixture", "role": "assistant", "content": [],
+                        "usage": {"input_tokens": 5, "output_tokens": 0}},
+        });
+        let sse = [
+            open,
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {
+                "type": "text_delta", "text": format!("api_key={FIXTURE_SECRET}; Answer: [42")}}),
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "]"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+                   "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ]
+        .into_iter()
+        .map(|frame| {
+            format!(
+                "event: {}\ndata: {frame}\n\n",
+                frame["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>();
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(request): Json<Value>| {
+                let streaming = request["stream"] == true;
+                seen.lock().push(request);
+                async move {
+                    if streaming {
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    } else {
+                        Json(json!({
+                            "content": [{"type": "text", "text": "next answer"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 8, "output_tokens": 2},
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let workspace = tempfile::tempdir().unwrap();
+        let marker = crate::i18n::get_required_cli_string("turn-stream-interrupted");
+
+        for delivered in [true, false] {
+            let provider =
+                zeroclaw_providers::anthropic::AnthropicModelProvider::builder("limit-fixture")
+                    .credential(Some("fixture-only"))
+                    .base_url(&base_url)
+                    .build();
+            let mut agent = Agent::builder()
+                .model_provider(Box::new(provider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ))
+                .memory(Arc::from(
+                    zeroclaw_memory::create_memory(
+                        &zeroclaw_config::schema::MemoryConfig {
+                            backend: "none".into(),
+                            ..Default::default()
+                        },
+                        workspace.path(),
+                        None,
+                    )
+                    .unwrap(),
+                ))
+                .observer(Arc::new(crate::observability::NoopObserver {}))
+                .tool_dispatcher(Box::new(NativeToolDispatcher))
+                .workspace_dir(workspace.path().to_path_buf())
+                .build()
+                .unwrap();
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(32);
+            let mut receiver = delivered.then_some(event_rx);
+            let error = agent
+                .turn_streamed_with_steering_state("first prompt", event_tx, None, None)
+                .await
+                .expect_err("max_tokens must remain a failure");
+            assert_eq!(requests.lock().len(), 1, "the capped turn must not replay");
+            if let Some(rx) = receiver.as_mut() {
+                assert!(
+                    std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                        event,
+                        TurnEvent::Chunk { delta } if delta.ends_with("Answer: [42]")
+                    )),
+                    "the live guard should release the complete short JSON to the receiver"
+                );
+            }
+            let marked_suffix = format!("Answer: [42]\n\n{marker}");
+            assert_eq!(
+                error.committed_response.ends_with(&marked_suffix),
+                delivered
+            );
+            assert!(!error.committed_response.contains(FIXTURE_SECRET));
+            assert_eq!(
+                error
+                    .new_messages
+                    .iter()
+                    .filter(|message| matches!(
+                        message,
+                        ConversationMessage::Chat(message) if message.role == "assistant"
+                            && message.content.ends_with(&marked_suffix)
+                            && !message.content.contains(FIXTURE_SECRET)
+                    ))
+                    .count(),
+                usize::from(delivered),
+                "retain the scrubbed immutable chunk exactly once and only on a successful send"
+            );
+
+            assert_eq!(agent.turn("second prompt").await.unwrap(), "next answer");
+            let captured = std::mem::take(&mut *requests.lock());
+            assert_eq!(captured.len(), 2);
+            let next = &captured[1]["messages"];
+            assert!(next.to_string().contains("second prompt"));
+            assert!(!next.to_string().contains(FIXTURE_SECRET));
+            let assistants: Vec<_> = next
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "assistant")
+                .collect();
+            assert_eq!(assistants.len(), usize::from(delivered));
+            if let Some(message) = assistants.first() {
+                assert!(message["content"].as_array().unwrap().iter().any(|block| {
+                    block["text"]
+                        .as_str()
+                        .is_some_and(|text| text.ends_with(&marked_suffix))
+                }));
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn turn_streamed_error_before_visible_output_fallback_can_be_cancelled() {
         let memory_cfg = zeroclaw_config::schema::MemoryConfig {
             backend: "none".into(),

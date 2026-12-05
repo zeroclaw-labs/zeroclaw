@@ -2938,18 +2938,40 @@ mod tests {
 
     #[test]
     fn websocket_handler_projects_anthropic_empty_terminal_stream_as_user_error() {
+        run_anthropic_ws_regression(
+            "ws-empty-terminal-regression",
+            websocket_handler_projects_anthropic_empty_terminal_stream_as_user_error_inner,
+        );
+    }
+
+    #[test]
+    fn websocket_handler_projects_anthropic_output_limit_as_user_error() {
+        run_anthropic_ws_regression(
+            "ws-output-limit-regression",
+            websocket_handler_projects_anthropic_output_limit_as_user_error_inner,
+        );
+    }
+
+    fn run_anthropic_ws_regression<F: std::future::Future<Output = ()>>(
+        name: &str,
+        run: impl FnOnce() -> F + Send + 'static,
+    ) {
         // This production-shaped fixture exceeds the Linux test harness's
         // default stack; isolate only this test instead of weakening CI-wide
         // stack limits or dropping the real WebSocket boundary coverage.
         std::thread::Builder::new()
-            .name("ws-empty-terminal-regression".to_string())
+            .name(name.to_owned())
             .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
+            .spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("test runtime")
-                    .block_on(websocket_handler_projects_anthropic_empty_terminal_stream_as_user_error_inner());
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_secs(25), run())
+                            .await
+                            .expect("WebSocket regression deadline");
+                    });
             })
             .expect("spawn WebSocket regression thread")
             .join()
@@ -2989,6 +3011,151 @@ data: {\"type\":\"message_stop\"}\n\n",
                 }
             }),
         );
+        let (mut client, gateway_server, mock_server, _workspace) =
+            start_anthropic_ws_fixture(mock_app).await;
+        send_chat(&mut client, "test").await;
+        let mut terminal_error = None;
+        for _ in 0..8 {
+            let frame = next_text_frame(&mut client).await;
+            if frame["type"] == "error" {
+                terminal_error = Some(frame);
+                break;
+            }
+        }
+
+        let error = terminal_error.expect("empty terminal response reaches WebSocket client");
+        assert_eq!(error["code"], "PROVIDER_ERROR");
+        assert_eq!(
+            error["message"],
+            zeroclaw_runtime::agent::semantic_empty_terminal_completion_message(None),
+        );
+        assert_ne!(
+            error["message"], "provider completed without final text or tool calls",
+            "stable diagnostic must not leak into the user-facing WebSocket frame"
+        );
+
+        gateway_server.abort();
+        mock_server.abort();
+    }
+
+    async fn websocket_handler_projects_anthropic_output_limit_as_user_error_inner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const FIRST: &str = "request the capped answer";
+        const SECOND: &str = "request the completed control";
+        const PARTIAL: &str = "This is the visible partial answer.";
+        const CONTROL: &str = "This answer completed normally.";
+        let streamed = Arc::new(AtomicUsize::new(0));
+        let buffered = Arc::new(AtomicUsize::new(0));
+        let seen_streamed = Arc::clone(&streamed);
+        let seen_buffered = Arc::clone(&buffered);
+        let mock_app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(request): Json<serde_json::Value>| {
+                let streamed = Arc::clone(&seen_streamed);
+                let buffered = Arc::clone(&seen_buffered);
+                async move {
+                    if request["stream"].as_bool() != Some(true) {
+                        buffered.fetch_add(1, Ordering::Relaxed);
+                        return (axum::http::StatusCode::BAD_GATEWAY, "unexpected buffered request").into_response();
+                    }
+                    streamed.fetch_add(1, Ordering::Relaxed);
+                    let messages = provider_messages(&request);
+                    // The normal agent path prefixes the user text with the
+                    // current date/time. Match the actual final user line.
+                    let latest_user_line = messages
+                        .last()
+                        .filter(|(role, _)| role == "user")
+                        .and_then(|(_, text)| text.lines().last());
+                    let (text, reason) = match latest_user_line {
+                        Some(FIRST) => (PARTIAL, "max_tokens"),
+                        Some(SECOND) => (CONTROL, "end_turn"),
+                        _ => panic!("unexpected fixture request"),
+                    };
+                    let events = [
+                        serde_json::json!({"type":"message_start","message":{
+                            "id":"msg_test","role":"assistant","model":"claude-test","content":[],
+                            "usage":{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2}
+                        }}),
+                        serde_json::json!({"type":"content_block_start","index":0,
+                            "content_block":{"type":"text","text":""}}),
+                        serde_json::json!({"type":"content_block_delta","index":0,
+                            "delta":{"type":"text_delta","text":text}}),
+                        serde_json::json!({"type":"content_block_stop","index":0}),
+                        serde_json::json!({"type":"message_delta","delta":{"stop_reason":reason},
+                            "usage":{"output_tokens":3}}),
+                        serde_json::json!({"type":"message_stop"}),
+                    ];
+                    let body: String = events
+                        .iter()
+                        .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+                        .collect();
+                    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+                }
+            }),
+        );
+        let (mut client, gateway_server, mock_server, _workspace) =
+            start_anthropic_ws_fixture(mock_app).await;
+        send_chat(&mut client, FIRST).await;
+        let mut partial = String::new();
+        let mut terminal_error = None;
+        for _ in 0..16 {
+            let frame = next_text_frame(&mut client).await;
+            match frame["type"].as_str() {
+                Some("chunk") => partial.push_str(frame["content"].as_str().unwrap()),
+                Some("done" | "safeguard_fallback") => panic!("rejected turn sent {frame}"),
+                Some("error") => {
+                    terminal_error = Some(frame);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let error = terminal_error.expect("capped turn reaches WebSocket client as an error");
+        assert_eq!(error["code"], "PROVIDER_ERROR");
+        assert_eq!(
+            error["message"],
+            zeroclaw_runtime::i18n::get_required_cli_string(
+                "cli-agent-error-provider-output-limit"
+            ),
+        );
+        assert!(!error.to_string().contains(PARTIAL));
+        assert_eq!(partial, PARTIAL);
+        assert_eq!(streamed.load(Ordering::Relaxed), 1);
+        assert_eq!(buffered.load(Ordering::Relaxed), 0);
+
+        // The next success on the same socket fences off a stale completion
+        // from the first turn, without assuming a fixed frame latency.
+        send_chat(&mut client, SECOND).await;
+        let mut terminal_done = None;
+        for _ in 0..16 {
+            let frame = next_text_frame(&mut client).await;
+            match frame["type"].as_str() {
+                Some("error" | "safeguard_fallback") => panic!("unexpected frame: {frame}"),
+                Some("done") => {
+                    terminal_done = Some(frame);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let done = terminal_done.expect("control turn completes on the same socket");
+        assert_eq!(done["full_response"], CONTROL);
+        assert_eq!(streamed.load(Ordering::Relaxed), 2);
+        assert_eq!(buffered.load(Ordering::Relaxed), 0);
+
+        gateway_server.abort();
+        mock_server.abort();
+    }
+
+    async fn start_anthropic_ws_fixture(
+        mock_app: Router,
+    ) -> (
+        WsClient,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
         let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local Anthropic fixture");
@@ -3085,41 +3252,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .expect("text connected")
                 .contains("connected")
         );
-        client
-            .send(ClientMessage::Text(
-                r#"{"type":"message","content":"test"}"#.into(),
-            ))
-            .await
-            .expect("chat message");
-
-        let mut terminal_error = None;
-        for _ in 0..8 {
-            let frame = tokio::time::timeout(Duration::from_secs(3), client.next())
-                .await
-                .expect("gateway response deadline")
-                .expect("gateway stays connected")
-                .expect("gateway frame");
-            let text = frame.into_text().expect("text gateway frame");
-            let json: serde_json::Value = serde_json::from_str(&text).expect("JSON gateway frame");
-            if json["type"] == "error" {
-                terminal_error = Some(json);
-                break;
-            }
-        }
-
-        let error = terminal_error.expect("empty terminal response reaches WebSocket client");
-        assert_eq!(error["code"], "PROVIDER_ERROR");
-        assert_eq!(
-            error["message"],
-            zeroclaw_runtime::agent::semantic_empty_terminal_completion_message(None),
-        );
-        assert_ne!(
-            error["message"], "provider completed without final text or tool calls",
-            "stable diagnostic must not leak into the user-facing WebSocket frame"
-        );
-
-        gateway_server.abort();
-        mock_server.abort();
+        (client, gateway_server, mock_server, tmp)
     }
 
     #[test]

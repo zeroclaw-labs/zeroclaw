@@ -592,6 +592,71 @@ pub struct ModelRefusalError {
     pub attempted_candidate_index: Option<usize>,
 }
 
+/// Why a native Anthropic attempt could not complete a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AnthropicIncompleteReason {
+    #[error("Anthropic output limit reached before response completion")]
+    OutputLimit,
+    #[error("Anthropic stream ended with invalid terminal metadata")]
+    InvalidTerminal,
+}
+
+/// A rejected native Anthropic attempt. Usage is independent of replay permission.
+#[derive(Clone, thiserror::Error)]
+#[error("{reason}")]
+pub struct AnthropicIncompleteError {
+    pub reason: AnthropicIncompleteReason,
+    /// Measurements from this attempt, not an accepted response or a price.
+    pub usage: Option<TokenUsage>,
+    /// Whether the adapter proved that a bounded recovery may be considered.
+    /// The caller must still enforce its own delivery and candidate constraints.
+    pub recovery_eligible: bool,
+    buffered_text: Option<String>,
+}
+
+impl AnthropicIncompleteError {
+    pub fn new(
+        reason: AnthropicIncompleteReason,
+        usage: Option<TokenUsage>,
+        recovery_eligible: bool,
+        buffered_text: Option<String>,
+    ) -> Self {
+        Self {
+            reason,
+            usage,
+            recovery_eligible,
+            buffered_text,
+        }
+    }
+
+    /// Buffered native text that has not been delivered. Treat it as untrusted
+    /// content; only a delivery boundary may sanitize and present it.
+    pub fn buffered_text(&self) -> Option<&str> {
+        self.buffered_text.as_deref()
+    }
+
+    /// A confirmed cap is billable even when another request is allowed.
+    /// Counters on an untrustworthy terminal are diagnostic: they cannot
+    /// prove the provider did not reject this request without billing it.
+    pub fn output_limit_usage(&self) -> Option<&TokenUsage> {
+        if self.reason == AnthropicIncompleteReason::OutputLimit {
+            self.usage.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Debug for AnthropicIncompleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicIncompleteError")
+            .field("reason", &self.reason)
+            .field("usage", &self.usage)
+            .field("recovery_eligible", &self.recovery_eligible)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Errors that can occur during streaming.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -625,6 +690,10 @@ pub enum StreamError {
 
     #[error(transparent)]
     ModelRefusal(#[from] Box<ModelRefusalError>),
+
+    /// The native response was truncated or its terminal control was invalid.
+    #[error("{0}")]
+    AnthropicIncomplete(#[from] Box<AnthropicIncompleteError>),
 
     /// The provider already exhausted its own retry/fallback budget producing
     /// this error; consumers must not retry or fall back. Produced only when a

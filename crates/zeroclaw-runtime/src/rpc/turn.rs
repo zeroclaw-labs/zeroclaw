@@ -1130,6 +1130,32 @@ mod tests {
     }
 
     #[test]
+    fn native_output_limit_is_a_typed_rpc_failure_without_preview_in_diagnostic() {
+        use zeroclaw_api::model_provider::{AnthropicIncompleteError, AnthropicIncompleteReason};
+        let error = anyhow::Error::new(AnthropicIncompleteError::new(
+            AnthropicIncompleteReason::OutputLimit,
+            None,
+            false,
+            Some("fixture-only unfinished answer".into()),
+        ));
+        let expected = crate::agent::terminal_completion_error_message(&error, None).unwrap();
+        let outcome = outcome_from_task_result(
+            Err(StreamedTurnError {
+                error,
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            }),
+            "fixture-only unfinished answer".into(),
+        );
+        let Err(error @ TurnError::TerminalCompletion { .. }) = outcome else {
+            panic!("an incomplete result is not a successful RPC response");
+        };
+        assert_eq!(error.user_message(), Some(expected.as_str()));
+        assert!(error.to_string().contains("Anthropic output limit"));
+        assert!(!error.to_string().contains("unfinished answer"));
+    }
+
+    #[test]
     fn provider_terminal_completion_keeps_retry_diagnostic_out_of_rpc_delivery() {
         use zeroclaw_providers::{
             ReliableProviderTerminalFailure, ReliableProviderTerminalFailureKind,
