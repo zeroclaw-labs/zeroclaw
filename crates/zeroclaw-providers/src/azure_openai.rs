@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use zeroclaw_api::tool::ToolSpec;
 
 const DEFAULT_API_VERSION: &str = "2024-08-01-preview";
+// Azure added max_completion_tokens in the 2024-09-01-preview API.
+const COMPLETION_TOKEN_LIMIT_API_VERSION: &str = "2024-09-01";
 
 pub struct AzureOpenAiModelProvider {
     /// `[providers.models.azure.<alias>]` config-key alias.
@@ -18,6 +20,7 @@ pub struct AzureOpenAiModelProvider {
     /// Operator-configured reasoning effort (minimal/low/medium/high).
     /// Sent only to models that accept it (GPT-5.x / o-series).
     reasoning_effort: Option<String>,
+    max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -27,8 +30,15 @@ struct ChatRequest {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_completion_tokens: Option<u32>,
+    #[serde(flatten)]
+    completion_limit: Option<CompletionLimit>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CompletionLimit {
+    MaxTokens(u32),
+    MaxCompletionTokens(u32),
 }
 
 #[derive(Debug, Serialize)]
@@ -82,8 +92,8 @@ struct NativeChatRequest {
     tool_choice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_completion_tokens: Option<u32>,
+    #[serde(flatten)]
+    completion_limit: Option<CompletionLimit>,
 }
 
 #[derive(Debug, Serialize)]
@@ -197,7 +207,7 @@ impl NativeResponseMessage {
 /// `deployment_name` — the two halves of Azure's deployment URL — are
 /// set via labelled chain methods and are both required at
 /// [`Self::build`] time. Credential, API-version override, and
-/// reasoning effort have sensible defaults.
+/// reasoning effort and the output cap are optional.
 #[must_use]
 pub struct AzureOpenAiBuilder {
     alias: String,
@@ -206,6 +216,7 @@ pub struct AzureOpenAiBuilder {
     credential: Option<String>,
     api_version: Option<String>,
     reasoning_effort: Option<String>,
+    max_tokens: Option<u32>,
 }
 
 impl AzureOpenAiBuilder {
@@ -247,6 +258,12 @@ impl AzureOpenAiBuilder {
         self
     }
 
+    /// Optional cap on generated tokens for this deployment.
+    pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
     /// # Panics
     /// Panics if [`Self::resource_name`] or [`Self::deployment_name`]
     /// was not called — Azure needs both to construct the deployment
@@ -271,6 +288,7 @@ impl AzureOpenAiBuilder {
             api_version: version,
             base_url,
             reasoning_effort: self.reasoning_effort,
+            max_tokens: self.max_tokens,
         }
     }
 }
@@ -287,6 +305,7 @@ impl AzureOpenAiModelProvider {
             credential: None,
             api_version: None,
             reasoning_effort: None,
+            max_tokens: None,
         }
     }
     fn chat_completions_url(&self) -> String {
@@ -294,6 +313,17 @@ impl AzureOpenAiModelProvider {
             "{}/chat/completions?api-version={}",
             self.base_url, self.api_version
         )
+    }
+
+    fn completion_limit(&self) -> Option<CompletionLimit> {
+        let cap = self.max_tokens?;
+        // Azure API versions use ISO dates with an optional preview suffix.
+        let version = self.api_version.trim_end_matches("-preview");
+        Some(if version < COMPLETION_TOKEN_LIMIT_API_VERSION {
+            CompletionLimit::MaxTokens(cap)
+        } else {
+            CompletionLimit::MaxCompletionTokens(cap)
+        })
     }
 
     /// Return the configured `reasoning_effort` when the model accepts it
@@ -571,7 +601,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
             messages,
             temperature,
             reasoning_effort: self.reasoning_effort_for_model(model),
-            max_completion_tokens: None,
+            completion_limit: self.completion_limit(),
         };
 
         let response = self
@@ -636,7 +666,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools,
             reasoning_effort: self.reasoning_effort_for_model(model),
-            max_completion_tokens: None,
+            completion_limit: self.completion_limit(),
         };
 
         let response = self
@@ -710,7 +740,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
             reasoning_effort: self.reasoning_effort_for_model(model),
-            max_completion_tokens: None,
+            completion_limit: self.completion_limit(),
         };
 
         let response = self
@@ -1291,7 +1321,7 @@ mod tests {
             ],
             temperature: Some(0.7),
             reasoning_effort: None,
-            max_completion_tokens: None,
+            completion_limit: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"role\":\"system\""));
@@ -1309,7 +1339,7 @@ mod tests {
             }],
             temperature: Some(0.0),
             reasoning_effort: None,
-            max_completion_tokens: None,
+            completion_limit: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("system"));
@@ -1489,6 +1519,76 @@ mod tests {
             .build();
         let result = p.warmup().await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn sends_configured_token_cap_using_the_api_versions_wire_field() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"choices": [{"message": {"content": body.to_string()}}]}))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server_guard = scopeguard::guard(server, |server| server.abort());
+
+        let messages = [ChatMessage::user("hello")];
+        for (api_version, wire_field) in [
+            (None, "max_tokens"),
+            (Some("2024-09-01-preview"), "max_completion_tokens"),
+            (Some("2024-10-21"), "max_completion_tokens"),
+        ] {
+            for cap in [Some(1536), None] {
+                let mut provider = AzureOpenAiModelProvider::builder("test")
+                    .resource_name("resource")
+                    .deployment_name("deployment")
+                    .credential(Some("test-key"))
+                    .api_version(api_version)
+                    .max_tokens(cap)
+                    .build();
+                provider.base_url.clone_from(&base_url);
+
+                let direct = provider
+                    .chat_with_system(None, "hello", "gpt-4o", None)
+                    .await?;
+                let chat = provider
+                    .chat(
+                        ProviderChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "gpt-4o",
+                        None,
+                    )
+                    .await?;
+                let tools = provider
+                    .chat_with_tools(&messages, &[], "gpt-4o", None)
+                    .await?;
+                for text in [
+                    direct.as_str(),
+                    chat.text.as_deref().expect("chat echo"),
+                    tools.text.as_deref().expect("tools echo"),
+                ] {
+                    let body: Value = serde_json::from_str(text)?;
+                    for field in ["max_tokens", "max_completion_tokens"] {
+                        let expected = cap.filter(|_| field == wire_field).map(Value::from);
+                        assert_eq!(
+                            body.get(field),
+                            expected.as_ref(),
+                            "{api_version:?} {field}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
