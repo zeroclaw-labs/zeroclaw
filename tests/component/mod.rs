@@ -9,6 +9,8 @@ mod agents_export_cli;
 mod auth_usage_cli;
 #[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
 mod cli_only_build;
+#[cfg(all(feature = "agent-runtime", unix))]
+mod config_auth_publication_cli;
 #[cfg(feature = "agent-runtime")]
 mod config_dir_locale_regression;
 mod config_migrate_env_notice;
@@ -47,6 +49,8 @@ mod security;
 mod skills_bundle_cli;
 #[cfg(feature = "agent-runtime")]
 mod status_memory_cli;
+#[cfg(feature = "agent-runtime")]
+mod user_cli;
 #[cfg(feature = "agent-runtime")]
 mod verifiable_intent_notice_visibility;
 #[cfg(feature = "gateway")]
