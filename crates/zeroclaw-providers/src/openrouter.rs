@@ -1208,7 +1208,9 @@ impl ::zeroclaw_api::attribution::Attributable for OpenRouterModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::{ChatMessage, ModelProvider};
+    use crate::traits::{ChatMessage, ModelProvider, TokenUsage};
+
+    tokio::task_local! { pub(super) static FACTORY_URL: String; }
 
     #[test]
     fn native_plain_reasoning_is_preserved_without_inferring_signed_content() {

@@ -3857,7 +3857,7 @@ impl OpenAiCompatibleModelProvider {
                     last_assistant_tool_call_ids =
                         tool_calls.iter().filter_map(|tc| tc.id.clone()).collect();
 
-                    let content = crate::request_payload::non_empty_string_field(&value, "content")
+                    let content = crate::tool_protocol::non_empty_string_field(&value, "content")
                         .map(MessageContent::Text)
                         .or_else(|| {
                             requires_string_tool_call_content

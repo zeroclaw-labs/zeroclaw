@@ -1,5 +1,5 @@
 //! KiloCLI subprocess model_provider.
-use crate::traits::{ChatRequest, ChatResponse, ModelProvider};
+use crate::traits::{ChatMessage, ChatRequest, ChatResponse, ModelProvider};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use tokio::process::Command;
