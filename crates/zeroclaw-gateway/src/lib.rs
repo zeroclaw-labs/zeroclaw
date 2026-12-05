@@ -3722,7 +3722,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
 ) -> anyhow::Result<GatewayChatOutcome> {
     zeroclaw_session_host::scope_native_session_source(
         Arc::clone(&state.native_session_hub),
-        async {
+        Box::pin(async {
             if let Some(err) = needs_quickstart_for(&state.model) {
                 return Err(err);
             }
@@ -3804,7 +3804,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
                 .await?;
                 Ok(GatewayChatOutcome { response })
             }
-        },
+        }),
     )
     .await
 }
@@ -4834,7 +4834,7 @@ async fn dispatch_gateway_turn_streaming(
 ) -> anyhow::Result<String> {
     zeroclaw_session_host::scope_native_session_source(
         Arc::clone(&state.native_session_hub),
-        async {
+        Box::pin(async {
             #[cfg(test)]
             {
                 // Keep the lightweight provider fixture for the existing webhook
@@ -4846,7 +4846,7 @@ async fn dispatch_gateway_turn_streaming(
                         .is_some_and(|alias| config.agent(&alias).is_some())
                 };
                 if configured_agent {
-                    return dispatch_gateway_turn_streaming_with_agent(
+                    return Box::pin(dispatch_gateway_turn_streaming_with_agent(
                         state,
                         message,
                         event_tx,
@@ -4854,7 +4854,7 @@ async fn dispatch_gateway_turn_streaming(
                         session_id,
                         agent_override,
                         session_key,
-                    )
+                    ))
                     .await;
                 }
 
@@ -4890,7 +4890,7 @@ async fn dispatch_gateway_turn_streaming(
 
             #[cfg(not(test))]
             {
-                dispatch_gateway_turn_streaming_with_agent(
+                Box::pin(dispatch_gateway_turn_streaming_with_agent(
                     state,
                     message,
                     event_tx,
@@ -4898,10 +4898,10 @@ async fn dispatch_gateway_turn_streaming(
                     session_id,
                     agent_override,
                     session_key,
-                )
+                ))
                 .await
             }
-        },
+        }),
     )
     .await
 }
