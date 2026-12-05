@@ -18681,7 +18681,7 @@ target = "memory_recall"
             assert!(
                 provider.tool_message().is_none(),
                 "the fan-out settled before its workers reached the provider: {:?}",
-                provider.tool_message().map(|m| decoded_tool_message(&m))
+                provider.tool_message()
             );
             assert!(
                 Instant::now() < deadline,
@@ -18901,7 +18901,7 @@ target = "memory_recall"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
-        let task_id = decoded_tool_message(&tool_message)
+        let task_id = tool_message
             .lines()
             .find_map(|line| line.strip_prefix("task_id: "))
             .map(str::trim)
@@ -19061,15 +19061,6 @@ target = "memory_recall"
         fn alias(&self) -> &str {
             "DelegateCallThenFinalModelProvider"
         }
-    }
-
-    /// Tool results reach the loop as a JSON envelope; decode the content
-    /// field when present so assertions see the text with real quotes.
-    fn decoded_tool_message(tool_message: &str) -> String {
-        serde_json::from_str::<serde_json::Value>(tool_message)
-            .ok()
-            .and_then(|envelope| envelope["content"].as_str().map(str::to_string))
-            .unwrap_or_else(|| tool_message.to_string())
     }
 
     /// Local OpenAI-compatible chat server serving the scripted responses in
@@ -19443,7 +19434,7 @@ target = "memory_recall"
         let tool_message = provider
             .tool_message()
             .expect("the refusal must be fed back to middle");
-        let refusal = decoded_tool_message(&tool_message);
+        let refusal = tool_message.as_str();
         assert!(
             refusal.contains("not reachable from \"middle\""),
             "refusal must resolve the caller as the sub-agent: {tool_message:?}"
@@ -19642,7 +19633,7 @@ target = "memory_recall"
         let tool_message = provider
             .tool_message()
             .expect("the depth refusal must be fed back to middle");
-        let refusal = decoded_tool_message(&tool_message);
+        let refusal = tool_message.as_str();
         assert!(
             refusal.contains("Delegation depth limit reached (1/1)"),
             "second hop must be refused by the parent's binding cap: {tool_message:?}"
@@ -19691,7 +19682,7 @@ target = "memory_recall"
         let tool_message = provider
             .tool_message()
             .expect("the depth refusal must be fed back to middle");
-        let refusal = decoded_tool_message(&tool_message);
+        let refusal = tool_message.as_str();
         assert!(
             refusal.contains("Delegation depth limit reached (1/1)"),
             "second hop must be refused by the child's tighter cap: {tool_message:?}"
@@ -19766,7 +19757,7 @@ target = "memory_recall"
         let tool_message = provider
             .tool_message()
             .expect("the background task receipt must be fed back to middle");
-        let task_id = decoded_tool_message(&tool_message)
+        let task_id = tool_message
             .lines()
             .find_map(|line| line.strip_prefix("task_id: "))
             .map(str::trim)
@@ -19862,7 +19853,7 @@ target = "memory_recall"
         let tool_message = provider
             .tool_message()
             .expect("leaf's parallel result must be fed back to middle");
-        let aggregated = decoded_tool_message(&tool_message);
+        let aggregated = tool_message.as_str();
         assert!(
             aggregated.contains("leaf finished"),
             "the parallel second hop must succeed: {tool_message:?}"
@@ -19927,7 +19918,7 @@ target = "memory_recall"
         let tool_message = provider
             .tool_message()
             .expect("the management refusal must be fed back to middle");
-        let refusal = decoded_tool_message(&tool_message);
+        let refusal = tool_message.as_str();
         assert!(
             refusal.contains("not available to bounded sub-agents"),
             "task management must be refused to the bounded child: {tool_message:?}"
@@ -19983,7 +19974,7 @@ target = "memory_recall"
         let tool_message = provider
             .tool_message()
             .expect("the approval refusal must be fed back to middle");
-        let refusal = decoded_tool_message(&tool_message);
+        let refusal = tool_message.as_str();
         assert!(
             refusal.contains("'delegate' requires approval and no operator decision was available"),
             "nested delegation must be refused without an explicit approval: {tool_message:?}"
@@ -20039,7 +20030,7 @@ target = "memory_recall"
         let tool_message = provider
             .tool_message()
             .expect("the approval refusal must be fed back to middle");
-        let refusal = decoded_tool_message(&tool_message);
+        let refusal = tool_message.as_str();
         assert!(
             refusal.contains("'delegate' requires approval and no operator decision was available"),
             "always_ask must override auto-approval for the nested delegation: {tool_message:?}"
@@ -23504,7 +23495,7 @@ command = "rm independent-delegate-marker"
                             .rev()
                             .find(|message| message["role"] == "tool")
                             .unwrap();
-                        decoded_tool_message(message["content"].as_str().unwrap())
+                        message["content"].as_str().unwrap().to_owned()
                     })
                     .collect();
                 for output in &outputs {
