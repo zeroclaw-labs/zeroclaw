@@ -8098,7 +8098,6 @@ mod tests {
             if !tool_messages.is_empty() {
                 self.tool_messages.lock().unwrap().extend(tool_messages);
                 return Ok(ChatResponse {
-                    output_blocks: Vec::new(),
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -11719,6 +11718,7 @@ mod tests {
             if !tool_messages.is_empty() {
                 self.tool_messages.lock().unwrap().extend(tool_messages);
                 return Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,

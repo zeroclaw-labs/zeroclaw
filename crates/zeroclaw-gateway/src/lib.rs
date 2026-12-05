@@ -10936,10 +10936,15 @@ path = "{trigger_path}"
         zeroclaw_spawn::spawn!(async move {
             assert!(zeroclaw_session_host::current_session_source().is_none());
             zeroclaw_session_host::scope_session_source(caller.clone(), async {
-                let response =
-                    run_gateway_chat_with_tools(&state, "source-scope-http", Some("http"), None)
-                        .await
-                        .unwrap();
+                let response = run_gateway_chat_with_tools(
+                    &state,
+                    "source-scope-http",
+                    Some("http"),
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(response.response, "ok");
                 let (events, mut received) = tokio::sync::mpsc::channel(4);
                 let response = dispatch_gateway_turn_streaming(
