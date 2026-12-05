@@ -6,7 +6,9 @@
 //!   `zeroclaw_api::observability_traits` re-export (the observer contract).
 //! - Concrete observers: [`NoopObserver`], [`LogObserver`],
 //!   [`VerboseObserver`], [`MultiObserver`], and optionally
-//!   [`PrometheusObserver`] and [`OtelObserver`].
+//!
+//!   `PrometheusObserver` and `OtelObserver` (the latter only with the
+//! `observability-otel` feature).
 //! - [`create_observer`] — the factory that builds the right observer from
 //!   `ObservabilityConfig`.
 //! - [`AgentTurnGuard`] and [`FlushGuard`] — lifecycle brackets for
