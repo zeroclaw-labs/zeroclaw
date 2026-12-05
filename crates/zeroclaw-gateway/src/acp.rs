@@ -1338,6 +1338,18 @@ mod tests {
             cutover,
             "served dashboard must select the transport mounted by the gateway",
         );
+        let health: serde_json::Value = reqwest::get(format!("http://{addr}/health"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            health["chat_transport"],
+            if cutover { "acp" } else { "legacy" }
+        );
 
         let url = format!("ws://127.0.0.1:{port}/acp");
         if cutover {
