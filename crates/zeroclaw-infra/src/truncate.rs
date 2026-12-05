@@ -74,7 +74,7 @@ pub fn truncate_tool_result(output: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{truncate_tool_result, truncate_tool_result_with_metadata};
+    use super::truncate_tool_result_with_metadata;
 
     #[test]
     fn truncation_metadata_reports_byte_accurate_loss() {

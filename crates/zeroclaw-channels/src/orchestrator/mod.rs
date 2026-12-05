@@ -2131,10 +2131,10 @@ fn channel_delivery_instructions(channel_name: &str) -> Option<&'static str> {
         ),
         "signal" => Some(
             "When responding on Signal:\n\
-             - For media attachments use markers: [IMAGE:<path>], [DOCUMENT:<path>], [VIDEO:<path>], [AUDIO:<path>], or [VOICE:<path>]\n\
-             - Marker paths must refer to local files inside the configured workspace directory. Absolute paths and workspace-relative paths are accepted when they stay inside that workspace.\n\
-             - Do not use http://, https://, data:, file:, or any other URL scheme in Signal media markers.\n\
-             - Keep normal text outside markers and never wrap markers in code fences.\n",
+             - For media attachments, use the structured attachment fields provided by the delivery tool; keep paths and URLs out of message text.\n\
+             - Attachment paths must refer to local files inside the configured workspace directory. Absolute paths and workspace-relative paths are accepted when they stay inside that workspace.\n\
+             - Do not use http://, https://, data:, file:, or any other URL scheme in Signal attachment fields.\n\
+             - Keep ordinary text in body and attachments in their own fields.\n",
         ),
         "lark" | "feishu" => Some(
             "When responding on Lark/Feishu:\n\
@@ -48575,7 +48575,7 @@ api_key = "other-key"
     }
 
     #[test]
-    fn channel_delivery_instructions_for_signal_match_local_marker_contract() {
+    fn channel_delivery_instructions_for_signal_match_structured_local_attachment_contract() {
         let block = channel_delivery_instructions("signal")
             .expect("signal channel must have a delivery-instructions block");
         assert!(
@@ -48583,8 +48583,8 @@ api_key = "other-key"
             "signal block must identify itself"
         );
         assert!(
-            block.contains("[IMAGE:<path>]") && block.contains("[DOCUMENT:<path>]"),
-            "signal block must describe marker syntax"
+            block.contains("structured attachment fields") && !block.contains("[IMAGE:"),
+            "signal block must describe structured attachments"
         );
         assert!(
             block.contains("Absolute paths and workspace-relative paths are accepted"),
