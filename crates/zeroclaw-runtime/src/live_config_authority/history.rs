@@ -165,7 +165,7 @@ impl PermissionResolver for AgentHistoryAuthority {
             let profile = config.risk_profile_for_agent(&self.admission.alias)
                 .ok_or_else(|| SessionError::PermissionDenied("agent risk profile missing".into()))?;
             if profile.effective_allowed_tools().is_some_and(|tools| !tools.iter().any(|tool| tool == name))
-                || profile.excluded_tools.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == name))
+                || profile.excluded_tools.iter().any(|tool| tool == name)
             {
                 return Err(SessionError::PermissionDenied("current tool policy denies action".into()));
             }
@@ -365,7 +365,7 @@ mod tests {
         next.risk_profiles
             .get_mut("fixture-policy")
             .unwrap()
-            .excluded_tools = Some(vec!["shell".into()]);
+            .excluded_tools = vec!["shell".into()];
         let commit = authority.begin_config_commit().await.unwrap();
         let revision = commit.next_revision().unwrap();
         commit.publish(revision, next).unwrap();
