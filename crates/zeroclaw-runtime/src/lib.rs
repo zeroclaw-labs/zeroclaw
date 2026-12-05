@@ -55,6 +55,9 @@ pub mod trust;
 pub mod tunnel;
 pub mod verifiable_intent;
 
+#[cfg(test)]
+pub(crate) mod test_gates;
+
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};
 
 pub mod config_application;

@@ -4,7 +4,7 @@ use crate::cron::store::{
 };
 use crate::cron::{
     CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs, claim_job,
-    clear_stale_locks, due_jobs, next_run_for_schedule, release_job, skip_missed_run,
+    clear_stale_locks, due_jobs_where, next_run_for_schedule, release_job, skip_missed_run,
     sync_declarative_jobs,
 };
 use crate::live_config_authority::{
@@ -584,7 +584,7 @@ pub async fn run_with_capability(
                 let selection_config = execution_selection.as_ref()
                     .map(|selection| selection.config_handle().read().clone());
                 let config = selection_config.as_ref().unwrap_or(&config);
-                let jobs = match due_jobs(config, Utc::now()) {
+                let jobs = match select_due_jobs(config, Utc::now()) {
                     Ok(jobs) => jobs,
                     Err(e) => {
                         crate::health::mark_component_error(SCHEDULER_COMPONENT, e.to_string());
@@ -870,6 +870,23 @@ fn cron_agent_session_path(target: &SessionTarget, run_session_id: &str) -> std:
     }
 }
 
+/// How a job's attempts ended.
+///
+/// `Stopped` is not a failed run: the emergency stop refused an attempt, at the
+/// first or after a retry backoff, so the job is not recorded as having
+/// finished. It must not reach `persist_job_result` (a failed run disables a
+/// one-shot job and moves a recurring job to its next occurrence), and it is
+/// not a result to announce. The text is for a manual trigger, which reports
+/// it to the operator; after a retry it carries the failed attempt's output.
+enum JobRun {
+    Finished(bool, String),
+    Stopped(String),
+}
+
+/// Run a job with its retries and report only whether it ran, for the
+/// callers that act on one explicit request (a manual trigger): there a
+/// refusal is a result the operator should see, so `Stopped` reads as a
+/// failure carrying the refusal text. The scheduler uses [`run_job_attempts`].
 async fn execute_job_with_retry(
     config: &Config,
     security: &SecurityPolicy,
@@ -880,15 +897,42 @@ async fn execute_job_with_retry(
     capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
 ) -> (bool, String) {
+    match run_job_attempts(
+        config,
+        security,
+        agent_alias,
+        job,
+        runtime,
+        approved,
+        capabilities,
+        execution_admission,
+    )
+    .await
+    {
+        JobRun::Finished(success, output) => (success, output),
+        JobRun::Stopped(refusal) => (false, refusal),
+    }
+}
+
+async fn run_job_attempts(
+    config: &Config,
+    security: &SecurityPolicy,
+    agent_alias: &str,
+    job: &CronJob,
+    runtime: Option<&dyn RuntimeAdapter>,
+    approved: bool,
+    capabilities: Option<&crate::composition::RuntimeCapabilities>,
+    execution_admission: Option<AgentExecutionAdmission>,
+) -> JobRun {
     if let Some(admission) = execution_admission.as_ref()
         && let Err(error) = admission.revalidate()
     {
-        return (false, format!("cron target admission failed: {error}"));
+        return JobRun::Finished(false, format!("cron target admission failed: {error}"));
     }
     let owned_runtime = if matches!(job.job_type, JobType::Shell) && runtime.is_none() {
         match crate::platform::create_runtime(&config.runtime) {
             Ok(runtime) => Some(runtime),
-            Err(error) => return (false, format!("shell setup error: {error}")),
+            Err(error) => return JobRun::Finished(false, format!("shell setup error: {error}")),
         }
     } else {
         None
@@ -903,12 +947,25 @@ async fn execute_job_with_retry(
         if let Some(admission) = execution_admission.as_ref()
             && let Err(error) = admission.revalidate()
         {
-            return (false, format!("cron target admission failed: {error}"));
+            return JobRun::Finished(false, format!("cron target admission failed: {error}"));
+        }
+        // The stop is asked at the start of every attempt, for both job types:
+        // a retry runs after a backoff, and the stop can be engaged during it.
+        // A refusal at any attempt is a deferral, not a finished run: the
+        // scheduler releases the job and records nothing, so it runs again from
+        // its first attempt once the stop is lifted. After a retry, the text
+        // keeps the failed attempt's output for a manual trigger.
+        if let Err(denied) = stop_refusal(job) {
+            return JobRun::Stopped(if attempt == 0 {
+                denied.to_string()
+            } else {
+                format!("{last_output}\nretry not attempted: {denied}")
+            });
         }
         let (success, output) = match job.job_type {
             JobType::Shell => {
                 let Some(runtime) = runtime else {
-                    return (
+                    return JobRun::Finished(
                         false,
                         "shell setup error: runtime missing for shell cron job".to_string(),
                     );
@@ -930,12 +987,12 @@ async fn execute_job_with_retry(
         last_output = output;
 
         if success {
-            return (true, last_output);
+            return JobRun::Finished(true, last_output);
         }
 
         if last_output.starts_with("blocked by security policy:") {
             // Deterministic policy violations are not retryable.
-            return (false, last_output);
+            return JobRun::Finished(false, last_output);
         }
 
         if attempt < retries {
@@ -945,7 +1002,25 @@ async fn execute_job_with_retry(
         }
     }
 
-    (false, last_output)
+    JobRun::Finished(false, last_output)
+}
+
+/// Put a job the emergency stop refused back to be claimed again, quietly:
+/// no run, no result event, no log line, because the same refusal would
+/// repeat on every poll for as long as the stop lasts. A failure to release
+/// the claim here is logged, apart from that quiet deferral: the job stays
+/// claimed until `clear_stale_locks` at the next startup. (The release calls
+/// for other refusals, such as a missing owner, keep their own behavior.)
+fn defer_job(config: &Config, job: &CronJob) {
+    if let Err(e) = release_job(config, &job.id) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"job_id": job.id, "error": format!("{}", e)})),
+            "Cron job: failed to release the in-flight lock of a job the emergency stop deferred"
+        );
+    }
 }
 
 /// Erase the recursive tool/agent future at the existing job boundary so its
@@ -966,6 +1041,15 @@ fn agent_job_turn<'a>(
         job,
         execution_admission,
     ))
+}
+
+/// The jobs one poll may run. The emergency stop is asked here, before
+/// `max_tasks` truncates the list: a job the stop refuses would otherwise be
+/// selected, claimed, released and selected again at the head of the queue on
+/// every poll, and with `max_tasks` of them overdue it would starve the jobs
+/// the stop does not refuse (a tool freeze of `shell` refuses shell jobs only).
+fn select_due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
+    due_jobs_where(config, now, |job| stop_refusal(job).is_ok())
 }
 
 fn claim_due_jobs(config: &Config, jobs: Vec<CronJob>) -> Vec<CronJob> {
@@ -1009,6 +1093,15 @@ async fn process_due_jobs(
 
     let max_concurrent = config.scheduler.max_concurrent.max(1);
     let mut in_flight = stream::iter(jobs.into_iter().filter_map(|job| {
+        // A job the stop refuses is released without a run, a log line or a
+        // dashboard event: it is due again on the next poll, and reporting it
+        // each time would repeat the same refusal every few seconds for as
+        // long as the stop lasts. `execute_and_persist_job` and every attempt
+        // ask again, for a stop that is engaged between here and the run.
+        if stop_refusal(&job).is_err() {
+            defer_job(config, &job);
+            return None;
+        }
         // Selection already drops unowned jobs; this guards callers that
         // hand in jobs from elsewhere.
         if resolve_owning_agent(config, &job).is_none() {
@@ -1056,7 +1149,12 @@ async fn process_due_jobs(
     }))
     .buffer_unordered(max_concurrent);
 
-    while let Some(((job_id, success, output), _execution_admission)) = in_flight.next().await {
+    while let Some((result, _execution_admission)) = in_flight.next().await {
+        // `None`: the stop deferred the job. It was released without a run, so
+        // there is nothing to log or announce.
+        let Some((job_id, success, output)) = result else {
+            continue;
+        };
         if !success {
             ::zeroclaw_log::record!(
                 WARN,
@@ -1081,6 +1179,17 @@ async fn process_due_jobs(
     }
 }
 
+/// Whether the emergency stop refuses this job now. A shell job is the
+/// `shell` tool's work by another route, so kill-all and a freeze of `shell`
+/// both refuse it; an agent job is refused only by kill-all.
+fn stop_refusal(job: &CronJob) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+    match job.job_type {
+        JobType::Shell => zeroclaw_api::dispatch_gate::check_work("scheduled shell job")
+            .and_then(|()| zeroclaw_api::dispatch_gate::check_tool("shell")),
+        JobType::Agent => zeroclaw_api::dispatch_gate::check_work("scheduled agent job"),
+    }
+}
+
 async fn execute_and_persist_job(
     config: &Config,
     security: &SecurityPolicy,
@@ -1088,16 +1197,27 @@ async fn execute_and_persist_job(
     job: &CronJob,
     component: &str,
     execution_admission: Option<AgentExecutionAdmission>,
-) -> (String, bool, String) {
+) -> Option<(String, bool, String)> {
     if let Some(admission) = execution_admission.as_ref()
         && let Err(error) = admission.revalidate()
     {
         let _ = release_job(config, &job.id);
-        return (
+        return Some((
             job.id.clone(),
             false,
             format!("cron target admission failed: {error}"),
-        );
+        ));
+    }
+    // A shell job the emergency stop refuses is deferred, not run and not
+    // recorded: a failed run would disable a one-shot job and skip a recurring
+    // job's occurrence for good, so neither would run after the stop is lifted.
+    // An agent job is deferred the same way under kill-all: its turn would run
+    // with every tool refused and be recorded as a run that did nothing. A
+    // freeze of single tools does not defer it; those tools refuse one by one.
+    // `None` tells the poller nothing ran and nothing is to be announced.
+    if stop_refusal(job).is_err() {
+        defer_job(config, job);
+        return None;
     }
     crate::health::mark_component_ok(component);
     warn_if_high_frequency_agent_job(job);
@@ -1109,7 +1229,7 @@ async fn execute_and_persist_job(
 
     let started_at = Utc::now();
     let span = zeroclaw_log::attribution_span!(job);
-    let (success, output) = Box::pin(execute_job_with_retry(
+    let run = Box::pin(run_job_attempts(
         &effective_config,
         security,
         agent_alias,
@@ -1121,6 +1241,15 @@ async fn execute_and_persist_job(
     ))
     .instrument(span)
     .await;
+    let (success, output) = match run {
+        JobRun::Finished(success, output) => (success, output),
+        // The stop was engaged after the checks above, at the start of an
+        // attempt: same outcome as the early refusal.
+        JobRun::Stopped(_) => {
+            defer_job(&effective_config, job);
+            return None;
+        }
+    };
     let finished_at = Utc::now();
     let success = Box::pin(persist_job_result(
         &effective_config,
@@ -1147,7 +1276,7 @@ async fn execute_and_persist_job(
         );
     }
 
-    (job.id.clone(), success, output)
+    Some((job.id.clone(), success, output))
 }
 
 fn agent_job_error_message(error: &anyhow::Error) -> String {
@@ -1182,14 +1311,19 @@ fn run_agent_job<'a>(
 /// Run an agent job with supplied capabilities: the turn and the
 /// isolated-session purge both obtain their provider and memory from
 /// `capabilities`.
-pub fn run_agent_job_with_capabilities<'a>(
-    config: &'a Config,
-    capabilities: &'a crate::composition::RuntimeCapabilities,
-    security: &'a SecurityPolicy,
-    agent_alias: &'a str,
-    job: &'a CronJob,
-) -> impl std::future::Future<Output = (bool, String)> + 'a {
-    run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None)
+pub async fn run_agent_job_with_capabilities(
+    config: &Config,
+    capabilities: &crate::composition::RuntimeCapabilities,
+    security: &SecurityPolicy,
+    agent_alias: &str,
+    job: &CronJob,
+) -> (bool, String) {
+    // A public entry point that runs a model turn asks the stop itself: it
+    // does not go through the attempt loop that asks for the scheduler.
+    if let Err(denied) = stop_refusal(job) {
+        return (false, denied.to_string());
+    }
+    run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None).await
 }
 
 async fn run_agent_job_inner(
@@ -2449,6 +2583,100 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn a_manual_trigger_the_stop_refuses_reports_it_and_records_an_error_run() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["touch".into()];
+        let marker = config.data_dir.join("manual-ran.flag");
+        let job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("manual-refused".into()),
+            Schedule::Cron {
+                expr: "*/5 * * * *".into(),
+                tz: None,
+            },
+            &format!("touch {}", marker.display()),
+            None,
+            true,
+        )
+        .expect("test job should be persisted");
+
+        let gate = crate::test_gates::WorkDeniedAfter::all();
+        let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            Box::pin(run_manual_job(
+                &config,
+                &job,
+                CronDeliveryContext::RpcManual,
+                &None,
+            )),
+        )
+        .await;
+
+        assert!(!result.success, "{}", result.output);
+        assert_eq!(result.status, "error");
+        assert!(
+            result.output.contains("refused by test gate"),
+            "the operator is told why: {}",
+            result.output
+        );
+        assert!(!marker.exists(), "the refused job must not run");
+
+        let runs = cron::list_runs(&config, &job.id, 10).expect("run history should list");
+        assert_eq!(runs.len(), 1, "an explicit request leaves one history row");
+        assert_eq!(runs[0].status, "error");
+    }
+
+    #[tokio::test]
+    async fn a_manual_trigger_the_stop_refuses_leaves_a_one_shot_job_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["touch".into()];
+        let marker = config.data_dir.join("one-shot-ran.flag");
+        let job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("one-shot-refused".into()),
+            Schedule::At {
+                at: Utc::now() + ChronoDuration::hours(1),
+            },
+            &format!("touch {}", marker.display()),
+            None,
+            true,
+        )
+        .expect("test job should be persisted");
+
+        let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            Box::pin(run_manual_job(
+                &config,
+                &job,
+                CronDeliveryContext::RpcManual,
+                &None,
+            )),
+        )
+        .await;
+
+        assert!(!result.success, "{}", result.output);
+        assert!(!marker.exists(), "the refused job must not run");
+        let after = cron::get_job(&config, &job.id).expect("the one-shot job is still stored");
+        assert!(
+            after.enabled,
+            "an explicit trigger the stop refuses must not disable a one-shot job"
+        );
+    }
+
+    #[tokio::test]
     async fn run_manual_job_records_but_does_not_broadcast_a_quiet_result() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
@@ -2795,6 +3023,74 @@ mod tests {
         .await;
         assert!(success);
         assert!(output.contains("recovered"));
+    }
+
+    #[tokio::test]
+    async fn shell_job_is_refused_while_the_shell_tool_is_frozen() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.reliability.scheduler_retries = 2;
+        config.reliability.provider_backoff_ms = 1;
+        let security = test_security(&config);
+        let marker = config.data_dir.join("ran.flag");
+        let job = test_job(&format!("touch {}", marker.display()));
+
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
+            Arc::new(crate::test_gates::FrozenTools::named(&["shell"]));
+        let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            Box::pin(execute_job_with_retry(
+                &config,
+                &security,
+                "test-agent",
+                &job,
+                None,
+                false,
+                None,
+                None,
+            )),
+        )
+        .await;
+        assert!(!success, "{output}");
+        assert!(output.contains("frozen by test gate"), "{output}");
+        assert!(
+            !marker.exists(),
+            "a frozen shell tool must also stop the scheduled shell job"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_job_is_refused_while_the_dispatch_gate_denies_work() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.reliability.scheduler_retries = 2;
+        config.reliability.provider_backoff_ms = 1;
+        let security = test_security(&config);
+        let marker = config.data_dir.join("ran.flag");
+        let job = test_job(&format!("touch {}", marker.display()));
+
+        let gate = crate::test_gates::WorkDeniedAfter::all();
+        let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            Box::pin(execute_job_with_retry(
+                &config,
+                &security,
+                "test-agent",
+                &job,
+                None,
+                false,
+                None,
+                None,
+            )),
+        )
+        .await;
+        assert!(!success, "{output}");
+        assert!(output.contains("scheduled shell job"), "{output}");
+        assert!(output.contains("refused by test gate"), "{output}");
+        assert!(
+            !marker.exists(),
+            "the job command must not run while the gate denies work"
+        );
     }
 
     #[tokio::test]
@@ -3150,6 +3446,47 @@ mod tests {
         server.abort();
     }
 
+    /// The public entry point that runs a model turn asks the stop itself.
+    #[tokio::test]
+    async fn run_agent_job_with_capabilities_is_refused_by_the_stop() {
+        use crate::composition::test_support::{
+            NoTools, RecordingMemory, RecordingProviders, recording_capabilities,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.prompt = Some("Say hello".into());
+        let security = test_security(&config);
+        let providers = Arc::new(RecordingProviders::default());
+        let capabilities = recording_capabilities(
+            Arc::clone(&providers),
+            Arc::new(RecordingMemory::default()),
+            Arc::new(NoTools),
+        );
+
+        let gate = crate::test_gates::WorkDeniedAfter::all();
+        let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            Box::pin(run_agent_job_with_capabilities(
+                &config,
+                &capabilities,
+                &security,
+                TEST_AGENT,
+                &job,
+            )),
+        )
+        .await;
+
+        assert!(!success, "{output}");
+        assert!(output.contains("scheduled agent job"), "{output}");
+        assert!(
+            providers.seen.lock().is_empty(),
+            "a refused job must not reach the provider"
+        );
+    }
+
     #[tokio::test]
     async fn run_agent_job_serves_the_job_from_supplied_capabilities() {
         use crate::composition::test_support::{
@@ -3450,12 +3787,418 @@ mod tests {
             "closed-cron",
             Some(admission),
         )
-        .await;
+        .await
+        .expect("an admission failure is a result, not a deferral");
         assert!(!success);
         assert!(output.contains("lifecycle generation is closing"));
         assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
         assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
         release_job(&config, &job.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shell_job_the_stop_refuses_is_deferred_not_consumed() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let at = Utc::now() + ChronoDuration::hours(1);
+        let job = cron::add_shell_job(
+            &config,
+            TEST_AGENT,
+            None,
+            Schedule::At { at },
+            "echo deferred",
+        )
+        .unwrap();
+        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+
+        let gate = crate::test_gates::WorkDeniedAfter::all();
+        let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            execute_and_persist_job(
+                &config,
+                &test_security(&config),
+                TEST_AGENT,
+                &job,
+                "stopped-cron",
+                None,
+            ),
+        )
+        .await;
+
+        assert!(
+            result.is_none(),
+            "a deferred job is not a result: {result:?}"
+        );
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        let after = cron::get_job(&config, &job.id).unwrap();
+        assert!(after.enabled, "a refused one-shot job must stay enabled");
+        assert!(after.last_status.is_none());
+        assert!(
+            claim_job(&config, &job.id, Utc::now()).unwrap(),
+            "the in-flight lock must be released so the job is claimable again"
+        );
+        release_job(&config, &job.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_agent_job_the_stop_refuses_is_deferred_not_consumed() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let at = Utc::now() + ChronoDuration::hours(1);
+        let job = cron::add_agent_job(
+            &config,
+            TEST_AGENT,
+            Some("deferred".into()),
+            Schedule::At { at },
+            "Hello",
+            SessionTarget::Isolated,
+            None,
+            None,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+
+        let gate = crate::test_gates::WorkDeniedAfter::all();
+        let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            execute_and_persist_job(
+                &config,
+                &test_security(&config),
+                TEST_AGENT,
+                &job,
+                "stopped-cron-agent",
+                None,
+            ),
+        )
+        .await;
+
+        assert!(
+            result.is_none(),
+            "a deferred job is not a result: {result:?}"
+        );
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        let after = cron::get_job(&config, &job.id).unwrap();
+        assert!(after.enabled, "a refused one-shot job must stay enabled");
+        assert!(after.last_status.is_none());
+        assert!(
+            claim_job(&config, &job.id, Utc::now()).unwrap(),
+            "the in-flight lock must be released so the job is claimable again"
+        );
+        release_job(&config, &job.id).unwrap();
+    }
+
+    /// A job the stop refuses is put back at selection, quietly: no run, no
+    /// failure log and no `cron_result` event on every poll for as long as the
+    /// stop lasts.
+    #[tokio::test]
+    async fn a_job_the_stop_refuses_is_released_without_an_event() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let at = Utc::now() + ChronoDuration::hours(1);
+        let job = cron::add_agent_job(
+            &config,
+            TEST_AGENT,
+            Some("quiet".into()),
+            Schedule::At { at },
+            "Hello",
+            SessionTarget::Isolated,
+            None,
+            None,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        // Without an owner the job would be dropped for that reason, and the
+        // test would pass without the stop having anything to do with it.
+        assert!(resolve_owning_agent(&config, &job).is_some());
+        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let events: EventBroadcast = Some(tx);
+        let gate = crate::test_gates::WorkDeniedAfter::all();
+        zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            process_due_jobs(&config, vec![job.clone()], "quiet-cron", &events, None),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "a refused job must not be announced on every poll"
+        );
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        assert!(
+            claim_job(&config, &job.id, Utc::now()).unwrap(),
+            "the refused job must be claimable again on the next poll"
+        );
+        release_job(&config, &job.id).unwrap();
+    }
+
+    fn one_shot_agent_job(config: &Config, name: &str) -> CronJob {
+        cron::add_agent_job(
+            config,
+            TEST_AGENT,
+            Some(name.into()),
+            Schedule::At {
+                at: Utc::now() + ChronoDuration::hours(1),
+            },
+            "Hello",
+            SessionTarget::Isolated,
+            None,
+            None,
+            true,
+            None,
+            true,
+        )
+        .unwrap()
+    }
+
+    /// The first attempt of an agent job is asked of the stop too: before this
+    /// the agent arm of the attempt loop never asked, so a stop engaged after
+    /// the scheduler's own checks started a turn.
+    #[tokio::test]
+    async fn an_agent_attempt_the_stop_refuses_is_a_deferral_not_a_run() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let job = one_shot_agent_job(&config, "attempt-gate");
+
+        let gate = crate::test_gates::WorkDeniedAfter::all();
+        let run = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            Box::pin(run_job_attempts(
+                &config,
+                &test_security(&config),
+                TEST_AGENT,
+                &job,
+                None,
+                false,
+                None,
+                None,
+            )),
+        )
+        .await;
+        match run {
+            JobRun::Stopped(refusal) => {
+                assert!(refusal.contains("scheduled agent job"), "{refusal}");
+            }
+            JobRun::Finished(success, output) => {
+                panic!("a refused first attempt must not run: {success} {output}")
+            }
+        }
+    }
+
+    /// A stop engaged after selection and the early check, at the first
+    /// attempt: nothing ran, so the one-shot job stays enabled, no run is
+    /// recorded, no `cron_result` is announced, and the lock is released.
+    #[tokio::test]
+    async fn a_stop_engaged_before_the_first_attempt_defers_the_job_quietly() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let job = one_shot_agent_job(&config, "late-stop");
+        assert!(resolve_owning_agent(&config, &job).is_some());
+        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let events: EventBroadcast = Some(tx);
+        // Work checks: selection (1), `execute_and_persist_job` (2) pass; the
+        // first attempt (3) is refused.
+        zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::after(2),
+            process_due_jobs(&config, vec![job.clone()], "late-stop-cron", &events, None),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "a deferred job must not be announced as a result"
+        );
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        let after = cron::get_job(&config, &job.id).unwrap();
+        assert!(after.enabled, "a deferred one-shot job must stay enabled");
+        assert!(after.last_status.is_none());
+        assert!(
+            claim_job(&config, &job.id, Utc::now()).unwrap(),
+            "the lock must be released so the job is claimable again"
+        );
+        release_job(&config, &job.id).unwrap();
+    }
+
+    /// A retry refused by the stop is a deferral like a refused first attempt:
+    /// the attempt that ran and failed is not recorded as a finished run. The
+    /// text keeps that attempt's output for a manual trigger, and the refused
+    /// attempt does not run the command again.
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn a_retry_the_stop_refuses_is_a_deferral_that_keeps_the_failed_output() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.reliability.scheduler_retries = 2;
+        config.reliability.provider_backoff_ms = 1;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["sh".into()];
+        let security = test_security(&config);
+        tokio::fs::write(
+            config.data_dir.join("fail-and-count.sh"),
+            "#!/bin/sh\necho ran >> attempts.log\nexit 1\n",
+        )
+        .await
+        .unwrap();
+        let job = test_job("sh ./fail-and-count.sh");
+
+        // Only the first attempt's work check passes.
+        let run = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::after(1),
+            Box::pin(run_job_attempts(
+                &config, &security, TEST_AGENT, &job, None, false, None, None,
+            )),
+        )
+        .await;
+        match run {
+            JobRun::Stopped(text) => {
+                assert!(text.contains("retry not attempted"), "{text}");
+                assert!(text.contains("refused by test gate"), "{text}");
+            }
+            JobRun::Finished(success, output) => {
+                panic!("a refused retry is a deferral, not a finished run: {success} {output}")
+            }
+        }
+        let attempts = std::fs::read_to_string(config.data_dir.join("attempts.log")).unwrap();
+        assert_eq!(attempts.lines().count(), 1, "{attempts}");
+    }
+
+    /// The scheduler side of the same case: a stop engaged during the retry
+    /// backoff leaves a one-shot job enabled with no run, no result and no
+    /// schedule change, and the lock released.
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn a_stop_engaged_during_a_retry_backoff_leaves_the_job_unrecorded() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.reliability.scheduler_retries = 2;
+        config.reliability.provider_backoff_ms = 1;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["sh".into()];
+        tokio::fs::write(
+            config.data_dir.join("fail-and-count.sh"),
+            "#!/bin/sh\necho ran >> attempts.log\nexit 1\n",
+        )
+        .await
+        .unwrap();
+        let at = Utc::now() + ChronoDuration::hours(1);
+        let job = cron::add_shell_job(
+            &config,
+            TEST_AGENT,
+            None,
+            Schedule::At { at },
+            "sh ./fail-and-count.sh",
+        )
+        .unwrap();
+        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+
+        // Work checks: `execute_and_persist_job` (1) and the first attempt (2)
+        // pass; the retry after the backoff (3) is refused.
+        let result = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::after(2),
+            execute_and_persist_job(
+                &config,
+                &test_security(&config),
+                TEST_AGENT,
+                &job,
+                "retry-stop-cron",
+                None,
+            ),
+        )
+        .await;
+
+        assert!(
+            result.is_none(),
+            "a deferred job is not a result: {result:?}"
+        );
+        let attempts = std::fs::read_to_string(config.data_dir.join("attempts.log")).unwrap();
+        assert_eq!(attempts.lines().count(), 1, "{attempts}");
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        let after = cron::get_job(&config, &job.id).unwrap();
+        assert!(after.enabled, "a deferred one-shot job must stay enabled");
+        assert!(after.last_status.is_none());
+        assert_eq!(after.next_run, job.next_run, "the schedule must not move");
+        assert!(
+            claim_job(&config, &job.id, Utc::now()).unwrap(),
+            "the in-flight lock must be released so the job is claimable again"
+        );
+        release_job(&config, &job.id).unwrap();
+    }
+
+    /// Jobs the stop refuses must not hold the `max_tasks` slots: with one slot
+    /// and an older shell job under a freeze of `shell`, the newer agent job,
+    /// which the freeze does not refuse, is the one a poll selects.
+    #[tokio::test]
+    async fn a_job_the_stop_refuses_does_not_hold_a_max_tasks_slot() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.scheduler.max_tasks = 1;
+        let first = Utc::now() + ChronoDuration::hours(1);
+        let older_shell = cron::add_shell_job(
+            &config,
+            TEST_AGENT,
+            None,
+            Schedule::At { at: first },
+            "echo older",
+        )
+        .unwrap();
+        let newer_agent = cron::add_agent_job(
+            &config,
+            TEST_AGENT,
+            Some("newer".into()),
+            Schedule::At {
+                at: first + ChronoDuration::hours(1),
+            },
+            "Hello",
+            SessionTarget::Isolated,
+            None,
+            None,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        let later = Utc::now() + ChronoDuration::hours(3);
+
+        // Control: with no stop, the older job takes the single slot.
+        let plain = select_due_jobs(&config, later).unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].id, older_shell.id);
+
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
+            Arc::new(crate::test_gates::FrozenTools::named(&["shell"]));
+        let frozen = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
+            select_due_jobs(&config, later)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            frozen.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+            vec![newer_agent.id.as_str()],
+            "the frozen shell job must not hold the only slot"
+        );
+        // Selection claims nothing: the refused job is untouched.
+        assert!(claim_job(&config, &older_shell.id, Utc::now()).unwrap());
+        release_job(&config, &older_shell.id).unwrap();
     }
 
     #[tokio::test]
