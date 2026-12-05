@@ -37,6 +37,16 @@ cargo web install       # npm install in web/
 3. Update consumers in `web/src/` to match.
 4. `cargo web build` for the final bundle.
 
+## Logic tests
+
+Tests for plain functions sit next to the code they cover and end in `.logic.test.ts`. `npm run test:logic` runs every such file under `src/` with Node's test runner, so a new one runs without being added to `package.json`. A `.logic.test.ts` file, and every module it imports, must therefore load under plain Node with type stripping:
+
+- import other modules at runtime by relative path, with the `.ts` extension (`import type` statements are erased);
+- use the `@/` alias only in `import type` statements;
+- avoid JSX and TypeScript syntax that type stripping can't remove, such as enums and constructor parameter properties.
+
+Tests that need the alias at runtime, JSX, or a DOM stub use another name and run under `jiti`, listed explicitly in a `test:*` script. CI runs `npm run test:logic` in the Web Permission Tests job, with most of the dashboard's other test scripts.
+
 ## CI and release builds
 
 The required CI gate runs `cargo web check` when the dashboard, its toolchain, the Rust crates that own the exported schemas (`zeroclaw-config`, `zeroclaw-gateway`, `zeroclaw-runtime`, and `zeroclaw-sop-graph`), the `xtask` generator, workspace manifests, or this workflow changes. This regenerates the ignored TypeScript client and typechecks the dashboard without producing a bundle. The Rust lint/build/test jobs still use a `web/dist/.gitkeep` placeholder so the gateway crate can compile without the bundle. Producing a release artifact that includes the dashboard is a separate step:
@@ -98,3 +108,92 @@ and `structuredClone()`.
 - Edge 111+
 - Firefox 113+
 - Safari 16.2+
+
+## Browser voice controls
+
+Paired browsers can open **Config → Other → Browser Voice and Audio** to enable microphone and
+speaker controls in chat. Preferences live in the gateway's `devices.db`, on the
+existing paired-device record, and survive page reloads and gateway restarts.
+`GET` and `PUT /api/devices/me/voice` resolve that record from the authenticated
+paired bearer token; the own-device route cannot choose a different device ID. The device selector
+uses `GET/PUT /api/devices/{id}/voice` under the same operator authorization as
+listing/revoking devices. A `PUT` changes only the fields in its body; fields left
+out keep their saved values, so a settings screen that has not reloaded cannot
+revert a change made from another computer. The selected record is distinct from the calling
+browser: chat controls always load their own paired record. Revoking
+or rotating a device removes its preferences along with the existing device
+record. Cookie-only OIDC sessions and unpaired access do not have a paired-device
+identity and cannot use the own-device preference API. Administrator sessions
+may manage registered devices through the operator routes; non-administrators
+are refused. The selector shows each record’s saved voice; choosing/sampling
+available OS voices is performed in that device’s own browser.
+
+Within one dashboard page, split chat panes and the settings preview share
+browser-audio ownership. Manual microphone, speaker and preview clicks show a busy message while
+another pane owns audio; click again after it ends. Only continuous narration
+keeps replies pending and retries after capture or playback ends. Capture end
+or cancellation releases that ownership. Other browser tabs and applications
+are outside this page-local coordination.
+
+Dictation defaults to on-device recognition. It requires HTTPS (or localhost),
+a compatible browser, microphone permission, and an available language pack.
+Downloading a pack requires an explicit action. An unavailable local recognizer
+never silently falls back to a network service. Users can explicitly choose the
+browser-service mode, which may send microphone audio to the browser provider.
+The gateway does not receive microphone audio; final transcriptions enter the
+message draft. By default, 15 seconds of silence after recognized speech sends
+that draft automatically. The shared timeout is adjustable in Browser voice and
+audio settings; set it to `0` for manual-only sending. Click the microphone again
+to stop dictation and review the draft, or use Send to submit it manually.
+Stopping dictation manually cancels its pending automatic send. Empty capture is
+never submitted, and hiding or leaving the conversation cancels capture.
+
+Reading uses a voice reported by the browser. The selector identifies local and
+online voices; availability can change with the OS or browser. No particular
+voice or gender is guaranteed. Click the speaker to read the latest assistant
+reply or stop active reading. Hold it to enable continuous reading; click again
+to disable it. Shift+Enter on the focused speaker toggles continuous reading.
+This chat-scoped override does not alter the saved automatic-reading default.
+Automatic reading excludes historical hydration, tool output, and reasoning.
+Capture and playback stop when their chat closes, changes session, or becomes
+hidden. Permissions Policy allows microphone and on-device speech recognition
+only for the gateway origin; user microphone consent remains required.
+
+History materialized into chat bubbles is marked at the hydration boundary, so
+reconnection cannot make regenerated message IDs look like new live answers.
+Returning to a browser tab/window reloads voice preferences from the gateway;
+controls remain inactive until that read succeeds. Other tabs also receive an
+invalidation-only BroadcastChannel notification and fetch their own record.
+No browser preference store
+or cross-tab copy becomes an additional source of truth. Device-registry schema
+and I/O failures are returned to gateway startup with context instead of panicking.
+
+## Prompt in the chat URL
+
+A link to an agent's chat can carry a prompt in a `q` parameter:
+
+```text
+http://127.0.0.1:42617/agent/<alias>?q=<text>
+```
+
+Opening it puts the text in the message box, with the caret after it. Nothing is
+sent until you press Enter or click Send, so a link can fill the box but cannot
+make the agent act. Once the text is in the box, `q` is removed from the address
+bar, and a reload does not add it again.
+
+The text goes into the conversation the link opens, which is the one that agent
+last showed in this browser. `q` is read when the page loads. On the dashboard's
+home page, `q` stays the search filter.
+
+This is what a browser needs to ask an agent from the address bar. Add the
+dashboard as a custom search engine, with `%s` where the browser puts the query:
+
+```text
+http://127.0.0.1:42617/agent/<alias>?q=%s
+```
+
+Give it a keyword such as `zc`. Typing `zc` and a question in the address bar
+then opens the chat with the question ready to send.
+
+The prompt is part of the URL the browser requests. It can stay in the browser's
+history, and a reverse proxy in front of the gateway can log it.

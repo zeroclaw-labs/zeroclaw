@@ -138,16 +138,27 @@ The following built-in capabilities are available when compiled and selected, wh
 | `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise) |
 | `file_write` | Write a file (same path constraint) |
 | `file_edit` | Replace an exact string match in a file with new content |
-| `glob_search` | List files matching a glob pattern within the workspace |
+| `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, or Keenable (no key required; optional key lifts rate limits) |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), or Firecrawl |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
 | `memory_store` | Store a fact, preference, or note in long-term memory |
 | `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). |
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
+
+### Parallel provider
+
+To use [Parallel Unified MCP](https://docs.parallel.ai/integrations/mcp) for
+`web_search_tool`, set `search_provider = "parallel"` under `[web_search]`
+in `config.toml`. ZeroClaw sends queries to Parallel's keyless MCP endpoint,
+where they may be retained and used to train Parallel's models under its
+[Customer Terms](https://parallel.ai/customer-terms) and
+[Privacy Policy](https://parallel.ai/privacy-policy). Searches return source
+links and excerpts. Anonymous access is rate limited and requires no API key or
+MCP bundle. The built-in tool calls only `web_search`.
 
 ### AnySearch provider
 
@@ -166,6 +177,26 @@ ZeroClaw sends it only as a Bearer authorization header; without a key, no
 `Authorization` header is sent. Selecting this provider therefore sends search
 queries to a third-party service even in anonymous mode. It does not change the
 default provider and is not used as an automatic fallback.
+
+### Firecrawl provider
+
+Firecrawl is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "firecrawl"
+firecrawl_api_key = "..."
+```
+
+Search queries, the configured result limit and a fixed `origin` identifier
+(`zeroclaw`) are sent to `https://api.firecrawl.dev/v2/search`. ZeroClaw sends
+the key only as a Bearer authorization header, and the request asks for web
+results only, so each result is a title, URL, and short description like the
+other providers. Use `web_fetch` to read a full page; its optional Firecrawl
+fallback is configured separately under `[web_fetch.firecrawl]` and uses its own
+key. Selecting this provider
+sends search queries to a third-party service. It does not change the default
+provider and is not used as an automatic fallback.
 
 Additional first-party built-ins, included in full but not in minimal:
 
@@ -221,7 +252,7 @@ Register via the runtime's tool factory. See [Developing → Plugin protocol](..
 
 Tool descriptions are [Mozilla Fluent](https://projectfluent.org/) strings: one per tool, localised per locale. This keeps tool descriptions terse in the model's context window while allowing UI localisation.
 
-Source of truth: `crates/zeroclaw-runtime/locales/en/tools.ftl`. Translations are generated and maintained via `cargo fluent fill --locale <code>` (see [Maintainers → Docs & Translations](../maintainers/docs-and-translations.md)).
+Source of truth: `crates/zeroclaw-i18n/locales/en/tools.ftl`. Translations are generated and maintained via `cargo fluent fill --locale <code>` (see [Maintainers → Docs & Translations](../maintainers/docs-and-translations.md)).
 
 ## Risk and approval
 
