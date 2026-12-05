@@ -136,7 +136,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `skills` | `src/skills/**`, `crates/zeroclaw-runtime/src/skills/**` |
 | `tool` | `src/tools/**`, `crates/zeroclaw-tools/src/**` |
 | `tunnel` | `src/tunnel/**`, `crates/zeroclaw-runtime/src/tunnel/**` |
-| `observability` | `src/observability/**`, `crates/zeroclaw-runtime/src/observability/**` |
+| `observability` | `src/observability/**`, `crates/zeroclaw-observability/src/observability/**` |
 | `tests` | `tests/**` |
 | `scripts` | `scripts/**` |
 | `dev` | `dev/**` |
@@ -151,7 +151,7 @@ Scoped path labels do not guarantee a same-prefix base label. Because `pr-path-l
 
 | Label | Matches |
 |---|---|
-| `observability:log` | `crates/zeroclaw-log/src/**`, `crates/zeroclaw-runtime/src/observability/log.rs` |
+| `observability:log` | `crates/zeroclaw-log/src/**`, `crates/zeroclaw-observability/src/observability/log.rs` |
 | `observability:otel` | `otel.rs`, OTel dependency feature regression coverage |
 | `observability:prometheus` | `prometheus.rs` |
 | `runtime:wasm` | first-party WASM plugin host files |
