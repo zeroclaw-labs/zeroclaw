@@ -998,6 +998,10 @@ impl InputBarState {
         // Command-name completion: a single `/token` with no space yet.
         if text.starts_with('/') && !text.contains(' ') {
             let prefix = text.as_str();
+            let exact_match = self
+                .command_registry
+                .command_names()
+                .any(|cmd| cmd == prefix);
             self.autocomplete_target = AutocompleteTarget::Command;
             self.autocomplete_matches = self
                 .command_registry
@@ -1005,7 +1009,7 @@ impl InputBarState {
                 .filter(|cmd| cmd.starts_with(prefix) && *cmd != prefix)
                 .map(str::to_string)
                 .collect();
-            self.finalize_autocomplete();
+            self.finalize_autocomplete(exact_match);
             return;
         }
 
@@ -1037,6 +1041,7 @@ impl InputBarState {
             AutocompleteTarget::ModelProviderArg => &self.provider_catalog,
             AutocompleteTarget::Command => return,
         };
+        let exact_match = catalog.iter().any(|value| value == partial.trim_end());
         let needle = partial.to_ascii_lowercase();
         self.autocomplete_target = target;
         self.autocomplete_matches = catalog
@@ -1045,21 +1050,27 @@ impl InputBarState {
             .filter(|c| c.as_str() != partial)
             .cloned()
             .collect();
-        self.finalize_autocomplete();
+        self.finalize_autocomplete(exact_match);
     }
 
-    /// Shared tail of the autocomplete update: toggle visibility and clamp the
-    /// highlighted index.
-    fn finalize_autocomplete(&mut self) {
+    /// A complete name stays selected in the composer. Longer alternatives
+    /// stay available for Tab, the arrow keys, or the mouse.
+    fn finalize_autocomplete(&mut self, exact_match: bool) {
         self.autocomplete_active = !self.autocomplete_matches.is_empty();
-        if self.autocomplete_active && self.autocomplete_index.is_none() {
-            self.autocomplete_index = Some(0);
-        }
-        if let Some(idx) = self.autocomplete_index
-            && idx >= self.autocomplete_matches.len()
-        {
-            self.autocomplete_index = Some(self.autocomplete_matches.len().saturating_sub(1));
-        }
+        let max = self.autocomplete_matches.len().saturating_sub(1);
+        self.autocomplete_index = (self.autocomplete_active && !exact_match)
+            .then(|| self.autocomplete_index.unwrap_or(0).min(max));
+    }
+
+    fn move_autocomplete_selection(&mut self, up: bool) {
+        let max = self.autocomplete_matches.len().saturating_sub(1);
+        self.autocomplete_index = Some(self.autocomplete_index.map_or(0, |index| {
+            if up {
+                index.saturating_sub(1)
+            } else {
+                (index + 1).min(max)
+            }
+        }));
     }
 
     /// Replace the input's catalog cache for argument autocomplete. Called by
@@ -1157,16 +1168,8 @@ impl InputBarState {
                     }
                 }
             }
-            MouseEventKind::ScrollUp => {
-                if let Some(idx) = self.autocomplete_index {
-                    self.autocomplete_index = Some(idx.saturating_sub(1));
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                if let Some(idx) = self.autocomplete_index {
-                    let max = self.autocomplete_matches.len().saturating_sub(1);
-                    self.autocomplete_index = Some((idx + 1).min(max));
-                }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.move_autocomplete_selection(mouse.kind == MouseEventKind::ScrollUp);
             }
             _ => {}
         }
@@ -1691,26 +1694,20 @@ impl InputBarState {
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::AutocompleteAccept) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index
-                    && idx < self.autocomplete_matches.len()
+                if let Some(choice) = self
+                    .autocomplete_matches
+                    .get(self.autocomplete_index.unwrap_or(0))
+                    .cloned()
                 {
-                    let choice = self.autocomplete_matches[idx].clone();
                     self.apply_autocomplete_choice(&choice);
                     self.dismiss_autocomplete();
                 }
                 return InputBarAction::Consumed;
             }
-            Some(IbWidgetAction::HistoryPrev) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index {
-                    self.autocomplete_index = Some(idx.saturating_sub(1));
-                }
-                return InputBarAction::Consumed;
-            }
-            Some(IbWidgetAction::HistoryNext) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index {
-                    let max = self.autocomplete_matches.len().saturating_sub(1);
-                    self.autocomplete_index = Some((idx + 1).min(max));
-                }
+            Some(IbWidgetAction::HistoryPrev | IbWidgetAction::HistoryNext)
+                if self.autocomplete_active =>
+            {
+                self.move_autocomplete_selection(action == Some(IbWidgetAction::HistoryPrev));
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::Submit) if self.autocomplete_active => {
@@ -4145,13 +4142,62 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_command_returns_open_action() {
+    fn enter_submits_complete_names_instead_of_longer_completions() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
         let mut bar = input_bar_with_shared_commands();
-        bar.insert_text("/model");
-        assert!(matches!(
-            bar.handle_enter(),
-            InputBarAction::OpenModelPicker
-        ));
+        bar.set_model_catalog(
+            "openai.default".into(),
+            vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+        );
+        bar.set_provider_catalog(vec!["local".into(), "local.proxy".into()]);
+
+        for command in [
+            "/model",
+            "/model gpt-4o",
+            "/model-provider local",
+            "/attach",
+        ] {
+            for c in command.chars() {
+                assert!(matches!(
+                    bar.handle_key(KeyEvent::from(KeyCode::Char(c))),
+                    InputBarAction::Consumed
+                ));
+            }
+            let action = bar.handle_key(KeyEvent::from(KeyCode::Enter));
+            match command {
+                "/model" => assert!(matches!(action, InputBarAction::OpenModelPicker)),
+                "/model gpt-4o" => {
+                    assert!(matches!(action, InputBarAction::SetModel(value) if value == "gpt-4o"));
+                }
+                "/model-provider local" => {
+                    assert!(
+                        matches!(action, InputBarAction::SetModelProvider(value) if value == "local")
+                    );
+                }
+                "/attach" => assert!(bar.has_file_explorer()),
+                _ => unreachable!(),
+            }
+            assert_eq!(bar.input(), "", "{command} should submit in one keystroke");
+        }
+
+        let mut bar = input_bar_with_shared_commands();
+        bar.set_model_catalog(
+            "openai.default".into(),
+            vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+        );
+        for selection in [KeyCode::Tab, KeyCode::Down] {
+            bar.insert_text("/model gpt-4o");
+            assert!(bar.autocomplete_active);
+            assert_eq!(bar.autocomplete_index, None);
+            bar.handle_key(KeyEvent::from(selection));
+            assert!(matches!(
+                bar.handle_key(KeyEvent::from(KeyCode::Enter)),
+                InputBarAction::SetModel(value) if value == "gpt-4o-mini"
+            ));
+        }
     }
 
     #[test]
