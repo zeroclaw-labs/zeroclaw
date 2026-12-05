@@ -882,7 +882,7 @@ mod tests {
         assert!(map.resolve_result(
             "req-error",
             "sess-1",
-            Err(anyhow::anyhow!("approval capture failed")),
+            Err(anyhow::Error::msg("approval capture failed")),
         ));
         assert_eq!(
             rx.try_recv().unwrap().unwrap_err().to_string(),
