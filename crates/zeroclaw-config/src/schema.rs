@@ -103,6 +103,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "transcription.assemblyai",
     "transcription.google",
     "transcription.local_whisper",
+    "transcription.custom",
 ];
 
 const SUPPORTED_PROXY_SERVICE_SELECTORS: &[&str] = &[
@@ -6934,6 +6935,9 @@ impl TranscriptionEndpoint for LocalWhisperTranscriptionEndpoint {
 pub struct LocalWhisperTranscriptionProviderConfig {
     /// Endpoint URL, e.g. `"http://10.10.0.1:8001/v1/transcribe"`.
     pub uri: String,
+    /// Optional live PCM transcription endpoint. Remote endpoints must use WSS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_uri: Option<String>,
     /// Bearer token for endpoint authentication. Omit for unauthenticated
     /// local endpoints.
     #[serde(default)]
@@ -6977,10 +6981,25 @@ pub struct LocalWhisperTranscriptionProviderConfig {
 // bridges those fields into `LocalWhisperProvider::from_config`, which still
 // rejects zero for both fields. Defaults here mirror `LocalWhisperConfig` so
 // scaffolded entries load without operator intervention.
+/// A configured live ASR endpoint may use plaintext only on loopback.
+pub fn live_transcription_url_allowed(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|url| {
+        let has_host = url.host_str().is_some_and(|host| {
+            url.scheme() == "wss"
+                || (url.scheme() == "ws" && matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+        });
+        has_host
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
+}
+
 impl Default for LocalWhisperTranscriptionProviderConfig {
     fn default() -> Self {
         Self {
             uri: String::new(),
+            stream_uri: None,
             bearer_token: None,
             language: None,
             model: None,
@@ -12849,7 +12868,6 @@ pub type ProxiedWsStream = tokio_tungstenite::WebSocketStream<BoxedIo>;
 /// Resolve the effective proxy URL for a WebSocket connection to the
 /// given `ws_url`, taking into account the per-channel `proxy_url`
 /// override, the runtime proxy config, scope and no_proxy list.
-#[cfg(feature = "ws-transport")]
 fn resolve_ws_proxy_url(
     service_key: &str,
     ws_url: &str,
@@ -12903,6 +12921,14 @@ fn resolve_ws_proxy_url(
         normalize_proxy_url_option(cfg.http_proxy.as_deref())
     };
     preferred.or_else(|| normalize_proxy_url_option(cfg.all_proxy.as_deref()))
+}
+
+/// Whether a direct WebSocket would disregard an applicable proxy.
+pub fn websocket_requires_proxy(service_key: &str, uri: &str) -> bool {
+    resolve_ws_proxy_url(service_key, uri, None).is_some()
+        || uri
+            .strip_prefix("ws")
+            .is_some_and(|suffix| environment_proxy_for_url(&format!("http{suffix}")).is_some())
 }
 
 /// Connect a WebSocket through the configured proxy (if any).
@@ -25386,6 +25412,20 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         validate_memory_rerank_config(&self.memory)?;
         self.cost.rates.validate()?;
+
+        for (family, alias, provider) in self.providers.transcription.compatible_endpoints() {
+            if provider
+                .stream_uri
+                .as_deref()
+                .is_some_and(|uri| !live_transcription_url_allowed(uri))
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("providers.transcription.{family}.{alias}.stream_uri"),
+                    "Use a WSS endpoint or a loopback WS endpoint without user info or a fragment"
+                );
+            }
+        }
 
         for (profile_alias, profile) in &self.runtime_profiles {
             if profile.max_execution_tree_iterations == Some(0) {
@@ -42353,6 +42393,7 @@ api_token = "tok"
             "transcription.assemblyai",
             "transcription.google",
             "transcription.local_whisper",
+            "transcription.custom",
             "transcription.*",
         ] {
             proxy.services = vec![selector.to_string()];
@@ -51936,6 +51977,7 @@ api_key = "op://zeroclaw/provider/openai-api-key"
             assemblyai: std::iter::once(("a".to_string(), Default::default())).collect(),
             google: std::iter::once(("a".to_string(), Default::default())).collect(),
             local_whisper: std::iter::once(("a".to_string(), Default::default())).collect(),
+            custom: std::iter::once(("a".to_string(), Default::default())).collect(),
         })
         .unwrap();
         let mut tr_fields: Vec<&str> = tr.as_table().unwrap().keys().map(String::as_str).collect();
