@@ -8,14 +8,14 @@ bot creation through the first authorized conversation.
 
 Telegram setup has separate sources of truth. The channel block owns the
 Telegram connection, the agent block owns routing, peer groups own sender
-authorization, and the optional `trusted_groups` list adds group-level
+authorization, and the optional `trusted_groups` list adds group- or topic-level
 admission:
 
 ```mermaid
 flowchart LR
     T["channels.telegram.home<br/>token and channel behavior"] --> C["TelegramChannel<br/>alias = home"]
     P["matching peer groups<br/>authorized Telegram identities"] --> C
-    TG["channels.telegram.home.trusted_groups<br/>trusted group chat IDs"] --> C
+    TG["channels.telegram.home.trusted_groups<br/>trusted group or topic scopes"] --> C
     G["Telegram Bot API<br/>getUpdates long poll"] --> C
     C -->|"authorized ChannelMessage"| R["AgentRouter"]
     A["agents.primary<br/>channels includes telegram.home"] --> R
@@ -31,8 +31,8 @@ sender's numeric Telegram user ID or username, then hands an authorized
 There is no `allowed_users` field under `[channels.telegram.<alias>]`.
 Sender authorization lives in [Peer Groups](./peer-groups.md); that page is the
 canonical reference for peer-group fields, matching, and multi-agent behavior.
-Telegram also supports an opt-in group-level grant, `trusted_groups`, described
-below.
+Telegram also supports an opt-in group- or topic-level grant,
+`trusted_groups`, described below.
 
 ## 1. Create a Telegram bot
 
@@ -163,32 +163,49 @@ channel instance. This includes a wildcard peer group.
 
 ### Trust every member of a group
 
-`trusted_groups` is a group-level grant: messages from a listed group or
-supergroup are accepted from **any** member, even when that sender has no
-peer-group entry. It is additive, not a restriction: groups absent from the
-list keep using the normal sender allowlist.
+`trusted_groups` is a group- or topic-level grant: messages from a listed group
+or supergroup are accepted from **any** member, even when that sender has no
+peer-group entry. It is additive, not a restriction: groups and topics absent
+from the list keep using the normal sender allowlist, and peer-authorized
+senders keep their existing access.
 
 ```toml
 [channels.telegram.home]
-trusted_groups = ["-1001234567890", "-1009876543210"]
+trusted_groups = [
+  "-1001234567890",     # whole group: every topic and the general chat
+  "-1009876543210:42",  # topic 42 only in another supergroup
+]
 ```
 
-Entries must be negative numeric Telegram group/supergroup `chat.id` values.
-User IDs, usernames, and positive IDs are rejected by config validation. The
-grant applies to text, voice, attachments, and media groups; direct messages
-are unaffected. `trusted_groups` does not count as a peer grant for startup
-pairing, so DM pairing behavior is unchanged.
+A plain entry is a negative numeric group/supergroup `chat.id` and grants every
+message in that group. An entry with one `:` is `<chat_id>:<thread_id>` and
+grants only the exact forum topic, where `thread_id` is the positive numeric
+`message_thread_id`. Topic entries require `is_topic_message = true`; a general
+chat message without a thread, and an ordinary reply-thread that only carries
+`message_thread_id`, is not covered by a topic entry. Use the whole-group entry
+when the general chat or every topic should be trusted. User IDs, usernames,
+positive chat IDs, wildcards, and entries with more than one `:` are rejected by
+config validation.
+
+The grant applies to text, voice, attachments, and media groups; direct messages
+are unaffected. A media group must keep one chat, sender, and topic, so an album
+cannot mix messages from different topics. `trusted_groups` does not count as a
+peer grant for startup pairing, so DM pairing behavior is unchanged.
 
 `trusted_groups` does **not** bypass `mention_only`, and `ignore` deny entries
-still win. It also does not grant approval authority: a trusted-group member
-can talk to the agent, but operations that require approval must still be
-approved by a sender authorized through peer groups in the same chat.
+still win. It also does not grant approval authority: a trusted-group or
+trusted-topic member can talk to the agent, but operations that require approval
+must still be approved by a sender authorized through peer groups in the same
+chat. The non-approval model picker follows the grant, but only in the same
+topic.
 
 > [!CAUTION]
-> Every member of a trusted group can drive the agent and any tools its risk
-> profile permits. Enable it only for groups whose membership you control, and
-> consider `mention_only = true` plus a restricted agent/tool profile. There is
-> no wildcard in this version; list each group explicitly.
+> Every member of a trusted group or topic can drive the agent and any tools its
+> risk profile permits. A topic is not a separate membership list: anyone who
+> can write in that topic gets access. Enable it only for groups and topics
+> whose membership you control, and consider `mention_only = true` plus a
+> restricted agent/tool profile. There is no wildcard in this version; list each
+> group or topic explicitly.
 
 ### What an unauthorized sender is told
 
@@ -363,7 +380,7 @@ logging is enabled, events are also written under the install directory at
 | The bot still asks for operator approval after `bind-telegram` | The running foreground process has not reloaded, or the identity was bound to the wrong alias. Restart it and verify the `--alias` value. |
 | The bot is silent | Confirm `enabled = true`, confirm an enabled agent owns `telegram.<alias>`, run `zeroclaw channel doctor`, then inspect logs. |
 | `Telegram polling conflict (409)` | More than one process is using the same bot token. Stop the duplicate daemon or channel process. |
-| Group messages are ignored | With `mention_only = true`, mention the bot or reply directly to one of its messages. If the sender has no peer-group entry, add the group's negative `chat.id` to `channels.telegram.<alias>.trusted_groups` or authorize the sender. Direct messages are still processed. |
+| Group messages are ignored | With `mention_only = true`, mention the bot or reply directly to one of its messages. If the sender has no peer-group entry, add the group's negative `chat.id` (or one topic as `<chat_id>:<thread_id>`) to `channels.telegram.<alias>.trusted_groups` or authorize the sender. Direct messages are still processed. |
 | Draft edits report `Too Many Requests` | Increase `channels.telegram.<alias>.draft_update_interval_ms` or disable streaming. |
 | Teammates in one group or forum topic do not see each other's context | Group sessions are keyed per sender by default. Set `channels.telegram.<alias>.per_user_session = false` to share one session per chat (and per forum topic, when present). The shared session shares its controls: any member's `/new` resets the conversation for the whole group/topic, and a session-level `/model` override applies to every member, while `/stop` stays personal to each sender. Direct messages are unaffected. |
 
