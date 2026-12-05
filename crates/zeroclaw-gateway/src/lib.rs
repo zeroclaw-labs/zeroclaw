@@ -5170,16 +5170,33 @@ async fn process_whatsapp_message(
         else {
             continue;
         };
-        if wa
+        let resolved = wa
             .resolve_pending_approval(
                 &token,
                 response,
                 msg.sender.as_str(),
                 msg.reply_target.as_str(),
             )
-            .await
-        {
-            handled_approval_messages.insert(msg.id.clone());
+            .await;
+        match resolved {
+            Ok(true) => {
+                handled_approval_messages.insert(msg.id.clone());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // The original approval waiter receives this capture error.
+                // Consume this reply and finish the verified batch: retrying
+                // an already partially handled batch could dispatch an earlier
+                // consumed approval token as ordinary conversation.
+                handled_approval_messages.insert(msg.id.clone());
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                    "WhatsApp: approval reply capture failed"
+                );
+            }
         }
     }
     verified.retain(|msg| !handled_approval_messages.contains(&msg.id));
@@ -16783,7 +16800,10 @@ data: [DONE]\n\n";
         ))
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(decision.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            decision.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             gateway_chat_dispatch_captures_for_test()
                 .iter()

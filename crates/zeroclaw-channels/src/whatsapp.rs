@@ -9,7 +9,9 @@ use zeroclaw_api::channel::{
 };
 
 struct PendingApproval {
-    sender: oneshot::Sender<ChannelApprovalResponse>,
+    sender: oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
+    registration_id: uuid::Uuid,
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
     alias: String,
     destination: String,
 }
@@ -28,13 +30,15 @@ pub async fn register_pending_approval_for_test(
     token: &str,
     alias: &str,
     destination: &str,
-) -> oneshot::Receiver<ChannelApprovalResponse> {
+) -> oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
     use std::collections::hash_map::Entry;
 
     let (sender, receiver) = oneshot::channel();
     match PENDING_APPROVALS.lock().await.entry(token.to_string()) {
         Entry::Vacant(entry) => {
             entry.insert(PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                audit: None,
                 sender,
                 alias: alias.to_string(),
                 destination: WhatsAppChannel::canonical_approval_destination(destination),
@@ -45,97 +49,17 @@ pub async fn register_pending_approval_for_test(
     receiver
 }
 
-/// Removes a parked approval token when the requesting future goes away.
-///
-/// `request_approval_attributed` registers a token in [`PENDING_APPROVALS`]
-/// before it does anything else, and the token is a bearer credential for a
-/// tool-call decision. The entry binds that token to its channel alias and
-/// destination, and an entry left behind stays resolvable by that approver for
-/// the lifetime of the process. The map is process-global, so it is not bounded
-/// by a channel instance either.
-///
-/// Three exits can leave one behind, and none is exotic.
-///
-/// The send is the first thing after registration, so a transient send failure
-/// propagates out with the entry already in the map and nothing later in the
-/// function runs. That one needs no cancellation at all to reach.
-///
-/// The other two are cancellation. Every explicit cleanup lives inside the async
-/// body, so none of it runs if the future is dropped, which a caller-side
-/// timeout or a shutdown both do. `Drop` is the only hook that survives that,
-/// which is why the entry's lifetime is tied to a guard rather than to any code
-/// path.
-///
-/// The guard is disarmed once a decision has been taken through a normal path,
-/// so the existing removals still own their cleanup and nothing is removed
-/// twice. [`remove_pending_and_disarm`] holds the ordering that makes the
-/// disarm safe.
-struct PendingApprovalGuard {
-    token: Option<String>,
-}
-
-impl PendingApprovalGuard {
-    fn new(token: String) -> Self {
-        Self { token: Some(token) }
-    }
-
-    /// The decision was taken through a normal path; stop guarding.
-    fn disarm(&mut self) {
-        self.token = None;
+impl crate::approval::ApprovalRegistration for PendingApproval {
+    fn registration_id(&self) -> uuid::Uuid {
+        self.registration_id
     }
 }
 
-impl Drop for PendingApprovalGuard {
-    fn drop(&mut self) {
-        let Some(token) = self.token.take() else {
-            return;
-        };
-        // `Drop` is not async, and blocking here would stall whichever runtime
-        // thread is unwinding. Spawn the removal instead. That makes cleanup
-        // asynchronous rather than immediate, and the delay is scheduler
-        // dependent rather than bounded, so the honest guarantee is eventual
-        // removal and not prompt removal. What is not weakened by the delay is
-        // the decision itself: a reply arriving inside that window still finds a
-        // receiver whose sender was dropped with this future, so it cannot be
-        // reported as an accepted decision.
-        zeroclaw_spawn::spawn!(async move {
-            PENDING_APPROVALS.lock().await.remove(&token);
-        });
-    }
-}
+type PendingApprovalGuard = crate::approval::PendingApprovalGuard<PendingApproval>;
 
-/// Removes a parked token and then disarms its guard, in that order.
-///
-/// The ordering is the whole point of the helper. Disarming first leaves a
-/// window: acquiring the map lock is an await, so a request future cancelled
-/// while waiting for it drops a guard that is already unarmed, and the removal
-/// below never runs. The entry survives, which is the exact leak this guard
-/// exists to close. Removing first and disarming afterwards means a
-/// cancellation anywhere inside here still drops an *armed* guard, whose `Drop`
-/// completes the removal.
-///
-/// Both runtime-deny arms call this, and the cancellation regression drives
-/// this same function rather than a copy of it, so the test covers the
-/// production path.
-async fn remove_pending_and_disarm(token: &str, guard: &mut PendingApprovalGuard) {
-    let mut map = PENDING_APPROVALS.lock().await;
-    map.remove(token);
-    guard.disarm();
-}
-
-/// Registers an approval token, waits for the operator, and cleans up after
-/// itself however it leaves.
-///
-/// The send is a parameter so this whole lifecycle can be driven without a live
-/// Meta endpoint. `request_approval_attributed` is a thin wrapper that supplies
-/// the real one, so every ownership transition here happens in the code
-/// production runs rather than in a copy of it: a regression that moved the
-/// guard after the send, dropped it, or changed a cleanup arm would fail.
-///
-/// Registration happens first, then the guard is armed, and only then is
-/// anything sent. That order matters because the send is the first thing that
-/// can leave the function, and it leaves through `?` with the entry already in
-/// the map.
+/// Run prompt delivery and the original typed reply receiver under one
+/// registration-bound cancellation guard. The injected sender lets tests
+/// exercise the production lifecycle without a live Meta account.
 async fn run_approval_lifecycle<F, Fut>(
     token: String,
     alias: &str,
@@ -147,25 +71,25 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    let (tx_approval, rx_approval) = oneshot::channel();
+    let (tx_approval, mut rx_approval) = oneshot::channel();
+    let mut guard = PendingApprovalGuard::register(
+        Arc::clone(&PENDING_APPROVALS),
+        token,
+        PendingApproval {
+            sender: tx_approval,
+            registration_id: uuid::Uuid::new_v4(),
+            audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+            alias: alias.to_string(),
+            destination: WhatsAppChannel::canonical_approval_destination(destination),
+        },
+    )
+    .await?;
+    match zeroclaw_kernel::approval_gate::await_approval_prompt_send(send(), &mut rx_approval)
+        .await?
     {
-        let mut map = PENDING_APPROVALS.lock().await;
-        map.insert(
-            token.clone(),
-            PendingApproval {
-                sender: tx_approval,
-                alias: alias.to_string(),
-                destination: WhatsAppChannel::canonical_approval_destination(destination),
-            },
-        );
+        zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(()) => {}
+        zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => return Ok(reply),
     }
-    // Armed immediately after registration rather than later, because the send
-    // below is the first thing that can leave the function.
-    let mut guard = PendingApprovalGuard::new(token.clone());
-
-    // The `?` here is what orphans a live token: it returns with the entry
-    // already registered, and no cleanup below it runs. The guard covers it.
-    send().await?;
 
     let timeout = std::time::Duration::from_secs(approval_timeout_secs);
     // Only a real token-echo reply is an operator decision; the dropped-sender
@@ -177,17 +101,17 @@ where
             // Nothing awaits between here and the disarm, so there is no
             // cancellation window to cover.
             guard.disarm();
-            zeroclaw_api::channel::AttributedApprovalResponse::operator(response)
+            response?
         }
         Ok(Err(_)) => {
-            remove_pending_and_disarm(&token, &mut guard).await;
+            guard.remove().await;
             zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                 ChannelApprovalResponse::Deny,
                 zeroclaw_api::channel::ApprovalSource::Unreachable,
             )
         }
         Err(_) => {
-            remove_pending_and_disarm(&token, &mut guard).await;
+            guard.remove().await;
             zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                 ChannelApprovalResponse::Deny,
                 zeroclaw_api::channel::ApprovalSource::TimedOut,
@@ -311,27 +235,65 @@ impl WhatsAppChannel {
         response: ChannelApprovalResponse,
         responder: &str,
         reply_target: &str,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
+        use crate::approval::{ApprovalReplySink, PendingApprovalReply};
         let responder = Self::canonical_approval_destination(responder);
         let reply_target = Self::canonical_approval_destination(reply_target);
+        let reply = PendingApprovalReply {
+            token,
+            registration_id: None,
+            response,
+            actor: crate::approval::reply_actor(self, &responder),
+            destination: &reply_target,
+        };
         let mut approvals = PENDING_APPROVALS.lock().await;
         let Some(pending) = approvals.get(token) else {
-            return false;
+            return Ok(false);
         };
-        if pending.alias != self.alias
-            || pending.destination != responder
-            || pending.destination != reply_target
-            || !self.is_number_allowed(&responder)
-        {
-            return true;
+        let allowed = pending.alias == self.alias
+            && pending.destination == responder
+            && pending.destination == reply_target
+            && self.is_number_allowed(&responder);
+        if !allowed {
+            let audit = pending.audit.clone();
+            let registration_id = pending.registration_id;
+            drop(approvals);
+            if let Some(audit) = audit
+                && let Err(error) = audit
+                    .record_approval_reply_rejected(
+                        "unauthorized_responder_or_destination".into(),
+                        reply.rejection_evidence(),
+                    )
+                    .await
+            {
+                let (handler_error, waiter_error) =
+                    zeroclaw_api::session_events::capture::share_capture_failure(error);
+                let mut approvals = PENDING_APPROVALS.lock().await;
+                if approvals
+                    .get(token)
+                    .is_some_and(|entry| entry.registration_id == registration_id)
+                    && let Some(entry) = approvals.remove(token)
+                {
+                    let _ = entry.sender.send(Err(waiter_error));
+                }
+                return Err(handler_error);
+            }
+            return Ok(true);
         }
-
         let Some(pending) = approvals.remove(token) else {
-            return false;
+            return Ok(false);
         };
         drop(approvals);
-        let _ = pending.sender.send(response);
-        true
+        crate::approval::deliver_approval_reply(
+            ApprovalReplySink {
+                sender: pending.sender,
+                audit: pending.audit,
+            },
+            reply,
+            || self.is_number_allowed(&responder),
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Set a per-channel proxy URL that overrides the global proxy config.
@@ -3100,8 +3062,12 @@ mod tests {
     const TEST_APPROVAL_ALIAS: &str = "whatsapp_test_alias";
     const TEST_APPROVAL_DESTINATION: &str = "+1234567890";
 
-    fn test_pending_approval(sender: oneshot::Sender<ChannelApprovalResponse>) -> PendingApproval {
+    fn test_pending_approval(
+        sender: oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
+    ) -> PendingApproval {
         PendingApproval {
+            registration_id: uuid::Uuid::new_v4(),
+            audit: None,
             sender,
             alias: TEST_APPROVAL_ALIAS.to_string(),
             destination: TEST_APPROVAL_DESTINATION.to_string(),
@@ -3133,14 +3099,17 @@ mod tests {
         token: &str,
     ) -> (
         PendingApprovalGuard,
-        oneshot::Receiver<ChannelApprovalResponse>,
+        oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult>,
     ) {
         let (tx, rx) = oneshot::channel();
-        PENDING_APPROVALS
-            .lock()
-            .await
-            .insert(token.to_string(), test_pending_approval(tx));
-        (PendingApprovalGuard::new(token.to_string()), rx)
+        let guard = PendingApprovalGuard::register(
+            Arc::clone(&PENDING_APPROVALS),
+            token.to_string(),
+            test_pending_approval(tx),
+        )
+        .await
+        .unwrap();
+        (guard, rx)
     }
 
     /// Wait for the guard's spawned removal rather than assuming it has landed.
@@ -3218,8 +3187,8 @@ mod tests {
     /// Disarming before acquiring that lock made the window real, because the
     /// guard would then drop already-unarmed and the removal never ran.
     ///
-    /// This drives `remove_pending_and_disarm`, which is the function the two
-    /// runtime-deny arms call, and cancels it while it is provably parked on
+    /// This drives the shared guard's `remove`, which the two runtime-deny
+    /// arms call, and cancels it while it is provably parked on
     /// the contended lock. Driving the whole lifecycle here instead was tried
     /// and rejected: there is no way to observe from outside that the spawned
     /// task has reached the lock rather than an earlier await, so the
@@ -3236,7 +3205,7 @@ mod tests {
 
         let task = zeroclaw_spawn::spawn!(async move {
             let mut guard = guard;
-            remove_pending_and_disarm("lockct", &mut guard).await;
+            guard.remove().await;
         });
 
         // Let the task reach the contended lock before cancelling it, so the
@@ -3299,7 +3268,11 @@ mod tests {
             .await
             .remove(token)
             .expect("the lifecycle must register before a reply can resolve it");
-        let _ = pending.sender.send(ChannelApprovalResponse::Approve);
+        let _ = pending.sender.send(Ok(
+            zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Approve,
+            ),
+        ));
 
         let attributed = task
             .await
@@ -3348,7 +3321,11 @@ mod tests {
         // The reply handler takes the sender out and resolves the request. The
         // success arm touches no lock, so the lifecycle still completes here.
         let pending = map.remove(token).expect("registered");
-        let _ = pending.sender.send(ChannelApprovalResponse::Approve);
+        let _ = pending.sender.send(Ok(
+            zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Approve,
+            ),
+        ));
         let _ = task.await.expect("task").expect("lifecycle");
 
         // A later request reuses the same six-character token.
@@ -3437,7 +3414,7 @@ mod tests {
             Arc::new(|| vec!["+1234567890".into()]),
         );
 
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
         {
             let mut map = PENDING_APPROVALS.lock().await;
             map.insert("test_share_tok".to_string(), test_pending_approval(tx));
@@ -3483,7 +3460,8 @@ mod tests {
         assert!(
             wrong_alias
                 .resolve_pending_approval(token, ChannelApprovalResponse::Approve, "+111", "+111",)
-                .await,
+                .await
+                .unwrap(),
             "a known token from the wrong alias must be suppressed"
         );
         assert!(PENDING_APPROVALS.lock().await.contains_key(token));
@@ -3491,7 +3469,8 @@ mod tests {
         assert!(
             correct
                 .resolve_pending_approval(token, ChannelApprovalResponse::Approve, "+222", "+222",)
-                .await,
+                .await
+                .unwrap(),
             "a known token from the wrong destination must be suppressed"
         );
         assert!(PENDING_APPROVALS.lock().await.contains_key(token));
@@ -3500,6 +3479,7 @@ mod tests {
             correct
                 .resolve_pending_approval(token, ChannelApprovalResponse::Approve, "111", "+111",)
                 .await
+                .unwrap()
         );
         let attributed = task.await.expect("task").expect("approval lifecycle");
         assert_eq!(attributed.response, ChannelApprovalResponse::Approve);
@@ -3508,6 +3488,94 @@ mod tests {
             zeroclaw_api::channel::ApprovalSource::Operator
         );
         assert!(!PENDING_APPROVALS.lock().await.contains_key(token));
+    }
+
+    #[tokio::test]
+    async fn approval_capture_precedes_early_reply_and_propagates_failures() {
+        use crate::approval::test_support::Audit;
+        use zeroclaw_api::session_events::capture::{is_capture_stopped, scope_tool_preparation};
+
+        for case in ["delivered", "revoked", "append_failed", "rejection_failed"] {
+            let token = format!("cloud_capture_{case}");
+            let peers = Arc::new(parking_lot::RwLock::new(vec!["+111".into()]));
+            let live = peers.clone();
+            let channel = WhatsAppChannel::new(
+                "test-token".into(),
+                "123456789".into(),
+                "verify-me".into(),
+                "ops",
+                Arc::new(move || live.read().clone()),
+            );
+            let audit = Arc::new(Audit {
+                arrived: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail_reply: case == "append_failed",
+                fail_rejection: case == "rejection_failed",
+                replies: parking_lot::Mutex::new(Vec::new()),
+                rejections: parking_lot::Mutex::new(Vec::new()),
+            });
+            let lifecycle = scope_tool_preparation(
+                audit.clone(),
+                run_approval_lifecycle(token.clone(), "ops", "+111", 300, || {
+                    std::future::pending::<anyhow::Result<()>>()
+                }),
+            );
+            tokio::pin!(lifecycle);
+            tokio::select! {
+                _ = wait_until_registered(&token) => {},
+                _ = &mut lifecycle => panic!("lifecycle finished before a reply"),
+            }
+
+            let responder = if case == "rejection_failed" {
+                "+222"
+            } else {
+                "+111"
+            };
+            let delivery = channel.resolve_pending_approval(
+                &token,
+                ChannelApprovalResponse::Approve,
+                responder,
+                responder,
+            );
+            tokio::pin!(delivery);
+            if case != "rejection_failed" {
+                tokio::select! {
+                    _ = audit.arrived.notified() => {},
+                    _ = &mut delivery => panic!("reply delivered before persistence"),
+                    _ = &mut lifecycle => panic!("waiter completed before persistence"),
+                }
+                if case == "revoked" {
+                    peers.write().clear();
+                }
+                audit.release.notify_one();
+            }
+            let result = delivery.await;
+            let response = lifecycle.await;
+            match case {
+                "delivered" => {
+                    assert!(result.unwrap());
+                    let response = response.unwrap();
+                    assert_eq!(response.response, ChannelApprovalResponse::Approve);
+                    assert!(response.reply_event_id.is_some());
+                    assert_eq!(audit.replies.lock().len(), 1);
+                }
+                "revoked" => {
+                    assert!(result.unwrap());
+                    assert_eq!(
+                        response.unwrap().source,
+                        zeroclaw_api::channel::ApprovalSource::Unreachable,
+                    );
+                    assert_eq!(audit.rejections.lock()[0].0, "unauthorized_responder");
+                }
+                _ => {
+                    for error in [result.unwrap_err(), response.unwrap_err()] {
+                        assert!(is_capture_stopped(&error));
+                        assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+                    }
+                }
+            }
+            assert!(!PENDING_APPROVALS.lock().await.contains_key(&token));
+        }
     }
 
     // ══════════════════════════════════════════════════════════

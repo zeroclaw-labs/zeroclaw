@@ -1,6 +1,7 @@
 //! Pending channel approvals and transport-independent reply capture.
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -11,6 +12,7 @@
 use std::collections::HashMap;
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     feature = "channel-mattermost",
     test,
     feature = "channel-discord",
@@ -23,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -47,6 +50,7 @@ impl ApprovalRegistration for uuid::Uuid {
 /// the entry before disarming so cancellation while waiting for the map lock
 /// cannot leave a stale token behind.
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -61,6 +65,7 @@ pub(crate) struct PendingApprovalGuard<V: ApprovalRegistration + Send + 'static>
 }
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -120,6 +125,7 @@ impl<V: ApprovalRegistration + Send + 'static> PendingApprovalGuard<V> {
 }
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     test,
     feature = "channel-discord",
     feature = "channel-lark",
@@ -189,6 +195,7 @@ impl ApprovalRegistration for PendingApproval {
 }
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     feature = "channel-mattermost",
     feature = "channel-discord",
     feature = "channel-matrix",
@@ -200,6 +207,16 @@ impl ApprovalRegistration for PendingApproval {
 ))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PendingApprovalResolution {
+    #[cfg(any(
+        test,
+        feature = "channel-mattermost",
+        feature = "channel-discord",
+        feature = "channel-matrix",
+        feature = "channel-lark",
+        feature = "channel-signal",
+        feature = "channel-slack",
+        feature = "channel-telegram"
+    ))]
     NotFound,
     Rejected,
     Resolved,
@@ -225,6 +242,7 @@ impl PendingApprovalResolution {
 /// A reply carries transport evidence. Current authorization remains a live
 /// operation supplied by the receiving adapter, rather than stored policy.
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
@@ -243,6 +261,7 @@ pub(crate) struct PendingApprovalReply<'a> {
 }
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
@@ -262,6 +281,7 @@ impl PendingApprovalReply<'_> {
 }
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     feature = "channel-mattermost",
     test,
     feature = "channel-lark",
@@ -393,6 +413,7 @@ pub(crate) async fn resolve_pending_approval(
 }
 
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     feature = "channel-mattermost",
     test,
     feature = "channel-matrix",
@@ -410,6 +431,7 @@ pub(crate) struct ApprovalReplySink {
 /// Deliver through the original reply sink only after persistence and current
 /// authorization. Each adapter retains ownership of its registry and UI state.
 #[cfg(any(
+    feature = "channel-whatsapp-cloud",
     feature = "channel-mattermost",
     test,
     feature = "channel-matrix",

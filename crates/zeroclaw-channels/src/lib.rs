@@ -10,6 +10,8 @@
 pub mod allowlist;
 #[cfg(any(
     test,
+    feature = "channel-whatsapp-cloud",
+    feature = "channel-mattermost",
     feature = "channel-discord",
     feature = "channel-lark",
     feature = "channel-matrix",
