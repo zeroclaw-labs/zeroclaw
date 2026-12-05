@@ -84,6 +84,9 @@ pub struct DaemonInboundAuthority {
     /// The generation's single certificate-audit writer, shared with device
     /// enrollment and RPC renewal. The gateway must never open a second writer.
     pub cert_audit: Option<Arc<crate::security::audit::AuditLogger>>,
+    /// The generation-owned native session composition. Entrances receive
+    /// this same hub so every session uses one installation and owner map.
+    pub native_session_hub: Arc<zeroclaw_session_host::NativeSessionHub>,
 }
 
 pub type GatewayStarter = Box<

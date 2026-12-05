@@ -817,6 +817,10 @@ pub struct AppState {
     pub web_dist_dir: Option<std::path::PathBuf>,
     /// Session backend for persisting gateway WS chat sessions
     pub session_backend: Option<Arc<dyn SessionBackend>>,
+    /// Generation-owned native session composition. Standalone gateways own
+    /// one hub for their live config; supervised gateways share the daemon's
+    /// hub so installation and execution ownership remain process-wide.
+    pub native_session_hub: Arc<zeroclaw_session_host::NativeSessionHub>,
     /// Per-session actor queue for serializing concurrent turns
     pub session_queue: Arc<session_queue::SessionActorQueue>,
     /// Device registry for paired device management
@@ -1441,15 +1445,16 @@ pub async fn run_gateway_with_plugin_webhooks(
         sop_driver_handles,
         dashboard_ingress,
     } = supervision;
-    let (shared_pairing, shared_inbound_auth, shared_config, shared_cert_audit) =
+    let (shared_pairing, shared_inbound_auth, shared_config, shared_cert_audit, native_session_hub) =
         match daemon_authority {
             Some(authority) => (
                 Some(authority.pairing),
                 Some(authority.inbound_auth),
                 Some(authority.config),
                 authority.cert_audit,
+                Some(authority.native_session_hub),
             ),
-            None => (None, None, None, None),
+            None => (None, None, None, None, None),
         };
 
     // The in-process RPC seam: dial the daemon's dispatcher when a
@@ -1482,6 +1487,11 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
     // Supervised HTTP and RPC readers share the daemon's published config.
     let config_state = shared_config.unwrap_or_else(|| authority.live_handle());
+    let native_session_hub = native_session_hub.unwrap_or_else(|| {
+        Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            config_state.clone(),
+        ))
+    });
 
     let addr: SocketAddr = match zeroclaw_infra::parse_gateway_bind_socket_addr(host, port) {
         Ok(a) => a,
@@ -2537,6 +2547,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         node_registry,
         mdns_peer_registry,
         session_backend,
+        native_session_hub,
         session_queue: Arc::new(session_queue::SessionActorQueue::new(8, 30, 600)),
         device_registry,
         path_prefix: path_prefix.unwrap_or("").to_string(),
@@ -6561,6 +6572,10 @@ mod tests {
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -9760,6 +9775,10 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -9848,6 +9867,10 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -10599,6 +10622,10 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -12707,6 +12734,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -13662,6 +13693,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -13786,6 +13821,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -13889,6 +13928,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14099,6 +14142,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14189,6 +14236,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14284,6 +14335,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14384,6 +14439,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14478,6 +14537,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14580,6 +14643,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14733,6 +14800,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -15662,6 +15733,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -15749,6 +15824,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -16363,6 +16442,10 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
+                    .handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),

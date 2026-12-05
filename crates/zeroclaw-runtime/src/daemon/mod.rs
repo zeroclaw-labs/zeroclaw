@@ -862,6 +862,9 @@ pub async fn run_with_authority(
             inbound_auth: std::sync::Arc::clone(&inbound_auth),
             config: live_config.clone(),
             cert_audit: cert_audit.clone(),
+            native_session_hub: std::sync::Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                live_config.clone(),
+            )),
         };
         let gateway_host = host.clone();
         let gateway_event_bus = event_bus.clone();

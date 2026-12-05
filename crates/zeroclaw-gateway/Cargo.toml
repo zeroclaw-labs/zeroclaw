@@ -22,6 +22,7 @@ zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
 zeroclaw-channels = { workspace = true, default-features = false, features = ["channel-acp-server"] }
 zeroclaw-runtime.workspace = true
+zeroclaw-session-host.workspace = true
 zeroclaw-tools.workspace = true
 zeroclaw-plugins = { workspace = true, optional = true }
 

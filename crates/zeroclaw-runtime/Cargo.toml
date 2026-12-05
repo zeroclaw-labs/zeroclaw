@@ -11,6 +11,7 @@ publish = true
 [dependencies]
 zeroclaw-api.workspace = true
 zeroclaw-kernel.workspace = true
+zeroclaw-session-host.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
 zeroclaw-config.workspace = true
