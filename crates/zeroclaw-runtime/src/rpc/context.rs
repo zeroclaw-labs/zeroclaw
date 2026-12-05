@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use zeroclaw_api::channel::{ApprovalReplyResult, ChannelApprovalResponse};
+use zeroclaw_api::channel::ApprovalReplyResult;
+#[cfg(test)]
+use zeroclaw_api::channel::ChannelApprovalResponse;
 use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_config::cost::tracker::CostTracker;
 use zeroclaw_config::live::LiveConfigHandle;
@@ -800,7 +802,9 @@ impl RpcContext {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
-    use zeroclaw_api::channel::{ApprovalReplyResult, ChannelApprovalResponse};
+    use zeroclaw_api::channel::ApprovalReplyResult;
+    #[cfg(test)]
+    use zeroclaw_api::channel::ChannelApprovalResponse;
 
     #[test]
     fn context_for_authority_shares_the_publication_domain() {
