@@ -4035,18 +4035,17 @@ impl Channel for DiscordChannel {
         let token = crate::util::new_approval_token();
 
         let (tx, rx) = oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let mut guard = crate::util::PendingApprovalGuard::register(
+            Arc::clone(&self.pending_approvals),
             token.clone(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: Self::canonical_approval_destination(recipient),
                 tool_name: request.tool_name.clone(),
             },
-        );
-        let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
-            token.clone(),
-        );
+        )
+        .await?;
 
         // Strip thread suffix — approval message goes to the channel root.
         let channel_id = recipient.split(':').next().unwrap_or(recipient);
@@ -7919,6 +7918,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -7993,6 +7993,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8026,6 +8027,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8072,6 +8074,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "tok123".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8178,6 +8181,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8223,6 +8227,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),

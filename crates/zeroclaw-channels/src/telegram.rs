@@ -10654,18 +10654,17 @@ impl TelegramChannel {
         // Register the oneshot BEFORE sending the message to avoid a race
         // where the user taps the button before the sender is in the map.
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let mut guard = crate::util::PendingApprovalGuard::register(
+            Arc::clone(&self.pending_approvals),
             approval_id.clone(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: chat_id.to_string(),
                 tool_name: request.tool_name.clone(),
             },
-        );
-        let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
-            approval_id.clone(),
-        );
+        )
+        .await?;
 
         let send_prompt = async {
             let resp = self
@@ -20130,6 +20129,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "trusted-approval".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "-100200300".to_string(),
                 tool_name: "shell".to_string(),
@@ -23574,6 +23574,7 @@ mod tests {
             ch.pending_approvals.lock().await.insert(
                 format!("approval-{i}"),
                 crate::util::PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender,
                     destination: "-2001".to_string(),
                     tool_name: format!("tool-{i}"),
@@ -28045,6 +28046,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
@@ -28100,6 +28102,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "approve-id".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: approve_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
@@ -28213,6 +28216,7 @@ mod tests {
         channel.pending_approvals.lock().await.insert(
             "approval-id".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: approval_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
@@ -28326,6 +28330,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
@@ -28590,6 +28595,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: resp_tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
@@ -28944,6 +28950,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "a1".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
@@ -28975,6 +28982,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "a2".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),

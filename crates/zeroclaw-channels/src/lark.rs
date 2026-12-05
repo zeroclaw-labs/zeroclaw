@@ -711,6 +711,7 @@ async fn build_lark_file_upload_form(
 /// Used to (a) wake the awaiting future via `sender` and (b) re-render
 /// the card after the click so the buttons disappear.
 struct PendingApproval {
+    registration_id: uuid::Uuid,
     sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
     destination: String,
     /// `data.message_id` returned by the send-card POST. Empty string is a
@@ -719,6 +720,12 @@ struct PendingApproval {
     message_id: String,
     tool_name: String,
     arguments_summary: String,
+}
+
+impl crate::util::ApprovalRegistration for PendingApproval {
+    fn registration_id(&self) -> uuid::Uuid {
+        self.registration_id
+    }
 }
 
 #[derive(Clone)]
@@ -3186,20 +3193,19 @@ impl Channel for LarkChannel {
             request.position_counter(),
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let mut guard = crate::util::PendingApprovalGuard::register(
+            Arc::clone(&self.pending_approvals),
             approval_id.clone(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: recipient.to_string(),
                 message_id: String::new(),
                 tool_name: request.tool_name.clone(),
                 arguments_summary: request.arguments_summary.clone(),
             },
-        );
-        let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
-            approval_id.clone(),
-        );
+        )
+        .await?;
 
         let send_result = async {
             let token = self.get_tenant_access_token().await?;
@@ -3249,7 +3255,9 @@ impl Channel for LarkChannel {
 
         match send_result {
             Ok(message_id) => {
-                if let Some(pending) = self.pending_approvals.lock().await.get_mut(&approval_id) {
+                if let Some(pending) = self.pending_approvals.lock().await.get_mut(&approval_id)
+                    && pending.registration_id == guard.registration_id()
+                {
                     pending.message_id = message_id;
                 }
             }
@@ -6496,6 +6504,7 @@ mod tests {
             ch.pending_approvals.lock().await.insert(
                 approval_id.to_string(),
                 PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: tx,
                     destination: event
                         .pointer("/context/open_chat_id")
@@ -6532,6 +6541,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "oc_test_chat".to_string(),
                 message_id: String::new(),
@@ -6571,6 +6581,7 @@ mod tests {
             approvals.insert(
                 "AUTH0001".to_string(),
                 PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: approved_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6581,6 +6592,7 @@ mod tests {
             approvals.insert(
                 "WRONG001".to_string(),
                 PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: wrong_chat_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6591,6 +6603,7 @@ mod tests {
             approvals.insert(
                 "OTHER001".to_string(),
                 PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: unauthorized_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6739,6 +6752,7 @@ mod tests {
                 approvals.insert(
                     approval_id.to_string(),
                     PendingApproval {
+                        registration_id: uuid::Uuid::new_v4(),
                         sender,
                         destination: destination.to_string(),
                         message_id: String::new(),
@@ -6891,6 +6905,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: String::new(),
                 message_id: String::new(),
@@ -6951,6 +6966,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "oc_origin".to_string(),
                 message_id: String::new(),

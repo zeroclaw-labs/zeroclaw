@@ -1536,18 +1536,17 @@ impl Channel for SignalChannel {
         );
 
         let (tx, rx) = oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let mut guard = crate::util::PendingApprovalGuard::register(
+            Arc::clone(&self.pending_approvals),
             token.clone(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: Self::canonical_destination(recipient),
                 tool_name: request.tool_name.clone(),
             },
-        );
-        let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
-            token.clone(),
-        );
+        )
+        .await?;
 
         if let Err(err) = self.send(&SendMessage::new(text, recipient)).await {
             guard.remove().await;
@@ -2578,6 +2577,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "+1111111111".to_string(),
                 tool_name: "tool".to_string(),
@@ -2606,6 +2606,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: approval_tx,
                 destination: "group:other-group".to_string(),
                 tool_name: "tool".to_string(),
@@ -2646,6 +2647,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "direct".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "+1111111111".to_string(),
                 tool_name: "tool".to_string(),

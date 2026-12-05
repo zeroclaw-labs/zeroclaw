@@ -8,6 +8,25 @@
 ))]
 use std::{collections::HashMap, sync::Arc};
 
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram"
+))]
+pub(crate) trait ApprovalRegistration {
+    fn registration_id(&self) -> uuid::Uuid;
+}
+
+#[cfg(test)]
+impl ApprovalRegistration for uuid::Uuid {
+    fn registration_id(&self) -> uuid::Uuid {
+        *self
+    }
+}
+
 /// Removes a pending approval if its requesting future is cancelled.
 ///
 /// The guard is armed immediately after registration. Normal cleanup removes
@@ -21,9 +40,10 @@ use std::{collections::HashMap, sync::Arc};
     feature = "channel-slack",
     feature = "channel-telegram"
 ))]
-pub(crate) struct PendingApprovalGuard<V: Send + 'static> {
+pub(crate) struct PendingApprovalGuard<V: ApprovalRegistration + Send + 'static> {
     pending: Arc<tokio::sync::Mutex<HashMap<String, V>>>,
     token: Option<String>,
+    registration_id: uuid::Uuid,
 }
 
 #[cfg(any(
@@ -34,12 +54,25 @@ pub(crate) struct PendingApprovalGuard<V: Send + 'static> {
     feature = "channel-slack",
     feature = "channel-telegram"
 ))]
-impl<V: Send + 'static> PendingApprovalGuard<V> {
-    pub(crate) fn new(pending: Arc<tokio::sync::Mutex<HashMap<String, V>>>, token: String) -> Self {
-        Self {
+impl<V: ApprovalRegistration + Send + 'static> PendingApprovalGuard<V> {
+    pub(crate) async fn register(
+        pending: Arc<tokio::sync::Mutex<HashMap<String, V>>>,
+        token: String,
+        value: V,
+    ) -> anyhow::Result<Self> {
+        let registration_id = value.registration_id();
+        let mut entries = pending.lock().await;
+        let std::collections::hash_map::Entry::Vacant(entry) = entries.entry(token.clone()) else {
+            anyhow::bail!("approval_token_already_registered");
+        };
+        entry.insert(value);
+        drop(entries);
+        // Insertion and arming the owner have no suspension between them.
+        Ok(Self {
             pending,
             token: Some(token),
-        }
+            registration_id,
+        })
     }
 
     /// The inbound handler removed the entry, or cleanup removed it normally.
@@ -47,12 +80,23 @@ impl<V: Send + 'static> PendingApprovalGuard<V> {
         self.token = None;
     }
 
+    #[cfg(feature = "channel-lark")]
+    pub(crate) fn registration_id(&self) -> uuid::Uuid {
+        self.registration_id
+    }
+
     /// Remove the pending entry before disarming the cancellation guard.
     pub(crate) async fn remove(&mut self) {
         let Some(token) = self.token.as_deref() else {
             return;
         };
-        self.pending.lock().await.remove(token);
+        let mut pending = self.pending.lock().await;
+        if pending
+            .get(token)
+            .is_some_and(|entry| entry.registration_id() == self.registration_id)
+        {
+            pending.remove(token);
+        }
         self.token = None;
     }
 }
@@ -65,14 +109,20 @@ impl<V: Send + 'static> PendingApprovalGuard<V> {
     feature = "channel-slack",
     feature = "channel-telegram"
 ))]
-impl<V: Send + 'static> Drop for PendingApprovalGuard<V> {
+impl<V: ApprovalRegistration + Send + 'static> Drop for PendingApprovalGuard<V> {
     fn drop(&mut self) {
         let Some(token) = self.token.take() else {
             return;
         };
         let pending = Arc::clone(&self.pending);
+        let registration_id = self.registration_id;
         let removed = if let Ok(mut entries) = pending.try_lock() {
-            entries.remove(&token);
+            if entries
+                .get(&token)
+                .is_some_and(|entry| entry.registration_id() == registration_id)
+            {
+                entries.remove(&token);
+            }
             true
         } else {
             false
@@ -81,7 +131,13 @@ impl<V: Send + 'static> Drop for PendingApprovalGuard<V> {
             return;
         }
         zeroclaw_spawn::spawn!(async move {
-            pending.lock().await.remove(&token);
+            let mut entries = pending.lock().await;
+            if entries
+                .get(&token)
+                .is_some_and(|entry| entry.registration_id() == registration_id)
+            {
+                entries.remove(&token);
+            }
         });
     }
 }
@@ -920,9 +976,23 @@ pub(crate) fn build_approval_prompt_header(
     test
 ))]
 pub(crate) struct PendingApproval {
+    pub(crate) registration_id: uuid::Uuid,
     pub(crate) sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
     pub(crate) destination: String,
     pub(crate) tool_name: String,
+}
+
+#[cfg(any(
+    feature = "channel-discord",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram",
+    test
+))]
+impl ApprovalRegistration for PendingApproval {
+    fn registration_id(&self) -> uuid::Uuid {
+        self.registration_id
+    }
 }
 
 #[cfg(any(
@@ -1565,47 +1635,118 @@ mod tests {
     #[tokio::test]
     async fn pending_approval_guard_removes_entry_after_cancellation() {
         let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        pending.lock().await.insert("cancelled".to_string(), ());
         let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
         let task_pending = Arc::clone(&pending);
         let task = zeroclaw_spawn::spawn!(async move {
-            let _guard = PendingApprovalGuard::new(task_pending, "cancelled".to_string());
+            let _guard = PendingApprovalGuard::register(
+                task_pending,
+                "cancelled".into(),
+                uuid::Uuid::new_v4(),
+            )
+            .await
+            .expect("register");
             let _ = armed_tx.send(());
             std::future::pending::<()>().await;
         });
         armed_rx.await.unwrap();
         task.abort();
         let _ = task.await;
-
         assert!(!pending.lock().await.contains_key("cancelled"));
     }
 
     #[tokio::test]
     async fn pending_approval_guard_remove_takes_entry_and_disarms_drop() {
         let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        pending.lock().await.insert("removed".to_string(), ());
-        let mut guard = PendingApprovalGuard::new(Arc::clone(&pending), "removed".to_string());
-
+        let mut guard = PendingApprovalGuard::register(
+            Arc::clone(&pending),
+            "removed".into(),
+            uuid::Uuid::new_v4(),
+        )
+        .await
+        .expect("register");
         guard.remove().await;
         assert!(!pending.lock().await.contains_key("removed"));
-
-        // A still-armed guard would remove this re-registered entry on drop.
-        pending.lock().await.insert("removed".to_string(), ());
+        let replacement = uuid::Uuid::new_v4();
+        pending.lock().await.insert("removed".into(), replacement);
         drop(guard);
-
-        assert!(pending.lock().await.contains_key("removed"));
+        assert_eq!(pending.lock().await.get("removed"), Some(&replacement));
     }
 
     #[tokio::test]
     async fn pending_approval_guard_disarm_leaves_entry_on_drop() {
         let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        pending.lock().await.insert("claimed".to_string(), ());
-        let mut guard = PendingApprovalGuard::new(Arc::clone(&pending), "claimed".to_string());
-
+        let registration = uuid::Uuid::new_v4();
+        let mut guard =
+            PendingApprovalGuard::register(Arc::clone(&pending), "claimed".into(), registration)
+                .await
+                .expect("register");
         guard.disarm();
         drop(guard);
+        assert_eq!(pending.lock().await.get("claimed"), Some(&registration));
+    }
 
-        assert!(pending.lock().await.contains_key("claimed"));
+    #[tokio::test]
+    async fn duplicate_approval_registration_preserves_the_original_waiter() {
+        let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let original = uuid::Uuid::new_v4();
+        let _guard =
+            PendingApprovalGuard::register(Arc::clone(&pending), "same-token".into(), original)
+                .await
+                .expect("register");
+        assert!(
+            PendingApprovalGuard::register(
+                Arc::clone(&pending),
+                "same-token".into(),
+                uuid::Uuid::new_v4(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(pending.lock().await.get("same-token"), Some(&original));
+    }
+
+    #[tokio::test]
+    async fn stale_approval_cleanup_preserves_reused_tokens() {
+        for cleanup in ["remove", "drop", "contended_drop"] {
+            let pending = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let mut old = PendingApprovalGuard::register(
+                Arc::clone(&pending),
+                "reused".into(),
+                uuid::Uuid::new_v4(),
+            )
+            .await
+            .expect("register original");
+            // An inbound callback takes the original entry before doing I/O.
+            pending.lock().await.remove("reused");
+            let replacement = uuid::Uuid::new_v4();
+            let _new =
+                PendingApprovalGuard::register(Arc::clone(&pending), "reused".into(), replacement)
+                    .await
+                    .expect("register successor");
+            match cleanup {
+                "remove" => {
+                    old.remove().await;
+                    drop(old);
+                }
+                "drop" => drop(old),
+                "contended_drop" => {
+                    let entries = pending.lock().await;
+                    drop(old);
+                    drop(entries);
+                    // The pending map and successor guard own two references.
+                    // Wait until the scheduled cleanup releases its own one.
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while Arc::strong_count(&pending) > 2 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("cleanup finished");
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(pending.lock().await.get("reused"), Some(&replacement));
+        }
     }
 
     #[test]
@@ -1859,6 +2000,7 @@ mod tests {
         pending.lock().await.insert(
             "approval-id".to_string(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
@@ -1933,6 +2075,7 @@ mod tests {
         pending.lock().await.insert(
             "approval-id".to_string(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),

@@ -6260,18 +6260,17 @@ impl Channel for SlackChannel {
         let token = crate::util::new_approval_token();
 
         let (tx, rx) = oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let mut guard = crate::util::PendingApprovalGuard::register(
+            Arc::clone(&self.pending_approvals),
             token.clone(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: recipient.to_string(),
                 tool_name: request.tool_name.clone(),
             },
-        );
-        let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
-            token.clone(),
-        );
+        )
+        .await?;
 
         // Socket Mode: send interactive Block Kit buttons.
         // Polling mode: send plain text with token-echo instructions.
@@ -6958,6 +6957,7 @@ mod tests {
         channel.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
@@ -7017,6 +7017,7 @@ mod tests {
         channel.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
@@ -9511,6 +9512,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
@@ -9565,6 +9567,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "def456".to_string(),
             crate::util::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
                 sender: approve_tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
@@ -9628,6 +9631,7 @@ mod tests {
             approvals.insert(
                 "auth01".into(),
                 crate::util::PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -9636,6 +9640,7 @@ mod tests {
             approvals.insert(
                 "wrong1".into(),
                 crate::util::PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: wrong_tx,
                     destination: "C_OTHER".into(),
                     tool_name: "tool".to_string(),
@@ -9644,6 +9649,7 @@ mod tests {
             approvals.insert(
                 "other1".into(),
                 crate::util::PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -10044,6 +10050,7 @@ mod tests {
             approvals.insert(
                 "auth01".into(),
                 crate::util::PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -10052,6 +10059,7 @@ mod tests {
             approvals.insert(
                 "wrong1".into(),
                 crate::util::PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: wrong_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -10060,6 +10068,7 @@ mod tests {
             approvals.insert(
                 "other1".into(),
                 crate::util::PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
