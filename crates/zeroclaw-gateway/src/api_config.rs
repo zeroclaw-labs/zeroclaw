@@ -3493,8 +3493,7 @@ mod tests {
             web_dist_dir: None,
             session_backend: None,
             native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
-                zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
-                    .handle(),
+                authority.live_handle(),
             )),
             session_queue: Arc::new(crate::session_queue::SessionActorQueue::new(8, 30, 600)),
             device_registry: None,
