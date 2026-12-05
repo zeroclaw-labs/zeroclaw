@@ -19,12 +19,12 @@ pub async fn observe_elicitation(
 ) -> anyhow::Result<Value> {
     let deadline = tokio::time::Instant::now()
         .checked_add(timeout)
-        .ok_or_else(|| anyhow::anyhow!("elicitation deadline exceeds timer range"))?;
+        .ok_or_else(|| anyhow::Error::msg("elicitation deadline exceeds timer range"))?;
     let capture = if let Some(port) = current_session_execution() {
         let expires_at = chrono::Utc::now()
             .timestamp_millis()
             .checked_add(i64::try_from(timeout.as_millis())?)
-            .ok_or_else(|| anyhow::anyhow!("elicitation deadline exceeds timestamp range"))?;
+            .ok_or_else(|| anyhow::Error::msg("elicitation deadline exceeds timestamp range"))?;
         let id = uuid::Uuid::new_v4().to_string();
         port.request_elicitation(&id, prompt, schema, expires_at)
             .await
