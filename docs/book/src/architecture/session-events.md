@@ -16,6 +16,7 @@ their presentation copies do not replace canonical session content.
 | Infrastructure | Atomic append, receipts, payloads, integrity and installation upgrades | `zeroclaw-infra::session_events` |
 | Kernel | Admission, current authorization, execution sequencing and recovery | `zeroclaw-kernel::session` |
 | Application | Backend selection and the existing engine bridge | `zeroclaw-session-host` and `zeroclaw::session_events` |
+| Provider adapter | Protocol content, termination evidence and diagnostics | `zeroclaw-providers::dispatch::capture` |
 
 The application composition root supplies the session source to the daemon;
 runtime does not construct a native host or choose a physical backend. Pure
@@ -30,7 +31,6 @@ maintenance), `SessionControlPort` (lifecycle, branches and recorded controls)
 and `SessionExecutionPort` (turn admission and observations). An admitted
 execution handle implements all three, while consumers can borrow a narrower
 capability. Ordinary history reads use the separate `SessionHistoryReadPort`.
-| Provider adapter | Protocol content, termination evidence and diagnostics | `zeroclaw-providers::dispatch::capture` |
 
 Live configuration and permissions remain owned by `LiveConfigAuthority` and
 the existing authorization resolvers. Task execution ownership remains with
