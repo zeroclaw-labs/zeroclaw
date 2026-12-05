@@ -2575,6 +2575,9 @@ async fn run_tool_call_loop_impl<'a>(
             .take_while(|m| m.is_system())
             .count()
             + usize::from(crumb_before);
+        let crumb_row = original_body_start.checked_sub(1).filter(|_| crumb_before);
+        let crumb_content_before =
+            crumb_row.and_then(|row| turn_state.history.get(row).map(|m| m.content.clone()));
         // The gate attempts a whole-turn trim of the durable history but does
         // not itself decide Trimmed vs. Floor for the client-visible event:
         // a dropped turn can carry a disproportionate share of the measured
@@ -2619,6 +2622,12 @@ async fn run_tool_call_loop_impl<'a>(
             let mut dropped_turns = usize::from(trim_result.dropped_messages > 0);
             let mut tokens_after_dispatch = tokens_before_dispatch;
             let max_iterations = crate::agent::history_trim::count_turns(turn_state.history) + 1;
+            // A trim inside a breadcrumb-context scope rewrites an existing
+            // breadcrumb; the post-hook request carries the durable one.
+            let refreshed_crumb = crumb_row
+                .and_then(|row| turn_state.history.get(row))
+                .filter(|crumb| crumb_content_before.as_deref() != Some(crumb.content.as_str()))
+                .cloned();
             for _ in 0..max_iterations {
                 // Wire roles cannot identify turns: prompt-mode results are
                 // plain user messages. Remove precisely the durable source
@@ -2629,7 +2638,10 @@ async fn run_tool_call_loop_impl<'a>(
                     .iter()
                     .zip(&prepared_source_rows)
                     .filter(|(_, source_row)| !removed_rows.contains(source_row))
-                    .map(|(message, _)| message.clone())
+                    .map(|(message, source_row)| match &refreshed_crumb {
+                        Some(crumb) if Some(*source_row) == crumb_row => crumb.clone(),
+                        _ => message.clone(),
+                    })
                     .collect();
                 // If the durable trim inserted a fresh breadcrumb, mirror it
                 // in the post-hook request so the dispatched population

@@ -473,6 +473,16 @@ impl Chat {
                     });
                     return refusal(sender, &error).await;
                 }
+                // The core's session methods carry no breadcrumb context, so
+                // the field is refused rather than silently dropped.
+                if !parsed["trim_context"].is_null() {
+                    let error = json!({
+                        "type": "error",
+                        "message": "trim_context is not available on a signed-in dashboard chat",
+                        "code": "TRIM_CONTEXT_UNSUPPORTED",
+                    });
+                    return refusal(sender, &error).await;
+                }
                 self.turn(sender, receiver, ping, stopping, content).await
             }
             other => {

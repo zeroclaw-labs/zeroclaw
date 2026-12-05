@@ -3,6 +3,7 @@
 
 use crate::agent::history::estimate_history_tokens;
 use std::collections::HashSet;
+use std::sync::Arc;
 use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_providers::ChatMessage;
 
@@ -604,10 +605,45 @@ pub(crate) fn drop_oldest_whole_turn(history: &mut Vec<ChatMessage>, crumb_prese
     dropped
 }
 
+tokio::task_local! {
+    /// Text the client asked to keep in front of the model whenever this turn
+    /// trims history. The client owns it; the turn only carries it.
+    static BREADCRUMB_CONTEXT: Option<Arc<str>>;
+}
+
+/// Run `future` with `context` appended to every trim breadcrumb it writes.
+/// `None` or blank text writes the plain breadcrumb, also inside an outer
+/// scope.
+pub async fn scope_breadcrumb_context<F: std::future::Future>(
+    context: Option<Arc<str>>,
+    future: F,
+) -> F::Output {
+    let context = context.filter(|context| !context.trim().is_empty());
+    BREADCRUMB_CONTEXT.scope(context, future).await
+}
+
+/// Run an independent transcript (a delegate, a subagent, a separate agent
+/// run) without the calling turn's breadcrumb context: that context belongs
+/// to the client's transcript and must not reach another transcript or its
+/// provider.
+pub async fn without_breadcrumb_context<F: std::future::Future>(future: F) -> F::Output {
+    BREADCRUMB_CONTEXT.scope(None, future).await
+}
+
+fn scoped_breadcrumb_context() -> Option<Arc<str>> {
+    BREADCRUMB_CONTEXT.try_with(Clone::clone).ok().flatten()
+}
+
 /// Front breadcrumb injected after the system messages so the model SEES that
 /// earlier turns were cut and cannot confabulate dropped work as present.
+/// Inside [`scope_breadcrumb_context`] it also carries the client's context,
+/// which therefore outlives the turns the trim dropped.
 pub fn breadcrumb() -> ChatMessage {
-    ChatMessage::user(crate::i18n::get_required_cli_string("history-trim-breadcrumb").as_str())
+    let notice = crate::i18n::get_required_cli_string("history-trim-breadcrumb");
+    match scoped_breadcrumb_context() {
+        Some(context) => ChatMessage::user(format!("{notice}\n\n{context}")),
+        None => ChatMessage::user(notice.as_str()),
+    }
 }
 
 /// Insert the trim breadcrumb after the leading system messages unless the
@@ -615,12 +651,20 @@ pub fn breadcrumb() -> ChatMessage {
 /// whether a breadcrumb is present after the call, so the caller can store it
 /// as the population's authoritative provenance instead of re-inferring it
 /// from text later.
+///
+/// An existing breadcrumb is rewritten only inside
+/// [`scope_breadcrumb_context`], so a later trim carries the client's current
+/// context rather than the one from the trim that first wrote it. The rewrite
+/// costs no extra cache: the trim calling this already changed the prefix.
 pub fn insert_breadcrumb_deduped(history: &mut Vec<ChatMessage>, crumb_present: bool) -> bool {
-    if crumb_present {
-        return true;
-    }
     let system_count = history.iter().take_while(|m| is_system(m)).count();
-    history.insert(system_count, breadcrumb());
+    if !crumb_present {
+        history.insert(system_count, breadcrumb());
+    } else if scoped_breadcrumb_context().is_some()
+        && let Some(crumb) = history.get_mut(system_count)
+    {
+        *crumb = breadcrumb();
+    }
     true
 }
 
@@ -1535,6 +1579,64 @@ mod tests {
             "retained history must respect the budget under the measured ratio \
              (calibrated {calibrated}, budget {budget})"
         );
+    }
+
+    #[tokio::test]
+    async fn breadcrumb_carries_the_scoped_client_context() {
+        let notice = breadcrumb().content;
+        let mut h = vec![sys("system"), user("turn1"), asst("a1")];
+        let present = scope_breadcrumb_context(Some(Arc::from("sources: a, b")), async {
+            insert_breadcrumb_deduped(&mut h, false)
+        })
+        .await;
+        assert!(present);
+        assert_eq!(h[1].role, "user");
+        assert_eq!(h[1].content, format!("{notice}\n\nsources: a, b"));
+        assert_eq!(h.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_later_trim_rewrites_the_existing_breadcrumb_only_inside_a_scope() {
+        let notice = breadcrumb().content;
+        let mut h = vec![sys("system"), user("turn1"), asst("a1")];
+        let present = scope_breadcrumb_context(Some(Arc::from("old ledger")), async {
+            insert_breadcrumb_deduped(&mut h, false)
+        })
+        .await;
+
+        // No scope: the stored breadcrumb, client text included, is kept.
+        insert_breadcrumb_deduped(&mut h, present);
+        assert_eq!(h[1].content, format!("{notice}\n\nold ledger"));
+
+        scope_breadcrumb_context(Some(Arc::from("new ledger")), async {
+            insert_breadcrumb_deduped(&mut h, present)
+        })
+        .await;
+        assert_eq!(h[1].content, format!("{notice}\n\nnew ledger"));
+        assert_eq!(h.len(), 4, "the rewrite must not add a second breadcrumb");
+        assert_eq!(h[2].content, "turn1");
+    }
+
+    #[tokio::test]
+    async fn an_independent_transcript_does_not_inherit_the_client_context() {
+        let notice = breadcrumb().content;
+        let mut h = vec![sys("system"), user("turn1"), asst("a1")];
+        scope_breadcrumb_context(Some(Arc::from("client ledger")), async {
+            without_breadcrumb_context(async { insert_breadcrumb_deduped(&mut h, false) }).await
+        })
+        .await;
+        assert_eq!(h[1].content, notice);
+    }
+
+    #[tokio::test]
+    async fn blank_client_context_leaves_the_breadcrumb_unchanged() {
+        let notice = breadcrumb().content;
+        for context in [None, Some(Arc::from("")), Some(Arc::from("  \n"))] {
+            let mut h = vec![sys("system"), user("turn1"), asst("a1")];
+            scope_breadcrumb_context(context, async { insert_breadcrumb_deduped(&mut h, false) })
+                .await;
+            assert_eq!(h[1].content, notice);
+        }
     }
 
     #[test]
