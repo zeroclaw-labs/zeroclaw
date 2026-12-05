@@ -8,7 +8,7 @@
 //!   [`VerboseObserver`], [`MultiObserver`], and optionally
 //!
 //!   `PrometheusObserver` and `OtelObserver` (the latter only with the
-//! `observability-otel` feature).
+//!   `observability-otel` feature).
 //! - [`create_observer`] — the factory that builds the right observer from
 //!   `ObservabilityConfig`.
 //! - [`AgentTurnGuard`] and [`FlushGuard`] — lifecycle brackets for
