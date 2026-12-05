@@ -4972,9 +4972,13 @@ async fn dispatch_gateway_turn_streaming(
         tokio::select! {
             result = call => {
                 let response = result?;
-                let _ = event_tx
-                    .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: response.clone() })
-                    .await;
+                for delta in response.split_inclusive('\n') {
+                    if event_tx.send(zeroclaw_api::agent::TurnEvent::Chunk {
+                        delta: delta.to_owned(),
+                    }).await.is_ok() {
+                        sse_test_record_event_delivered(session_id.unwrap_or("anonymous"));
+                    }
+                }
                 Ok(GatewayChatOutcome {response,delivery:None})
             }
             () = cancel_token.cancelled() => {

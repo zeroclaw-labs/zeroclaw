@@ -15,7 +15,7 @@ use axum::{
         Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::header,
+    http::{HeaderMap, header},
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -2669,7 +2669,7 @@ mod tests {
     use super::*;
     use axum::{
         Json, Router,
-        http::header,
+        http::{HeaderMap, header},
         routing::{get, post},
     };
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
@@ -5928,6 +5928,1094 @@ data: {\"type\":\"message_stop\"}\n\n",
         assert!(
             v.get("model_context_window").is_none(),
             "model_context_window is additive and omitted when unset"
+        );
+    }
+
+    /// Run one turn on `client` to its `done` frame.
+    async fn run_turn_to_done(
+        fixture: &mut ParkedTurnFixture,
+        client: &mut WsClient,
+        content: &str,
+    ) {
+        fixture.start_parked_turn(client, content).await;
+        fixture.release_next();
+        loop {
+            if next_text_frame(client).await["type"] == "done" {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn idle_sockets_are_closed_for_reconnect_when_the_gateway_instance_stops() {
+        run_ws_regression(
+            "ws-stop-closes-idle",
+            idle_sockets_are_closed_for_reconnect_when_the_gateway_instance_stops_inner,
+        );
+    }
+
+    async fn idle_sockets_are_closed_for_reconnect_when_the_gateway_instance_stops_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+
+        // One socket that has never sent a frame, and one that has finished a
+        // turn and is waiting for the next message. A reload leaves both
+        // attached to an instance that will never run another turn.
+        let (mut unused, _) = fixture.connect("stop-unused").await;
+        let (mut used, _) = fixture.connect("stop-used").await;
+        run_turn_to_done(&mut fixture, &mut used, "hello").await;
+
+        fixture
+            .state
+            .shutdown_tx
+            .send(true)
+            .expect("the chat sockets watch the stop signal");
+
+        for client in [&mut unused, &mut used] {
+            let (code, reason) = next_close_frame(client).await;
+            assert_eq!(code, WS_CLOSE_GOING_AWAY);
+            assert_eq!(reason, "gateway restarting");
+        }
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn a_socket_that_cannot_be_admitted_at_setup_is_refused_and_closed() {
+        run_ws_regression(
+            "ws-setup-refused",
+            a_socket_that_cannot_be_admitted_at_setup_is_refused_and_closed_inner,
+        );
+    }
+
+    async fn a_socket_that_cannot_be_admitted_at_setup_is_refused_and_closed_inner() {
+        let fixture = ParkedTurnFixture::spawn().await;
+        let _deleting = fixture
+            .state
+            .agent_lifecycle
+            .begin_delete("web")
+            .expect("nothing blocks the delete");
+
+        // The agent is built on the first frame; with a delete in progress it
+        // cannot be, so there is no socket to keep for a retry.
+        let (mut client, _) = fixture.connect("setup-refused").await;
+        send_chat(&mut client, "hello").await;
+
+        let refusal = next_text_frame(&mut client).await;
+        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE");
+        let (code, reason) = next_close_frame(&mut client).await;
+        assert_eq!(code, WS_CLOSE_GOING_AWAY);
+        assert_eq!(reason, "agent lifecycle changed");
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn a_stop_signal_lets_a_running_turn_finish_before_the_socket_closes() {
+        run_ws_regression(
+            "ws-stop-spares-turn",
+            a_stop_signal_lets_a_running_turn_finish_before_the_socket_closes_inner,
+        );
+    }
+
+    async fn a_stop_signal_lets_a_running_turn_finish_before_the_socket_closes_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let (mut client, _) = fixture.connect("stop-mid-turn").await;
+        fixture.start_parked_turn(&mut client, "hello").await;
+
+        fixture
+            .state
+            .shutdown_tx
+            .send(true)
+            .expect("the chat socket watches the stop signal");
+
+        // While the turn is parked the socket must stay open.
+        let early = tokio::time::timeout(Duration::from_millis(400), async {
+            loop {
+                if let Some(Ok(ClientMessage::Close(_))) | None = client.next().await {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            early.is_err(),
+            "the socket closed while its turn was running"
+        );
+
+        fixture.release_next();
+        loop {
+            if next_text_frame(&mut client).await["type"] == "done" {
+                break;
+            }
+        }
+        let (code, reason) = next_close_frame(&mut client).await;
+        assert_eq!(code, WS_CLOSE_GOING_AWAY);
+        assert_eq!(reason, "gateway restarting");
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn a_stop_signal_from_before_the_connection_does_not_close_it() {
+        run_ws_regression(
+            "ws-stale-stop-signal",
+            a_stop_signal_from_before_the_connection_does_not_close_it_inner,
+        );
+    }
+
+    async fn a_stop_signal_from_before_the_connection_does_not_close_it_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        // The signal's channel outlives one gateway instance: a supervisor
+        // that restarts the gateway hands the next instance a channel whose
+        // value is still `true`.
+        fixture.state.shutdown_tx.send_replace(true);
+
+        let (mut client, _) = fixture.connect("after-stale-stop").await;
+        run_turn_to_done(&mut fixture, &mut client, "hello").await;
+        run_turn_to_done(&mut fixture, &mut client, "and again").await;
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn a_socket_whose_lifecycle_generation_closed_is_refused_once_then_closed() {
+        run_ws_regression(
+            "ws-generation-closed",
+            a_socket_whose_lifecycle_generation_closed_is_refused_once_then_closed_inner,
+        );
+    }
+
+    async fn a_socket_whose_lifecycle_generation_closed_is_refused_once_then_closed_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let (mut client, _) = fixture.connect("generation-closed").await;
+        run_turn_to_done(&mut fixture, &mut client, "hello").await;
+
+        // The generation is retired without the stop signal reaching the
+        // socket, so the refusal path is the one under test.
+        fixture.state.agent_lifecycle.close_generation();
+        send_chat(&mut client, "are you still there").await;
+
+        let refusal = next_text_frame(&mut client).await;
+        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE");
+        let (code, reason) = next_close_frame(&mut client).await;
+        assert_eq!(code, WS_CLOSE_GOING_AWAY);
+        assert_eq!(reason, "agent lifecycle changed");
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn a_delete_in_progress_refuses_the_turn_but_keeps_the_socket() {
+        run_ws_regression(
+            "ws-delete-in-progress",
+            a_delete_in_progress_refuses_the_turn_but_keeps_the_socket_inner,
+        );
+    }
+
+    async fn a_delete_in_progress_refuses_the_turn_but_keeps_the_socket_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let (mut client, _) = fixture.connect("delete-in-progress").await;
+        run_turn_to_done(&mut fixture, &mut client, "hello").await;
+
+        let deleting = fixture
+            .state
+            .agent_lifecycle
+            .begin_delete("web")
+            .expect("an idle socket does not block a delete");
+        send_chat(&mut client, "during the delete").await;
+        let refusal = next_text_frame(&mut client).await;
+        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE");
+
+        // The delete was not committed, so the same socket runs the next turn.
+        drop(deleting);
+        run_turn_to_done(&mut fixture, &mut client, "after the delete was abandoned").await;
+        fixture.shutdown();
+    }
+
+    #[tokio::test]
+    async fn websocket_ping_interval_skips_missed_ticks() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.websocket_ping_interval_secs = 1;
+
+        let interval = websocket_ping_interval(&config).expect("enabled ping interval");
+
+        assert_eq!(
+            interval.missed_tick_behavior(),
+            tokio::time::MissedTickBehavior::Skip
+        );
+    }
+
+    #[test]
+    fn websocket_ping_interval_handles_unvalidated_overflow_without_panicking() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.websocket_ping_interval_secs = u64::MAX;
+
+        assert!(websocket_ping_interval(&config).is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_chat_route_pings_before_and_preserves_the_first_client_message() {
+        use axum::{Router, routing::get};
+        use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+        use zeroclaw_config::{
+            multi_agent::MemoryBackendKind,
+            schema::{AliasedAgentConfig, Config},
+        };
+
+        let tmp = tempfile::TempDir::new().expect("temporary config root");
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("test data directory");
+        config.gateway.websocket_ping_interval_secs = 1;
+        let mut agent = AliasedAgentConfig::default();
+        agent.memory.backend = MemoryBackendKind::None;
+        // The upgrade now refuses agents that cannot take a turn; this test
+        // is about idle pings and onboarding, so keep the fixture dispatchable
+        // without configuring a real provider (NEEDS_ONBOARDING still applies).
+        agent.model_provider = "dummy".into();
+        agent.risk_profile = "fixture".into();
+        config.agents.insert("web".to_string(), agent);
+
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(crate::api::test_state(config));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        let (mut socket, _) = connect_async(format!(
+            // This URL connects only to the test's loopback listener.
+            "ws://{address}/ws/chat?agent=web&session_id=idle-test" // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        ))
+        .await
+        .expect("chat WebSocket upgrade");
+
+        let session_start = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("session_start timeout")
+            .expect("session_start frame")
+            .expect("session_start transport");
+        assert!(matches!(session_start, ClientMessage::Text(_)));
+
+        let ping = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("idle ping timeout")
+            .expect("idle ping frame")
+            .expect("idle ping transport");
+        assert!(matches!(ping, ClientMessage::Ping(_)));
+
+        socket
+            .send(ClientMessage::Text(
+                serde_json::json!({"type": "message", "content": "hello"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("first chat message after idle ping");
+
+        let response = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = socket
+                    .next()
+                    .await
+                    .expect("response frame")
+                    .expect("response transport");
+                if let ClientMessage::Text(text) = frame {
+                    break serde_json::from_str::<serde_json::Value>(&text)
+                        .expect("JSON response frame");
+                }
+            }
+        })
+        .await
+        .expect("first chat response timeout");
+
+        assert_eq!(response["code"], "NEEDS_ONBOARDING");
+        server.abort();
+    }
+
+    #[test]
+    fn first_chat_message_content_preserves_the_message_for_dispatch() {
+        let text = serde_json::json!({
+            "type": "message",
+            "content": "hello after an idle keepalive"
+        })
+        .to_string();
+
+        assert_eq!(
+            first_chat_message_content(&text)
+                .map(|message| message.content)
+                .as_deref(),
+            Some("hello after an idle keepalive")
+        );
+    }
+
+    #[test]
+    fn ws_turn_has_a_single_channel_identity() {
+        // Regression: `Agent.channel_name` was set to "ws" to match the
+        // back-channel registration key while the turn span still recorded
+        // `channel = "wss"`, so one turn was attributed to two channel names.
+        // All three uses now derive from WS_CHANNEL_KEY; this pins the value
+        // to the historical ingress name so observability stays stable and
+        // interactive-tool lookups still resolve.
+        assert_eq!(
+            WS_CHANNEL_KEY, "wss",
+            "WS ingress identity must stay `wss` — it is the name already used by \
+             the turn span and SSE `channel` field; changing it splits attribution"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_back_channel_registers_under_the_ingress_identity() {
+        // The interactive tools (`ask_user`, `poll`, `escalate_to_human`) look
+        // the channel up by the agent's channel name. If the registration key
+        // and WS_CHANNEL_KEY ever diverge, that lookup misses and the tools
+        // silently fall back to an arbitrary seeded channel — the original bug.
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let pending = new_pending_approvals();
+        let approval_channel = Arc::new(WsApprovalChannel::new(
+            tx,
+            pending,
+            Duration::from_secs(WS_APPROVAL_TIMEOUT_SECS),
+        ));
+
+        let handle: zeroclaw_runtime::tools::PerToolChannelHandle =
+            Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
+        handle.write().insert(
+            WS_CHANNEL_KEY.to_string(),
+            approval_channel as Arc<dyn zeroclaw_api::channel::Channel>,
+        );
+
+        // Interactive tools resolve the back-channel by the agent's channel
+        // name; this is the lookup `ask_user` / `poll` / `escalate_to_human`
+        // perform against their shared channel map.
+        let resolved = handle.read().get(WS_CHANNEL_KEY).cloned();
+        assert!(
+            resolved.is_some(),
+            "back-channel must be resolvable by the same key the agent reports \
+             as its channel name ({WS_CHANNEL_KEY})"
+        );
+        assert!(
+            !resolved.unwrap().supports_outbound_send(),
+            "WS approval channel must declare that `send` does not deliver, so \
+             poll/escalate_to_human fail honestly instead of reporting false success"
+        );
+    }
+
+    #[test]
+    fn safeguard_fallback_frame_carries_models_and_kind_without_category() {
+        use zeroclaw_providers::{SafeguardFallbackKind, SafeguardFallbackNotice};
+        // A client-side notice with a non-empty classifier category — the
+        // category must be dropped on the way to the browser.
+        let notice = SafeguardFallbackNotice {
+            kind: SafeguardFallbackKind::ClientSide,
+            requested_model: "claude-fable-5".to_string(),
+            served_model: "claude-opus-4-8".to_string(),
+            category: Some("classifier-token".to_string()),
+        };
+
+        let frame = safeguard_fallback_ws_frame(Some(&notice))
+            .expect("a recorded notice must produce a WS frame");
+
+        assert_eq!(frame["type"], "safeguard_fallback");
+        assert_eq!(frame["fallback_kind"], "client");
+        assert_eq!(frame["requested_model"], "claude-fable-5");
+        assert_eq!(frame["served_model"], "claude-opus-4-8");
+        // Privacy contract: the classifier category (and any refusal
+        // explanation) must NEVER cross the wire to the browser.
+        assert!(
+            frame.get("category").is_none(),
+            "category key must not be serialized into the frame: {frame}"
+        );
+        assert!(
+            !frame.to_string().contains("classifier-token"),
+            "category value leaked into the safeguard frame: {frame}"
+        );
+    }
+
+    #[test]
+    fn safeguard_fallback_frame_maps_server_side_kind() {
+        use zeroclaw_providers::{SafeguardFallbackKind, SafeguardFallbackNotice};
+        let notice = SafeguardFallbackNotice {
+            kind: SafeguardFallbackKind::ServerSide,
+            requested_model: "claude-fable-5".to_string(),
+            served_model: "claude-opus-4-8".to_string(),
+            category: None,
+        };
+
+        let frame = safeguard_fallback_ws_frame(Some(&notice))
+            .expect("a recorded notice must produce a WS frame");
+
+        assert_eq!(frame["fallback_kind"], "server");
+        assert_eq!(frame["type"], "safeguard_fallback");
+    }
+
+    #[test]
+    fn safeguard_fallback_frame_preserves_composed_recovery() {
+        use zeroclaw_providers::{SafeguardFallbackKind, SafeguardFallbackNotice};
+        let notice = SafeguardFallbackNotice {
+            kind: SafeguardFallbackKind::ClientAndServer,
+            requested_model: "model-a".to_string(),
+            served_model: "model-c".to_string(),
+            category: Some("private-category".to_string()),
+        };
+
+        let frame = safeguard_fallback_ws_frame(Some(&notice)).expect("composed frame");
+        assert_eq!(frame["fallback_kind"], "client_server");
+        assert_eq!(frame["requested_model"], "model-a");
+        assert_eq!(frame["served_model"], "model-c");
+        assert!(!frame.to_string().contains("private-category"));
+    }
+
+    #[test]
+    fn safeguard_success_sequence_emits_exactly_one_notice_before_done() {
+        use zeroclaw_providers::{SafeguardFallbackKind, SafeguardFallbackNotice};
+        let notice = SafeguardFallbackNotice {
+            kind: SafeguardFallbackKind::ClientAndServer,
+            requested_model: "model-a".to_string(),
+            served_model: "model-c".to_string(),
+            category: Some("private-category".to_string()),
+        };
+
+        let frames = success_terminal_ws_frames(
+            Some(&notice),
+            serde_json::json!({"type": "done", "full_response": "accepted"}),
+        );
+        let frame_types: Vec<_> = frames
+            .iter()
+            .filter_map(|frame| frame["type"].as_str())
+            .collect();
+
+        assert_eq!(frame_types, ["safeguard_fallback", "done"]);
+        assert_eq!(
+            frame_types
+                .iter()
+                .filter(|kind| **kind == "safeguard_fallback")
+                .count(),
+            1
+        );
+        assert!(!frames[0].to_string().contains("private-category"));
+        assert_eq!(frames[1]["full_response"], "accepted");
+    }
+
+    #[test]
+    fn no_safeguard_notice_yields_no_frame() {
+        // No notice drained this turn → no `safeguard_fallback` frame is sent.
+        assert!(safeguard_fallback_ws_frame(None).is_none());
+    }
+
+    #[test]
+    fn history_trimmed_frame_carries_token_accounting_when_present() {
+        let frame = history_trimmed_ws_frame(
+            12,
+            4,
+            3,
+            "context token budget exceeded",
+            Some(500_000),
+            Some(612_000),
+            Some(117_000),
+            Some("provider"),
+            Some("calibrated"),
+            None,
+        );
+
+        assert_eq!(frame["type"], "history_trimmed");
+        assert_eq!(frame["dropped_turns"], 4);
+        assert_eq!(frame["token_budget"], 500_000);
+        assert_eq!(frame["tokens_before"], 612_000);
+        assert_eq!(frame["tokens_after"], 117_000);
+        assert_eq!(frame["tokens_before_source"], "provider");
+        assert_eq!(frame["tokens_after_source"], "calibrated");
+    }
+
+    #[test]
+    fn sop_ws_error_frames_resolve_via_fluent() {
+        // The SOP WebSocket error frames are UI-surfaced and route through the
+        // embedded en/cli.ftl. A renamed/typo'd key would silently ship the
+        // missing-key fallback `{cli-sop-ws-...}` to the browser; guard against it.
+        for key in [
+            "cli-sop-ws-invalid-approval",
+            "cli-sop-ws-engine-lock-poisoned",
+            "cli-sop-ws-subsystem-disabled",
+        ] {
+            let s = zeroclaw_runtime::i18n::get_required_cli_string(key);
+            assert!(
+                !s.starts_with('{') || !s.ends_with('}'),
+                "fluent missing-key fallback leaked for {key}: {s:?}"
+            );
+        }
+        let resolved = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "cli-sop-ws-resolve-failed",
+            &[("error", "boom")],
+        );
+        assert!(
+            resolved.contains("boom"),
+            "the resolve-failed frame must interpolate the error: {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn extract_ws_token_from_authorization_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer zc_test123".parse().unwrap());
+        assert_eq!(extract_ws_token(&headers, None), Some("zc_test123"));
+    }
+
+    #[test]
+    fn extract_ws_token_from_subprotocol() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "sec-websocket-protocol",
+            "zeroclaw.v1, bearer.zc_sub456".parse().unwrap(),
+        );
+        assert_eq!(extract_ws_token(&headers, None), Some("zc_sub456"));
+    }
+
+    #[test]
+    fn extract_ws_token_from_query_param() {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            extract_ws_token(&headers, Some("zc_query789")),
+            Some("zc_query789")
+        );
+    }
+
+    #[test]
+    fn extract_ws_token_precedence_header_over_subprotocol() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer zc_header".parse().unwrap());
+        headers.insert("sec-websocket-protocol", "bearer.zc_sub".parse().unwrap());
+        assert_eq!(
+            extract_ws_token(&headers, Some("zc_query")),
+            Some("zc_header")
+        );
+    }
+
+    #[test]
+    fn extract_ws_token_precedence_subprotocol_over_query() {
+        let mut headers = HeaderMap::new();
+        headers.insert("sec-websocket-protocol", "bearer.zc_sub".parse().unwrap());
+        assert_eq!(extract_ws_token(&headers, Some("zc_query")), Some("zc_sub"));
+    }
+
+    #[test]
+    fn extract_ws_token_returns_none_when_empty() {
+        let headers = HeaderMap::new();
+        assert_eq!(extract_ws_token(&headers, None), None);
+    }
+
+    #[test]
+    fn extract_ws_token_skips_empty_header_value() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer ".parse().unwrap());
+        assert_eq!(
+            extract_ws_token(&headers, Some("zc_fallback")),
+            Some("zc_fallback")
+        );
+    }
+
+    #[test]
+    fn extract_ws_token_skips_empty_query_param() {
+        let headers = HeaderMap::new();
+        assert_eq!(extract_ws_token(&headers, Some("")), None);
+    }
+
+    #[test]
+    fn extract_ws_token_subprotocol_with_multiple_entries() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "sec-websocket-protocol",
+            "zeroclaw.v1, bearer.zc_tok, other".parse().unwrap(),
+        );
+        assert_eq!(extract_ws_token(&headers, None), Some("zc_tok"));
+    }
+
+    #[test]
+    fn session_scoped_events_only_match_their_session() {
+        let target_event = serde_json::json!({
+            "type": "message",
+            "session_id": "operator-1",
+            "content": "deploy finished"
+        });
+        let other_event = serde_json::json!({
+            "type": "message",
+            "session_id": "operator-2",
+            "content": "different session"
+        });
+        // No session_id and not on the global whitelist → dropped.
+        let nameless_observability = serde_json::json!({
+            "type": "agent_start",
+            "source": "observability",
+            "model": "gpt-4o"
+        });
+        // No session_id but on the global whitelist (`cron_result`) → forwarded.
+        let cron = serde_json::json!({
+            "type": "cron_result",
+            "output": "global notification"
+        });
+
+        assert!(event_matches_session(&target_event, "operator-1"));
+        assert!(!event_matches_session(&other_event, "operator-1"));
+        assert!(!event_matches_session(
+            &nameless_observability,
+            "operator-1"
+        ));
+        assert!(event_matches_session(&cron, "operator-1"));
+    }
+
+    #[test]
+    fn event_matches_session_defaults_drops_unwhitelisted_no_session_frames() {
+        // The pre-contract was `None => true`, which silently leaked
+        // every BroadcastObserver telemetry frame (including `error`) into
+        // every chat WebSocket. The fix flips the default; verify each
+        // observed-in-the-wild leak shape is now blocked.
+        for ty in [
+            "agent_start",
+            "agent_end",
+            "llm_request",
+            "tool_call",
+            "tool_call_start",
+            "error",
+        ] {
+            let frame = serde_json::json!({
+                "type": ty,
+                "source": "observability",
+                "timestamp": "2026-06-04T00:00:00Z",
+            });
+            assert!(
+                !event_matches_session(&frame, "operator-1"),
+                "{ty} observability frame must be dropped from chat WS"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_memory_resolution_honors_agent_backend_none_over_install_backend() {
+        use tempfile::TempDir;
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.memory.backend = "sqlite.default".to_string();
+
+        let mut agent = AliasedAgentConfig::default();
+        agent.memory.backend = MemoryBackendKind::None;
+        config.agents.insert("web".to_string(), agent);
+
+        let memory = resolve_ws_memory_handle(&config, "web")
+            .await
+            .expect("WS per-agent memory resolution");
+
+        assert!(
+            memory.is_none(),
+            "WebSocket consolidation must disable memory when the agent backend is none"
+        );
+    }
+
+    #[test]
+    fn event_matches_session_passes_session_scoped_chat_messages() {
+        // /api/sessions/{id}/messages broadcasts a session-scoped assistant
+        // injection — that frame must reach the chat for its session.
+        let assistant_inject = serde_json::json!({
+            "type": "message",
+            "session_id": "operator-1",
+            "role": "assistant",
+            "content": "hello",
+        });
+        assert!(event_matches_session(&assistant_inject, "operator-1"));
+        assert!(!event_matches_session(&assistant_inject, "operator-2"));
+    }
+
+    #[test]
+    fn observability_tagged_frames_are_filtered() {
+        // The defense-in-depth helper: any frame with source="observability"
+        // is telemetry, regardless of type or session_id presence.
+        let obs = serde_json::json!({
+            "type": "tool_call",
+            "source": "observability",
+            "tool": "shell",
+        });
+        assert!(is_observability_telemetry(&obs));
+
+        let chat = serde_json::json!({
+            "type": "tool_call",
+            "id": "call-1",
+            "name": "file_write",
+            "args": {"path": "/tmp/x"},
+        });
+        assert!(!is_observability_telemetry(&chat));
+    }
+
+    #[test]
+    fn observability_telemetry_filter_handles_malformed_source_field() {
+        // Edge cases the previous tool-frame discriminator covered: ensure
+        // the source-tag check doesn't false-positive on weird `source`
+        // values that happen to coexist with chat-shaped frames.
+        for source in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!(42),
+            serde_json::json!("api"),
+            serde_json::json!({"nested": "x"}),
+        ] {
+            let frame = serde_json::json!({
+                "type": "tool_call",
+                "id": "call-1",
+                "name": "file_write",
+                "source": source,
+            });
+            assert!(
+                !is_observability_telemetry(&frame),
+                "frame with source={frame:?} must not be flagged as observability telemetry",
+            );
+        }
+    }
+
+    #[test]
+    fn chat_tool_frames_pass_through_when_session_scoped() {
+        // Real chat tool frames (ws.rs process_chat_message) are streamed
+        // over the per-turn channel, not the broadcast bus, but if anything
+        // ever rebroadcasts one with the right session_id it must pass.
+        let chat_tool_call = serde_json::json!({
+            "type": "tool_call",
+            "session_id": "operator-1",
+            "id": "call-1",
+            "name": "file_write",
+            "args": {"path": "/tmp/x"},
+        });
+        assert!(event_matches_session(&chat_tool_call, "operator-1"));
+        assert!(!is_observability_telemetry(&chat_tool_call));
+    }
+
+    #[test]
+    fn resolve_session_cwd_uses_requested_cwd() {
+        let requested = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+
+        let resolved =
+            resolve_session_cwd(Some(requested.path().to_str().unwrap()), fallback.path()).unwrap();
+
+        assert_eq!(resolved, requested.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn resolve_session_cwd_uses_default_workspace_without_request() {
+        let fallback = tempfile::tempdir().unwrap();
+
+        let resolved = resolve_session_cwd(None, fallback.path()).unwrap();
+
+        assert_eq!(resolved, fallback.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn resolve_ws_session_cwd_defaults_to_agent_workspace_without_request() {
+        use tempfile::TempDir;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config
+            .agents
+            .insert("web".to_string(), AliasedAgentConfig::default());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let agent_workspace = config.agent_workspace_dir("web");
+        assert!(!agent_workspace.exists());
+
+        let resolved = resolve_ws_session_cwd(None, &config, "web").unwrap();
+
+        assert!(agent_workspace.exists());
+        assert_eq!(resolved, agent_workspace.canonicalize().unwrap());
+        assert_ne!(resolved, config.data_dir.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn resolve_ws_session_cwd_keeps_requested_cwd_strict() {
+        use tempfile::TempDir;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config
+            .agents
+            .insert("web".to_string(), AliasedAgentConfig::default());
+        let agent_workspace = config.agent_workspace_dir("web");
+        let missing_requested = tmp.path().join("missing");
+
+        let err = resolve_ws_session_cwd(Some(missing_requested.to_str().unwrap()), &config, "web")
+            .expect_err("explicit missing cwd should be rejected");
+
+        assert!(!agent_workspace.exists());
+        assert!(err.to_string().contains("cwd is not a usable directory"));
+    }
+
+    #[test]
+    fn resolve_session_cwd_rejects_missing_directory() {
+        let fallback = tempfile::tempdir().unwrap();
+        let missing = fallback.path().join("missing");
+
+        let err = resolve_session_cwd(Some(missing.to_str().unwrap()), fallback.path())
+            .expect_err("missing cwd should be rejected");
+
+        assert!(err.to_string().contains("cwd is not a usable directory"));
+    }
+
+    #[test]
+    fn ws_consolidation_model_pairs_the_active_provider_with_its_model() {
+        use zeroclaw_api::attribution::{ModelProviderKind, ProviderKind, Role};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig,
+            OpenAIModelProviderConfig,
+        };
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        // The install-wide first configured model (the openai slot precedes
+        // ollama in slot order) is also the agent's CONFIGURED default; a
+        // session can still switch to the ollama entry mid-conversation.
+        config.providers.models.openai.insert(
+            "install".to_string(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("install-wide-model".to_string()),
+                    temperature: Some(0.9),
+                    ..Default::default()
+                },
+            },
+        );
+        config.providers.models.ollama.insert(
+            "agent".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("agent-entry-model".to_string()),
+                    temperature: Some(0.3),
+                    ..Default::default()
+                },
+                ..OllamaModelProviderConfig::default()
+            },
+        );
+        config.agents.insert(
+            "worker".to_string(),
+            AliasedAgentConfig {
+                model_provider: "openai.install".into(),
+                ..Default::default()
+            },
+        );
+
+        // After a mid-session switch to the ollama entry — on the switching
+        // turn and every following one — the post-turn live pair is
+        // ("ollama.agent", "llama3"). Consolidation must build the ollama
+        // entry's provider (NOT the agent's configured openai default) and
+        // carry the switched model plus the switched entry's temperature.
+        // The ollama family builds through the OpenAI-compatible provider,
+        // so its attribution kind is Plugin; the entry alias is what pins
+        // the provider to the live reference.
+        let (provider, model, temperature) =
+            ws_consolidation_model(&config, "ollama.agent", "llama3")
+                .expect("the switched reference must resolve");
+        assert_eq!(model, "llama3");
+        assert_eq!(
+            temperature,
+            Some(0.3),
+            "consolidation must use the switched entry's temperature"
+        );
+        assert!(matches!(
+            provider.as_ref().role(),
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Plugin))
+        ));
+        assert_eq!(
+            provider.as_ref().alias(),
+            "agent",
+            "the consolidation provider must follow the live reference, not the configured default"
+        );
+
+        // Without a live model (empty), the switched entry's own model is used.
+        let (provider, model, temperature) = ws_consolidation_model(&config, "ollama.agent", "")
+            .expect("the switched reference must resolve");
+        assert_eq!(model, "agent-entry-model");
+        assert_eq!(temperature, Some(0.3));
+        assert!(matches!(
+            provider.as_ref().role(),
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Plugin))
+        ));
+        assert_eq!(provider.as_ref().alias(), "agent");
+
+        // The un-switched agent default resolves through the same path and
+        // stays paired with its own model and temperature. The openai family
+        // builds its dedicated provider, so the attribution kind differs
+        // from the switched ollama entry — both must follow their own
+        // reference.
+        let (provider, model, temperature) =
+            ws_consolidation_model(&config, "openai.install", "install-wide-model")
+                .expect("the configured reference must resolve");
+        assert_eq!(model, "install-wide-model");
+        assert_eq!(temperature, Some(0.9));
+        assert!(matches!(
+            provider.as_ref().role(),
+            Role::Provider(ProviderKind::Model(ModelProviderKind::OpenAi))
+        ));
+        assert_eq!(provider.as_ref().alias(), "install");
+
+        // A reference that no longer resolves — or one that is not a dotted
+        // `<family>.<alias>` — skips consolidation instead of falling back
+        // to an unrelated entry.
+        assert!(ws_consolidation_model(&config, "ollama.gone", "m").is_none());
+        assert!(ws_consolidation_model(&config, "not-dotted", "m").is_none());
+    }
+
+    #[test]
+    fn needs_onboarding_ws_error_points_to_onboard() {
+        let config = zeroclaw_config::schema::Config::default();
+        let frame = needs_onboarding_ws_error(&config)
+            .expect("empty model must produce a WS onboarding error");
+
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["error"], "needs_onboarding");
+        assert_eq!(frame["code"], "NEEDS_ONBOARDING");
+        assert_eq!(frame["url"], "/onboard");
+        let message = frame["message"]
+            .as_str()
+            .expect("onboarding WS error must include a message");
+        assert!(
+            !message.starts_with('{') && !message.ends_with('}'),
+            "missing Fluent key fallback leaked into WS error message: {message:?}"
+        );
+        assert!(
+            message.to_lowercase().contains("quickstart"),
+            "WS setup-gap message must explain the setup gap: {message:?}"
+        );
+    }
+
+    #[test]
+    fn needs_onboarding_ws_error_uses_current_configured_model() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.providers.models.openai.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::OpenAIModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    model: Some("openai/gpt-4o-mini".to_string()),
+                    api_key: Some("sk-test".to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+
+        assert!(
+            needs_onboarding_ws_error(&config).is_none(),
+            "current configured model must allow WebSocket agent construction to continue"
+        );
+    }
+
+    // The mid-turn `client_msg` arm in `forward_fut` must classify stream-end
+    // / close / error frames as "client gone" so the arm can be *disabled*: a
+    // bare `continue` re-polls the closed receiver and hot-loops the select,
+    // starving the abort endpoint. A gone client must not cancel the turn;
+    // that contract is proved at the route boundary by
+    // `websocket_client_disconnect_mid_turn_lets_the_turn_finish_and_persist`.
+    #[test]
+    fn mid_turn_client_frames_classify_close_err_and_stream_end_as_gone() {
+        assert!(matches!(classify_client_frame(None), ClientFrame::Gone));
+        assert!(matches!(
+            classify_client_frame(Some(Ok(Message::Close(None)))),
+            ClientFrame::Gone
+        ));
+        assert!(matches!(
+            classify_client_frame(Some(Err(axum::Error::new("io")))),
+            ClientFrame::Gone
+        ));
+        assert!(matches!(
+            classify_client_frame(Some(Ok(Message::Ping(Default::default())))),
+            ClientFrame::Ping(_)
+        ));
+        assert!(matches!(
+            classify_client_frame(Some(Ok(Message::Pong(Default::default())))),
+            ClientFrame::Ignore
+        ));
+        assert!(matches!(
+            classify_client_frame(Some(Ok(Message::Binary(Default::default())))),
+            ClientFrame::Ignore
+        ));
+        assert!(matches!(
+            classify_client_frame(Some(Ok(Message::Text("{}".into())))),
+            ClientFrame::Text(text) if text.as_str() == "{}"
+        ));
+    }
+
+    #[test]
+    fn approval_actor_uses_transport_identity_without_inventing_a_principal() {
+        use zeroclaw_api::session_events::EventActor;
+        assert_eq!(
+            ws_approval_actor(None, Some("fixture-paired-subject")),
+            EventActor::ChannelResponder {
+                channel: WS_CHANNEL_KEY.to_owned(),
+                responder_id: "fixture-paired-subject".into(),
+            }
+        );
+        assert_eq!(
+            ws_approval_actor(None, None),
+            EventActor::System {
+                component: "approval_identity_unavailable".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn detach_mid_turn_drops_parked_approvals_so_they_fail_closed() {
+        let pending = new_pending_approvals();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.lock().insert(
+            "req-1".to_string(),
+            crate::ws_approval::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                sender: tx,
+                audit: None,
+            },
+        );
+
+        detach_mid_turn("gw_detached", "turn-1", &pending);
+
+        assert!(
+            pending.lock().is_empty(),
+            "parked approvals are cleared on detach"
+        );
+        assert!(
+            rx.blocking_recv().is_err(),
+            "the parked oneshot is dropped, which WsApprovalChannel reports as an \
+             unreachable-operator deny instead of waiting for the prompt timeout"
+        );
+    }
+
+    #[test]
+    fn session_queue_errors_map_to_explicit_websocket_codes() {
+        use crate::session_queue::SessionQueueError;
+
+        assert_eq!(
+            session_queue_ws_error_code(&SessionQueueError::QueueFull {
+                session_id: "gw_test".into(),
+                depth: 2,
+            }),
+            "SESSION_QUEUE_FULL"
+        );
+        assert_eq!(
+            session_queue_ws_error_code(&SessionQueueError::Timeout {
+                session_id: "gw_test".into(),
+            }),
+            "SESSION_QUEUE_TIMEOUT"
         );
     }
 }

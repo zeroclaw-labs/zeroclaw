@@ -29748,6 +29748,7 @@ mod tests {
     fn make_supervised_generation_dispatcher(
         config: zeroclaw_config::schema::Config,
     ) -> (RpcDispatcher, Arc<std::sync::atomic::AtomicUsize>) {
+        crate::agent::loop_::register_approval_channel_map_fn(Box::new(|_| HashMap::new()));
         let (mut dispatcher, _) = make_native_test_dispatcher(config);
         let clears = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = clears.clone();
@@ -30989,12 +30990,12 @@ mod tests {
                 let resumed = response(&mut rx, 3).await;
                 assert!(resumed.get("error").is_none(), "{resumed}");
                 let agent = sessions.get_agent(sid).await.expect("restored agent");
+                let restored = agent.lock().await.history().to_vec();
                 assert!(
-                    zeroclaw_api::model_provider::durable_chat_messages(
-                        agent.lock().await.history()
-                    )
-                    .iter()
-                    .any(|message| message.content.contains("fixture answer"))
+                    zeroclaw_api::model_provider::durable_chat_messages(&restored)
+                        .iter()
+                        .any(|message| message.content.contains("fixture answer")),
+                    "backend={backend}, mode={mode}, restored={restored:?}"
                 );
                 assert_eq!(
                     server.received_requests().await.expect("requests").len(),
@@ -40430,19 +40431,40 @@ mod tests {
             let agent = sessions.get_agent(&sid).await.unwrap();
             {
                 let mut agent = agent.lock().await;
-                agent.seed_conversation_history(changed);
-                agent.set_history_has_trim_breadcrumb(false);
+                agent
+                    .restore_session_context(ContextSnapshot {
+                        messages: changed,
+                        history_has_trim_breadcrumb: Some(false),
+                    })
+                    .unwrap();
             }
             drop(port);
             disconnect(&ctx, &mut client).await;
             let now = Instant::now() + TIMEOUT;
             assert!(retire_orphaned_sessions(&ctx, now).await.is_empty());
-            let mut live = vec![ConversationMessage::Chat(ChatMessage::system(
-                "regenerated system prompt",
-            ))];
-            live.extend(messages);
-            agent.lock().await.seed_conversation_history(live);
-            assert_eq!(retire_orphaned_sessions(&ctx, now).await, vec![sid]);
+            agent
+                .lock()
+                .await
+                .restore_session_context(ContextSnapshot {
+                    messages,
+                    history_has_trim_breadcrumb: Some(false),
+                })
+                .unwrap();
+            let stored = ctx
+                .session_repository
+                .as_ref()
+                .unwrap()
+                .load_session(&sid)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                retire_orphaned_sessions(&ctx, now).await,
+                vec![sid],
+                "stored={:?}, live={:?}, trim={}",
+                stored.messages,
+                agent.lock().await.history(),
+                stored.trim_breadcrumb
+            );
         }
 
         #[tokio::test]

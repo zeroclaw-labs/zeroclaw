@@ -3302,6 +3302,9 @@ mod tests {
         let released = Arc::new(AtomicBool::new(false));
         let released_for_gateway = released.clone();
         let mut registry = DaemonRegistry::new();
+        registry.register_session_source(Box::new(|config| {
+            Arc::new(zeroclaw_session_host::NativeSessionHub::new(config))
+        }));
         registry.register_socket(Box::new(move |_ctx, cancel, _client_count, readiness| {
             Box::pin(async move {
                 if let Some(readiness) = readiness {
@@ -3644,9 +3647,10 @@ mod tests {
         assert_eq!(entrance, "channel");
         assert!(std::sync::Arc::ptr_eq(&first.1, &retried));
         assert!(
-            !tmp.path()
+            tmp.path()
                 .join("data/sessions/session-format.json")
-                .exists()
+                .exists(),
+            "the application source initializes the configured native backend before entrances start"
         );
 
         reload_tx.send(()).unwrap();

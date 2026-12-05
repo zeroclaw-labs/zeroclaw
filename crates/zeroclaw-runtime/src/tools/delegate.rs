@@ -17062,7 +17062,10 @@ target = "memory_recall"
             .as_deref()
             .expect("fixture provider failure retained");
         // This fixture uses the direct provider, without Reliable's aggregate.
-        assert!(error.contains("Ollama API error (400)"), "{error}");
+        assert!(
+            error.contains("Ollama API error (400 Bad Request)"),
+            "{error}"
+        );
         assert!(error.contains("background persistence fixture provider failure"));
         let snapshot = tool
             .background_control_plane()
@@ -22848,7 +22851,7 @@ command = "rm independent-delegate-marker"
                 .strip_prefix("[CURRENT DATE & TIME: ")
                 .and_then(|rest| rest.strip_suffix(']'))
                 .unwrap_or_else(|| panic!("agentic={agentic}: unlabeled stamp {stamp_line:?}"));
-            let stamped = chrono::DateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S %:z")
+            let stamped = chrono::DateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S %:z (%A)")
                 .unwrap_or_else(|error| panic!("agentic={agentic}: {stamp:?}: {error}"));
             assert!(
                 (before..=after).contains(&stamped.timestamp()),
