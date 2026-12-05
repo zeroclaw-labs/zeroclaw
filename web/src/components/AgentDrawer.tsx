@@ -24,7 +24,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { LucideProps } from 'lucide-react';
-import type { AgentSummary } from '@/lib/agents';
+import { memoryBackendDisplay, type AgentSummary } from '@/lib/agents';
 import { Badge } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { formatRelative, formatUsd } from '@/lib/format';
@@ -115,6 +115,11 @@ export default function AgentDrawer({
   const mcpCount = agent.mcpBundles.length;
   const cronCount = agent.cronJobs.length;
   const peerCount = agent.peerGroups.length;
+  const memoryBackend = memoryBackendDisplay(
+    agent.memoryBackend,
+    agent.defaultMemoryBackend,
+    t('agent.memory_backend_inherited'),
+  );
 
   return (
     <div
@@ -237,13 +242,15 @@ export default function AgentDrawer({
               id=""
               className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
               title={
-                agent.memoryBackend
-                  ? `${t('agent.memory_backend_title_prefix')} ${agent.memoryBackend}`
-                  : t('agent.memory_backend_default_title')
+                memoryBackend.owns
+                  ? `${t('agent.memory_backend_title_prefix')} ${memoryBackend.effective}`
+                  : memoryBackend.effective
+                    ? `${t('agent.memory_backend_default_title')} ${memoryBackend.effective}`
+                    : t('agent.memory_backend_default_title')
               }
             >
               <Database className="h-3 w-3 flex-shrink-0" />
-              {agent.memoryBackend || t('agent.memory_backend_default')}
+              {memoryBackend.label}
             </EntityLink>
             {agent.runtimeProfile && (
               <>
