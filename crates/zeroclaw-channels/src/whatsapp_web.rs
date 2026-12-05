@@ -9607,12 +9607,14 @@ mod tests {
             &context,
         )
         .await;
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+            .await
+            .expect("the self-chat approval must resolve, not time out")
+            .expect("the responder must still be open")
+            .expect("the approval reply must be captured");
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
-                .await
-                .expect("the self-chat approval must resolve, not time out")
-                .expect("the responder must still be open"),
-            Ok(response) if response.response == ChannelApprovalResponse::Approve,
+            response.response,
+            ChannelApprovalResponse::Approve,
             "an enabled personal self-chat must resolve its own approval"
         );
 
