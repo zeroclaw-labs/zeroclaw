@@ -1,3 +1,4 @@
+import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // Schema-driven config editor. Bare /config opens the section navigator, with
 // an empty-state detail pane on wider screens; selecting a section or entry
 // opens its settings. Pick a section in the sidebar, see what's currently
@@ -250,6 +251,29 @@ export default function Config() {
   const mainContent = (() => {
     if (!activeSection) return null;
     if (activeSection.key === VOICE_SECTION) return <BrowserVoiceSettings />;
+
+    if (activeSection.key === "secrets") {
+      return (
+        <SectionTabs
+          tabs={[
+            { key: "settings", label: t("plugin_tls.settings"), render: () => (
+                <FieldForm
+                  key={reloadKey}
+                  prefix="secrets"
+                  title={activeSection.label}
+                  onSaved={fetchDrift}
+                  drift={drifted}
+                />
+              ) },
+            {
+              key: "plugin-tls-credentials",
+              label: t("plugin_tls.title"),
+              render: () => <PluginTlsCredentials />,
+            },
+          ]}
+        />
+      );
+    }
 
     if (!activeSection.has_picker) {
       return (
