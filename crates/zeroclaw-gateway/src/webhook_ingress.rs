@@ -598,7 +598,7 @@ async fn process_verified_message(
         "inbound webhook message"
     );
 
-    let session_id = match spec
+    let memory_session_id = match spec
         .session_key
         .expect("authenticated dispatch adapters define a session-key policy")
     {
@@ -619,11 +619,14 @@ async fn process_verified_message(
                 &key,
                 &msg.content,
                 MemoryCategory::Conversation,
-                Some(&session_id),
+                Some(&memory_session_id),
             )
             .await;
     }
 
+    // Use the channel's canonical room/thread identity for durable context;
+    // memory autosave retains its existing sender-scoped attribution above.
+    let session_id = zeroclaw_channels::orchestrator::conversation_history_key(msg);
     let proof = crate::session_history::IngressProof::Channel {
         kind: spec.channel.into(),
         alias: alias.into(),

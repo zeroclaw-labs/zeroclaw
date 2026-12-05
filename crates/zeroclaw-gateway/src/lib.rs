@@ -12078,6 +12078,83 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
+    async fn native_webhook_restores_and_serializes_history_without_crossing_sessions() {
+        async fn context(
+            state: &AppState,
+            id: &str,
+        ) -> zeroclaw_api::session_events::capture::ContextSnapshot {
+            session_history::open_ingress(
+                state,
+                id,
+                "web",
+                session_history::IngressProof::Webhook {
+                    subject: None,
+                    secret_hash: None,
+                },
+            )
+            .await
+            .expect("open existing session")
+            .restore_context()
+            .await
+            .expect("restore context")
+            .expect("committed context")
+        }
+
+        for backend in ["sqlite", "jsonl"] {
+            let fixture = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
+            let directory = tempfile::tempdir().expect("directory");
+            let (mut state, _) = production_sse_state(&directory, &fixture.base_url(), 1.0, false);
+            let mut config = state.config.snapshot();
+            config.channels.session_backend = backend.into();
+            state.config = zeroclaw_config::live::LiveConfig::new(config).handle();
+            state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state.config.clone(),
+            )));
+            let first = collect_production_sse(&state, "first turn", "room-one").await;
+            assert!(first.contains("event: done"), "{backend}: {first}");
+            let original = context(&state, "room-one").await.chat_projection();
+            let original = original
+                .iter()
+                .find(|message| message.role == "user")
+                .unwrap();
+            let original_time = original.timestamp;
+            assert!(original_time.is_some());
+
+            state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state.config.clone(),
+            )));
+            let (left, right) = tokio::join!(
+                Box::pin(collect_production_sse(&state, "concurrent A", "room-one")),
+                Box::pin(collect_production_sse(&state, "concurrent B", "room-one")),
+            );
+            for reply in [left, right] {
+                assert!(reply.contains("event: done"), "{backend}: {reply}");
+            }
+            let isolated = collect_production_sse(&state, "other room", "room-two").await;
+            assert!(isolated.contains("event: done"), "{backend}: {isolated}");
+            let restored = context(&state, "room-one").await.chat_projection();
+            let users: Vec<_> = restored
+                .iter()
+                .filter(|message| message.role == "user")
+                .collect();
+            assert_eq!(users.len(), 3, "{backend}: {restored:?}");
+            assert_eq!(users[0].content, "first turn");
+            assert_eq!(users[0].timestamp, original_time);
+            for expected in ["concurrent A", "concurrent B"] {
+                assert!(users.iter().any(|message| message.content == expected));
+            }
+            let other = context(&state, "room-two").await.chat_projection();
+            let other_users: Vec<_> = other
+                .iter()
+                .filter(|message| message.role == "user")
+                .collect();
+            assert_eq!(other_users.len(), 1);
+            assert_eq!(other_users[0].content, "other room");
+            assert_eq!(fixture.requests.load(Ordering::SeqCst), 4);
+        }
+    }
+
+    #[tokio::test]
     async fn native_webhook_sse_records_provider_and_terminal_delivery() {
         use zeroclaw_api::session_events::{EventCursor, EventKind};
         for backend in ["sqlite", "jsonl"] {
@@ -17277,7 +17354,13 @@ data: [DONE]\n\n";
             .session_id
             .as_deref()
             .expect("Linq dispatch should pass a session id");
-        assert_eq!(session_id, "linq_work__15551234567");
+        let mut routed = test_channel_message("+15551234567", message);
+        routed.channel_alias = Some("work".into());
+        routed.reply_target = "chat-789".into();
+        assert_eq!(
+            session_id,
+            zeroclaw_channels::orchestrator::conversation_history_key(&routed)
+        );
     }
 
     #[cfg(feature = "channel-linq")]
