@@ -9612,7 +9612,7 @@ mod tests {
                 .await
                 .expect("the self-chat approval must resolve, not time out")
                 .expect("the responder must still be open"),
-            ChannelApprovalResponse::Approve,
+            Ok(response) if response.response == ChannelApprovalResponse::Approve,
             "an enabled personal self-chat must resolve its own approval"
         );
 
