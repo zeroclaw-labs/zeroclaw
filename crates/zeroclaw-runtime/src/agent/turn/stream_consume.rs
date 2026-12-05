@@ -294,15 +294,10 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
             // Structured evidence belongs to the provider capture boundary.
             // This projection consumes only the existing visible/tool events;
             // capture retains ordered evidence before this display projection.
-            StreamEvent::ContentPosition(_)
-            | StreamEvent::OutputBlock(_)
-            | StreamEvent::ProtocolMetadata(_) => {}
+            StreamEvent::ContentPosition(_) | StreamEvent::ProtocolMetadata(_) => {}
             StreamEvent::Usage(usage) => {
                 outcome.usage = Some(usage);
             }
-            // The bound provider capture persists protocol evidence; it is
-            // neither visible content nor provider conversation context.
-            StreamEvent::ProtocolMetadata(_) | StreamEvent::ContentPosition(_) => {}
             StreamEvent::ToolCall(tool_call) => {
                 replay_blocking_activity = true;
                 outcome.tool_calls.push(tool_call);

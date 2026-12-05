@@ -14107,7 +14107,7 @@ mod tests {
                 }]),
                 seen_messages: requests.clone(),
             });
-            let native = NativeSummaryFixture {
+            let native = Arc::new(NativeSummaryFixture {
                 request: vec![
                     ConversationMessage::Chat(ChatMessage::user("frozen request")),
                     ConversationMessage::AssistantToolCalls {
@@ -14130,13 +14130,13 @@ mod tests {
                     ConversationMessage::Chat(ChatMessage::user("summarize the frozen context")),
                 ],
                 fail_commit,
-            };
+            });
             let before = serde_json::to_value(&agent.history).unwrap();
             if fail_prompt {
                 agent.prompt_builder =
                     SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
             }
-            let result = agent.compact_native_context(Arc::new(native)).await;
+            let result = agent.compact_native_context(native.clone()).await;
             if fail_prompt {
                 assert!(
                     result

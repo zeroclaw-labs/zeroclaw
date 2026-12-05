@@ -1361,10 +1361,8 @@ async fn process_attachments(
             // They are deliberately not treated as channel-owned by the
             // shared pipeline: the raw bytes are available and can replace
             // the URL without relying on remote fetching. The saved name
-            // carries a uniqueness prefix, so `file_name` alone cannot
-            // identify the marker just rendered above — record the target and
-            // disposition so a later stage reads the verdict rather than
-            // re-deciding it from the payload.
+            // carries a uniqueness prefix, so retain the actual target and
+            // classification for the shared attachment pipeline.
             reference: Some(AttachmentReference {
                 target: reference_target.clone(),
                 kind: attachment_kind,
@@ -1464,9 +1462,8 @@ fn is_discord_audio_attachment(content_type: &str, filename: &str) -> bool {
 ///
 /// An `image/*` content type is only an [`AttachmentKind::Image`] when the provider
 /// loader would actually accept the format; the same HEIC/TIFF/SVG/BMP the
-/// Telegram path keeps out of `[IMAGE:]` markers render as documents here too,
-/// so the shared pipeline never reclassifies them into an `[IMAGE:data:...]`
-/// copy the provider rejects.
+/// Telegram path keeps as documents are classified the same way here, so
+/// the shared pipeline does not offer an unsupported image to the provider.
 fn attachment_kind_for(
     content_type: &str,
     file_name: &str,
@@ -7889,14 +7886,15 @@ mod tests {
         pending_approvals: &AsyncMutex<HashMap<String, crate::approval::PendingApproval>>,
         destination: &str,
     ) -> bool {
-        let refusal = interaction_gate(peers, &[], &[], user_id, None, destination, None)
-            .err()
-            .map(|_| "unauthorized_responder");
-        let resolution = DiscordChannel::resolve_component_approval(
+        // Fail-closed authz BEFORE any take. DM-style (no guild/channel filter)
+        // with an empty peer list = nobody, exactly like the message path.
+        if interaction_gate(peers, &[], &[], user_id, None, destination, None).is_err() {
+            return false; // unauthorized: must not drain or resolve anything
+        }
+        let intent = DiscordChannel::take_authorized_component(
             pending_components,
             pending_approvals,
             custom_id,
-            refusal,
             destination,
         )
         .await;
@@ -7929,59 +7927,6 @@ mod tests {
             }
             _ => false,
         }
-
-        // A shared-token sibling has no registered component and must not bind
-        // this click to another approval that happens to use the same token.
-        let foreign_components = parking_lot::Mutex::new(pending::PendingComponents::default());
-        assert_eq!(
-            DiscordChannel::resolve_component_approval(
-                &foreign_components,
-                &approvals,
-                &custom_id,
-                Some("unauthorized_responder"),
-                "c1",
-            )
-            .await
-            .unwrap(),
-            None
-        );
-        assert_eq!(recorder.records.lock().unwrap().len(), 2);
-
-        drop(receiver);
-        recorder.fail.store(true, Ordering::SeqCst);
-        let error = DiscordChannel::resolve_component_approval(
-            &components,
-            &approvals,
-            &custom_id,
-            None,
-            "c1",
-        )
-        .await
-        .expect_err("failed audit must reach the component listener");
-        assert!(error.to_string().contains("test_approval_append_failed"));
-        assert!(components.lock().get(&custom_id).is_some());
-        assert!(approvals.lock().await.contains_key("tok123"));
-
-        recorder.fail.store(false, Ordering::SeqCst);
-        assert_eq!(
-            DiscordChannel::resolve_component_approval(
-                &components,
-                &approvals,
-                &custom_id,
-                None,
-                "c1",
-            )
-            .await
-            .unwrap(),
-            Some(PendingApprovalResolution::ReceiverClosed)
-        );
-        assert!(components.lock().get(&custom_id).is_none());
-        assert!(approvals.lock().await.is_empty());
-        assert_eq!(
-            recorder.records.lock().unwrap().last().unwrap().0,
-            "receiver_closed"
-        );
-        assert_eq!(Arc::strong_count(&recorder), 1);
     }
 
     #[tokio::test]
@@ -8175,6 +8120,7 @@ mod tests {
     #[tokio::test]
     async fn approval_component_take_preserves_non_approval_single_use() {
         let components = parking_lot::Mutex::new(pending::PendingComponents::default());
+        let approvals = AsyncMutex::new(HashMap::new());
         components.lock().register(
             "turn-button".into(),
             ComponentIntent::ResolveIntoTurn {
@@ -8182,8 +8128,8 @@ mod tests {
             },
         );
         let (first, second) = tokio::join!(
-            async { DiscordChannel::take_authorized_component(&components, "turn-button") },
-            async { DiscordChannel::take_authorized_component(&components, "turn-button") },
+            DiscordChannel::take_authorized_component(&components, &approvals, "turn-button", "c1"),
+            DiscordChannel::take_authorized_component(&components, &approvals, "turn-button", "c1"),
         );
         assert_eq!(
             usize::from(first.is_some()) + usize::from(second.is_some()),

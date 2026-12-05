@@ -29,9 +29,8 @@ use matrix_sdk::{
 };
 
 use zeroclaw_api::channel::{
-    ApprovalPromptOutcome, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
-    ChannelMessage, DraftProgress, DraftProgressKind, RoomCreationOptions, RoomVisibility,
-    SendMessage, await_approval_prompt_send,
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, DraftProgress,
+    DraftProgressKind, RoomCreationOptions, RoomVisibility, SendMessage,
 };
 use zeroclaw_config::schema::{MatrixConfig, MatrixStreamMode};
 use zeroclaw_runtime::agent::loop_::DRAFT_PLACEHOLDER;
@@ -9098,6 +9097,165 @@ mod tests {
         use std::collections::HashSet;
         use zeroclaw_api::channel::ChannelApprovalResponse;
 
+        use crate::approval::test_support::Audit as ApprovalAudit;
+
+        #[tokio::test]
+        async fn typed_and_reaction_replies_persist_before_delivery_and_recheck_live_peers() {
+            use super::super::approval::{self, Pending, Reply, ReplyTarget, State};
+            use crate::approval::PendingApprovalResolution;
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            for reaction in [false, true] {
+                for case in ["delivered", "revoked", "append_failed"] {
+                    let state = tokio::sync::Mutex::new(State::default());
+                    let audit = Arc::new(ApprovalAudit {
+                        arrived: tokio::sync::Notify::new(),
+                        release: tokio::sync::Notify::new(),
+                        fail_reply: case == "append_failed",
+                        fail_rejection: false,
+                        replies: parking_lot::Mutex::new(Vec::new()),
+                        rejections: parking_lot::Mutex::new(Vec::new()),
+                    });
+                    let (sender, mut receiver) = tokio::sync::oneshot::channel();
+                    state.lock().await.pending.insert(
+                        "APPROVAL".into(),
+                        Pending {
+                            sender,
+                            audit: Some(audit.clone()),
+                            destination: "!room:example.invalid".into(),
+                            registration: Arc::new(()),
+                            message_id: Some("$prompt:example.invalid".into()),
+                        },
+                    );
+                    let live = AtomicBool::new(true);
+                    let actor = approval::responder("test", "@operator:example.invalid");
+                    let reply = approval::resolve(
+                        &state,
+                        Reply {
+                            target: if reaction {
+                                ReplyTarget::Event("$prompt:example.invalid")
+                            } else {
+                                ReplyTarget::Token("APPROVAL")
+                            },
+                            response: ChannelApprovalResponse::Approve,
+                            actor: actor.clone(),
+                            destination: "!room:example.invalid",
+                        },
+                        || live.load(Ordering::SeqCst),
+                    );
+                    tokio::pin!(reply);
+                    tokio::select! {
+                        _ = audit.arrived.notified() => {},
+                        _ = &mut reply => panic!("reply delivered before persistence"),
+                    }
+                    assert!(matches!(
+                        receiver.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ));
+                    // A duplicate is consumed while the first append is still pending.
+                    assert!(
+                        approval::resolve(
+                            &state,
+                            Reply {
+                                target: ReplyTarget::Token("APPROVAL"),
+                                response: ChannelApprovalResponse::Deny,
+                                actor: actor.clone(),
+                                destination: "!room:example.invalid",
+                            },
+                            || true
+                        )
+                        .await
+                        .unwrap()
+                        .suppresses_message()
+                    );
+                    if case == "revoked" {
+                        live.store(false, Ordering::SeqCst);
+                    }
+                    audit.release.notify_one();
+                    let result = reply.await;
+                    match case {
+                        "delivered" => {
+                            assert_eq!(result.unwrap(), PendingApprovalResolution::Resolved);
+                            let response = receiver.await.unwrap().unwrap();
+                            assert_eq!(response.response, ChannelApprovalResponse::Approve);
+                            assert!(response.reply_event_id.is_some());
+                            assert_eq!(
+                                *audit.replies.lock(),
+                                vec![(actor, ChannelApprovalResponse::Approve)]
+                            );
+                        }
+                        "revoked" => {
+                            assert_eq!(result.unwrap(), PendingApprovalResolution::Rejected);
+                            assert!(receiver.await.is_err());
+                        }
+                        _ => {
+                            for error in [result.unwrap_err(), receiver.await.unwrap().unwrap_err()]
+                            {
+                                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                                    &error
+                                ));
+                                assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+                            }
+                        }
+                    }
+                    assert!(state.lock().await.pending.is_empty());
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn rejected_reply_capture_failure_reaches_original_waiter() {
+            use super::super::approval::{self, Pending, Reply, ReplyTarget, State};
+            use std::sync::Arc;
+            for authorized in [false, true] {
+                let state = tokio::sync::Mutex::new(State::default());
+                let audit = Arc::new(ApprovalAudit {
+                    arrived: tokio::sync::Notify::new(),
+                    release: tokio::sync::Notify::new(),
+                    fail_reply: false,
+                    fail_rejection: true,
+                    replies: parking_lot::Mutex::new(Vec::new()),
+                    rejections: parking_lot::Mutex::new(Vec::new()),
+                });
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                state.lock().await.pending.insert(
+                    "APPROVAL".into(),
+                    Pending {
+                        sender,
+                        audit: Some(audit),
+                        destination: "!room:example.invalid".into(),
+                        registration: Arc::new(()),
+                        message_id: None,
+                    },
+                );
+                let error = approval::resolve(
+                    &state,
+                    Reply {
+                        target: ReplyTarget::Token("APPROVAL"),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: approval::responder("test", "@operator:example.invalid"),
+                        destination: if authorized {
+                            "!wrong:example.invalid"
+                        } else {
+                            "!room:example.invalid"
+                        },
+                    },
+                    || authorized,
+                )
+                .await
+                .unwrap_err();
+                for error in [error, receiver.await.unwrap().unwrap_err()] {
+                    assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                        &error
+                    ));
+                    assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+                }
+                assert!(state.lock().await.pending.is_empty());
+            }
+        }
+
         async fn try_resolve_reaction(
             pending: &tokio::sync::Mutex<crate::matrix::approval::State>,
             event: &matrix_sdk::ruma::events::reaction::OriginalSyncReactionEvent,
@@ -9110,7 +9268,7 @@ mod tests {
                 super::super::approval::ReactionPolicy {
                     pending,
                     bot_user_id,
-                    peers,
+                    peers: &|| peers.to_vec(),
                     allowed_rooms,
                     alias: "test",
                 },
@@ -9120,6 +9278,7 @@ mod tests {
                 room_id,
             )
             .await
+            .unwrap()
         }
 
         fn reaction(
@@ -9184,8 +9343,8 @@ mod tests {
                 pending.lock().await.pending.insert(
                     "APPROVAL".to_string(),
                     crate::matrix::approval::Pending {
-                        audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                         sender: tx,
+                        audit: None,
                         destination: room.to_string(),
 
                         registration: std::sync::Arc::new(()),
@@ -9245,17 +9404,22 @@ mod tests {
                     !try_resolve_reaction(&pending, &event, Some(bot), &peers, &rooms, room).await
                 );
                 assert_eq!(
-                    pending
-                        .lock()
-                        .await
-                        .resolve(
-                            "APPROVAL",
-                            ChannelApprovalResponse::AlwaysApprove,
-                            true,
-                            room
-                        )
-                        .await,
-                    crate::approval::PendingApprovalResolution::NotFound
+                    super::super::approval::resolve(
+                        &pending,
+                        super::super::approval::Reply {
+                            target: super::super::approval::ReplyTarget::Token("APPROVAL"),
+                            response: ChannelApprovalResponse::AlwaysApprove,
+                            actor: super::super::approval::responder(
+                                "test",
+                                "@operator:example.invalid"
+                            ),
+                            destination: room,
+                        },
+                        || true
+                    )
+                    .await
+                    .unwrap(),
+                    crate::approval::PendingApprovalResolution::ReceiverClosed
                 );
             }
         }
@@ -9268,7 +9432,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVAL".into(),
                 crate::matrix::approval::Pending {
-                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                    audit: None,
                     sender,
                     destination: room.into(),
                     registration: std::sync::Arc::new(()),
@@ -9516,17 +9680,22 @@ mod tests {
             .await
             .unwrap();
             assert!(
-                channel
-                    .pending_approvals
-                    .lock()
-                    .await
-                    .resolve_reply(
-                        &token,
-                        ChannelApprovalResponse::Approve,
-                        true,
-                        room.room_id().as_str()
-                    )
-                    .await
+                super::super::approval::resolve(
+                    &channel.pending_approvals,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Token(&token),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
+                        ),
+                        destination: room.room_id().as_str(),
+                    },
+                    || true
+                )
+                .await
+                .unwrap()
+                .suppresses_message()
             );
         }
 
@@ -9596,7 +9765,7 @@ mod tests {
             channel.pending_approvals.lock().await.pending.insert(
                 "APPROVAL".into(),
                 crate::matrix::approval::Pending {
-                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                    audit: None,
                     sender,
                     destination: "!room:localhost".into(),
                     registration: std::sync::Arc::new(()),
@@ -9612,7 +9781,8 @@ mod tests {
                     "!room:localhost",
                     "APPROVAL",
                 )
-                .await;
+                .await
+                .unwrap();
             assert!(
                 !try_resolve_reaction(
                     &channel.pending_approvals,
@@ -9725,12 +9895,21 @@ mod tests {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             };
                             assert_eq!(
-                                channel.pending_approvals.lock().await.resolve(
-                                    &token,
-                                    ChannelApprovalResponse::Deny,
-                                    true,
-                                    room.room_id().as_str()
-                                ),
+                                super::super::approval::resolve(
+                                    &channel.pending_approvals,
+                                    super::super::approval::Reply {
+                                        target: super::super::approval::ReplyTarget::Token(&token),
+                                        response: ChannelApprovalResponse::Deny,
+                                        actor: super::super::approval::responder(
+                                            "test",
+                                            "@operator:example.invalid"
+                                        ),
+                                        destination: room.room_id().as_str(),
+                                    },
+                                    || true
+                                )
+                                .await
+                                .unwrap(),
                                 crate::approval::PendingApprovalResolution::Resolved
                             );
                         }
@@ -9891,12 +10070,21 @@ mod tests {
                         };
                         let (token, response) = parse_reply(&format!("{token} always")).unwrap();
                         assert_eq!(
-                            channel.pending_approvals.lock().await.resolve(
-                                &token,
-                                response,
-                                true,
-                                room.room_id().as_str()
-                            ),
+                            super::super::approval::resolve(
+                                &channel.pending_approvals,
+                                super::super::approval::Reply {
+                                    target: super::super::approval::ReplyTarget::Token(&token),
+                                    response,
+                                    actor: super::super::approval::responder(
+                                        "test",
+                                        "@operator:example.invalid"
+                                    ),
+                                    destination: room.room_id().as_str(),
+                                },
+                                || true
+                            )
+                            .await
+                            .unwrap(),
                             crate::approval::PendingApprovalResolution::Resolved
                         );
                     }
@@ -9963,7 +10151,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVAL".to_string(),
                 crate::matrix::approval::Pending {
-                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                    audit: None,
                     registration: std::sync::Arc::new(()),
                     message_id: None,
                     sender: tx,
@@ -9977,56 +10165,71 @@ mod tests {
                 ChannelApprovalResponse::AlwaysApprove,
             ] {
                 assert_eq!(
-                    pending
-                        .lock()
-                        .await
-                        .resolve(
-                            "APPROVAL",
+                    super::super::approval::resolve(
+                        &pending,
+                        super::super::approval::Reply {
+                            target: super::super::approval::ReplyTarget::Token("APPROVAL"),
                             response,
-                            super::super::allowlist::user_allowed(
-                                &["@operator:example.invalid".to_string()],
-                                "@other:example.invalid",
+                            actor: super::super::approval::responder(
+                                "test",
+                                "@operator:example.invalid"
                             ),
-                            "!origin:example.invalid",
+                            destination: "!origin:example.invalid",
+                        },
+                        || super::super::allowlist::user_allowed(
+                            &["@operator:example.invalid".to_string()],
+                            "@other:example.invalid",
                         )
-                        .await,
+                    )
+                    .await
+                    .unwrap(),
                     crate::approval::PendingApprovalResolution::Rejected,
                 );
                 assert!(pending.lock().await.pending.contains_key("APPROVAL"));
             }
 
             assert_eq!(
-                pending
-                    .lock()
-                    .await
-                    .resolve(
-                        "APPROVAL",
-                        ChannelApprovalResponse::Approve,
-                        super::super::allowlist::user_allowed(
-                            &["@operator:example.invalid".to_string()],
-                            "@operator:example.invalid",
+                super::super::approval::resolve(
+                    &pending,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Token("APPROVAL"),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
                         ),
-                        "!other:example.invalid",
+                        destination: "!other:example.invalid",
+                    },
+                    || super::super::allowlist::user_allowed(
+                        &["@operator:example.invalid".to_string()],
+                        "@operator:example.invalid",
                     )
-                    .await,
+                )
+                .await
+                .unwrap(),
                 crate::approval::PendingApprovalResolution::Rejected,
             );
             assert!(pending.lock().await.pending.contains_key("APPROVAL"));
 
             assert_eq!(
-                pending
-                    .lock()
-                    .await
-                    .resolve(
-                        "APPROVAL",
-                        ChannelApprovalResponse::AlwaysApprove,
-                        super::super::allowlist::user_allowed(
-                            &["@operator:example.invalid".to_string()],
-                            "@operator:example.invalid",
+                super::super::approval::resolve(
+                    &pending,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Token("APPROVAL"),
+                        response: ChannelApprovalResponse::AlwaysApprove,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
                         ),
-                        "!origin:example.invalid",
+                        destination: "!origin:example.invalid",
+                    },
+                    || super::super::allowlist::user_allowed(
+                        &["@operator:example.invalid".to_string()],
+                        "@operator:example.invalid",
                     )
-                    .await,
+                )
+                .await
+                .unwrap(),
                 crate::approval::PendingApprovalResolution::Resolved,
             );
             assert_eq!(
@@ -10038,7 +10241,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVE2".to_string(),
                 crate::matrix::approval::Pending {
-                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                    audit: None,
                     registration: std::sync::Arc::new(()),
                     message_id: None,
                     sender: approve_tx,
@@ -10046,19 +10249,24 @@ mod tests {
                 },
             );
             assert_eq!(
-                pending
-                    .lock()
-                    .await
-                    .resolve(
-                        "APPROVE2",
-                        ChannelApprovalResponse::Approve,
-                        super::super::allowlist::user_allowed(
-                            &["@operator:example.invalid".to_string()],
-                            "@operator:example.invalid",
+                super::super::approval::resolve(
+                    &pending,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Token("APPROVE2"),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
                         ),
-                        "!origin:example.invalid",
+                        destination: "!origin:example.invalid",
+                    },
+                    || super::super::allowlist::user_allowed(
+                        &["@operator:example.invalid".to_string()],
+                        "@operator:example.invalid",
                     )
-                    .await,
+                )
+                .await
+                .unwrap(),
                 crate::approval::PendingApprovalResolution::Resolved,
             );
             assert_eq!(
@@ -10072,43 +10280,72 @@ mod tests {
             use super::super::approval::State;
             use crate::approval::PendingApprovalResolution;
             use std::sync::Arc;
-            let mut state = State::default();
+            let state = tokio::sync::Mutex::new(State::default());
             let registration = Arc::new(());
             let (sender, receiver) = tokio::sync::oneshot::channel();
             let token = state
+                .lock()
+                .await
                 .register(
                     sender,
+                    None,
                     "!room:example.invalid".into(),
                     Arc::clone(&registration),
                     || "APPROVAL".into(),
                 )
                 .unwrap();
             assert!(Arc::ptr_eq(
-                &state.pending[&token].registration,
+                &state.lock().await.pending[&token].registration,
                 &registration
             ));
-            assert!(!state.bind(&token, &Arc::new(()), "$wrong:example.invalid".into()));
-            assert!(state.bind(&token, &registration, "$prompt:example.invalid".into()));
+            assert!(!state.lock().await.bind(
+                &token,
+                &Arc::new(()),
+                "$wrong:example.invalid".into()
+            ));
+            assert!(state.lock().await.bind(
+                &token,
+                &registration,
+                "$prompt:example.invalid".into()
+            ));
             assert_eq!(
-                state
-                    .resolve_reaction(
-                        "$other:example.invalid",
-                        ChannelApprovalResponse::Approve,
-                        true,
-                        "!room:example.invalid"
-                    )
-                    .await,
+                super::super::approval::resolve(
+                    &state,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Event(
+                            "$other:example.invalid"
+                        ),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
+                        ),
+                        destination: "!room:example.invalid",
+                    },
+                    || true
+                )
+                .await
+                .unwrap(),
                 PendingApprovalResolution::NotFound
             );
             assert_eq!(
-                state
-                    .resolve_reaction(
-                        "$prompt:example.invalid",
-                        ChannelApprovalResponse::Approve,
-                        true,
-                        "!room:example.invalid"
-                    )
-                    .await,
+                super::super::approval::resolve(
+                    &state,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Event(
+                            "$prompt:example.invalid"
+                        ),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
+                        ),
+                        destination: "!room:example.invalid",
+                    },
+                    || true
+                )
+                .await
+                .unwrap(),
                 PendingApprovalResolution::Resolved
             );
             assert_eq!(
@@ -10130,6 +10367,7 @@ mod tests {
                     .await
                     .register(
                         sender,
+                        None,
                         "!room:example.invalid".into(),
                         Arc::clone(&original),
                         || "APPROVAL".into(),
@@ -10138,16 +10376,22 @@ mod tests {
                 let mut guard =
                     Guard::new(Arc::clone(&state), token.clone(), Arc::clone(&original));
                 assert!(
-                    state
-                        .lock()
-                        .await
-                        .resolve_reply(
-                            &token,
-                            ChannelApprovalResponse::Approve,
-                            true,
-                            "!room:example.invalid"
-                        )
-                        .await
+                    super::super::approval::resolve(
+                        &state,
+                        super::super::approval::Reply {
+                            target: super::super::approval::ReplyTarget::Token(&token),
+                            response: ChannelApprovalResponse::Approve,
+                            actor: super::super::approval::responder(
+                                "test",
+                                "@operator:example.invalid"
+                            ),
+                            destination: "!room:example.invalid",
+                        },
+                        || true
+                    )
+                    .await
+                    .unwrap()
+                    .suppresses_message()
                 );
                 assert_eq!(
                     receiver.await.unwrap().unwrap().response,
@@ -10159,20 +10403,33 @@ mod tests {
                     let (sender, _receiver) = tokio::sync::oneshot::channel();
                     let mut entries = state.lock().await;
                     let next = entries
-                        .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                            format!("T{index:07}")
-                        })
+                        .register(
+                            sender,
+                            None,
+                            "!room:example.invalid".into(),
+                            Arc::new(()),
+                            || format!("T{index:07}"),
+                        )
                         .unwrap();
-                    assert!(
-                        entries
-                            .resolve_reply(
-                                &next,
-                                ChannelApprovalResponse::Deny,
-                                true,
-                                "!room:example.invalid"
-                            )
-                            .await
-                    );
+                    assert!({
+                        drop(entries);
+                        super::super::approval::resolve(
+                            &state,
+                            super::super::approval::Reply {
+                                target: super::super::approval::ReplyTarget::Token(&next),
+                                response: ChannelApprovalResponse::Deny,
+                                actor: super::super::approval::responder(
+                                    "test",
+                                    "@operator:example.invalid",
+                                ),
+                                destination: "!room:example.invalid",
+                            },
+                            || true,
+                        )
+                        .await
+                        .unwrap()
+                        .suppresses_message()
+                    });
                 }
                 let replacement = Arc::new(());
                 let (sender, mut receiver) = tokio::sync::oneshot::channel();
@@ -10182,6 +10439,7 @@ mod tests {
                         .await
                         .register(
                             sender,
+                            None,
                             "!room:example.invalid".into(),
                             Arc::clone(&replacement),
                             || token.clone()
@@ -10215,16 +10473,25 @@ mod tests {
                     receiver.try_recv(),
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty)
                 ));
-                assert!(
-                    entries
-                        .resolve_reply(
-                            &token,
-                            ChannelApprovalResponse::Deny,
-                            true,
-                            "!room:example.invalid"
-                        )
-                        .await
-                );
+                assert!({
+                    drop(entries);
+                    super::super::approval::resolve(
+                        &state,
+                        super::super::approval::Reply {
+                            target: super::super::approval::ReplyTarget::Token(&token),
+                            response: ChannelApprovalResponse::Deny,
+                            actor: super::super::approval::responder(
+                                "test",
+                                "@operator:example.invalid",
+                            ),
+                            destination: "!room:example.invalid",
+                        },
+                        || true,
+                    )
+                    .await
+                    .unwrap()
+                    .suppresses_message()
+                });
                 assert_eq!(
                     receiver.await.unwrap().unwrap().response,
                     ChannelApprovalResponse::Deny
@@ -10236,22 +10503,36 @@ mod tests {
         async fn registration_excludes_live_and_recent_tokens_with_bounded_retention() {
             use super::super::approval::{RETIRED_TOKEN_CAP, State};
             use std::sync::Arc;
-            let mut state = State::default();
+            let state = tokio::sync::Mutex::new(State::default());
             let (sender, receiver) = tokio::sync::oneshot::channel();
             state
-                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                    "RETIRED1".into()
-                })
+                .lock()
+                .await
+                .register(
+                    sender,
+                    None,
+                    "!room:example.invalid".into(),
+                    Arc::new(()),
+                    || "RETIRED1".into(),
+                )
                 .unwrap();
             assert!(
-                state
-                    .resolve_reply(
-                        "RETIRED1",
-                        ChannelApprovalResponse::Approve,
-                        true,
-                        "!room:example.invalid"
-                    )
-                    .await
+                super::super::approval::resolve(
+                    &state,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Token("RETIRED1"),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
+                        ),
+                        destination: "!room:example.invalid",
+                    },
+                    || true
+                )
+                .await
+                .unwrap()
+                .suppresses_message()
             );
             assert_eq!(
                 receiver.await.unwrap().unwrap().response,
@@ -10259,17 +10540,29 @@ mod tests {
             );
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             state
-                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                    "LIVE0001".into()
-                })
+                .lock()
+                .await
+                .register(
+                    sender,
+                    None,
+                    "!room:example.invalid".into(),
+                    Arc::new(()),
+                    || "LIVE0001".into(),
+                )
                 .unwrap();
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             let mut tokens = ["RETIRED1", "LIVE0001", "FRESH001"].into_iter();
             assert_eq!(
                 state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        tokens.next().unwrap().into()
-                    })
+                    .lock()
+                    .await
+                    .register(
+                        sender,
+                        None,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        || { tokens.next().unwrap().into() }
+                    )
                     .unwrap(),
                 "FRESH001"
             );
@@ -10277,10 +10570,18 @@ mod tests {
             let mut attempts = 0;
             assert!(
                 state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        attempts += 1;
-                        "LIVE0001".into()
-                    })
+                    .lock()
+                    .await
+                    .register(
+                        sender,
+                        None,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        || {
+                            attempts += 1;
+                            "LIVE0001".into()
+                        }
+                    )
                     .is_err()
             );
             assert_eq!(attempts, 16);
@@ -10288,58 +10589,97 @@ mod tests {
                 receiver.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed)
             ));
-            assert_eq!(state.pending.len(), 2);
+            assert_eq!(state.lock().await.pending.len(), 2);
             for index in 0..RETIRED_TOKEN_CAP {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 drop(receiver);
                 let token = state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        format!("T{index:07}")
-                    })
+                    .lock()
+                    .await
+                    .register(
+                        sender,
+                        None,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        || format!("T{index:07}"),
+                    )
                     .unwrap();
                 assert_eq!(
-                    state
-                        .resolve(
-                            &token,
-                            ChannelApprovalResponse::Deny,
-                            true,
-                            "!room:example.invalid"
-                        )
-                        .await,
+                    super::super::approval::resolve(
+                        &state,
+                        super::super::approval::Reply {
+                            target: super::super::approval::ReplyTarget::Token(&token),
+                            response: ChannelApprovalResponse::Deny,
+                            actor: super::super::approval::responder(
+                                "test",
+                                "@operator:example.invalid"
+                            ),
+                            destination: "!room:example.invalid",
+                        },
+                        || true
+                    )
+                    .await
+                    .unwrap(),
                     crate::approval::PendingApprovalResolution::ReceiverClosed
                 );
             }
             assert!(
-                !state
-                    .resolve_reply(
-                        "RETIRED1",
-                        ChannelApprovalResponse::Approve,
-                        true,
-                        "!room:example.invalid"
-                    )
-                    .await
+                !super::super::approval::resolve(
+                    &state,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Token("RETIRED1"),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
+                        ),
+                        destination: "!room:example.invalid",
+                    },
+                    || true
+                )
+                .await
+                .unwrap()
+                .suppresses_message()
             );
             for index in 0..RETIRED_TOKEN_CAP {
                 assert!(
-                    state
-                        .resolve_reply(
-                            &format!("T{index:07}"),
-                            ChannelApprovalResponse::Approve,
-                            true,
-                            "!room:example.invalid"
-                        )
-                        .await
+                    super::super::approval::resolve(
+                        &state,
+                        super::super::approval::Reply {
+                            target: super::super::approval::ReplyTarget::Token(&format!(
+                                "T{index:07}"
+                            )),
+                            response: ChannelApprovalResponse::Approve,
+                            actor: super::super::approval::responder(
+                                "test",
+                                "@operator:example.invalid"
+                            ),
+                            destination: "!room:example.invalid",
+                        },
+                        || true
+                    )
+                    .await
+                    .unwrap()
+                    .suppresses_message()
                 );
             }
             assert!(
-                !state
-                    .resolve_reply(
-                        "UNKNOWN1",
-                        ChannelApprovalResponse::Approve,
-                        true,
-                        "!room:example.invalid"
-                    )
-                    .await
+                !super::super::approval::resolve(
+                    &state,
+                    super::super::approval::Reply {
+                        target: super::super::approval::ReplyTarget::Token("UNKNOWN1"),
+                        response: ChannelApprovalResponse::Approve,
+                        actor: super::super::approval::responder(
+                            "test",
+                            "@operator:example.invalid"
+                        ),
+                        destination: "!room:example.invalid",
+                    },
+                    || true
+                )
+                .await
+                .unwrap()
+                .suppresses_message()
             );
         }
 

@@ -4811,18 +4811,19 @@ async fn run_gateway_chat_streaming_response(
                                     reconcile_sse_final_response(&mut cumulative, &final_response)
                                 {
                                     anyhow::ensure!(
-                                        send_sse_frame_or_cancel(&frame_tx, frame, &cancel_token)
-                                            .await,
+                                        send_sse_frame(&frame_tx, frame, &cancel_token).await
+                                            == SseSend::Sent,
                                         "sse_terminal_queue_closed"
                                     );
                                 }
                                 anyhow::ensure!(
-                                    send_sse_frame_or_cancel(
+                                    send_sse_frame(
                                         &frame_tx,
                                         Ok(SseWireEvent::default().event("done").data("{}")),
                                         &cancel_token
                                     )
-                                    .await,
+                                    .await
+                                        == SseSend::Sent,
                                     "sse_terminal_queue_closed"
                                 );
                                 Ok(serde_json::json!({"boundary":"sse_terminal_queue_acceptance"}))
@@ -4977,7 +4978,7 @@ async fn dispatch_gateway_turn_streaming(
                 Ok(GatewayChatOutcome {response,delivery:None})
             }
             () = cancel_token.cancelled() => {
-                Err(zeroclaw_runtime::agent::loop_::tool_loop_cancelled_error())
+                Err(anyhow::Error::new(zeroclaw_api::turn_stop::ToolLoopCancelled))
             }
         }
     }
@@ -10953,7 +10954,7 @@ path = "{trigger_path}"
                 )
                 .await
                 .unwrap();
-                assert_eq!(response, "ok");
+                assert_eq!(response.response, "ok");
                 assert!(received.recv().await.is_some());
                 let restored = zeroclaw_session_host::current_session_source().unwrap();
                 assert!(Arc::ptr_eq(&restored, &caller));
@@ -12709,10 +12710,7 @@ data: [DONE]\n\n";
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock poisoned")
-                let _ = event_tx
-                    .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: response.clone() })
-                    .await;
-                Ok(GatewayChatOutcome {response,delivery:None})
+                .contains_key("sse-drop")
         );
         assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 0);
 

@@ -2150,8 +2150,15 @@ async fn process_chat_message(
                                         if let Err(error) = resolve_approval_reply(
                                             pending_approvals,
                                             audit_port.as_ref(),
-                                            request_id,
-                                            decision.expect("checked above"),
+                                            WsApprovalReply {
+                                                request_id,
+                                                decision: decision.expect("checked above"),
+                                                actor: ws_approval_actor(session.as_ref(), auth_subject),
+                                            },
+                                            async {
+                                                crate::dashboard_session::session_admits_now(&mut *session, state)
+                                                    .await.map_err(|code| anyhow::Error::msg(format!("websocket_approval_admission_denied:{code}")))
+                                            },
                                         )
                                         .await
                                         {
@@ -3996,7 +4003,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         use zeroclaw_config::multi_agent::MemoryBackendKind;
 
         run_ws_regression("ws-typed-memory", || async {
-            let mut fixture = ParkedTurnFixture::spawn_with(None, None, |config| {
+            let mut fixture = ParkedTurnFixture::spawn_with(None, None, None, |config| {
                 config.memory.backend = "sqlite.default".into();
                 config.memory.auto_save = true;
                 config.memory.types.enabled = true;
@@ -4955,13 +4962,13 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .expect("native history")
                 .expect("persistence enabled");
             port.replace_context(
-                zeroclaw_kernel::session::engine::ContextSnapshot {
+                zeroclaw_api::session_events::capture::ContextSnapshot {
                     messages: vec![
                         zeroclaw_providers::ChatMessage::user("old request ".repeat(2_000)),
                         zeroclaw_providers::ChatMessage::assistant("old reply ".repeat(2_000)),
                     ]
                     .into_iter()
-                    .map(Into::into)
+                    .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
                     .collect(),
                     history_has_trim_breadcrumb: Some(false),
                 },

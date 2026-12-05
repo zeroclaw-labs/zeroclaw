@@ -274,7 +274,6 @@ impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for FailProgre
 async fn cli_capture_failure_stops_and_reaps_owned_child_both_backends() {
     for backend in ["sqlite", "jsonl"] {
         {
-            let kind = "kilo";
             let (dir, provider) = fixture("live");
             let mut h = Harness::new(backend);
             h.admission = Arc::new(FailProgress(h.admission.clone()));

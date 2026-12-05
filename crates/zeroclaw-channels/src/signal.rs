@@ -1001,7 +1001,7 @@ impl SignalChannel {
     }
 }
 
-/// Why an outbound media marker was not attached. Neither variant carries the
+/// Why an outbound attachment was not sent. Neither variant carries the
 /// target, so logging one cannot leak a local path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignalAttachmentError {
@@ -1019,10 +1019,10 @@ impl SignalAttachmentError {
     }
 }
 
-/// Pick the marker disposition for an inbound attachment. An `image/*`
+/// Classify an inbound attachment. An `image/*`
 /// payload is only an image when the provider loader accepts it; otherwise it
 /// renders as a document so the shared pipeline never re-inlines bytes the
-/// provider rejects (the same rule as Discord's `marker_kind_for`).
+/// provider rejects (the same rule as Discord's attachment classifier).
 fn inbound_attachment_kind(content_type: &str, file_name: &str, data: &[u8]) -> AttachmentKind {
     if content_type.starts_with("image/") {
         if zeroclaw_api::media::provider_loadable_image_mime_for(file_name, data).is_some() {

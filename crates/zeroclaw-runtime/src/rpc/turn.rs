@@ -569,6 +569,7 @@ impl TurnUsageFold {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+    use zeroclaw_api::model_provider::ChatMessage;
 
     fn noop(_e: TurnEvent) -> std::future::Ready<()> {
         std::future::ready(())
