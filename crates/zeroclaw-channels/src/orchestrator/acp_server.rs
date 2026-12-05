@@ -1428,7 +1428,16 @@ impl AcpServer {
                             ("principal_id", serde_json::Value::Null),
                         ],
                     );
-                    if created.is_err() && store.contains_session(&sid)? {
+                    // Reuse this catalog: opening the repository again while
+                    // it owns the installation lock would deadlock.
+                    if created.is_err()
+                        && catalog
+                            .query()
+                            .summary(&zeroclaw_api::session_events::SessionStreamId::from_key(
+                                sid,
+                            )?)?
+                            .is_some_and(|session| !session.deleted)
+                    {
                         return Err(anyhow::Error::new(RequestedSessionIdConflict));
                     }
                     created?;
@@ -8898,13 +8907,16 @@ mod tests {
         )
         .with_allow_webchat_policy(true);
 
-        let error = server
-            .handle_session_new(&serde_json::json!({
+        let error = tokio::time::timeout(
+            Duration::from_secs(30),
+            server.handle_session_new(&serde_json::json!({
                 "interactionSurface": "webchat",
                 "_meta": { "zeroclaw": { "sessionId": session_id } },
-            }))
-            .await
-            .unwrap_err();
+            })),
+        )
+        .await
+        .expect("persisted ID conflict must release the installation lock")
+        .unwrap_err();
 
         assert_eq!(error.code, INVALID_PARAMS);
         assert_eq!(error.message, "Requested WebChat session ID is unavailable");

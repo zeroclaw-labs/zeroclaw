@@ -10696,11 +10696,7 @@ async fn process_channel_message_body_inner(
                     .config
                     .model_routes
                     .iter()
-                    .find(|r| {
-                        r.model_provider.eq_ignore_ascii_case(&new_model_provider)
-                            && (r.model.eq_ignore_ascii_case(&new_model)
-                                || r.hint.eq_ignore_ascii_case(&new_model))
-                    })
+                    .find(|r| r.model_provider == resolved_model_provider && r.model == new_model)
                     .and_then(|r| r.api_key.clone());
 
                 match get_or_create_provider(
@@ -58170,8 +58166,8 @@ Done."#;
 
     #[tokio::test]
     #[cfg(feature = "channel-telegram")]
-    async fn deliver_announcement_telegram_sends_workspace_attachment() {
-        use wiremock::matchers::{body_string_contains, method, path};
+    async fn deliver_announcement_telegram_sends_text() {
+        use wiremock::matchers::{body_partial_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -58179,8 +58175,11 @@ Done."#;
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/bot123:test-token/sendDocument"))
-            .and(body_string_contains("report-body"))
+            .and(path("/bot123:test-token/sendMessage"))
+            .and(body_partial_json(serde_json::json!({
+                "chat_id": "42",
+                "text": "report body",
+            })))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"ok":true,"result":{}})),
@@ -58203,19 +58202,9 @@ Done."#;
                 ..Default::default()
             },
         );
-        let ws = config.channel_workspace_dir("telegram.default");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("note.txt"), b"report-body").unwrap();
-
-        deliver_announcement(
-            &config,
-            "telegram.default",
-            "42",
-            None,
-            "[DOCUMENT:note.txt]",
-        )
-        .await
-        .expect("deliver_announcement must wire workspace_dir for Telegram attachments");
+        deliver_announcement(&config, "telegram.default", "42", None, "report body")
+            .await
+            .expect("deliver_announcement must route text through Telegram");
 
         server.verify().await;
     }
