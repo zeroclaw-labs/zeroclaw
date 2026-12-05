@@ -245,12 +245,13 @@ mod tests {
         let audit = Arc::new(Audit::default());
         let (writer, mut frames) = tokio::sync::mpsc::channel(1);
         let rpc = crate::jsonrpc::RpcOutbound::new(writer);
+        let schema = Value::Null;
         {
             let interaction = scope_session_execution(
                 audit.clone(),
                 observe_elicitation(
                     "Choose",
-                    &Value::Null,
+                    &schema,
                     Duration::from_secs(5),
                     rpc.request("elicitation/create", json!({"message":"Choose"})),
                 ),
