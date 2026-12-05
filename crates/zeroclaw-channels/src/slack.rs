@@ -225,7 +225,7 @@ pub struct SlackChannel {
     lazy_draft_ts: tokio::sync::Mutex<HashMap<String, String>>,
     /// Emoji reaction name (without colons) that cancels an in-flight request.
     cancel_reaction: Option<String>,
-    pending_approvals: Arc<AsyncMutex<HashMap<String, crate::util::PendingApproval>>>,
+    pending_approvals: Arc<AsyncMutex<HashMap<String, crate::approval::PendingApproval>>>,
     /// Seconds to wait for an operator reply to a `request_approval` prompt
     /// before treating the silence as a deny. Default 300.
     approval_timeout_secs: u64,
@@ -4016,11 +4016,11 @@ impl SlackChannel {
     }
 
     /// Try to parse a Socket Mode `interactive` envelope as an approval button tap.
-    /// Returns the token, response, responder, and channel when the first
-    /// action matches `"approval_{TOKEN}_{approve|deny|always}"`.
+    /// Returns the registration, response, responder, and channel when the
+    /// first action matches `"approval_{UUID}_{approve|deny|always}"`.
     fn try_parse_approval_block_action(
         envelope: &serde_json::Value,
-    ) -> Option<(String, ChannelApprovalResponse, String, String)> {
+    ) -> Option<(uuid::Uuid, ChannelApprovalResponse, String, String)> {
         let payload = envelope.get("payload")?;
         if payload.get("type").and_then(|v| v.as_str())? != "block_actions" {
             return None;
@@ -4042,9 +4042,7 @@ impl SlackChannel {
             .and_then(|v| v.as_str())?;
         let rest = action_id.strip_prefix("approval_")?;
         let (token, action) = rest.rsplit_once('_')?;
-        if token.len() != 6 || !token.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return None;
-        }
+        let registration_id = uuid::Uuid::parse_str(token).ok()?;
         let response = match action {
             "approve" => ChannelApprovalResponse::Approve,
             "deny" => ChannelApprovalResponse::Deny,
@@ -4052,7 +4050,7 @@ impl SlackChannel {
             _ => return None,
         };
         Some((
-            token.to_string(),
+            registration_id,
             response,
             responder.to_string(),
             channel.to_string(),
@@ -4064,19 +4062,32 @@ impl SlackChannel {
         envelope: &serde_json::Value,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
         bot_user_id: &str,
-    ) -> bool {
-        if let Some((token, response, responder, channel)) =
+    ) -> anyhow::Result<bool> {
+        if let Some((registration_id, response, responder, channel)) =
             Self::try_parse_approval_block_action(envelope)
         {
-            crate::util::resolve_pending_approval(
+            let token = self
+                .pending_approvals
+                .lock()
+                .await
+                .iter()
+                .find_map(|(token, entry)| {
+                    (entry.registration_id == registration_id).then(|| token.clone())
+                });
+            let Some(token) = token else { return Ok(true) };
+            crate::approval::resolve_pending_approval(
                 &self.pending_approvals,
-                &token,
-                response,
-                self.is_user_allowed(&responder),
-                &channel,
+                crate::approval::PendingApprovalReply {
+                    token: &token,
+                    registration_id: Some(registration_id),
+                    response,
+                    actor: crate::approval::reply_actor(self, &responder),
+                    destination: &channel,
+                },
+                || self.is_user_allowed(&responder),
             )
-            .await;
-            return true;
+            .await?;
+            return Ok(true);
         }
 
         if let Some(msg) = Self::parse_block_action_as_command(envelope, bot_user_id, &self.alias) {
@@ -4091,14 +4102,14 @@ impl SlackChannel {
                         })),
                     "Slack block_actions command rejected for unauthorized user"
                 );
-                return true;
+                return Ok(true);
             }
             if tx.send(msg).await.is_err() {
-                return false;
+                return Ok(false);
             }
         }
 
-        true
+        Ok(true)
     }
 
     /// Parse a Socket Mode `interactive` envelope containing a `block_actions`
@@ -4409,7 +4420,7 @@ impl SlackChannel {
                 if envelope_type == "interactive" {
                     if !self
                         .handle_socket_mode_interactive(&envelope, &tx, bot_user_id)
-                        .await
+                        .await?
                     {
                         return Ok(());
                     }
@@ -4601,14 +4612,19 @@ impl SlackChannel {
                 if !sender_is_bot
                     && let Some((token, response)) =
                         crate::util::parse_approval_reply(&normalized_text)
-                    && crate::util::resolve_pending_approval(
+                    && crate::approval::resolve_pending_approval(
                         &self.pending_approvals,
-                        &token,
-                        response,
-                        self.is_user_allowed(user),
-                        &channel_id,
+                        crate::approval::PendingApprovalReply {
+                            token: &token,
+                            registration_id: None,
+                            response,
+                            actor: crate::approval::reply_actor(self, user),
+                            destination: &channel_id,
+                        },
+                        || self.is_user_allowed(user),
                     )
-                    .await
+                    .await?
+                    .0
                     .suppresses_message()
                 {
                     continue;
@@ -5182,7 +5198,7 @@ impl SlackChannel {
 /// fallback and the `mrkdwn` section.
 fn build_socket_mode_approval_body(
     recipient: &str,
-    token: &str,
+    token: uuid::Uuid,
     tool_name: &str,
     arguments_summary: &str,
     position: Option<(u32, u32)>,
@@ -6048,14 +6064,19 @@ impl Channel for SlackChannel {
                         if !sender_is_bot
                             && let Some((token, response)) =
                                 crate::util::parse_approval_reply(&normalized_text)
-                            && crate::util::resolve_pending_approval(
+                            && crate::approval::resolve_pending_approval(
                                 &self.pending_approvals,
-                                &token,
-                                response,
-                                self.is_user_allowed(user),
-                                &channel_id,
+                                crate::approval::PendingApprovalReply {
+                                    token: &token,
+                                    registration_id: None,
+                                    response,
+                                    actor: crate::approval::reply_actor(self, user),
+                                    destination: &channel_id,
+                                },
+                                || self.is_user_allowed(user),
                             )
-                            .await
+                            .await?
+                            .0
                             .suppresses_message()
                         {
                             continue;
@@ -6167,14 +6188,19 @@ impl Channel for SlackChannel {
                     if !sender_is_bot
                         && let Some((token, response)) =
                             crate::util::parse_approval_reply(&normalized_text)
-                        && crate::util::resolve_pending_approval(
+                        && crate::approval::resolve_pending_approval(
                             &self.pending_approvals,
-                            &token,
-                            response,
-                            self.is_user_allowed(user),
-                            &thread_channel_id,
+                            crate::approval::PendingApprovalReply {
+                                token: &token,
+                                registration_id: None,
+                                response,
+                                actor: crate::approval::reply_actor(self, user),
+                                destination: &thread_channel_id,
+                            },
+                            || self.is_user_allowed(user),
                         )
-                        .await
+                        .await?
+                        .0
                         .suppresses_message()
                     {
                         continue;
@@ -6259,12 +6285,13 @@ impl Channel for SlackChannel {
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let token = crate::util::new_approval_token();
 
-        let (tx, rx) = oneshot::channel();
-        let mut guard = crate::util::PendingApprovalGuard::register(
+        let (tx, mut rx) = oneshot::channel();
+        let mut guard = crate::approval::PendingApprovalGuard::register(
             Arc::clone(&self.pending_approvals),
             token.clone(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: recipient.to_string(),
                 tool_name: request.tool_name.clone(),
@@ -6274,38 +6301,43 @@ impl Channel for SlackChannel {
 
         // Socket Mode: send interactive Block Kit buttons.
         // Polling mode: send plain text with token-echo instructions.
-        let send_result = if self.app_token.is_some() {
-            let body = build_socket_mode_approval_body(
-                recipient,
-                &token,
-                &request.tool_name,
-                &request.arguments_summary,
-                request.position_counter(),
-            );
-            self.http_client()
-                .post("https://slack.com/api/chat.postMessage")
-                .bearer_auth(&self.bot_token)
-                .json(&body)
-                .send()
-                .await
-                .map(|_| ())
-                .map_err(anyhow::Error::from)
-        } else {
-            self.send(&SendMessage::new(
-                crate::util::build_yesno_approval_prompt(
-                    &token,
+        let send_prompt = async {
+            if self.app_token.is_some() {
+                let body = build_socket_mode_approval_body(
+                    recipient,
+                    guard.registration_id(),
                     &request.tool_name,
                     &request.arguments_summary,
                     request.position_counter(),
-                ),
-                recipient,
-            ))
-            .await
+                );
+                self.http_client()
+                    .post("https://slack.com/api/chat.postMessage")
+                    .bearer_auth(&self.bot_token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map(|_| ())
+                    .map_err(anyhow::Error::from)
+            } else {
+                self.send(&SendMessage::new(
+                    crate::util::build_yesno_approval_prompt(
+                        &token,
+                        &request.tool_name,
+                        &request.arguments_summary,
+                        request.position_counter(),
+                    ),
+                    recipient,
+                ))
+                .await
+            }
         };
-
-        if let Err(err) = send_result {
-            guard.remove().await;
-            return Err(err);
+        match zeroclaw_kernel::approval_gate::await_approval_prompt_send(send_prompt, &mut rx)
+            .await?
+        {
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(()) => {}
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
+            }
         }
 
         // Only a real button tap / token echo is an operator decision; the
@@ -6314,7 +6346,7 @@ impl Channel for SlackChannel {
             match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
                 Ok(Ok(resp)) => {
                     guard.disarm();
-                    zeroclaw_api::channel::AttributedApprovalResponse::operator(resp)
+                    resp?
                 }
                 Ok(Err(_)) => {
                     guard.remove().await;
@@ -6956,8 +6988,9 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         channel.pending_approvals.lock().await.insert(
             "abc123".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
@@ -6981,14 +7014,22 @@ mod tests {
         if !sender.is_bot
             && let Some((token, response)) = crate::util::parse_approval_reply(text)
         {
-            let _ = crate::util::resolve_pending_approval(
+            let _ = crate::approval::resolve_pending_approval(
                 &channel.pending_approvals,
-                &token,
-                response,
-                true,
-                "C_TEST",
+                crate::approval::PendingApprovalReply {
+                    token: &token,
+                    registration_id: None,
+                    response,
+                    actor: zeroclaw_api::session_events::EventActor::System {
+                        component: "fixture_approval".into(),
+                    },
+                    destination: "C_TEST",
+                },
+                || true,
             )
-            .await;
+            .await
+            .expect("resolve")
+            .0;
         }
 
         assert!(
@@ -7016,8 +7057,9 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         channel.pending_approvals.lock().await.insert(
             "abc123".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
@@ -7035,14 +7077,22 @@ mod tests {
         if !sender.is_bot
             && let Some((token, response)) = crate::util::parse_approval_reply(text)
         {
-            let _ = crate::util::resolve_pending_approval(
+            let _ = crate::approval::resolve_pending_approval(
                 &channel.pending_approvals,
-                &token,
-                response,
-                true,
-                "C_TEST",
+                crate::approval::PendingApprovalReply {
+                    token: &token,
+                    registration_id: None,
+                    response,
+                    actor: zeroclaw_api::session_events::EventActor::System {
+                        component: "fixture_approval".into(),
+                    },
+                    destination: "C_TEST",
+                },
+                || true,
             )
-            .await;
+            .await
+            .expect("resolve")
+            .0;
         }
 
         assert!(
@@ -9511,8 +9561,9 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
@@ -9525,66 +9576,105 @@ mod tests {
             ChannelApprovalResponse::AlwaysApprove,
         ] {
             assert_eq!(
-                crate::util::resolve_pending_approval(
+                crate::approval::resolve_pending_approval(
                     &ch.pending_approvals,
-                    "abc123",
-                    response,
-                    ch.is_user_allowed("U_OTHER"),
-                    "C_ORIGIN",
+                    crate::approval::PendingApprovalReply {
+                        token: "abc123",
+                        registration_id: None,
+                        response,
+                        actor: zeroclaw_api::session_events::EventActor::System {
+                            component: "fixture_approval".into()
+                        },
+                        destination: "C_ORIGIN",
+                    },
+                    || ch.is_user_allowed("U_OTHER"),
                 )
-                .await,
-                crate::util::PendingApprovalResolution::Rejected,
+                .await
+                .expect("resolve")
+                .0,
+                crate::approval::PendingApprovalResolution::Rejected,
             );
             assert!(ch.pending_approvals.lock().await.contains_key("abc123"));
         }
         assert_eq!(
-            crate::util::resolve_pending_approval(
+            crate::approval::resolve_pending_approval(
                 &ch.pending_approvals,
-                "abc123",
-                ChannelApprovalResponse::Approve,
-                ch.is_user_allowed("U_OPERATOR"),
-                "C_OTHER",
+                crate::approval::PendingApprovalReply {
+                    token: "abc123",
+                    registration_id: None,
+                    response: ChannelApprovalResponse::Approve,
+                    actor: zeroclaw_api::session_events::EventActor::System {
+                        component: "fixture_approval".into()
+                    },
+                    destination: "C_OTHER",
+                },
+                || ch.is_user_allowed("U_OPERATOR"),
             )
-            .await,
-            crate::util::PendingApprovalResolution::Rejected,
+            .await
+            .expect("resolve")
+            .0,
+            crate::approval::PendingApprovalResolution::Rejected,
         );
         assert!(ch.pending_approvals.lock().await.contains_key("abc123"));
 
         assert_eq!(
-            crate::util::resolve_pending_approval(
+            crate::approval::resolve_pending_approval(
                 &ch.pending_approvals,
-                "abc123",
-                ChannelApprovalResponse::AlwaysApprove,
-                ch.is_user_allowed("U_OPERATOR"),
-                "C_ORIGIN",
+                crate::approval::PendingApprovalReply {
+                    token: "abc123",
+                    registration_id: None,
+                    response: ChannelApprovalResponse::AlwaysApprove,
+                    actor: zeroclaw_api::session_events::EventActor::System {
+                        component: "fixture_approval".into()
+                    },
+                    destination: "C_ORIGIN",
+                },
+                || ch.is_user_allowed("U_OPERATOR"),
             )
-            .await,
-            crate::util::PendingApprovalResolution::Resolved,
+            .await
+            .expect("resolve")
+            .0,
+            crate::approval::PendingApprovalResolution::Resolved,
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
 
         let (approve_tx, approve_rx) = oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "def456".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: approve_tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
             },
         );
         assert_eq!(
-            crate::util::resolve_pending_approval(
+            crate::approval::resolve_pending_approval(
                 &ch.pending_approvals,
-                "def456",
-                ChannelApprovalResponse::Approve,
-                ch.is_user_allowed("U_OPERATOR"),
-                "C_ORIGIN",
+                crate::approval::PendingApprovalReply {
+                    token: "def456",
+                    registration_id: None,
+                    response: ChannelApprovalResponse::Approve,
+                    actor: zeroclaw_api::session_events::EventActor::System {
+                        component: "fixture_approval".into()
+                    },
+                    destination: "C_ORIGIN",
+                },
+                || ch.is_user_allowed("U_OPERATOR"),
             )
-            .await,
-            crate::util::PendingApprovalResolution::Resolved,
+            .await
+            .expect("resolve")
+            .0,
+            crate::approval::PendingApprovalResolution::Resolved,
         );
-        assert_eq!(approve_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            approve_rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[tokio::test]
@@ -9630,8 +9720,10 @@ mod tests {
             let mut approvals = pending.lock().await;
             approvals.insert(
                 "auth01".into(),
-                crate::util::PendingApproval {
-                    registration_id: uuid::Uuid::new_v4(),
+                crate::approval::PendingApproval {
+                    registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000003")
+                        .unwrap(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -9639,8 +9731,10 @@ mod tests {
             );
             approvals.insert(
                 "wrong1".into(),
-                crate::util::PendingApproval {
-                    registration_id: uuid::Uuid::new_v4(),
+                crate::approval::PendingApproval {
+                    registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000004")
+                        .unwrap(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: wrong_tx,
                     destination: "C_OTHER".into(),
                     tool_name: "tool".to_string(),
@@ -9648,8 +9742,10 @@ mod tests {
             );
             approvals.insert(
                 "other1".into(),
-                crate::util::PendingApproval {
-                    registration_id: uuid::Uuid::new_v4(),
+                crate::approval::PendingApproval {
+                    registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000005")
+                        .unwrap(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -10049,8 +10145,10 @@ mod tests {
             let mut approvals = pending.lock().await;
             approvals.insert(
                 "auth01".into(),
-                crate::util::PendingApproval {
-                    registration_id: uuid::Uuid::new_v4(),
+                crate::approval::PendingApproval {
+                    registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000003")
+                        .unwrap(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -10058,8 +10156,10 @@ mod tests {
             );
             approvals.insert(
                 "wrong1".into(),
-                crate::util::PendingApproval {
-                    registration_id: uuid::Uuid::new_v4(),
+                crate::approval::PendingApproval {
+                    registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000004")
+                        .unwrap(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: wrong_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -10067,8 +10167,10 @@ mod tests {
             );
             approvals.insert(
                 "other1".into(),
-                crate::util::PendingApproval {
-                    registration_id: uuid::Uuid::new_v4(),
+                crate::approval::PendingApproval {
+                    registration_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000005")
+                        .unwrap(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
@@ -10084,7 +10186,7 @@ mod tests {
                     "type": "block_actions",
                     "user": { "id": "U_OTHER" },
                     "channel": { "id": "C_ORIGIN" },
-                    "actions": [{ "action_id": "approval_other1_deny" }]
+                    "actions": [{ "action_id": "approval_00000000-0000-0000-0000-000000000005_deny" }]
                 }
             }),
             serde_json::json!({
@@ -10093,7 +10195,7 @@ mod tests {
                     "type": "block_actions",
                     "user": { "id": "U_OPERATOR" },
                     "channel": { "id": "C_OTHER" },
-                    "actions": [{ "action_id": "approval_wrong1_deny" }]
+                    "actions": [{ "action_id": "approval_00000000-0000-0000-0000-000000000004_deny" }]
                 }
             }),
             serde_json::json!({
@@ -10102,7 +10204,7 @@ mod tests {
                     "type": "block_actions",
                     "user": { "id": "U_OPERATOR" },
                     "channel": { "id": "C_ORIGIN" },
-                    "actions": [{ "action_id": "approval_auth01_approve" }]
+                    "actions": [{ "action_id": "approval_00000000-0000-0000-0000-000000000003_approve" }]
                 }
             }),
         ];
@@ -10111,12 +10213,16 @@ mod tests {
             assert!(
                 channel
                     .handle_socket_mode_interactive(envelope, &tx, "U_BOT")
-                    .await,
+                    .await
+                    .unwrap(),
                 "the live Socket Mode loop must continue after each interactive payload"
             );
         }
 
-        assert_eq!(approved_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            approved_rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), inbound_rx.recv())
                 .await
@@ -10135,15 +10241,74 @@ mod tests {
                 "type": "block_actions",
                 "user": { "id": "U_OPERATOR" },
                 "channel": { "id": "C_ORIGIN" },
-                "actions": [{ "action_id": "approval_abc123_approve" }]
+                "actions": [{ "action_id": "approval_00000000-0000-0000-0000-000000000001_approve" }]
             }
         });
         let (token, response, responder, channel) =
             SlackChannel::try_parse_approval_block_action(&envelope).unwrap();
-        assert_eq!(token, "abc123");
+        assert_eq!(
+            token,
+            uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap()
+        );
         assert_eq!(response, ChannelApprovalResponse::Approve);
         assert_eq!(responder, "U_OPERATOR");
         assert_eq!(channel, "C_ORIGIN");
+    }
+
+    #[tokio::test]
+    async fn socket_mode_old_card_cannot_resolve_a_reused_token() {
+        let channel = SlackChannel::new(
+            "fixture-token".into(),
+            None,
+            vec![],
+            "fixture",
+            Arc::new(|| vec!["U_OPERATOR".into()]),
+        );
+        let (approved_tx, mut approved_rx) = oneshot::channel();
+        let current = uuid::Uuid::new_v4();
+        channel.pending_approvals.lock().await.insert(
+            "reused".into(),
+            crate::approval::PendingApproval {
+                registration_id: current,
+                audit: None,
+                sender: approved_tx,
+                destination: "C_ORIGIN".into(),
+                tool_name: "tool".into(),
+            },
+        );
+        let (tx, mut inbound) = tokio::sync::mpsc::channel(1);
+        for registration in [uuid::Uuid::new_v4(), current] {
+            let envelope = serde_json::json!({"payload": {
+                "type": "block_actions", "user": {"id": "U_OPERATOR"},
+                "channel": {"id": "C_ORIGIN"},
+                "actions": [{"action_id": format!("approval_{registration}_approve")}],
+            }});
+            assert!(
+                channel
+                    .handle_socket_mode_interactive(&envelope, &tx, "U_BOT")
+                    .await
+                    .unwrap()
+            );
+            if registration != current {
+                assert!(matches!(
+                    approved_rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                assert!(
+                    channel
+                        .pending_approvals
+                        .lock()
+                        .await
+                        .contains_key("reused")
+                );
+            }
+        }
+        assert_eq!(
+            approved_rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
+        assert!(inbound.try_recv().is_err());
+        assert!(channel.pending_approvals.lock().await.is_empty());
     }
 
     #[test]
@@ -10153,12 +10318,15 @@ mod tests {
                 "type": "block_actions",
                 "user": { "id": "U_OPERATOR" },
                 "container": { "channel_id": "C_ORIGIN" },
-                "actions": [{ "action_id": "approval_xz9q1w_deny" }]
+                "actions": [{ "action_id": "approval_00000000-0000-0000-0000-000000000002_deny" }]
             }
         });
         let (token, response, responder, channel) =
             SlackChannel::try_parse_approval_block_action(&envelope).unwrap();
-        assert_eq!(token, "xz9q1w");
+        assert_eq!(
+            token,
+            uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap()
+        );
         assert_eq!(response, ChannelApprovalResponse::Deny);
         assert_eq!(responder, "U_OPERATOR");
         assert_eq!(channel, "C_ORIGIN");
@@ -10202,6 +10370,7 @@ mod tests {
             channel
                 .handle_socket_mode_interactive(&unauthorized, &tx, "U_BOT")
                 .await
+                .unwrap()
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())
@@ -10225,6 +10394,7 @@ mod tests {
             channel
                 .handle_socket_mode_interactive(&missing_user, &tx, "U_BOT")
                 .await
+                .unwrap()
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), rx.recv())
@@ -10249,6 +10419,7 @@ mod tests {
             channel
                 .handle_socket_mode_interactive(&authorized, &tx, "U_BOT")
                 .await
+                .unwrap()
         );
         let msg = rx
             .recv()
@@ -10266,7 +10437,7 @@ mod tests {
         // tell apart from the next one.
         let body = super::build_socket_mode_approval_body(
             "C123",
-            "ab12cd",
+            uuid::Uuid::from_u128(1),
             "shell",
             "ls -la",
             Some((2, 3)),
@@ -10293,13 +10464,18 @@ mod tests {
     fn socket_mode_approval_card_omits_the_position_for_a_single_call() {
         let single = super::build_socket_mode_approval_body(
             "C123",
-            "ab12cd",
+            uuid::Uuid::from_u128(1),
             "shell",
             "ls -la",
             Some((1, 1)),
         );
-        let none =
-            super::build_socket_mode_approval_body("C123", "ab12cd", "shell", "ls -la", None);
+        let none = super::build_socket_mode_approval_body(
+            "C123",
+            uuid::Uuid::from_u128(1),
+            "shell",
+            "ls -la",
+            None,
+        );
         assert_eq!(
             single, none,
             "a one-call batch renders exactly as an unpositioned card"
@@ -10313,7 +10489,7 @@ mod tests {
                 "type": "block_actions",
                 "user": { "id": "" },
                 "channel": { "id": "C_ORIGIN" },
-                "actions": [{ "action_id": "approval_abc123_approve" }]
+                "actions": [{ "action_id": "approval_00000000-0000-0000-0000-000000000001_approve" }]
             }
         });
         assert!(SlackChannel::try_parse_approval_block_action(&empty_responder).is_none());
@@ -10323,7 +10499,7 @@ mod tests {
                 "type": "block_actions",
                 "user": { "id": "U_OPERATOR" },
                 "channel": { "id": "" },
-                "actions": [{ "action_id": "approval_abc123_approve" }]
+                "actions": [{ "action_id": "approval_00000000-0000-0000-0000-000000000001_approve" }]
             }
         });
         assert!(SlackChannel::try_parse_approval_block_action(&empty_channel).is_none());

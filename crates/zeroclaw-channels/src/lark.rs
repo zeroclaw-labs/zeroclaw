@@ -722,7 +722,7 @@ struct PendingApproval {
     arguments_summary: String,
 }
 
-impl crate::util::ApprovalRegistration for PendingApproval {
+impl crate::approval::ApprovalRegistration for PendingApproval {
     fn registration_id(&self) -> uuid::Uuid {
         self.registration_id
     }
@@ -3193,7 +3193,7 @@ impl Channel for LarkChannel {
             request.position_counter(),
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let mut guard = crate::util::PendingApprovalGuard::register(
+        let mut guard = crate::approval::PendingApprovalGuard::register(
             Arc::clone(&self.pending_approvals),
             approval_id.clone(),
             PendingApproval {
@@ -3536,7 +3536,7 @@ impl LarkChannel {
     async fn wait_for_decision(
         &self,
         rx: tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ChannelApprovalResponse>,
-        guard: &mut crate::util::PendingApprovalGuard<PendingApproval>,
+        guard: &mut crate::approval::PendingApprovalGuard<PendingApproval>,
     ) -> zeroclaw_api::channel::AttributedApprovalResponse {
         use zeroclaw_api::channel::{
             ApprovalSource, AttributedApprovalResponse, ChannelApprovalResponse,

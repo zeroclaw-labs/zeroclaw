@@ -89,6 +89,11 @@ All channels implement the `Channel` trait from `zeroclaw-api`. Each is feature-
 
 The `orchestrator/` submodule handles message streaming, draft updates, multi-message splits, and the ACP server.
 
+Channel approval adapters use the kernel's prompt/reply ordering helper so an
+authenticated reply or durable capture failure can finish the wait while the
+transport acknowledgement is still pending. The adapters retain transport
+identity and live peer authorization; the kernel does not own channel policy.
+
 ### `zeroclaw-gateway`
 
 HTTP/WebSocket gateway. Exposes the runtime over:

@@ -77,7 +77,7 @@ pub struct SignalChannel {
     ignore_stories: bool,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
-    pending_approvals: Arc<Mutex<HashMap<String, crate::util::PendingApproval>>>,
+    pending_approvals: Arc<Mutex<HashMap<String, crate::approval::PendingApproval>>>,
     /// Seconds to wait for an operator reply to a `request_approval` prompt
     /// before treating the silence as a deny. Default 300.
     approval_timeout_secs: u64,
@@ -314,19 +314,26 @@ impl SignalChannel {
     async fn resolve_approval_reply(
         &self,
         message: &ChannelMessage,
-    ) -> Option<crate::util::PendingApprovalResolution> {
-        let (token, response) = crate::util::parse_approval_reply(&message.content)?;
+    ) -> anyhow::Result<Option<crate::approval::PendingApprovalResolution>> {
+        let Some((token, response)) = crate::util::parse_approval_reply(&message.content) else {
+            return Ok(None);
+        };
         let destination = Self::canonical_destination(&message.reply_target);
-        Some(
-            crate::util::resolve_pending_approval(
+        Ok(Some(
+            crate::approval::resolve_pending_approval(
                 &self.pending_approvals,
-                &token,
-                response,
-                self.is_sender_allowed(&message.sender),
-                &destination,
+                crate::approval::PendingApprovalReply {
+                    token: &token,
+                    registration_id: None,
+                    response,
+                    actor: crate::approval::reply_actor(self, &message.sender),
+                    destination: &destination,
+                },
+                || self.is_sender_allowed(&message.sender),
             )
-            .await,
-        )
+            .await?
+            .0,
+        ))
     }
 
     fn build_reaction_params(
@@ -1358,10 +1365,10 @@ impl Channel for SignalChannel {
                                         let messages = self.process_envelope(envelope);
                                         for msg in messages {
                                             if let Some(resolution) =
-                                                self.resolve_approval_reply(&msg).await
+                                                self.resolve_approval_reply(&msg).await?
                                                 && !matches!(
                                                     resolution,
-                                                    crate::util::PendingApprovalResolution::NotFound
+                                                    crate::approval::PendingApprovalResolution::NotFound
                                                 )
                                             {
                                                 consumed_as_approval = true;
@@ -1413,10 +1420,10 @@ impl Channel for SignalChannel {
                     Ok(sse) => {
                         if let Some(ref envelope) = sse.envelope {
                             for msg in self.process_envelope(envelope) {
-                                if let Some(resolution) = self.resolve_approval_reply(&msg).await
+                                if let Some(resolution) = self.resolve_approval_reply(&msg).await?
                                     && !matches!(
                                         resolution,
-                                        crate::util::PendingApprovalResolution::NotFound
+                                        crate::approval::PendingApprovalResolution::NotFound
                                     )
                                 {
                                     continue;
@@ -1535,12 +1542,13 @@ impl Channel for SignalChannel {
             request.position_counter(),
         );
 
-        let (tx, rx) = oneshot::channel();
-        let mut guard = crate::util::PendingApprovalGuard::register(
+        let (tx, mut rx) = oneshot::channel();
+        let mut guard = crate::approval::PendingApprovalGuard::register(
             Arc::clone(&self.pending_approvals),
             token.clone(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: Self::canonical_destination(recipient),
                 tool_name: request.tool_name.clone(),
@@ -1548,9 +1556,17 @@ impl Channel for SignalChannel {
         )
         .await?;
 
-        if let Err(err) = self.send(&SendMessage::new(text, recipient)).await {
-            guard.remove().await;
-            return Err(err);
+        let prompt = SendMessage::new(text, recipient);
+        match zeroclaw_kernel::approval_gate::await_approval_prompt_send(
+            self.send(&prompt),
+            &mut rx,
+        )
+        .await?
+        {
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(()) => {}
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
+            }
         }
 
         // Only a real token-echo reply is an operator decision; the
@@ -1559,7 +1575,7 @@ impl Channel for SignalChannel {
             match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
                 Ok(Ok(resp)) => {
                     guard.disarm();
-                    zeroclaw_api::channel::AttributedApprovalResponse::operator(resp)
+                    resp?
                 }
                 Ok(Err(_)) => {
                     guard.remove().await;
@@ -2576,23 +2592,38 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "+1111111111".to_string(),
                 tool_name: "tool".to_string(),
             },
         );
-        let resolution = crate::util::resolve_pending_approval(
+        let resolution = crate::approval::resolve_pending_approval(
             &ch.pending_approvals,
-            "abc123",
-            ChannelApprovalResponse::Approve,
-            true,
-            "+1111111111",
+            crate::approval::PendingApprovalReply {
+                token: "abc123",
+                registration_id: None,
+                response: ChannelApprovalResponse::Approve,
+                actor: zeroclaw_api::session_events::EventActor::System {
+                    component: "fixture_approval".into(),
+                },
+                destination: "+1111111111",
+            },
+            || true,
         )
-        .await;
-        assert_eq!(resolution, crate::util::PendingApprovalResolution::Resolved);
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        .await
+        .expect("resolve")
+        .0;
+        assert_eq!(
+            resolution,
+            crate::approval::PendingApprovalResolution::Resolved
+        );
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[tokio::test]
@@ -2605,8 +2636,9 @@ mod tests {
         let (approval_tx, mut approval_rx) = oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: approval_tx,
                 destination: "group:other-group".to_string(),
                 tool_name: "tool".to_string(),
@@ -2614,8 +2646,8 @@ mod tests {
         );
         let msg = ch.process_envelope(&group_envelope).pop().unwrap();
         assert_eq!(
-            ch.resolve_approval_reply(&msg).await,
-            Some(crate::util::PendingApprovalResolution::Rejected)
+            ch.resolve_approval_reply(&msg).await.unwrap(),
+            Some(crate::approval::PendingApprovalResolution::Rejected)
         );
         assert!(ch.pending_approvals.lock().await.contains_key("abc123"));
         assert!(matches!(
@@ -2630,13 +2662,16 @@ mod tests {
         });
         let right_msg = ch.process_envelope(&right_envelope).pop().unwrap();
         assert_eq!(
-            ch.resolve_approval_reply(&right_msg).await,
-            Some(crate::util::PendingApprovalResolution::Resolved)
+            ch.resolve_approval_reply(&right_msg).await.unwrap(),
+            Some(crate::approval::PendingApprovalResolution::Resolved)
         );
-        assert_eq!(approval_rx.await.unwrap(), ChannelApprovalResponse::Approve);
         assert_eq!(
-            ch.resolve_approval_reply(&right_msg).await,
-            Some(crate::util::PendingApprovalResolution::NotFound)
+            approval_rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
+        assert_eq!(
+            ch.resolve_approval_reply(&right_msg).await.unwrap(),
+            Some(crate::approval::PendingApprovalResolution::NotFound)
         );
     }
 
@@ -2646,8 +2681,9 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "direct".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "+1111111111".to_string(),
                 tool_name: "tool".to_string(),
@@ -2656,10 +2692,13 @@ mod tests {
         let envelope = make_envelope(Some("+1111111111"), Some("direct yes"));
         let msg = ch.process_envelope(&envelope).pop().unwrap();
         assert_eq!(
-            ch.resolve_approval_reply(&msg).await,
-            Some(crate::util::PendingApprovalResolution::Resolved)
+            ch.resolve_approval_reply(&msg).await.unwrap(),
+            Some(crate::approval::PendingApprovalResolution::Resolved)
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     fn make_reaction_channel() -> SignalChannel {

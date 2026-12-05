@@ -260,7 +260,7 @@ mod approval {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
 
-    use crate::util::PendingApprovalResolution;
+    use crate::approval::PendingApprovalResolution;
 
     // A bounded race buffer, not an audit log. Recently settled or cancelled
     // prompts still own their protocol replies, but ordinary unknown text does not.
@@ -499,7 +499,7 @@ mod approval {
         key: &str,
         room_id: &str,
     ) -> bool {
-        use crate::util::PendingApprovalResolution;
+        use crate::approval::PendingApprovalResolution;
         let Some(response) = approval_response_for_emoji(key) else {
             return false;
         };
@@ -9289,7 +9289,7 @@ mod tests {
                         true,
                         room
                     ),
-                    crate::util::PendingApprovalResolution::NotFound
+                    crate::approval::PendingApprovalResolution::NotFound
                 );
             }
         }
@@ -9756,7 +9756,7 @@ mod tests {
                                     true,
                                     room.room_id().as_str()
                                 ),
-                                crate::util::PendingApprovalResolution::Resolved
+                                crate::approval::PendingApprovalResolution::Resolved
                             );
                         }
                     )
@@ -9922,7 +9922,7 @@ mod tests {
                                 true,
                                 room.room_id().as_str()
                             ),
-                            crate::util::PendingApprovalResolution::Resolved
+                            crate::approval::PendingApprovalResolution::Resolved
                         );
                     }
                 )
@@ -10010,7 +10010,7 @@ mod tests {
                         ),
                         "!origin:example.invalid",
                     ),
-                    crate::util::PendingApprovalResolution::Rejected,
+                    crate::approval::PendingApprovalResolution::Rejected,
                 );
                 assert!(pending.lock().await.pending.contains_key("APPROVAL"));
             }
@@ -10025,7 +10025,7 @@ mod tests {
                     ),
                     "!other:example.invalid",
                 ),
-                crate::util::PendingApprovalResolution::Rejected,
+                crate::approval::PendingApprovalResolution::Rejected,
             );
             assert!(pending.lock().await.pending.contains_key("APPROVAL"));
 
@@ -10039,7 +10039,7 @@ mod tests {
                     ),
                     "!origin:example.invalid",
                 ),
-                crate::util::PendingApprovalResolution::Resolved,
+                crate::approval::PendingApprovalResolution::Resolved,
             );
             assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
 
@@ -10063,7 +10063,7 @@ mod tests {
                     ),
                     "!origin:example.invalid",
                 ),
-                crate::util::PendingApprovalResolution::Resolved,
+                crate::approval::PendingApprovalResolution::Resolved,
             );
             assert_eq!(approve_rx.await.unwrap(), ChannelApprovalResponse::Approve);
         }
@@ -10071,7 +10071,7 @@ mod tests {
         #[tokio::test]
         async fn prompt_binding_resolves_only_its_registered_event() {
             use super::super::approval::State;
-            use crate::util::PendingApprovalResolution;
+            use crate::approval::PendingApprovalResolution;
             use std::sync::Arc;
             let mut state = State::default();
             let registration = Arc::new(());
@@ -10271,7 +10271,7 @@ mod tests {
                         true,
                         "!room:example.invalid"
                     ),
-                    crate::util::PendingApprovalResolution::ReceiverClosed
+                    crate::approval::PendingApprovalResolution::ReceiverClosed
                 );
             }
             assert!(!state.resolve_reply(

@@ -2250,8 +2250,9 @@ pub struct TelegramChannel {
     tool_command_specs: Vec<(String, String)>,
     /// Pending approval requests: callback_data key → oneshot sender.
     /// `listen()` resolves these when a matching `callback_query` arrives.
-    pending_approvals:
-        Arc<tokio::sync::Mutex<std::collections::HashMap<String, crate::util::PendingApproval>>>,
+    pending_approvals: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<String, crate::approval::PendingApproval>>,
+    >,
     /// Opaque, short-lived callback tokens for model-picker keyboards.
     pending_model_pickers: tokio::sync::Mutex<HashMap<String, PendingModelPicker>>,
     /// Seconds to wait for the operator to tap an inline-keyboard button on a
@@ -5658,8 +5659,8 @@ impl TelegramChannel {
     async fn resolve_after_deadline(
         &self,
         approval_id: &str,
-        rx: &mut tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ChannelApprovalResponse>,
-    ) -> zeroclaw_api::channel::AttributedApprovalResponse {
+        rx: &mut tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult>,
+    ) -> anyhow::Result<zeroclaw_api::channel::AttributedApprovalResponse> {
         let claimed = self
             .pending_approvals
             .lock()
@@ -5667,18 +5668,20 @@ impl TelegramChannel {
             .remove(approval_id)
             .is_some();
         if claimed {
-            return zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
-                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
-                zeroclaw_api::channel::ApprovalSource::TimedOut,
+            return Ok(
+                zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
+                    zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                    zeroclaw_api::channel::ApprovalSource::TimedOut,
+                ),
             );
         }
         match tokio::time::timeout(Self::CALLBACK_CLAIM_GRACE, rx).await {
-            Ok(Ok(response)) => {
-                zeroclaw_api::channel::AttributedApprovalResponse::operator(response)
-            }
-            _ => zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
-                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
-                zeroclaw_api::channel::ApprovalSource::TimedOut,
+            Ok(Ok(response)) => response,
+            _ => Ok(
+                zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
+                    zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                    zeroclaw_api::channel::ApprovalSource::TimedOut,
+                ),
             ),
         }
     }
@@ -8693,8 +8696,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// dismiss the spinner, and rewrite the prompt with the outcome, dropping
     /// the buttons
     /// best-effort rewrite, a stale tap is a no-op
-    async fn handle_approval_callback(&self, cb: &serde_json::Value) {
-        use crate::util::PendingApprovalResolution;
+    async fn handle_approval_callback(&self, cb: &serde_json::Value) -> anyhow::Result<()> {
+        use crate::approval::PendingApprovalResolution;
 
         let cb_id = cb
             .get("id")
@@ -8706,10 +8709,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .unwrap_or_default();
 
         let Some(rest) = cb_data.strip_prefix("approval:") else {
-            return;
+            return Ok(());
         };
         let Some((approval_id, action)) = rest.rsplit_once(':') else {
-            return;
+            return Ok(());
         };
 
         let response = match action {
@@ -8730,17 +8733,26 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
         let has_response = response.is_some();
         let (identities, callback_chat_id) = Self::approval_callback_context(cb);
-        let responder_allowed = self.is_any_user_allowed(identities.iter().map(String::as_str));
         let (resolution, resolved_tool) = match (response, callback_chat_id.as_deref()) {
             (Some(response), Some(chat_id)) => {
-                crate::util::resolve_pending_approval_with_tool(
+                crate::approval::resolve_pending_approval(
                     &self.pending_approvals,
-                    approval_id,
-                    response,
-                    responder_allowed,
-                    chat_id,
+                    crate::approval::PendingApprovalReply {
+                        token: approval_id,
+                        registration_id: None,
+                        response,
+                        actor: crate::approval::reply_actor(
+                            self,
+                            &cb.pointer("/from/id")
+                                .and_then(serde_json::Value::as_i64)
+                                .map(|id| id.to_string())
+                                .unwrap_or_default(),
+                        ),
+                        destination: chat_id,
+                    },
+                    || self.is_any_user_allowed(identities.iter().map(String::as_str)),
                 )
-                .await
+                .await?
             }
             _ => (PendingApprovalResolution::NotFound, None),
         };
@@ -8876,6 +8888,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 }
             }
         }
+        Ok(())
     }
 
     /// Fixed, bounded delay between retries of a transiently failing update.
@@ -8946,7 +8959,16 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 return UpdateOutcome::Advanced;
             }
 
-            self.handle_approval_callback(cb).await;
+            if let Err(error) = self.handle_approval_callback(cb).await {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(serde_json::json!({"error":format!("{error:#}")})),
+                    "Telegram approval capture failed; retaining update for retry"
+                );
+                return Self::pause_for_transient_update(uid, transient_retry).await;
+            }
 
             // A callback_query is terminal for inbound processing: there is
             // no message to deliver downstream, so nothing can be lost by
@@ -10654,11 +10676,12 @@ impl TelegramChannel {
         // Register the oneshot BEFORE sending the message to avoid a race
         // where the user taps the button before the sender is in the map.
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let mut guard = crate::util::PendingApprovalGuard::register(
+        let mut guard = crate::approval::PendingApprovalGuard::register(
             Arc::clone(&self.pending_approvals),
             approval_id.clone(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: chat_id.to_string(),
                 tool_name: request.tool_name.clone(),
@@ -10731,22 +10754,26 @@ impl TelegramChannel {
             }
         };
 
+        let delivery =
+            zeroclaw_kernel::approval_gate::await_approval_prompt_send(send_prompt, &mut rx);
         let send_result = if let Some(deadline) = absolute_deadline {
-            match tokio::time::timeout_at(deadline, send_prompt).await {
+            match tokio::time::timeout_at(deadline, delivery).await {
                 Ok(result) => result,
                 Err(_) => {
-                    let response = self.resolve_after_deadline(&approval_id, &mut rx).await;
+                    let response = self.resolve_after_deadline(&approval_id, &mut rx).await?;
                     guard.disarm();
                     return Ok(Some(response));
                 }
             }
         } else {
-            send_prompt.await
+            delivery.await
         };
 
-        if let Err(error) = send_result {
-            guard.remove().await;
-            return Err(error);
+        match send_result? {
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(()) => {}
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
+            }
         }
 
         // Wait for the user to tap a button. Direct callers supply the channel's
@@ -10765,9 +10792,7 @@ impl TelegramChannel {
         let result = match wait_result {
             Ok(Ok(response)) => {
                 guard.disarm();
-                Some(zeroclaw_api::channel::AttributedApprovalResponse::operator(
-                    response,
-                ))
+                Some(response?)
             }
             Ok(Err(_)) => {
                 // Sender dropped — clean up and deny. Nobody tapped.
@@ -10780,7 +10805,7 @@ impl TelegramChannel {
                 )
             }
             Err(_) => {
-                let response = self.resolve_after_deadline(&approval_id, &mut rx).await;
+                let response = self.resolve_after_deadline(&approval_id, &mut rx).await?;
                 guard.disarm();
                 Some(response)
             }
@@ -20128,26 +20153,35 @@ mod tests {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "trusted-approval".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "-100200300".to_string(),
                 tool_name: "shell".to_string(),
             },
         );
 
-        let resolution = crate::util::resolve_pending_approval(
+        let resolution = crate::approval::resolve_pending_approval(
             &ch.pending_approvals,
-            "trusted-approval",
-            ChannelApprovalResponse::Approve,
-            ch.is_any_user_allowed(["stranger", "777"]),
-            "-100200300",
+            crate::approval::PendingApprovalReply {
+                token: "trusted-approval",
+                registration_id: None,
+                response: ChannelApprovalResponse::Approve,
+                actor: zeroclaw_api::session_events::EventActor::System {
+                    component: "fixture_approval".into(),
+                },
+                destination: "-100200300",
+            },
+            || ch.is_any_user_allowed(["stranger", "777"]),
         )
-        .await;
+        .await
+        .expect("resolve")
+        .0;
 
         assert_eq!(
             resolution,
-            crate::util::PendingApprovalResolution::Rejected,
+            crate::approval::PendingApprovalResolution::Rejected,
             "trusted-group admission must not grant approval authority"
         );
     }
@@ -23573,8 +23607,9 @@ mod tests {
             let (sender, receiver) = tokio::sync::oneshot::channel();
             ch.pending_approvals.lock().await.insert(
                 format!("approval-{i}"),
-                crate::util::PendingApproval {
+                crate::approval::PendingApproval {
                     registration_id: uuid::Uuid::new_v4(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender,
                     destination: "-2001".to_string(),
                     tool_name: format!("tool-{i}"),
@@ -28045,8 +28080,9 @@ mod tests {
 
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
@@ -28059,67 +28095,106 @@ mod tests {
             ChannelApprovalResponse::AlwaysApprove,
         ] {
             assert_eq!(
-                crate::util::resolve_pending_approval(
+                crate::approval::resolve_pending_approval(
                     &ch.pending_approvals,
-                    &approval_id,
-                    response,
-                    ch.is_any_user_allowed(["other-user", "1002"]),
-                    "-2001",
+                    crate::approval::PendingApprovalReply {
+                        token: &approval_id,
+                        registration_id: None,
+                        response,
+                        actor: zeroclaw_api::session_events::EventActor::System {
+                            component: "fixture_approval".into()
+                        },
+                        destination: "-2001",
+                    },
+                    || ch.is_any_user_allowed(["other-user", "1002"]),
                 )
-                .await,
-                crate::util::PendingApprovalResolution::Rejected,
+                .await
+                .expect("resolve")
+                .0,
+                crate::approval::PendingApprovalResolution::Rejected,
             );
             assert!(ch.pending_approvals.lock().await.contains_key(&approval_id));
         }
 
         assert_eq!(
-            crate::util::resolve_pending_approval(
+            crate::approval::resolve_pending_approval(
                 &ch.pending_approvals,
-                &approval_id,
-                ChannelApprovalResponse::Approve,
-                ch.is_any_user_allowed(["operator", "1001"]),
-                "-2002",
+                crate::approval::PendingApprovalReply {
+                    token: &approval_id,
+                    registration_id: None,
+                    response: ChannelApprovalResponse::Approve,
+                    actor: zeroclaw_api::session_events::EventActor::System {
+                        component: "fixture_approval".into()
+                    },
+                    destination: "-2002",
+                },
+                || ch.is_any_user_allowed(["operator", "1001"]),
             )
-            .await,
-            crate::util::PendingApprovalResolution::Rejected,
+            .await
+            .expect("resolve")
+            .0,
+            crate::approval::PendingApprovalResolution::Rejected,
         );
         assert!(ch.pending_approvals.lock().await.contains_key(&approval_id));
 
         assert_eq!(
-            crate::util::resolve_pending_approval(
+            crate::approval::resolve_pending_approval(
                 &ch.pending_approvals,
-                &approval_id,
-                ChannelApprovalResponse::AlwaysApprove,
-                ch.is_any_user_allowed(["operator", "1001"]),
-                "-2001",
+                crate::approval::PendingApprovalReply {
+                    token: &approval_id,
+                    registration_id: None,
+                    response: ChannelApprovalResponse::AlwaysApprove,
+                    actor: zeroclaw_api::session_events::EventActor::System {
+                        component: "fixture_approval".into()
+                    },
+                    destination: "-2001",
+                },
+                || ch.is_any_user_allowed(["operator", "1001"]),
             )
-            .await,
-            crate::util::PendingApprovalResolution::Resolved,
+            .await
+            .expect("resolve")
+            .0,
+            crate::approval::PendingApprovalResolution::Resolved,
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
 
         let (approve_tx, approve_rx) = tokio::sync::oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "approve-id".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: approve_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
             },
         );
         assert_eq!(
-            crate::util::resolve_pending_approval(
+            crate::approval::resolve_pending_approval(
                 &ch.pending_approvals,
-                "approve-id",
-                ChannelApprovalResponse::Approve,
-                ch.is_any_user_allowed(["operator", "1001"]),
-                "-2001",
+                crate::approval::PendingApprovalReply {
+                    token: "approve-id",
+                    registration_id: None,
+                    response: ChannelApprovalResponse::Approve,
+                    actor: zeroclaw_api::session_events::EventActor::System {
+                        component: "fixture_approval".into()
+                    },
+                    destination: "-2001",
+                },
+                || ch.is_any_user_allowed(["operator", "1001"]),
             )
-            .await,
-            crate::util::PendingApprovalResolution::Resolved,
+            .await
+            .expect("resolve")
+            .0,
+            crate::approval::PendingApprovalResolution::Resolved,
         );
-        assert_eq!(approve_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            approve_rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[test]
@@ -28215,8 +28290,9 @@ mod tests {
         let (approval_tx, mut approval_rx) = tokio::sync::oneshot::channel();
         channel.pending_approvals.lock().await.insert(
             "approval-id".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: approval_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
@@ -28329,8 +28405,9 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
@@ -28344,8 +28421,11 @@ mod tests {
             "data": format!("approval:{approval_id}:approve"),
         });
 
-        ch.handle_approval_callback(&callback).await;
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        ch.handle_approval_callback(&callback).await.unwrap();
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
 
         let requests = mock_server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);
@@ -28594,8 +28674,9 @@ mod tests {
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: resp_tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
@@ -28616,7 +28697,10 @@ mod tests {
 
         let outcome = ch.process_update(&update, &tx, &mut transient_retry).await;
         assert!(matches!(outcome, UpdateOutcome::Advanced));
-        assert_eq!(resp_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            resp_rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             rx.try_recv().is_err(),
             "a callback_query is terminal: no downstream message may be delivered"
@@ -28790,7 +28874,7 @@ mod tests {
             "message": { "message_id": 55, "chat": { "id": 12345 } },
             "data": format!("approval:{approval_id}:approve"),
         });
-        ch.handle_approval_callback(&callback).await;
+        ch.handle_approval_callback(&callback).await.unwrap();
 
         let requests = mock_server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2, "no editMessageText may be sent");
@@ -28919,7 +29003,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(550)).await;
         pending
             .sender
-            .send(zeroclaw_api::channel::ChannelApprovalResponse::Approve)
+            .send(Ok(
+                zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                    zeroclaw_api::channel::ChannelApprovalResponse::Approve,
+                ),
+            ))
             .expect("claimed callback response receiver must remain live");
 
         let attributed = waiter.await.unwrap().unwrap().unwrap();
@@ -28949,8 +29037,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "a1".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
@@ -28959,9 +29048,13 @@ mod tests {
         // the callback claims the entry first and its response is already in
         // flight on the channel when the deadline fires
         let pending = ch.pending_approvals.lock().await.remove("a1").unwrap();
-        let _ = pending.sender.send(ChannelApprovalResponse::Approve);
+        let _ = pending.sender.send(Ok(
+            zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                ChannelApprovalResponse::Approve,
+            ),
+        ));
 
-        let outcome = ch.resolve_after_deadline("a1", &mut rx).await;
+        let outcome = ch.resolve_after_deadline("a1", &mut rx).await.unwrap();
         assert_eq!(outcome.response, ChannelApprovalResponse::Approve);
         assert!(ch.pending_approvals.lock().await.is_empty());
     }
@@ -28981,15 +29074,16 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "a2".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
                 registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
             },
         );
 
-        let outcome = ch.resolve_after_deadline("a2", &mut rx).await;
+        let outcome = ch.resolve_after_deadline("a2", &mut rx).await.unwrap();
         assert_eq!(outcome.response, ChannelApprovalResponse::Deny);
         assert!(
             ch.pending_approvals.lock().await.is_empty(),
