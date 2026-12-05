@@ -154,6 +154,7 @@ zeroclaw-tls = { workspace = true }
 zeroclaw-eval = { workspace = true, optional = true }
 zeroclaw-plugins = { workspace = true, optional = true }
 zeroclaw-gateway = { workspace = true, optional = true }
+zeroclaw-session-host = { workspace = true, optional = true }
 zeroclaw-hardware = { workspace = true, optional = true }
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-macros.workspace = true
@@ -429,6 +430,7 @@ tool-opencode-cli = ["zeroclaw-runtime/tool-opencode-cli"]
 # Major subsystems — each forwards to exactly ONE crate
 gateway = [
     "dep:zeroclaw-gateway",
+    "dep:zeroclaw-session-host",
     "dep:axum", "dep:tower",
 ]
 schema-export = ["dep:schemars", "zeroclaw-config/schema-export"]

@@ -118,7 +118,7 @@ fn test_state(config: Config) -> AppState {
         path_prefix: String::new(),
         web_dist_dir: None,
         session_backend: None,
-        native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+        native_session_hub: std::sync::Arc::new(zeroclaw_session_host::NativeSessionHub::new(
             zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
                 .handle(),
         )),
