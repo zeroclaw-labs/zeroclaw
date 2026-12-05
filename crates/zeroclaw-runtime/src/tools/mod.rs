@@ -7822,7 +7822,7 @@ permissions = ["http_client"]
         assert!(!names.contains(&"read_skill"));
     }
 
-    fn registry_names(tmp: &TempDir, is_subagent_caller: bool) -> Vec<String> {
+    fn test_tool_registry(tmp: &TempDir, is_subagent_caller: bool) -> Vec<Box<dyn Tool>> {
         let security = Arc::new(SecurityPolicy::default());
         let mem_cfg = MemoryConfig {
             backend: "markdown".into(),
@@ -7853,22 +7853,41 @@ permissions = ["http_client"]
         )
         .expect("tool registry builds")
         .tools
-        .iter()
-        .map(|t| t.name().to_string())
-        .collect()
+    }
+
+    #[test]
+    fn runtime_approval_is_private_in_registered_tool_schemas() {
+        let tmp = TempDir::new().unwrap();
+        let tools = test_tool_registry(&tmp, false);
+        for spec in zeroclaw_tools::inventory::BUILTIN_TOOLS {
+            if zeroclaw_api::tool::takes_runtime_approval(spec.name) {
+                let tool = tools
+                    .iter()
+                    .find(|t| t.name() == spec.name)
+                    .unwrap_or_else(|| panic!("missing runtime-approved tool {}", spec.name));
+                let schema = tool.parameters_schema();
+                assert!(
+                    schema["properties"].get("approved").is_none(),
+                    "{}",
+                    spec.name
+                );
+            }
+        }
     }
 
     #[test]
     fn model_switch_present_for_top_level_absent_for_subagent() {
         let tmp = TempDir::new().unwrap();
-        let top = registry_names(&tmp, false);
+        let top = test_tool_registry(&tmp, false);
         assert!(
-            top.iter().any(|n| n == ModelSwitchTool::NAME),
+            top.iter().any(|tool| tool.name() == ModelSwitchTool::NAME),
             "top-level agent must keep model_switch"
         );
-        let subagent = registry_names(&tmp, true);
+        let subagent = test_tool_registry(&tmp, true);
         assert!(
-            !subagent.iter().any(|n| n == ModelSwitchTool::NAME),
+            !subagent
+                .iter()
+                .any(|tool| tool.name() == ModelSwitchTool::NAME),
             "subagent must not be able to switch the inherited model"
         );
     }

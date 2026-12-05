@@ -4693,7 +4693,7 @@ impl SecurityPolicy {
             }
             if self.autonomy == AutonomyLevel::Supervised && !approved {
                 return Err(
-                    "Command requires explicit approval (approved=true): high-risk operation"
+                    "Command requires explicit approval from an operator (high-risk operation)"
                         .into(),
                 );
             }
@@ -4705,7 +4705,8 @@ impl SecurityPolicy {
             && !approved
         {
             return Err(
-                "Command requires explicit approval (approved=true): medium-risk operation".into(),
+                "Command requires explicit approval from an operator (medium-risk operation)"
+                    .into(),
             );
         }
 
@@ -7551,7 +7552,10 @@ mod tests {
 
         let denied = p.validate_command_execution("touch test.txt", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"),);
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (medium-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("touch test.txt", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::Medium);
@@ -8396,7 +8400,10 @@ mod tests {
 
         let denied = p.validate_command_execution("curl https://api.example.com", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"));
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (high-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("curl https://api.example.com", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::High);

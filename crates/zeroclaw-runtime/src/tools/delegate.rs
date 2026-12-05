@@ -12012,7 +12012,7 @@ mod tests {
             messages
                 .iter()
                 .any(|message| message
-                    .contains("Command requires explicit approval (approved=true)")),
+                    .contains("Command requires explicit approval from an operator")),
             "caller command policy must receive approved=false: {messages:?}"
         );
     }
@@ -21631,7 +21631,7 @@ command = "rm independent-delegate-marker"
         );
         assert!(
             tool_messages.iter().any(|message| {
-                message.contains("Command requires explicit approval (approved=true)")
+                message.contains("Command requires explicit approval from an operator")
             }),
             "built-in shell must still receive approved=false and enforce command policy: {tool_messages:?}"
         );
