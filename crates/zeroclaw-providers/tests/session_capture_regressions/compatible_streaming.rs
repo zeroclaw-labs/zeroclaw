@@ -636,8 +636,20 @@ async fn compatible_stream_decode_failures_preserve_valid_prefix_and_signed_reas
                 assert_eq!(media, 1);
                 assert_eq!(reasoning.len(), 3);
                 assert!(reasoning.contains(&b"api_key=fixture-readable-thought".to_vec()));
-                assert!(reasoning.contains(&thinking.to_string().into_bytes()));
-                assert!(reasoning.contains(&redacted.to_string().into_bytes()));
+                for content in [&thinking, &redacted] {
+                    let expected = serde_json::json!({
+                        "kind":"partial_content", "protocol":"chat_completions",
+                        "type_name":"chat_completions.thinking_blocks", "component":"reasoning",
+                        "content":content,
+                    });
+                    assert!(
+                        reasoning.iter().any(|payload| {
+                            serde_json::from_slice::<serde_json::Value>(payload)
+                                .is_ok_and(|value| value == expected)
+                        }),
+                        "signed reasoning must retain its protocol and original content"
+                    );
+                }
                 if let Some(error_ref) = error_ref {
                     let diagnostic: ProviderDiagnostic = h.payload(error_ref);
                     assert_eq!(diagnostic.error_key, "provider_decode_error");

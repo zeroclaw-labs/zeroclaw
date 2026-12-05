@@ -1229,7 +1229,8 @@ async fn summary_policy_retains_system_context_and_captures_the_assembled_reques
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "keep these instructions");
         assert_eq!(messages[1].content, "[Context summary]\nanswer");
-        assert_eq!(installed.history_has_trim_breadcrumb, Some(true));
+        assert_eq!(messages[1].role, "system");
+        assert_eq!(installed.history_has_trim_breadcrumb, Some(false));
         let events = h.events();
         let request = events
             .iter()

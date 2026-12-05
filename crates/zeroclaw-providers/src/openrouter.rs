@@ -1453,12 +1453,10 @@ data: [DONE]
             .next()
             .await
             .expect("stream should yield finish evidence");
-        assert!(matches!(evidence, Ok(StreamEvent::ProtocolMetadata(_))));
-        let boundary = stream
-            .next()
-            .await
-            .expect("stream should yield completion boundary");
-        assert!(matches!(boundary, Ok(StreamEvent::ProtocolMetadata(_))));
+        assert!(
+            matches!(evidence, Ok(StreamEvent::ProtocolMetadata(metadata))
+            if metadata["kind"] == "finish" && metadata["finish_reason"] == "stop")
+        );
         let final_event = stream.next().await.expect("stream should yield Final");
         assert!(matches!(final_event, Ok(StreamEvent::Final)));
 

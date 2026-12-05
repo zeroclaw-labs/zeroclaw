@@ -133,6 +133,22 @@ fn contents(
         .collect()
 }
 
+fn assert_acp_thought(content: &[(String, Vec<u8>)]) {
+    let reasoning: Vec<_> = content
+        .iter()
+        .filter(|(kind, _)| kind == "reasoning")
+        .collect();
+    assert_eq!(reasoning.len(), 1);
+    let observed: Value = serde_json::from_slice(&reasoning[0].1).expect("ACP reasoning envelope");
+    assert_eq!(
+        observed,
+        json!({
+            "kind":"partial_content", "protocol":"acp", "component":"reasoning",
+            "type_name":"acp.agent_thought_chunk", "content":{"type":"text", "text":"ACP_THOUGHT"},
+        })
+    );
+}
+
 #[tokio::test]
 async fn hailo_retains_reasoning_and_inline_order_both_backends() {
     for backend in ["sqlite", "jsonl"] {
@@ -183,7 +199,15 @@ async fn hailo_retains_reasoning_and_inline_order_both_backends() {
             let stored = completed(&h, backend);
             assert_reasoning_requires_disclosure(&h).await;
             assert!(stored.reasoning_absence.is_none());
-            let received = contents(&*reopened(&h, backend), &stored);
+            let mut received = contents(&*reopened(&h, backend), &stored);
+            let (kind, metadata) = received.pop().expect("message metadata");
+            assert_eq!(kind, "provider.content_metadata");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&metadata).expect("metadata"),
+                json!({
+                    "kind":"content_metadata", "type_name":"ollama.message", "fields":{"role":"assistant"},
+                })
+            );
             assert_eq!(
                 received,
                 expected
@@ -456,13 +480,7 @@ async fn grok_captures_native_activity_and_interrupted_thoughts_both_backends() 
             };
             let store = reopened(&h, backend);
             let content = contents(&*store, &stored);
-            assert_eq!(
-                content
-                    .iter()
-                    .filter(|(kind, _)| kind == "reasoning")
-                    .collect::<Vec<_>>(),
-                vec![&("reasoning".into(), b"ACP_THOUGHT".to_vec())]
-            );
+            assert_acp_thought(&content);
             assert_eq!(
                 content
                     .iter()
@@ -602,7 +620,7 @@ async fn grok_explicit_error_retains_diagnostic_and_partial_both_backends() {
         let partial: ProviderResponsePayload =
             serde_json::from_slice(&bytes(&*store, partial)).expect("partial");
         let content = contents(&*store, &partial);
-        assert!(content.contains(&("reasoning".into(), b"ACP_THOUGHT".to_vec())));
+        assert_acp_thought(&content);
         assert!(content.contains(&("text".into(), b"progress".to_vec())));
     }
 }
