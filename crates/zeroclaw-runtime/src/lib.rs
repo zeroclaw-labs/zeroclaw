@@ -6,13 +6,12 @@
 //! Agent runtime — orchestration, security, observability, cron, SOP, skills, hardware, and more.
 
 pub mod cli_input;
-/// Locale table rendered from repo-root `locales.toml` by
-/// `cargo generate installers runtime-locales`. Generated, not hand-edited.
-mod generated_locales;
+pub use zeroclaw_i18n as i18n;
+
 pub mod identity;
 pub mod live_config_authority;
 pub mod migration;
-pub mod util;
+pub use zeroclaw_infra::util;
 
 pub mod agent;
 pub mod agent_lifecycle;
@@ -26,10 +25,9 @@ pub mod cron;
 pub mod daemon;
 pub mod doctor;
 pub mod enroll;
-pub mod health;
+pub use zeroclaw_infra::health;
 pub mod heartbeat;
 pub mod hooks;
-pub mod i18n;
 pub mod integrations;
 pub mod observability;
 pub mod peers;
