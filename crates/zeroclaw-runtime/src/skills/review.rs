@@ -356,7 +356,7 @@ mod tests {
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
             role: role.into(),
-            content: content.into(),
+            ..ChatMessage::user(content)
         }
     }
 
@@ -521,6 +521,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

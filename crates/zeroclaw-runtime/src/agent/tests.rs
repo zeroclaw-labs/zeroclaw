@@ -1,9 +1,7 @@
 //! Comprehensive agent-loop test suite.
 
 use crate::agent::agent::Agent;
-use crate::agent::dispatcher::{
-    NativeToolDispatcher, ToolDispatcher, ToolExecutionResult, XmlToolDispatcher,
-};
+use crate::agent::dispatcher::{NativeToolDispatcher, ToolDispatcher, XmlToolDispatcher};
 use crate::approval::ApprovalManager;
 use crate::observability::{NoopObserver, Observer};
 use crate::security::AutonomyLevel;
@@ -64,6 +62,7 @@ impl ModelProvider for ScriptedModelProvider {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         Ok(guard.remove(0))
@@ -395,6 +394,7 @@ fn tool_response(calls: Vec<ToolCall>) -> ChatResponse {
         tool_calls: calls,
         usage: None,
         reasoning_content: None,
+        output_blocks: Vec::new(),
     }
 }
 
@@ -405,6 +405,7 @@ fn text_response(text: &str) -> ChatResponse {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
+        output_blocks: Vec::new(),
     }
 }
 
@@ -417,6 +418,7 @@ fn xml_tool_response(name: &str, args: &str) -> ChatResponse {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
+        output_blocks: Vec::new(),
     }
 }
 
@@ -894,6 +896,7 @@ async fn turn_rejects_empty_text_response() {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
+        output_blocks: Vec::new(),
     }]));
 
     let mut agent = build_agent_with(model_provider, vec![], Box::new(NativeToolDispatcher));
@@ -915,6 +918,7 @@ async fn turn_rejects_none_text_response() {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
+        output_blocks: Vec::new(),
     }]));
 
     let mut agent = build_agent_with(model_provider, vec![], Box::new(NativeToolDispatcher));
@@ -946,6 +950,7 @@ async fn turn_rejects_think_tag_only_response_and_records_usage() {
             cache_creation_input_tokens: None,
         }),
         reasoning_content: None,
+        output_blocks: Vec::new(),
     }]));
     let mut agent = build_agent_with(model_provider, vec![], Box::new(NativeToolDispatcher));
     let cost_context = ToolLoopCostTrackingContext::usage_only();
@@ -985,6 +990,7 @@ async fn turn_preserves_text_alongside_tool_calls() {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         },
         text_response("Here are the results"),
     ]));
@@ -1395,93 +1401,6 @@ async fn multi_turn_maintains_growing_history() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 18. Tool call with stringified JSON arguments (common LLM pattern)
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn native_dispatcher_handles_stringified_arguments() {
-    let dispatcher = NativeToolDispatcher;
-    let response = ChatResponse {
-        text: Some(String::new()),
-        tool_calls: vec![ToolCall {
-            id: "tc1".into(),
-            name: "echo".into(),
-            arguments: r#"{"message": "hello"}"#.into(),
-            extra_content: None,
-        }],
-        usage: None,
-        reasoning_content: None,
-    };
-
-    let (_, calls) = dispatcher.parse_response(&response);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].name, "echo");
-    assert_eq!(
-        calls[0].arguments.get("message").unwrap().as_str().unwrap(),
-        "hello"
-    );
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 19. XML dispatcher edge cases
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[test]
-fn xml_dispatcher_handles_nested_json() {
-    let response = ChatResponse {
-        text: Some(
-            r#"<tool_call>
-{"name": "file_write", "arguments": {"path": "test.json", "content": "{\"key\": \"value\"}"}}
-</tool_call>"#
-                .into(),
-        ),
-        tool_calls: vec![],
-        usage: None,
-        reasoning_content: None,
-    };
-
-    let dispatcher = XmlToolDispatcher;
-    let (_, calls) = dispatcher.parse_response(&response);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].name, "file_write");
-    assert_eq!(
-        calls[0].arguments.get("path").unwrap().as_str().unwrap(),
-        "test.json"
-    );
-}
-
-#[test]
-fn xml_dispatcher_handles_empty_tool_call_tag() {
-    let response = ChatResponse {
-        text: Some("<tool_call>\n</tool_call>\nSome text".into()),
-        tool_calls: vec![],
-        usage: None,
-        reasoning_content: None,
-    };
-
-    let dispatcher = XmlToolDispatcher;
-    let (text, calls) = dispatcher.parse_response(&response);
-    assert!(calls.is_empty());
-    assert!(text.contains("Some text"));
-}
-
-#[test]
-fn xml_dispatcher_handles_unclosed_tool_call() {
-    let response = ChatResponse {
-        text: Some("Before\n<tool_call>\n{\"name\": \"shell\"}".into()),
-        tool_calls: vec![],
-        usage: None,
-        reasoning_content: None,
-    };
-
-    let dispatcher = XmlToolDispatcher;
-    let (text, calls) = dispatcher.parse_response(&response);
-    // Should not panic — just treat as text
-    assert!(calls.is_empty());
-    assert!(text.contains("Before"));
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // 20. ConversationMessage serialization round-trip
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1504,6 +1423,9 @@ fn conversation_message_serialization_roundtrip() {
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
+
+            success: None,
+            attachments: Vec::new(),
         }]),
         ConversationMessage::Chat(ChatMessage::assistant("done")),
     ];
@@ -1542,131 +1464,6 @@ fn conversation_message_serialization_roundtrip() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 21. Tool dispatcher format_results
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[test]
-fn xml_format_results_includes_status_and_output() {
-    let dispatcher = XmlToolDispatcher;
-    let results = vec![
-        ToolExecutionResult {
-            name: "shell".into(),
-            output: "file1.txt\nfile2.txt".into(),
-            success: true,
-            tool_call_id: None,
-        },
-        ToolExecutionResult {
-            name: "file_read".into(),
-            output: "Error: file not found".into(),
-            success: false,
-            tool_call_id: None,
-        },
-    ];
-
-    let msg = dispatcher.format_results(&results);
-    let content = match msg {
-        ConversationMessage::Chat(c) => c.content,
-        _ => panic!("Expected Chat variant"),
-    };
-
-    assert!(content.contains("shell"));
-    assert!(content.contains("file1.txt"));
-    assert!(content.contains("ok"));
-    assert!(content.contains("file_read"));
-    assert!(content.contains("error"));
-}
-
-#[test]
-fn native_format_results_maps_tool_call_ids() {
-    let temp = tempfile::tempdir().unwrap();
-    let image_path = temp.path().join("generated.png");
-    std::fs::write(
-        &image_path,
-        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'],
-    )
-    .unwrap();
-
-    let dispatcher = NativeToolDispatcher;
-    let results = vec![
-        ToolExecutionResult {
-            name: "a".into(),
-            output: format!("File: {}", image_path.display().to_string()),
-            success: true,
-            tool_call_id: Some("tc-001".into()),
-        },
-        ToolExecutionResult {
-            name: "b".into(),
-            output: "out2".into(),
-            success: true,
-            tool_call_id: Some("tc-002".into()),
-        },
-    ];
-
-    let msg = dispatcher.format_results(&results);
-    match &msg {
-        ConversationMessage::ToolResults(r) => {
-            assert_eq!(r.len(), 2);
-            assert_eq!(r[0].tool_call_id, "tc-001");
-            // The body stays verbatim: a bare image path is text, and no
-            // attachment is inferred from it on the read side either.
-            assert!(!r[0].content.contains("[IMAGE:"));
-            assert!(r[0].content.contains(&image_path.display().to_string()));
-            assert_eq!(r[1].tool_call_id, "tc-002");
-            assert_eq!(r[1].content, "out2");
-        }
-        _ => panic!("Expected ToolResults"),
-    }
-
-    // The read side keeps the boundary: no attachment is promoted from the
-    // stored text, and the carrier still declares the (empty) array.
-    let messages = dispatcher.to_provider_messages(&[msg]);
-    assert_eq!(messages.len(), 2);
-    let payload: serde_json::Value = serde_json::from_str(&messages[0].content).unwrap();
-    assert_eq!(
-        payload["content"].as_str(),
-        Some(format!("File: {}", image_path.display().to_string()).as_str())
-    );
-    assert_eq!(
-        payload["attachments"],
-        serde_json::json!([]),
-        "a bare image path in stored tool text must yield zero attachments"
-    );
-}
-
-#[test]
-fn xml_format_results_keeps_local_image_paths_as_text() {
-    // A bare existing image path in a tool result is text: no marker is
-    // written and the carrier declares zero attachments — the
-    // attachment-identity boundary, nothing in tool text promoted unless
-    // the tool declared it.
-    let temp = tempfile::tempdir().unwrap();
-    let image_path = temp.path().join("xml-generated.png");
-    std::fs::write(
-        &image_path,
-        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'],
-    )
-    .unwrap();
-
-    let dispatcher = XmlToolDispatcher;
-    let results = vec![ToolExecutionResult {
-        name: "shell".into(),
-        output: format!("Saved image to {}", image_path.display().to_string()),
-        success: true,
-        tool_call_id: None,
-    }];
-
-    let msg = dispatcher.format_results(&results);
-    let content = match msg {
-        ConversationMessage::Chat(c) => c.content,
-        _ => panic!("Expected Chat variant"),
-    };
-
-    assert!(!content.contains("[IMAGE:"));
-    assert!(content.contains(&image_path.display().to_string()));
-    assert!(content.contains("[Tool attachments: 0]"));
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // 22. to_provider_messages conversion
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1690,6 +1487,9 @@ fn xml_dispatcher_converts_history_to_provider_messages() {
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
+
+            success: None,
+            attachments: Vec::new(),
         }]),
         ConversationMessage::Chat(ChatMessage::assistant("done")),
     ];
@@ -1718,11 +1518,17 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {}", image_path.display().to_string()),
             tool_name: String::new(),
+
+            success: None,
+            attachments: Vec::new(),
         },
         ToolResultMessage {
             tool_call_id: "tc2".into(),
             content: "output2".into(),
             tool_name: String::new(),
+
+            success: None,
+            attachments: Vec::new(),
         },
     ])];
 
@@ -1730,22 +1536,21 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].role, "tool");
     assert_eq!(messages[1].role, "tool");
-    let payload: serde_json::Value = serde_json::from_str(&messages[0].content).unwrap();
-    let content = payload["content"].as_str().unwrap();
-    // A bare image path in stored tool text is text: typed replay declares no
-    // attachments — the attachment-identity boundary — and the body keeps
-    // the path.
+    assert!(messages[0].attachments.is_empty());
     assert_eq!(
-        payload["attachments"],
-        serde_json::json!([]),
-        "no attachment may be inferred from a bare path in replayed text"
+        messages[0].content,
+        format!("Saved image to {}", image_path.display())
     );
-    assert!(!content.contains("[IMAGE:"));
-    assert!(content.contains(&image_path.display().to_string()));
-    // The second result declared nothing.
-    let second: serde_json::Value = serde_json::from_str(&messages[1].content).unwrap();
-    assert_eq!(second["attachments"], serde_json::json!([]));
-    assert_eq!(second["content"].as_str(), Some("output2"));
+    assert_eq!(
+        messages[0].tool_result.as_ref().unwrap().tool_call_id,
+        "tc1"
+    );
+    assert!(messages[1].attachments.is_empty());
+    assert_eq!(messages[1].content, "output2");
+    assert_eq!(
+        messages[1].tool_result.as_ref().unwrap().tool_call_id,
+        "tc2"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

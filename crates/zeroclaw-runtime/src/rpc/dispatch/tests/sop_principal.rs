@@ -31,6 +31,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopEntryProbe {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         // Request the forbidden name even when the registry does not advertise
@@ -45,6 +46,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopEntryProbe {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -441,7 +443,13 @@ impl zeroclaw_api::model_provider::ModelProvider for SopWorkshopApplyProbe {
                 .messages
                 .iter()
                 .filter(|message| message.role == "tool")
-                .map(|message| serde_json::from_str(&message.content).unwrap())
+                .filter_map(|message| {
+                    let result = message.tool_result.as_ref()?;
+                    Some(json!({
+                        "tool_call_id": result.tool_call_id,
+                        "content": message.content,
+                    }))
+                })
                 .collect();
         }
         Ok(zeroclaw_providers::ChatResponse {
@@ -472,6 +480,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopWorkshopApplyProbe {
             },
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

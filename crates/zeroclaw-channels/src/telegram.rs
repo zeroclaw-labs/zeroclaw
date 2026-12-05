@@ -2021,11 +2021,11 @@ fn telegram_audio_send_spec(
 /// image by a later payload-only classifier.
 fn attachment_marker_kind(
     attachment: &zeroclaw_api::media::MediaAttachment,
-) -> zeroclaw_api::media::MarkerKind {
+) -> zeroclaw_api::media::AttachmentKind {
     if attachment.provider_loadable_image_mime().is_some() {
-        zeroclaw_api::media::MarkerKind::Image
+        zeroclaw_api::media::AttachmentKind::Image
     } else {
-        zeroclaw_api::media::MarkerKind::Document
+        zeroclaw_api::media::AttachmentKind::Document
     }
 }
 
@@ -2034,7 +2034,7 @@ fn format_attachment_content(
     local_path: &Path,
 ) -> String {
     match attachment_marker_kind(attachment) {
-        zeroclaw_api::media::MarkerKind::Image => format!("[IMAGE:{}]", local_path.display()),
+        zeroclaw_api::media::AttachmentKind::Image => format!("[IMAGE:{}]", local_path.display()),
         _ => format!(
             "[Document: {}] {}",
             attachment.file_name,
@@ -6592,7 +6592,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             marker: None,
         };
         let marker_kind = attachment_marker_kind(&media_attachment);
-        media_attachment.marker = Some(zeroclaw_api::media::RenderedMarker {
+        media_attachment.marker = Some(zeroclaw_api::media::AttachmentReference {
             target: local_path.display().to_string(),
             kind: marker_kind,
         });
@@ -26142,7 +26142,7 @@ mod tests {
             attachment
                 .marker
                 .as_ref()
-                .is_some_and(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+                .is_some_and(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
                 && !attachment.data.is_empty()
         }));
         let first_pos = msg.content.find("photo_-100_10.jpg").unwrap();
