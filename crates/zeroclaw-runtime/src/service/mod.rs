@@ -478,7 +478,7 @@ fn enforce_windows_private_acl(file: &fs::File, path: &Path, is_directory: bool)
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         ACE_FLAGS, ACL, ACL_REVISION, AddAccessAllowedAceEx, GetLengthSid, GetTokenInformation,
-        InitializeAcl, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        InitializeAcl, PSID, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -561,7 +561,41 @@ fn enforce_windows_private_acl(file: &fs::File, path: &Path, is_directory: bool)
             }
             let owner_sid =
                 unsafe { std::slice::from_raw_parts(owner_sid.cast::<u8>(), owner_sid_len) };
-            if !windows_owner_sid_matches(owner_sid, current_sid_bytes) {
+            // Ownership on objects this process creates comes from
+            // TOKEN_OWNER, not TOKEN_USER. They differ for elevated admins
+            // and LocalSystem services (SYSTEM's TOKEN_OWNER is
+            // BUILTIN\Administrators), so comparing the owner to the user SID
+            // wrongly rejected directories the service itself had just made.
+            // Accept either: TOKEN_OWNER is the "we created this" identity.
+            let mut token_owner_ok = false;
+            {
+                let mut tlen = 0u32;
+                let _ = unsafe { GetTokenInformation(token, TokenOwner, None, 0, &mut tlen) };
+                if tlen > 0 {
+                    let mut storage = vec![0u64; (tlen as usize).div_ceil(8)];
+                    if unsafe {
+                        GetTokenInformation(
+                            token,
+                            TokenOwner,
+                            Some(storage.as_mut_ptr().cast()),
+                            tlen,
+                            &mut tlen,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        let tok_owner = unsafe { &*storage.as_ptr().cast::<TOKEN_OWNER>() };
+                        let olen = unsafe { GetLengthSid(tok_owner.Owner) } as usize;
+                        if olen > 0 {
+                            let obytes = unsafe {
+                                std::slice::from_raw_parts(tok_owner.Owner.0.cast::<u8>(), olen)
+                            };
+                            token_owner_ok = windows_owner_sid_matches(owner_sid, obytes);
+                        }
+                    }
+                }
+            }
+            if !windows_owner_sid_matches(owner_sid, current_sid_bytes) && !token_owner_ok {
                 bail!(
                     "{} is not owned by the current Windows user; refusing ACL hardening",
                     path.display()
