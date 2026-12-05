@@ -147,9 +147,10 @@ async fn persistent_cli_import_restore_and_clear_use_events_and_archive_source()
         .expect("legacy codec");
         std::fs::write(&path, &raw).expect("legacy file");
         let mut config = zeroclaw_config::schema::Config::default();
-        config
-            .risk_profiles
-            .insert("fixture".into(), Default::default());
+        config.risk_profiles.insert(
+            "fixture".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
         config.agents.insert(
             "fixture".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
@@ -300,9 +301,10 @@ async fn cli_native_admission_retries_without_polling_and_checks_current_authori
     for backend in ["sqlite", "jsonl"] {
         let dir = tempfile::TempDir::new().expect("dir");
         let mut config = zeroclaw_config::schema::Config::default();
-        config
-            .risk_profiles
-            .insert("fixture".into(), Default::default());
+        config.risk_profiles.insert(
+            "fixture".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
         config.agents.insert(
             "fixture".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
@@ -1039,9 +1041,10 @@ async fn interrupted_child_is_recovered_without_replay(cli: bool) {
         let mut config = zeroclaw_config::schema::Config::default();
         config.data_dir = directory.path().to_owned();
         config.channels.session_backend = backend.into();
-        config
-            .risk_profiles
-            .insert("fixture".into(), Default::default());
+        config.risk_profiles.insert(
+            "fixture".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
         config.agents.insert(
             "fixture".into(),
             zeroclaw_config::schema::AliasedAgentConfig {

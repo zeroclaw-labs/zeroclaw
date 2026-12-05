@@ -1898,11 +1898,6 @@ async fn run_inner(
     mut overrides: AgentRunOverrides,
 ) -> Result<String> {
     use ::zeroclaw_log::Instrument;
-    anyhow::ensure!(
-        session_state_file.is_none()
-            || zeroclaw_api::session_events::capture::current_session_execution().is_some(),
-        "native_cli_session_binding_missing"
-    );
     let execution_admission = if let Some(admission) = overrides.execution_admission.take() {
         Some(admission)
     } else if let Some(capability) = overrides.execution_capability.as_ref() {
@@ -3131,6 +3126,11 @@ async fn run_inner(
             }
         }
         if !single_shot {
+            anyhow::ensure!(
+                session_state_file.is_none()
+                    || zeroclaw_api::session_events::capture::current_session_execution().is_some(),
+                "native_cli_session_binding_missing"
+            );
             println!("🦀 ZeroClaw Interactive Mode");
             println!("Type /help for commands.\n");
             let cli = capabilities.channels.channel("cli").ok_or_else(|| {
