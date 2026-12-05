@@ -627,6 +627,13 @@ pub struct EmailConfig {
     /// When true, the daemon observes new mail but never modifies any IMAP flag.
     #[serde(default)]
     pub observer_mode: bool,
+    /// Hosts whose `https` images may appear in the HTML part of outbound
+    /// mail (a listed domain also covers its subdomains). Any other remote
+    /// image is reduced to its alt text, since the reader's mail client would
+    /// fetch it. Inline attachments (`cid:`) are always allowed. Empty by
+    /// default.
+    #[serde(default)]
+    pub html_image_domains: Vec<String>,
     /// When true, a reply quotes the message it answers below the agent's
     /// text, the way mail clients do: an `On <date>, <sender> wrote:` line,
     /// then the original as `>` lines in the plain-text part and as a
@@ -669,6 +676,7 @@ impl Default for EmailConfig {
             html_body: true,
             oauth2: None,
             observer_mode: false,
+            html_image_domains: Vec::new(),
             quote_original: false,
         }
     }
