@@ -152,7 +152,9 @@ does today. Keep the text well below the window.
 The text stays in the client's own conversation. Delegated agents, subagents
 and other separate agent runs started during the turn write their own plain
 breadcrumb. A signed-in dashboard chat runs through the core, which has no
-breadcrumb context, so it refuses the field with `TRIM_CONTEXT_UNSUPPORTED`.
+breadcrumb context, so it refuses a non-blank value with
+`TRIM_CONTEXT_UNSUPPORTED`. On both sockets an absent, null or blank value means
+no context.
 
 The legacy `agent::run` path in `loop_.rs` reports count-based trimming through
 logs only, without the breadcrumb or `HistoryTrimmed` event. This path serves

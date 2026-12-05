@@ -474,8 +474,10 @@ impl Chat {
                     return refusal(sender, &error).await;
                 }
                 // The core's session methods carry no breadcrumb context, so
-                // the field is refused rather than silently dropped.
-                if !parsed["trim_context"].is_null() {
+                // the field is refused rather than silently dropped. Absent,
+                // null or blank means "no context", as on the operator socket.
+                let blank = |value: &Value| value.as_str().is_some_and(|t| t.trim().is_empty());
+                if !parsed["trim_context"].is_null() && !blank(&parsed["trim_context"]) {
                     let error = json!({
                         "type": "error",
                         "message": "trim_context is not available on a signed-in dashboard chat",

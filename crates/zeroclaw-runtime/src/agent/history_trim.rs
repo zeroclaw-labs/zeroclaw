@@ -608,6 +608,10 @@ pub(crate) fn drop_oldest_whole_turn(history: &mut Vec<ChatMessage>, crumb_prese
 tokio::task_local! {
     /// Text the client asked to keep in front of the model whenever this turn
     /// trims history. The client owns it; the turn only carries it.
+    ///
+    /// Clearing is opt-out: any model loop that runs on the same task with a
+    /// transcript of its own must run inside [`without_breadcrumb_context`],
+    /// as `agent::run` and the delegate tool do, or it inherits this text.
     static BREADCRUMB_CONTEXT: Option<Arc<str>>;
 }
 
@@ -663,9 +667,30 @@ pub fn insert_breadcrumb_deduped(history: &mut Vec<ChatMessage>, crumb_present: 
     } else if scoped_breadcrumb_context().is_some()
         && let Some(crumb) = history.get_mut(system_count)
     {
-        *crumb = breadcrumb();
+        // The owner's record says this row is the breadcrumb. Check it before
+        // overwriting, so a stale record fails loudly instead of replacing a
+        // real message.
+        if is_breadcrumb_row(crumb) {
+            *crumb = breadcrumb();
+        } else {
+            debug_assert!(
+                false,
+                "crumb_present names a row that is not the breadcrumb"
+            );
+        }
     }
     true
+}
+
+/// Whether `message` has the shape of a trim breadcrumb: a user row that
+/// opens with the breadcrumb notice, with or without client context after it.
+fn is_breadcrumb_row(message: &ChatMessage) -> bool {
+    let notice = crate::i18n::get_required_cli_string("history-trim-breadcrumb");
+    message.role == "user"
+        && (message.content.starts_with(notice.as_str())
+            || message
+                .content
+                .starts_with(crate::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL))
 }
 
 /// Insert the trim breadcrumb into structured history after leading system
@@ -1615,6 +1640,20 @@ mod tests {
         assert_eq!(h[1].content, format!("{notice}\n\nnew ledger"));
         assert_eq!(h.len(), 4, "the rewrite must not add a second breadcrumb");
         assert_eq!(h[2].content, "turn1");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "crumb_present names a row that is not the breadcrumb")
+    )]
+    async fn a_stale_crumb_record_never_overwrites_a_real_message() {
+        let mut h = vec![sys("system"), user("a real question"), asst("a1")];
+        scope_breadcrumb_context(Some(Arc::from("client ledger")), async {
+            insert_breadcrumb_deduped(&mut h, true)
+        })
+        .await;
+        assert_eq!(h[1].content, "a real question");
     }
 
     #[tokio::test]
