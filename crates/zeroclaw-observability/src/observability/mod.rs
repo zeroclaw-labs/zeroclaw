@@ -429,8 +429,7 @@ fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
 /// `parking_lot`) so async tests can hold the guard across the `.await` on
 /// `run()` without tripping `clippy::await_holding_lock`; plain `#[test]`s
 /// use [`tokio::sync::Mutex::blocking_lock`].
-#[cfg(test)]
-pub(crate) static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {

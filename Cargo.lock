@@ -14094,6 +14094,7 @@ dependencies = [
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-memory",
+ "zeroclaw-observability",
  "zeroclaw-providers",
  "zeroclaw-runtime",
  "zeroclaw-spawn",
@@ -14257,6 +14258,7 @@ dependencies = [
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-memory",
+ "zeroclaw-observability",
  "zeroclaw-plugins",
  "zeroclaw-providers",
  "zeroclaw-rpc-client",
@@ -14415,6 +14417,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-observability"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "parking_lot",
+ "prometheus",
+ "regex",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.1.2+spec-1.1.0",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+]
+
+[[package]]
 name = "zeroclaw-plugins"
 version = "0.9.0"
 dependencies = [
@@ -14564,15 +14593,9 @@ dependencies = [
  "lru 0.18.4",
  "mime_guess",
  "nanohtml2text",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry-proto",
- "opentelemetry_sdk",
  "parking_lot",
  "portable-atomic",
  "process-wrap",
- "prometheus",
- "prost",
  "rand 0.10.4",
  "rcgen",
  "regex",
@@ -14614,6 +14637,7 @@ dependencies = [
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",
+ "zeroclaw-observability",
  "zeroclaw-plugins",
  "zeroclaw-providers",
  "zeroclaw-relay-proto",
