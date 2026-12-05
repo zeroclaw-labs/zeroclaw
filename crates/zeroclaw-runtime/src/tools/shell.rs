@@ -322,6 +322,16 @@ impl Tool for ShellTool {
             }
         };
 
+        if cleanup.is_some() && !self.sandbox.allows_unwrapped_runtime_cleanup() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "tool-shell-cleanup-sandbox-unsupported",
+                )),
+            });
+        }
+
         // Apply sandbox wrapping before execution.
         // The Sandbox trait operates on std::process::Command, so use as_std_mut
         // to get a mutable reference to the underlying command.

@@ -260,6 +260,18 @@ impl ShellCommandCleanup for DockerShellCleanup {
             }
         }
 
+        if let Some(directory) = process.as_std().get_current_dir() {
+            self.removal.current_dir(directory);
+        }
+        let target = self
+            .removal
+            .as_std()
+            .get_args()
+            .last()
+            .and_then(|name| name.to_str())
+            .context("Docker cleanup target is not a runtime-owned name")?
+            .to_owned();
+
         loop {
             // Only an absence observed AFTER launcher exit is conclusive:
             // it could create a container and exit while `rm` is in flight.
@@ -269,12 +281,24 @@ impl ShellCommandCleanup for DockerShellCleanup {
                 .output()
                 .await
                 .context("Docker container cleanup failed")?;
-            if output.status.success() {
-                return Ok(());
-            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("No such container:") {
-                anyhow::bail!("Docker container cleanup failed: {}", stderr.trim());
+            // Docker versions differ: forced absence may exit zero with a
+            // diagnostic, or silently. Neither proves removal while the run
+            // request can still create the container.
+            let absent = stderr.contains("No such container:")
+                || (output.status.success()
+                    && stdout.trim().is_empty()
+                    && stderr.trim().is_empty());
+            if !absent {
+                if output.status.success() && stdout.trim() == target && stderr.trim().is_empty() {
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "Docker container cleanup failed: unconfirmed removal response: {} {}",
+                    stdout.trim(),
+                    stderr.trim()
+                );
             }
             if launcher_finished {
                 // --rm already removed it, or the launcher failed before

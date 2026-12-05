@@ -36,6 +36,8 @@ case "$1" in
         [ "$3" = "--" ]
         name=$4
         printf '%s' "$name" > "$state/cleanup-target"
+        if [ -f "$state/unknown-cleanup" ]; then exit 0; fi
+        if [ -f "$state/malformed-cleanup" ]; then echo unexpected-resource; exit 0; fi
         if [ -f "$state/fail-cleanup" ]; then
             echo 'daemon unavailable' >&2
             exit 1
@@ -43,6 +45,7 @@ case "$1" in
         while [ -f "$state/hang-cleanup" ]; do /bin/sleep 0.02; done
         if [ -d "$state/$name" ]; then
             /bin/rmdir "$state/$name"
+            echo "$name"
             exit 0
         fi
         if [ -f "$state/create-after-miss" ]; then
@@ -55,7 +58,9 @@ case "$1" in
             /bin/kill -KILL "$launcher"
             /bin/sleep 0.05
         fi
+        if [ -f "$state/silent-absence" ]; then exit 0; fi
         echo "Error response from daemon: No such container: $name" >&2
+        if [ -f "$state/successful-absence" ]; then exit 0; fi
         exit 1
         ;;
     *) exit 2 ;;

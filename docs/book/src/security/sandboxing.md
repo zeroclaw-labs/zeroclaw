@@ -85,6 +85,11 @@ container before terminating its local Docker launcher. Cleanup can take up to
 10 additional seconds; a cleanup failure is reported rather than claiming the
 container stopped. Cancellation cleanup continues while the async runtime is
 running; abrupt ZeroClaw process termination cannot guarantee cleanup.
+A zero exit status from forced removal alone does not confirm removal: an
+absent container is accepted only after its launcher has finished creation.
+Runtime-owned cleanup currently requires the unconfined host boundary used by
+the Docker-runtime factory. Combining it with a host sandbox that cannot
+authorize the same cleanup boundary is refused before spawning the launcher.
 Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's
 runtime kind is set to `docker`.
 

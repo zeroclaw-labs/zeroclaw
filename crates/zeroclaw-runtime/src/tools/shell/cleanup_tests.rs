@@ -165,3 +165,35 @@ async fn cleanup_preparation_failure_prevents_command_execution() {
     assert!(error.contains("lease preparation refused"), "{error}");
     assert!(!workspace.path().join("ran").exists());
 }
+
+struct ConfiningSandbox;
+
+impl Sandbox for ConfiningSandbox {
+    fn wrap_command(&self, _command: &mut std::process::Command) -> std::io::Result<()> {
+        panic!("unsupported cleanup must be refused before wrapping or spawning")
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &str {
+        // A display name is not an authority grant.
+        "none"
+    }
+    fn description(&self) -> &str {
+        "test authority boundary"
+    }
+}
+
+#[tokio::test]
+async fn unmediated_cleanup_is_refused_before_sandbox_launch() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut tool = tool(workspace.path(), false);
+    tool.sandbox = Arc::new(ConfiningSandbox);
+    let result = tool
+        .execute(json!({"command": "echo unexpected > ran"}))
+        .await
+        .unwrap();
+    assert!(!result.success);
+    assert!(result.error.unwrap().contains("cleanup authority"));
+    assert!(!workspace.path().join("ran").exists());
+}

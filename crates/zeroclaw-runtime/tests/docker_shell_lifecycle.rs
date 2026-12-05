@@ -12,6 +12,14 @@ use zeroclaw_runtime::security::{AutonomyLevel, SecurityPolicy};
 use zeroclaw_runtime::tools::{ShellTool, shell_tool_for_runtime};
 
 fn docker_tool(workspace: &std::path::Path, timeout_secs: u64) -> ShellTool {
+    docker_tool_with_backend(workspace, timeout_secs, "docker")
+}
+
+fn docker_tool_with_backend(
+    workspace: &std::path::Path,
+    timeout_secs: u64,
+    backend: &str,
+) -> ShellTool {
     let mut config = Config::default();
     config.runtime.kind = RuntimeKind::Docker;
     config.runtime.docker.image = "alpine:3.23".into();
@@ -30,7 +38,7 @@ fn docker_tool(workspace: &std::path::Path, timeout_secs: u64) -> ShellTool {
         security,
         Arc::new(DockerRuntime::new(config.runtime.docker.clone())),
         &RiskProfileConfig {
-            sandbox_backend: Some("docker".into()),
+            sandbox_backend: Some(backend.into()),
             ..RiskProfileConfig::default()
         },
         &config,
@@ -142,6 +150,20 @@ mod without_daemon {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn host_sandbox_refuses_docker_cleanup_before_launch() {
+        let fixture = DockerFixture::new();
+        let tool = docker_tool_with_backend(fixture.0.path(), 1, "sandbox-exec")
+            .with_tui_env(Some(fixture.environment()));
+        let result = tool.execute(json!({"command": "sleep 75"})).await.unwrap();
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        assert!(error.contains("cleanup authority"), "{error}");
+        assert!(!fixture.0.path().join("launcher-ready").exists());
+        assert!(!fixture.0.path().join("cleanup-target").exists());
+    }
+
     #[tokio::test]
     async fn timeout_waits_for_in_flight_container_creation() {
         let fixture = DockerFixture::new();
@@ -152,6 +174,44 @@ mod without_daemon {
                 async move { tool.execute(json!({"command": "sleep 75"})).await }
             );
         fixture.wait("cleanup-target").await;
+        std::fs::remove_file(fixture.0.path().join("defer-create")).unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert!(result.error.unwrap().contains("timed out after 1s"));
+        fixture.assert_removed().await;
+    }
+
+    #[tokio::test]
+    async fn successful_absence_does_not_confirm_pending_creation() {
+        let fixture = DockerFixture::new();
+        fixture.touch("defer-create");
+        fixture.touch("successful-absence");
+        let tool = fixture.tool(1);
+        let task =
+            zeroclaw_spawn::spawn!(
+                async move { tool.execute(json!({"command": "sleep 75"})).await }
+            );
+        fixture.wait("cleanup-target").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "absence with exit zero is not removal");
+        std::fs::remove_file(fixture.0.path().join("defer-create")).unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert!(result.error.unwrap().contains("timed out after 1s"));
+        fixture.assert_removed().await;
+    }
+
+    #[tokio::test]
+    async fn silent_successful_absence_does_not_confirm_pending_creation() {
+        let fixture = DockerFixture::new();
+        fixture.touch("defer-create");
+        fixture.touch("silent-absence");
+        let tool = fixture.tool(1);
+        let task =
+            zeroclaw_spawn::spawn!(
+                async move { tool.execute(json!({"command": "sleep 75"})).await }
+            );
+        fixture.wait("cleanup-target").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "absence with exit zero is not removal");
         std::fs::remove_file(fixture.0.path().join("defer-create")).unwrap();
         let result = task.await.unwrap().unwrap();
         assert!(result.error.unwrap().contains("timed out after 1s"));
@@ -252,6 +312,34 @@ mod without_daemon {
         let error = result.error.unwrap();
         assert!(error.contains("may still be running"), "{error}");
         assert!(error.contains("10 seconds"), "{error}");
+        assert!(!error.contains("was killed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn empty_successful_cleanup_is_reported_as_unconfirmed() {
+        let fixture = DockerFixture::new();
+        fixture.touch("unknown-cleanup");
+        let result = fixture
+            .tool(1)
+            .execute(json!({"command": "sleep 75"}))
+            .await
+            .unwrap();
+        let error = result.error.unwrap();
+        assert!(error.contains("may still be running"), "{error}");
+        assert!(!error.contains("was killed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn unexpected_successful_cleanup_is_reported_as_unconfirmed() {
+        let fixture = DockerFixture::new();
+        fixture.touch("malformed-cleanup");
+        let result = fixture
+            .tool(1)
+            .execute(json!({"command": "sleep 75"}))
+            .await
+            .unwrap();
+        let error = result.error.unwrap();
+        assert!(error.contains("may still be running"), "{error}");
         assert!(!error.contains("was killed"), "{error}");
     }
 
