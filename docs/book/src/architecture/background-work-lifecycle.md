@@ -359,6 +359,11 @@ not the session history. If the objective refers to a plan or mission by
 shorthand, the worker reports the relevant requirements and results as
 evidence. Missing verifier context alone is not a user blocker. The worker
 asks the user directly about any decision required to finish.
+If the report leaves a specific doubt about completion or a blocker, the
+verifier can request the missing evidence in the next ordinary turn. That
+turn asks the worker to state the outcome clearly in its visible reply or
+advance any remaining in-scope work. There is no separate exchange or new
+verifier decision.
 
 The agent's full response and ordinary visible events, including thinking,
 tool calls/results, drafts, text, and core errors, remain on their normal

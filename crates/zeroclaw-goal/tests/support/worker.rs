@@ -28,6 +28,8 @@ struct Script {
     hold_verifier: AtomicBool,
     continue_verifier: AtomicBool,
     next_verifier_response: std::sync::Mutex<Option<&'static str>>,
+    next_parent_candidate: std::sync::Mutex<Option<&'static str>>,
+    observe_next_parent: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<GoalParentTurn>>>,
     verifier_entered: Semaphore,
     verifier_release: Semaphore,
     fail_launch_bind: AtomicBool,
@@ -71,6 +73,8 @@ impl Default for Script {
             hold_verifier: AtomicBool::new(false),
             continue_verifier: AtomicBool::new(false),
             next_verifier_response: std::sync::Mutex::new(None),
+            next_parent_candidate: std::sync::Mutex::new(None),
+            observe_next_parent: std::sync::Mutex::new(None),
             verifier_entered: Semaphore::new(0),
             verifier_release: Semaphore::new(0),
             fail_launch_bind: AtomicBool::new(false),
@@ -240,6 +244,13 @@ impl GoalSessionExecutionLease for WorkerLease {
         _scope: &GoalOperationScope,
         turn: GoalParentTurn,
     ) -> Result<GoalParentTurnResult> {
+        if let Some(observer) = self.script.observe_next_parent.lock().unwrap().take() {
+            let _ = observer.send(GoalParentTurn {
+                kind: turn.kind,
+                objective: turn.objective.clone(),
+                working_history: turn.working_history.clone(),
+            });
+        }
         self.script
             .parent_turns
             .lock()
@@ -286,7 +297,13 @@ impl GoalSessionExecutionLease for WorkerLease {
                 .push(format!("{error:#}"));
             return Err(error);
         }
-        let candidate = "The bounded fixture is complete.";
+        let candidate = self
+            .script
+            .next_parent_candidate
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or("The bounded fixture is complete.");
         GoalParentTurnResult::from_completed_agent_turn(
             candidate.into(),
             vec![ChatMessage::assistant(candidate)],
@@ -6552,6 +6569,75 @@ async fn paused_start_waits_for_ordinary_turn_without_launching_a_worker() {
         state.intents[0].1,
         IntentState::Settled(GoalControlIntentSettlement::Applied)
     );
+}
+
+#[tokio::test]
+async fn ambiguous_report_continues_once_before_a_scripted_completion_or_blocker() {
+    use zeroclaw_goal::control::{goal_parent_turn_input, goal_verifier_feedback_message};
+
+    const FIRST_REPORT: &str = "The repair is in place; validation may need a decision.";
+    const QUESTION: &str = "Was validation successful, or does it require user approval?";
+    for (candidate, verdict, status, notice) in [
+        (
+            "The regression check passed; no user decision is needed.",
+            r#"{"decision":"complete","reason":"The regression check passed.","blockers":[]}"#,
+            TaskStatus::Completed,
+            GoalExecutionNotice::Completed,
+        ),
+        (
+            "May I restart the service to run the remaining check?",
+            r#"{"decision":"blocked","reason":"The restart requires the user's decision.","blockers":[{"kind":"needs_user_input","message":"Approve the service restart."}]}"#,
+            TaskStatus::Paused,
+            GoalExecutionNotice::PausedForBlocker {
+                detail: Some("Approve the service restart.".into()),
+            },
+        ),
+    ] {
+        let (driver, _, registry, _) = running_worker().await;
+        let script = &driver.script;
+        *script.next_parent_candidate.lock().unwrap() = Some(FIRST_REPORT);
+        *script.next_verifier_response.lock().unwrap() = Some(
+            r#"{"decision":"continue","reason":"Was validation successful, or does it require user approval?","blockers":[]}"#,
+        );
+        let (observe, observed) = tokio::sync::oneshot::channel();
+        *script.observe_next_parent.lock().unwrap() = Some(observe);
+        script.release.add_permits(1);
+        let continued = tokio::time::timeout(Duration::from_secs(2), observed)
+            .await
+            .expect("one ordinary continuation")
+            .unwrap();
+        assert_eq!(continued.kind, zeroclaw_goal::GoalParentTurnKind::Continue);
+        let prompt = goal_parent_turn_input(&continued).compose_goal_system_row("Base policy.");
+        assert!(prompt.content.contains("your next visible reply"));
+        let rows = &continued.working_history;
+        assert_eq!(rows[rows.len() - 2].content, FIRST_REPORT);
+        assert_eq!(
+            rows.last().unwrap().content,
+            goal_verifier_feedback_message(QUESTION).content
+        );
+        assert_eq!(script.published.load(Ordering::SeqCst), 1);
+        *script.next_parent_candidate.lock().unwrap() = Some(candidate);
+        *script.next_verifier_response.lock().unwrap() = Some(verdict);
+        script.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while script.events.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("verifier must publish the final decision");
+        assert_eq!(
+            script.events.lock().unwrap().as_slice(),
+            &[FailureEvent::Notice(notice)]
+        );
+        assert_eq!(
+            registry.0.lock().unwrap().task.as_ref().unwrap().status,
+            status
+        );
+        assert_eq!(script.parent_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(script.published.load(Ordering::SeqCst), 2);
+        assert_eq!(script.verified.load(Ordering::SeqCst), 2);
+    }
 }
 
 #[tokio::test]
