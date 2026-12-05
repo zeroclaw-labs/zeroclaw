@@ -10696,7 +10696,6 @@ path = "{trigger_path}"
     #[derive(Default)]
     struct MockModelProvider {
         calls: AtomicUsize,
-        expected_session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
     }
 
     #[async_trait]
@@ -10708,11 +10707,6 @@ path = "{trigger_path}"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            if let Some(expected) = self.expected_session_source.as_ref() {
-                let source = zeroclaw_session_host::current_session_source()
-                    .expect("gateway turn must carry its native session source");
-                assert!(Arc::ptr_eq(&source, expected));
-            }
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok("ok".into())
         }
@@ -10923,59 +10917,75 @@ path = "{trigger_path}"
     }
 
     #[tokio::test]
-    async fn http_turns_scope_the_gateway_source_across_spawn_and_restore_the_caller_scope() {
-        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
-        let mut state = sse_test_state(Arc::new(MockModelProvider::default()));
-        let expected: Arc<zeroclaw_session_host::SessionSource> = Arc::new(
-            zeroclaw_session_host::NativeSessionHub::new(state.config.clone()),
-        );
-        state.native_sessions = Some(expected.clone());
-        let provider = Arc::new(MockModelProvider {
-            expected_session_source: Some(expected),
-            ..Default::default()
-        });
-        state.model_provider = provider.clone();
-        let caller: Arc<zeroclaw_session_host::SessionSource> = Arc::new(
-            zeroclaw_session_host::NativeSessionHub::new(state.config.clone()),
-        );
-        zeroclaw_spawn::spawn!(async move {
-            assert!(zeroclaw_session_host::current_session_source().is_none());
-            session_history::scope_ingress(
-                session_history::IngressProof::Paired { subject: None },
-                zeroclaw_session_host::scope_session_source(caller.clone(), async {
-                    let response = Box::pin(run_gateway_chat_with_tools(
-                        &state,
-                        "source-scope-http",
-                        Some("http"),
-                        None,
-                    ))
-                    .await
-                    .unwrap();
-                    assert_eq!(response.response, "ok");
-                    let (events, mut received) = tokio::sync::mpsc::channel(4);
-                    let response = Box::pin(dispatch_gateway_turn_streaming(
-                        &state,
-                        "source-scope-stream",
-                        events,
-                        &tokio_util::sync::CancellationToken::new(),
-                        Some("streamed"),
-                        None,
-                        "streamed",
-                    ))
-                    .await
-                    .unwrap();
-                    assert_eq!(response.response, "ok");
-                    assert!(received.recv().await.is_some());
-                    let restored = zeroclaw_session_host::current_session_source().unwrap();
-                    assert!(Arc::ptr_eq(&restored, &caller));
-                }),
-            )
-            .await;
-            assert!(zeroclaw_session_host::current_session_source().is_none());
-        })
-        .await
-        .unwrap();
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    async fn native_gateway_execution_scopes_its_source_and_restores_the_callers_scope() {
+        for backend in ["sqlite", "jsonl"] {
+            let directory = tempfile::tempdir().unwrap();
+            let caller_directory = tempfile::tempdir().unwrap();
+            let (mut state, _) = production_sse_state(&directory, "http://127.0.0.1:1", 1.0, false);
+            let mut config = state.config.snapshot();
+            config.channels.session_backend = backend.into();
+            state.config = zeroclaw_config::live::LiveConfig::new(config).handle();
+            state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state.config.clone(),
+            )));
+            let caller_config = Config {
+                data_dir: caller_directory.path().into(),
+                ..Default::default()
+            };
+            let caller: Arc<zeroclaw_session_host::SessionSource> =
+                Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                    zeroclaw_config::live::LiveConfig::new(caller_config).handle(),
+                ));
+            // Exercise the native execution boundary used by HTTP and SSE.
+            // The old mock-provider bypass does not construct native sessions.
+            for family in ["source-scope-http", "source-scope-stream"] {
+                let port = session_history::open_ingress(
+                    &state,
+                    family,
+                    "web",
+                    session_history::IngressProof::Paired { subject: None },
+                )
+                .await
+                .unwrap();
+                let caller = caller.clone();
+                zeroclaw_spawn::spawn!(async move {
+                    assert!(zeroclaw_session_host::current_session_source().is_none());
+                    zeroclaw_session_host::scope_session_source(caller.clone(), async {
+                        assert!(caller.describe(family.into()).await.unwrap().is_none());
+                        let result = port
+                            .execute(
+                                session_history::input(
+                                    uuid::Uuid::new_v4().to_string(),
+                                    "web".into(),
+                                    "source scope".into(),
+                                    "custom.fixture".into(),
+                                    "fixture-model".into(),
+                                ),
+                                Box::pin(async {
+                                    let source = zeroclaw_session_host::current_session_source()
+                                        .expect("executing source");
+                                    assert!(
+                                        source.describe(family.into()).await?.is_some(),
+                                        "the source must own this session"
+                                    );
+                                    Ok("ok".into())
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(result, "ok");
+                        assert!(Arc::ptr_eq(
+                            &zeroclaw_session_host::current_session_source().unwrap(),
+                            &caller
+                        ));
+                    })
+                    .await;
+                    assert!(zeroclaw_session_host::current_session_source().is_none());
+                })
+                .await
+                .unwrap();
+            }
+        }
     }
 
     /// A local OpenAI-compatible HTTP fixture used by the production-shaped

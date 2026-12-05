@@ -6018,7 +6018,14 @@ data: {\"type\":\"message_stop\"}\n\n",
 
         // The agent is built on the first frame; with a delete in progress it
         // cannot be, so there is no socket to keep for a retry.
-        let (mut client, _) = fixture.connect("setup-refused").await;
+        // This socket deliberately cannot reach the negotiation-ready barrier.
+        let (mut client, _) = connect_async(format!(
+            "ws://{}/ws/chat?agent=web&session_id=setup-refused", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+            fixture.gateway_addr
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_text_frame(&mut client).await["type"], "session_start");
         send_chat(&mut client, "hello").await;
 
         let refusal = next_text_frame(&mut client).await;
