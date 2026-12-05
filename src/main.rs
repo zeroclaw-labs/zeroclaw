@@ -1809,6 +1809,41 @@ fn quickstart_runtime_profile_for_provider(
         .to_string()
 }
 
+#[cfg(feature = "agent-runtime")]
+fn quickstart_edit_text(seed: &str) -> Option<String> {
+    let configured = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|command| !command.trim().is_empty());
+    let candidates: &[&str] = if cfg!(windows) {
+        &["notepad.exe"]
+    } else {
+        &["editor", "nano", "vi", "vim", "nvim"]
+    };
+    let Some(command) = configured.as_deref().or_else(|| {
+        candidates
+            .iter()
+            .copied()
+            .find(|name| which::which(name).is_ok())
+    }) else {
+        eprintln!("{}", qta("cli-quickstart-editor-unavailable", &[]));
+        return None;
+    };
+    match dialoguer::Editor::new().executable(command).edit(seed) {
+        Ok(edited) => edited,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                qta(
+                    "cli-quickstart-editor-failed",
+                    &[("error", &error.to_string())]
+                )
+            );
+            None
+        }
+    }
+}
+
 /// `zeroclaw quickstart` CLI entry — checklist UX, not a wizard.
 ///
 /// Mirrors the TUI Quickstart pane's structure: a single screen
@@ -1839,7 +1874,7 @@ async fn run_quickstart_cli(
     api_key: Option<String>,
     agent: Option<String>,
 ) -> anyhow::Result<()> {
-    use dialoguer::{Confirm, Editor, FuzzySelect, Input};
+    use dialoguer::{Confirm, FuzzySelect, Input};
     use zeroclaw_config::presets::{
         AgentIdentity, BuilderSubmission, ChannelQuickStart, MemoryChoice, ModelProviderChoice,
         RISK_PRESETS, SelectorChoice,
@@ -2776,7 +2811,7 @@ async fn run_quickstart_cli(
                     .default(false)
                     .interact_opt()?;
                 if let Some(true) = edit
-                    && let Some(edited) = Editor::new().edit(&system_prompt)?
+                    && let Some(edited) = quickstart_edit_text(&system_prompt)
                 {
                     system_prompt = edited;
                 }
@@ -2905,32 +2940,30 @@ async fn run_quickstart_cli(
                         idx -= 1;
                         continue;
                     };
+                    // Keep earlier content if editing is skipped or fails.
+                    if has_staged {
+                        personality_results.insert(filename.to_string(), staged.clone());
+                    }
                     match actions[pick] {
                         PersonalityAction::StartWithTemplate => {
                             let seed = templates
                                 .get(filename)
                                 .cloned()
                                 .unwrap_or_else(|| staged.clone());
-                            if let Some(edited) = Editor::new().edit(&seed)?
+                            if let Some(edited) = quickstart_edit_text(&seed)
                                 && !edited.trim().is_empty()
                             {
                                 personality_results.insert(filename.to_string(), edited);
                             }
                         }
                         PersonalityAction::StartFromScratch => {
-                            if let Some(edited) = Editor::new().edit(&staged)?
+                            if let Some(edited) = quickstart_edit_text(&staged)
                                 && !edited.trim().is_empty()
                             {
                                 personality_results.insert(filename.to_string(), edited);
                             }
                         }
-                        PersonalityAction::Skip => {
-                            // Keep any previously-staged content rather than
-                            // dropping it silently.
-                            if has_staged {
-                                personality_results.insert(filename.to_string(), staged);
-                            }
-                        }
+                        PersonalityAction::Skip => {}
                     }
                     idx += 1;
                 }
