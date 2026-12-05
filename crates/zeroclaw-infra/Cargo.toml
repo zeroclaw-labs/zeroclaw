@@ -34,14 +34,14 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_System_Console", "Win32_Globalization"] }
 
+[dev-dependencies]
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
+uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+
 [features]
 schema-export = ["dep:schemars"]
 # Old-schema writers used only to construct migration fixtures.
 test-util = []
-
-[dev-dependencies]
-tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
-uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 
 [lints.clippy]
 allow_attributes = "deny"
