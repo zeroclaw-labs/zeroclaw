@@ -5198,11 +5198,12 @@ impl SlackChannel {
 /// fallback and the `mrkdwn` section.
 fn build_socket_mode_approval_body(
     recipient: &str,
-    token: uuid::Uuid,
-    tool_name: &str,
-    arguments_summary: &str,
-    position: Option<(u32, u32)>,
+    token: &str,
+    registration_id: uuid::Uuid,
+    request: &ChannelApprovalRequest,
 ) -> serde_json::Value {
+    let tool_name = &request.tool_name;
+    let arguments_summary = &request.arguments_summary;
     let heading = i18n::get_required_cli_string("channel-approval-heading-shout");
     let tool_label = i18n::get_required_cli_string("channel-approval-tool-label");
     let args_label = i18n::get_required_cli_string("channel-approval-args-label");
@@ -5210,7 +5211,7 @@ fn build_socket_mode_approval_body(
     let btn_deny = i18n::get_required_cli_string("channel-approval-btn-deny");
     let btn_always = i18n::get_required_cli_string("channel-approval-btn-always");
     // Two pending cards from one turn are otherwise identical until tapped.
-    let position_line = crate::util::approval_position_line(position);
+    let position_line = crate::util::approval_position_line(request.position_counter());
     serde_json::json!({
         "channel": recipient,
         "text": format!("{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"),
@@ -5223,9 +5224,9 @@ fn build_socket_mode_approval_body(
         }, {
             "type": "actions",
             "elements": [
-                { "type": "button", "text": { "type": "plain_text", "text": btn_approve }, "action_id": format!("approval_{token}_approve"), "style": "primary" },
-                { "type": "button", "text": { "type": "plain_text", "text": btn_deny }, "action_id": format!("approval_{token}_deny"), "style": "danger" },
-                { "type": "button", "text": { "type": "plain_text", "text": btn_always }, "action_id": format!("approval_{token}_always") },
+                { "type": "button", "text": { "type": "plain_text", "text": btn_approve }, "action_id": format!("approval_{registration_id}_approve"), "style": "primary" },
+                { "type": "button", "text": { "type": "plain_text", "text": btn_deny }, "action_id": format!("approval_{registration_id}_deny"), "style": "danger" },
+                { "type": "button", "text": { "type": "plain_text", "text": btn_always }, "action_id": format!("approval_{registration_id}_always") },
             ]
         }]
     })
@@ -6305,10 +6306,9 @@ impl Channel for SlackChannel {
             if self.app_token.is_some() {
                 let body = build_socket_mode_approval_body(
                     recipient,
+                    &token,
                     guard.registration_id(),
-                    &request.tool_name,
-                    &request.arguments_summary,
-                    request.position_counter(),
+                    request,
                 );
                 self.http_client()
                     .post("https://slack.com/api/chat.postMessage")
@@ -10439,15 +10439,25 @@ mod tests {
         // tell apart from the next one.
         let body = super::build_socket_mode_approval_body(
             "C123",
+            "ab12cd",
             uuid::Uuid::from_u128(1),
-            "shell",
-            "ls -la",
-            Some((2, 3)),
+            &ChannelApprovalRequest {
+                tool_name: "shell".into(),
+                arguments_summary: "ls -la".into(),
+                raw_arguments: None,
+                position: Some(zeroclaw_api::channel::ApprovalPosition { index: 2, total: 3 }),
+            },
         );
         let expected = crate::util::approval_position_line(Some((2, 3)));
         assert!(!expected.is_empty(), "helper should render a 2-of-3 line");
 
         let notification = body["text"].as_str().expect("text is a string");
+        assert!(notification.contains("[ab12cd]"));
+        assert!(!notification.contains(&uuid::Uuid::from_u128(1).to_string()));
+        assert_eq!(
+            body["blocks"][1]["elements"][0]["action_id"],
+            format!("approval_{}_approve", uuid::Uuid::from_u128(1))
+        );
         assert!(
             notification.contains(expected.trim_end()),
             "notification text should carry the position; got {notification}"
@@ -10466,17 +10476,25 @@ mod tests {
     fn socket_mode_approval_card_omits_the_position_for_a_single_call() {
         let single = super::build_socket_mode_approval_body(
             "C123",
+            "ab12cd",
             uuid::Uuid::from_u128(1),
-            "shell",
-            "ls -la",
-            Some((1, 1)),
+            &ChannelApprovalRequest {
+                tool_name: "shell".into(),
+                arguments_summary: "ls -la".into(),
+                raw_arguments: None,
+                position: Some(zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 }),
+            },
         );
         let none = super::build_socket_mode_approval_body(
             "C123",
+            "ab12cd",
             uuid::Uuid::from_u128(1),
-            "shell",
-            "ls -la",
-            None,
+            &ChannelApprovalRequest {
+                tool_name: "shell".into(),
+                arguments_summary: "ls -la".into(),
+                raw_arguments: None,
+                position: None,
+            },
         );
         assert_eq!(
             single, none,
