@@ -1638,11 +1638,11 @@ impl AcpServer {
             let (source, factory) = self
                 .native_history
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("native session history is unavailable"))?;
+                .ok_or_else(|| anyhow::Error::msg("native session history is unavailable"))?;
             let alias = record
                 .owning_agent
                 .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("session owning agent is unavailable"))?;
+                .ok_or_else(|| anyhow::Error::msg("session owning agent is unavailable"))?;
             let authority = factory(alias, record.head.stream_id)?;
             let port = source
                 .open(
@@ -2875,14 +2875,13 @@ impl AcpServer {
         let mut latest_plan: Option<Vec<PlanEntry>> = None;
         while let Some(event) = event_rx.recv().await {
             context_display.observe(&event);
-            if let Some(port) = &metadata_port {
-                if metadata_error.is_none()
+            if let Some(port) = &metadata_port
+                && metadata_error.is_none()
                     && let Some(value) = zeroclaw_api::session_events::capture::SessionMetadataObservation::from_turn_event(&event)
                     && let Err(error) = port.observe_metadata(value).await
                 {
                     metadata_error = Some(error);
                     metadata_cancel.cancel();
-                }
             }
             if let TurnEvent::Usage {
                 input_tokens,

@@ -1263,12 +1263,7 @@ impl WhatsAppWebChannel {
             };
         }
 
-        let mut attachments = Vec::new();
-        Self::collect_media_attachments(client, msg, "", false, &mut attachments).await;
-        if let Some(quoted) = Self::extract_quoted_message(msg) {
-            Self::collect_media_attachments(client, quoted, "quoted-", true, &mut attachments)
-                .await;
-        }
+        let attachments = Self::collect_inbound_attachments(client, msg, false).await;
 
         Self::send_inbound_channel_message(
             &context.tx,
@@ -6973,7 +6968,8 @@ mod tests {
                 WhatsAppWebChannel::handle_inbound_message_event(&captioned, &client, &context),
             )
             .await
-            .expect("caption handling must finish without a paired account");
+            .expect("caption handling must finish without a paired account")
+            .expect("inbound capture");
             let dispatched = rx
                 .try_recv()
                 .expect("allowed captioned group mention must reach dispatch");
@@ -8874,7 +8870,8 @@ mod tests {
                     }),
                 );
                 WhatsAppWebChannel::handle_inbound_message_event(&reply_event, &client, &context)
-                    .await;
+                    .await
+                    .expect("inbound capture");
                 token
             };
 
@@ -9591,7 +9588,8 @@ mod tests {
             &client,
             &context,
         )
-        .await;
+        .await
+        .expect("inbound capture");
         let response = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
             .await
             .expect("the self-chat approval must resolve, not time out")

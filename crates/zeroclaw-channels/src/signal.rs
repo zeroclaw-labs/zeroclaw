@@ -1390,19 +1390,7 @@ impl Channel for SignalChannel {
                             match serde_json::from_str::<SseEnvelope>(&current_data) {
                                 Ok(sse) => {
                                     if let Some(ref envelope) = sse.envelope {
-                                        let mut consumed_as_approval = false;
-                                        let messages = self.process_envelope(envelope);
-                                        for msg in messages {
-                                            if let Some(resolution) =
-                                                self.resolve_approval_reply(&msg).await?
-                                                && !matches!(
-                                                    resolution,
-                                                    crate::approval::PendingApprovalResolution::NotFound
-                                                )
-                                            {
-                                                consumed_as_approval = true;
-                                                continue;
-                                            }
+                                        for msg in self.process_incoming_envelope(envelope).await? {
                                             let Some(msg) =
                                                 self.attach_inbound_media(msg, envelope).await
                                             else {
@@ -1411,10 +1399,6 @@ impl Channel for SignalChannel {
                                             if tx.send(msg).await.is_err() {
                                                 return Ok(());
                                             }
-                                        }
-                                        if consumed_as_approval {
-                                            current_data.clear();
-                                            continue;
                                         }
                                     }
                                 }
@@ -1448,15 +1432,7 @@ impl Channel for SignalChannel {
                 match serde_json::from_str::<SseEnvelope>(&current_data) {
                     Ok(sse) => {
                         if let Some(ref envelope) = sse.envelope {
-                            for msg in self.process_envelope(envelope) {
-                                if let Some(resolution) = self.resolve_approval_reply(&msg).await?
-                                    && !matches!(
-                                        resolution,
-                                        crate::approval::PendingApprovalResolution::NotFound
-                                    )
-                                {
-                                    continue;
-                                }
+                            for msg in self.process_incoming_envelope(envelope).await? {
                                 let Some(msg) = self.attach_inbound_media(msg, envelope).await
                                 else {
                                     continue;

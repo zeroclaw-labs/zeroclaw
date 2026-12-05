@@ -1072,9 +1072,6 @@ pub(crate) async fn run_responses_sse(
                             return;
                         }
                     }
-                    if state.saw_completion {
-                        break;
-                    }
                 }
                 Err(err) => {
                     let failure = if err.downcast_ref::<ResponsesStreamApiError>().is_some() {
@@ -1100,18 +1097,6 @@ pub(crate) async fn run_responses_sse(
             return;
         }
         if state.saw_completion {
-            break;
-        }
-        if let Some(error) = decode_error {
-            let _ = tx
-                .send(Err(StreamError::InvalidSse(error.to_string())))
-                .await;
-            return;
-        }
-        if state.saw_completion {
-            // The complete terminal frame has been consumed. Its bytes must
-            // not be mistaken for an unfinished frame by the EOF check.
-            chunk_buf.clear();
             break;
         }
         if cursor > 0 {

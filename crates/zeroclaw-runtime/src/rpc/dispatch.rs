@@ -30982,7 +30982,10 @@ mod tests {
                             .expect("session")
                             .messages
                             .iter()
-                            .any(|message| matches!(message, zeroclaw_api::model_provider::ConversationMessage::Chat(chat) if chat.content.contains("fixture answer")))
+                            .flat_map(
+                                zeroclaw_api::model_provider::ConversationMessage::chat_messages
+                            )
+                            .any(|message| message.content.contains("fixture answer"))
                     );
                 }
                 sessions.remove(sid).await;
