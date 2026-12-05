@@ -222,6 +222,13 @@ explicit `always_ask`, missing approvers, timeouts and transport errors still
 fail closed. This outcome is not operator approval: the shell continues under
 its ordinary command policy and current authority checks.
 
+RPC prompt handles resolve authentication from the connection's shared binding.
+Re-initializing the same identity refreshes the credential deadline seen by an
+in-flight approval and its durable capture. The prompt's admitted identity stays
+fixed: changing or clearing the binding cannot transfer its work to another
+principal. Current grants, expiry and revocation still apply at each effect.
+No authentication lock is retained across an await or filesystem operation.
+
 Authenticated approval replies are `ControlInputRecorded` events using
 `session.approval-reply/v1`. The original request owns the capture capability;
 the control event targets its invocation and cites the approval request as its

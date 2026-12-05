@@ -891,9 +891,10 @@ pub struct RpcDispatcher {
     rpc: Arc<RpcOutbound>,
     access_policy: RpcAccessPolicy,
     local_session_channel_factory: Option<LocalRpcSessionChannelFactory>,
-    /// The connection's authenticated state, bound by `initialize`.
+    /// Canonical authentication for this connection. Re-initialization updates
+    /// the same slot observed by its running prompts; no bearer is retained.
     /// `None` = unbound: every non-handshake method is refused.
-    auth: Option<crate::rpc::auth::ConnectionAuth>,
+    auth: Arc<parking_lot::RwLock<Option<Arc<crate::rpc::auth::ConnectionAuth>>>>,
     /// Which transport class this connection arrived on.
     transport_kind: crate::rpc::transport::TransportKind,
     /// The transport-intrinsic credential (kernel peer uid on local
@@ -1064,7 +1065,7 @@ impl RpcDispatcher {
             rpc: Arc::new(RpcOutbound::new(writer_tx)),
             access_policy,
             local_session_channel_factory,
-            auth: None,
+            auth: Arc::new(parking_lot::RwLock::new(None)),
             transport_kind: crate::rpc::transport::TransportKind::Local,
             transport_credential: crate::security::auth_provider::Credential::None,
             auth_binding: None,
@@ -1186,7 +1187,7 @@ impl RpcDispatcher {
             .unwrap_or_default()
             .as_secs();
         {
-            let Some(auth) = self.auth.as_ref() else {
+            let Some(auth) = self.authentication() else {
                 let denied = AuthDenied::auth_required(crate::i18n::get_required_cli_string(
                     "rpc-auth-first-call-initialize",
                 ));
@@ -1228,32 +1229,43 @@ impl RpcDispatcher {
         // the retained identity so profile/mapping/roster changes reach
         // this established connection now, not at reconnect.
         let current_generation = self.ctx.auth.generation();
-        let stale_identity = self
-            .auth
-            .as_ref()
+        if let Some(stale_auth) = self
+            .authentication()
             .filter(|auth| auth.generation != current_generation)
-            .map(|auth| auth.identity.clone());
-        if stale_identity.is_some() {
-            let stale_auth = self.auth.as_ref().expect("stale auth exists").clone();
+        {
             match self.ctx.auth.revalidate_and_resolve(&stale_auth) {
                 Ok(resolved) => {
-                    if let Some(auth) = self.auth.as_mut() {
-                        auth.principal = resolved.principal;
-                        auth.grants = resolved.grants;
-                        auth.generation = resolved.generation;
+                    let mut binding = self.auth.write();
+                    if binding
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &stale_auth))
+                    {
+                        *binding = Some(Arc::new(crate::rpc::auth::ConnectionAuth {
+                            principal: resolved.principal,
+                            grants: resolved.grants,
+                            generation: resolved.generation,
+                            ..stale_auth.as_ref().clone()
+                        }));
                     }
                 }
                 Err(reason) => {
-                    // The current policy grants this identity nothing:
-                    // drop the binding entirely.
-                    self.auth = None;
-                    let denied = AuthDenied::from_deny_reason(reason);
-                    self.audit_auth_denial(method, &denied);
-                    return Err(denied);
+                    let mut binding = self.auth.write();
+                    let still_current = binding
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &stale_auth));
+                    if still_current {
+                        *binding = None;
+                    }
+                    drop(binding);
+                    if still_current {
+                        let denied = AuthDenied::from_deny_reason(reason);
+                        self.audit_auth_denial(method, &denied);
+                        return Err(denied);
+                    }
                 }
             }
         }
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.authentication() else {
             let denied = AuthDenied::auth_required(crate::i18n::get_required_cli_string(
                 "rpc-auth-first-call-initialize",
             ));
@@ -1271,8 +1283,14 @@ impl RpcDispatcher {
         Ok(())
     }
 
+    /// Resolve the current verified binding without holding a lock across
+    /// policy checks, filesystem work or awaits.
+    fn authentication(&self) -> Option<Arc<crate::rpc::auth::ConnectionAuth>> {
+        self.auth.read().clone()
+    }
+
     fn audit_auth_denial(&self, method: Method, denied: &crate::rpc::auth::AuthDenied) {
-        audit_denial(self.auth.as_ref(), method, denied);
+        audit_denial(self.authentication().as_deref(), method, denied);
     }
 }
 
@@ -1324,6 +1342,9 @@ fn credential_is_live(
 struct PromptAdmission {
     /// A handle on the prompting connection, for its binding and policy.
     dispatcher: RpcDispatcher,
+    /// Identity admitted for this prompt, fixed even when its connection
+    /// re-initializes. A different identity cannot inherit the running work.
+    principal_id: Option<zeroclaw_api::principal::PrincipalId>,
     /// The session record the prompt was admitted against.
     admitted: Option<crate::rpc::session::SessionRecord>,
     agent_alias: String,
@@ -1336,6 +1357,7 @@ impl PromptAdmission {
     fn duplicate(&self) -> Self {
         Self {
             dispatcher: self.dispatcher.spawn_handle(),
+            principal_id: self.principal_id.clone(),
             admitted: self.admitted.clone(),
             agent_alias: self.agent_alias.clone(),
             workspace: self.workspace.clone(),
@@ -1361,9 +1383,14 @@ impl PromptAdmission {
         lease: &crate::rpc::auth::AuthorityLease<'_>,
         method: Method,
     ) -> Result<Option<zeroclaw_api::grants::ResolvedGrants>, JsonRpcError> {
-        let grants = self
-            .dispatcher
-            .auth
+        let authentication = self.dispatcher.authentication();
+        if authentication.as_ref().map(|auth| &auth.principal.id) != self.principal_id.as_ref() {
+            return Err(rpc_err(
+                AUTH_REQUIRED,
+                crate::i18n::get_required_cli_string("rpc-auth-first-call-initialize"),
+            ));
+        }
+        let grants = authentication
             .as_ref()
             .map(|auth| {
                 current_authority_under(lease, auth, method).map_err(|denied| {
@@ -1431,23 +1458,7 @@ impl PromptAdmission {
             .sessions
             .with_incarnation_uploads(session_id, generation, record.owner.as_deref(), |uploads| {
                 let lease = self.dispatcher.ctx.auth.hold_authority();
-                let grants = self
-                    .dispatcher
-                    .auth
-                    .as_ref()
-                    .map(|auth| {
-                        current_authority_under(&lease, auth, Method::SessionPrompt)
-                            .map_err(|denied| rpc_err(denied.code, denied.message))
-                    })
-                    .transpose()?;
-                self.dispatcher.authorize_admitted_session(
-                    Method::SessionPrompt,
-                    grants.as_ref(),
-                    self.admitted.as_ref(),
-                    &self.agent_alias,
-                    self.workspace.as_deref(),
-                    self.has_environment,
-                )?;
+                self.check_for_under(&lease, Method::SessionPrompt)?;
                 let upload_root = self
                     .dispatcher
                     .ctx
@@ -1542,7 +1553,7 @@ impl RpcHistoryAuthority {
             "config_revision":config.revision(), "auth_policy_revision":lease.policy_revision(),
             "execution_context":context, "principal_tool_ceiling":grants.as_ref().and_then(principal_tool_ceiling),
         });
-        if let Some(auth) = self.admission.dispatcher.auth.as_ref() {
+        if let Some(auth) = self.admission.dispatcher.authentication() {
             binding["authentication"] = serde_json::to_value(
                 zeroclaw_api::session_events::AuthenticationObservation::from(&auth.principal),
             )
@@ -1893,8 +1904,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryDiscover
     ) -> Result<(), zeroclaw_kernel::session::SessionError> {
         let principal = self
             .dispatcher
-            .auth
-            .as_ref()
+            .authentication()
             .ok_or_else(|| {
                 zeroclaw_kernel::session::SessionError::PermissionDenied(
                     "RPC discovery admission missing".into(),
@@ -1985,6 +1995,12 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryReader {
         if principal != &self.principal
             || stream != &self.stream
             || !matches!(access, zeroclaw_kernel::session::query::SessionAccess::Read)
+            || self
+                .dispatcher
+                .authentication()
+                .as_ref()
+                .map(|auth| &auth.principal.id)
+                != Some(&self.principal)
         {
             return Err(zeroclaw_kernel::session::SessionError::PermissionDenied(
                 "RPC history read scope mismatch".into(),
@@ -2085,7 +2101,7 @@ impl RpcDispatcher {
     /// Fine-grained config-path selector. Composes with the coarse
     /// `Config` grant the gate already enforced: both are required.
     fn selector_config_write(&self, method: Method, path: &str) -> Result<(), JsonRpcError> {
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.authentication() else {
             return Err(rpc_err(AUTH_REQUIRED, "First call must be 'initialize'"));
         };
         if auth.grants.may_write_config(path) {
@@ -2114,13 +2130,13 @@ impl RpcDispatcher {
             return Err(rpc_err(AUTH_REQUIRED, "First call must be 'initialize'"));
         };
         let config = self.ctx.config.read();
-        self.selector_session_agent_with_grants(method, grants, &config, alias)
+        self.selector_session_agent_with_grants(method, &grants, &config, alias)
     }
 
     /// The grants stamped on this connection by the last pass through the
     /// gate, or `None` for an unbound dispatcher.
-    fn stamped_grants(&self) -> Option<&zeroclaw_api::grants::ResolvedGrants> {
-        self.auth.as_ref().map(|auth| &auth.grants)
+    fn stamped_grants(&self) -> Option<zeroclaw_api::grants::ResolvedGrants> {
+        self.authentication().map(|auth| auth.grants.clone())
     }
 
     /// [`Self::selector_session_agent`] evaluated against an explicit grant
@@ -2181,7 +2197,7 @@ impl RpcDispatcher {
     /// selector is now composed into the assembled agent instead of
     /// refusing every constrained principal outright.
     fn principal_tool_narrowing(&self) -> Option<Vec<String>> {
-        let auth = self.auth.as_ref()?;
+        let auth = self.authentication()?;
         principal_tool_ceiling(&auth.grants)
     }
 
@@ -2220,10 +2236,10 @@ impl RpcDispatcher {
         &self,
         method: Method,
     ) -> Result<Option<zeroclaw_api::grants::ResolvedGrants>, JsonRpcError> {
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.authentication() else {
             return Ok(None);
         };
-        current_authority(&self.ctx.auth, auth, method)
+        current_authority(&self.ctx.auth, &auth, method)
             .map(Some)
             .map_err(|denied| {
                 self.audit_auth_denial(method, &denied);
@@ -2306,7 +2322,7 @@ impl RpcDispatcher {
         alias: &str,
         require_configured: bool,
     ) -> Result<(), JsonRpcError> {
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.authentication() else {
             return Err(rpc_err(AUTH_REQUIRED, "First call must be 'initialize'"));
         };
         self.check_agent_selector_with_grants(method, &auth.grants, alias, require_configured)
@@ -2357,7 +2373,7 @@ impl RpcDispatcher {
         config: &Config,
         id: &str,
     ) -> Result<crate::cron::CronJob, JsonRpcError> {
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.authentication() else {
             return Err(rpc_err(AUTH_REQUIRED, "First call must be 'initialize'"));
         };
         let job = crate::cron::get_job(config, id)
@@ -2585,7 +2601,7 @@ impl RpcDispatcher {
                 .map(super::fs::ListingAuthorization::Unconfined)
         } else if plain {
             let config = self.ctx.config.read();
-            super::fs::authorize_listing(&config, grants, requested)
+            super::fs::authorize_listing(&config, &grants, requested)
         } else {
             None
         };
@@ -2710,7 +2726,7 @@ impl RpcDispatcher {
     /// unauthenticated dispatcher (the direct unit-test handlers, which never
     /// reach a gated method through `process_line`) is not admin.
     fn has_admin_grants(&self) -> bool {
-        self.auth.as_ref().is_some_and(|auth| auth.grants.admin)
+        self.authentication().is_some_and(|auth| auth.grants.admin)
     }
 
     /// The forwarded shell environment this connection may keep.
@@ -2852,9 +2868,8 @@ impl RpcDispatcher {
         let config = self.ctx.config.read();
         let lease = self.session_effect_lease(Method::SessionNew, owner)?;
         let grants = self
-            .auth
-            .as_ref()
-            .map(|auth| current_authority_under(&lease, auth, Method::SessionNew))
+            .authentication()
+            .map(|auth| current_authority_under(&lease, &auth, Method::SessionNew))
             .transpose()
             .map_err(|denied| rpc_err(denied.code, denied.message))?;
         if let Some(mine) = self.scoped_principal_id_from(grants.as_ref())
@@ -2893,12 +2908,18 @@ impl RpcDispatcher {
         grants: &zeroclaw_api::grants::ResolvedGrants,
         agent: &mut crate::agent::agent::Agent,
     ) {
-        if let Some(auth) = self.auth.clone() {
+        if let Some(auth) = self.authentication() {
             let inbound = Arc::clone(&self.ctx.auth);
+            let binding = Arc::clone(&self.auth);
+            let principal = auth.principal.id.clone();
             agent.bind_principal_admission(Arc::new(move || {
-                inbound
-                    .current_grants(&auth)
-                    .is_ok_and(|grants| grants.admin)
+                let current = binding.read().clone();
+                current.is_some_and(|auth| {
+                    auth.principal.id == principal
+                        && inbound
+                            .current_grants(&auth)
+                            .is_ok_and(|grants| grants.admin)
+                })
             }));
         }
         agent.apply_principal_tool_posture(principal_tool_posture(grants));
@@ -2914,7 +2935,7 @@ impl RpcDispatcher {
     #[cfg(test)]
     fn current_prompt_authority(&self) -> Result<Self, JsonRpcError> {
         let mut current = self.spawn_handle();
-        if current.auth.is_some() {
+        if current.authentication().is_some() {
             current
                 .authorize(
                     Method::SessionPrompt,
@@ -2936,7 +2957,7 @@ impl RpcDispatcher {
     /// a check made before the handler waits. After waiting for admission or
     /// a lock, derive the scope with [`Self::scoped_principal_id_from`].
     fn scoped_principal_id(&self) -> Option<String> {
-        self.scoped_principal_id_from(self.stamped_grants())
+        self.scoped_principal_id_from(self.stamped_grants().as_ref())
     }
 
     /// [`Self::scoped_principal_id`] judged by `grants`: after a wait, the
@@ -2949,7 +2970,7 @@ impl RpcDispatcher {
         &self,
         grants: Option<&zeroclaw_api::grants::ResolvedGrants>,
     ) -> Option<String> {
-        let auth = self.auth.as_ref()?;
+        let auth = self.authentication()?;
         if grants.is_some_and(|grants| grants.admin) || !auth.principal.is_authenticated() {
             return None;
         }
@@ -2964,7 +2985,7 @@ impl RpcDispatcher {
     /// the grant is later removed, and an administrator touching another
     /// principal's session never re-labels it.
     fn owner_principal_id(&self) -> Option<String> {
-        let auth = self.auth.as_ref()?;
+        let auth = self.authentication()?;
         if !auth.principal.is_authenticated() {
             return None;
         }
@@ -3209,8 +3230,7 @@ impl RpcDispatcher {
             None => {
                 if let Some(other) = record.as_ref().and_then(|rec| rec.owner.as_deref()) {
                     let actor = self
-                        .auth
-                        .as_ref()
+                        .authentication()
                         .map(|auth| auth.principal.id.as_str().to_owned())
                         .unwrap_or_default();
                     if actor != other {
@@ -3370,8 +3390,8 @@ impl RpcDispatcher {
 
     #[cfg(test)]
     pub fn expire_credential_for_test(&mut self) {
-        if let Some(auth) = self.auth.as_mut() {
-            auth.principal.expires_at = Some(0);
+        if let Some(auth) = self.auth.write().as_mut() {
+            Arc::make_mut(auth).principal.expires_at = Some(0);
         }
     }
 
@@ -3628,14 +3648,14 @@ impl RpcDispatcher {
             .auth
             .resolve(&identity)
             .expect("the test identity resolves");
-        self.auth = Some(crate::rpc::auth::ConnectionAuth {
+        *self.auth.write() = Some(Arc::new(crate::rpc::auth::ConnectionAuth {
             identity,
             principal: resolved.principal,
             grants: resolved.grants,
             generation: resolved.generation,
             native_token_hash: None,
             local_evidence,
-        });
+        }));
     }
 
     /// Test-only: bind the shared-operator principal directly, standing in
@@ -3650,14 +3670,14 @@ impl RpcDispatcher {
             .auth
             .resolve(&identity)
             .expect("the shared operator always resolves");
-        self.auth = Some(crate::rpc::auth::ConnectionAuth {
+        *self.auth.write() = Some(Arc::new(crate::rpc::auth::ConnectionAuth {
             identity,
             principal: resolved.principal,
             grants: resolved.grants,
             generation: resolved.generation,
             native_token_hash: None,
             local_evidence: crate::rpc::auth::LocalCredentialEvidence::LocalCompatibility,
-        });
+        }));
     }
 
     /// Construct a pre-authenticated dispatcher sharing the same context and
@@ -3673,7 +3693,7 @@ impl RpcDispatcher {
             rpc: Arc::clone(&self.rpc),
             access_policy: self.access_policy,
             local_session_channel_factory: self.local_session_channel_factory.clone(),
-            auth: self.auth.clone(),
+            auth: Arc::clone(&self.auth),
             transport_kind: self.transport_kind,
             transport_credential: self.transport_credential.clone(),
             auth_binding: self.auth_binding.clone(),
@@ -3902,7 +3922,7 @@ impl RpcDispatcher {
     pub async fn run(&mut self, transport: &mut (dyn RpcTransport + Send)) {
         loop {
             let frame = match self.initialize_deadline {
-                Some(deadline) if self.auth.is_none() => {
+                Some(deadline) if self.authentication().is_none() => {
                     match tokio::time::timeout_at(deadline, transport.next_frame()).await {
                         Ok(frame) => frame,
                         Err(_) => {
@@ -3927,7 +3947,7 @@ impl RpcDispatcher {
                 // completing late. Nothing is registered before the
                 // authentication await, and teardown unregisters anything
                 // registered after it.
-                Some(deadline) if self.auth.is_none() => {
+                Some(deadline) if self.authentication().is_none() => {
                     if tokio::time::timeout_at(deadline, self.process_line(trimmed))
                         .await
                         .is_err()
@@ -3938,7 +3958,7 @@ impl RpcDispatcher {
                 }
                 _ => self.process_line(trimmed).await,
             }
-            if self.auth.is_some() {
+            if self.authentication().is_some() {
                 self.initialize_deadline = None;
             }
         }
@@ -4454,7 +4474,7 @@ impl RpcDispatcher {
 
         let principal_id = connection_auth.principal.id.as_str().to_owned();
         let auth_provider_label = connection_auth.principal.auth_provider_label();
-        self.auth = Some(connection_auth);
+        *self.auth.write() = Some(Arc::new(connection_auth));
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -4836,9 +4856,8 @@ impl RpcDispatcher {
     ) -> Result<crate::rpc::auth::AuthorityLease<'_>, JsonRpcError> {
         let lease = self.ctx.auth.hold_authority();
         let grants = self
-            .auth
-            .as_ref()
-            .map(|auth| current_authority_under(&lease, auth, method))
+            .authentication()
+            .map(|auth| current_authority_under(&lease, &auth, method))
             .transpose()
             .map_err(|denied| rpc_err(denied.code, denied.message))?;
         if self
@@ -4881,9 +4900,8 @@ impl RpcDispatcher {
         let config = self.ctx.config.read();
         let lease = self.session_effect_lease(method, session.owner_principal_id.as_deref())?;
         let grants = self
-            .auth
-            .as_ref()
-            .map(|auth| current_authority_under(&lease, auth, method))
+            .authentication()
+            .map(|auth| current_authority_under(&lease, &auth, method))
             .transpose()
             .map_err(|denied| rpc_err(denied.code, denied.message))?;
         self.authorize_live_session_binding(
@@ -5795,8 +5813,7 @@ impl RpcDispatcher {
 
         let native_restore = if let Some(source) = &self.ctx.native_sessions {
             let principal = self
-                .auth
-                .as_ref()
+                .authentication()
                 .map(|auth| auth.principal.id.clone())
                 .ok_or_else(|| {
                     rpc_err(
@@ -5817,6 +5834,7 @@ impl RpcDispatcher {
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: PromptAdmission {
                     dispatcher: self.spawn_handle(),
+                    principal_id: self.authentication().map(|auth| auth.principal.id.clone()),
                     admitted: Some(crate::rpc::session::SessionRecord {
                         live_generation: expected_generation,
                         durable: Some(match chat_mode {
@@ -6953,8 +6971,7 @@ impl RpcDispatcher {
         self.ctx.sessions.wait_test_rehydrate_seed_pause().await;
         let native_restore = if let Some(source) = &self.ctx.native_sessions {
             let principal = self
-                .auth
-                .as_ref()
+                .authentication()
                 .map(|auth| auth.principal.id.clone())
                 .ok_or_else(|| {
                     rpc_err(
@@ -6966,6 +6983,7 @@ impl RpcDispatcher {
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: PromptAdmission {
                     dispatcher: self.spawn_handle(),
+                    principal_id: self.authentication().map(|auth| auth.principal.id.clone()),
                     admitted: Some(crate::rpc::session::SessionRecord {
                         live_generation: None,
                         durable: Some(DurableSession::Acp),
@@ -7804,6 +7822,7 @@ impl RpcDispatcher {
             .await;
         let admission = PromptAdmission {
             dispatcher: self.spawn_handle(),
+            principal_id: self.authentication().map(|auth| auth.principal.id.clone()),
             admitted: admitted.clone(),
             agent_alias: agent_alias.clone(),
             workspace: workspace.clone(),
@@ -7820,8 +7839,7 @@ impl RpcDispatcher {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let native_session = if let Some(source) = &self.ctx.native_sessions {
             let principal = self
-                .auth
-                .as_ref()
+                .authentication()
                 .map(|auth| auth.principal.id.clone())
                 .ok_or_else(|| {
                     rpc_err(
@@ -9174,7 +9192,7 @@ impl RpcDispatcher {
         session_id: &str,
         record: Option<&crate::rpc::session::SessionRecord>,
     ) -> Result<Option<crate::agent::SteeringAdmit>, JsonRpcError> {
-        let binding = self.auth.clone();
+        let binding = self.authentication();
         if binding.is_none() && self.access_policy == RpcAccessPolicy::TrustedLocal {
             return Ok(None);
         }
@@ -9197,9 +9215,18 @@ impl RpcDispatcher {
         let admitted = record.cloned();
         Ok(Some(Box::new(move || {
             use crate::agent::{SteeringAdmission, SteeringPosture};
+            let current = dispatcher.authentication();
+            if current.as_ref().map(|auth| &auth.principal.id)
+                != binding.as_ref().map(|auth| &auth.principal.id)
+            {
+                return SteeringAdmission::Refused(crate::i18n::get_required_cli_string(
+                    "rpc-auth-first-call-initialize",
+                ));
+            }
+            let binding = current;
             let refuse = |message: String| {
                 let denied = crate::rpc::auth::AuthDenied::forbidden(message.clone());
-                audit_denial(binding.as_ref(), Method::SessionSteer, &denied);
+                audit_denial(binding.as_deref(), Method::SessionSteer, &denied);
                 SteeringAdmission::Refused(message)
             };
             if dispatcher.access_policy == RpcAccessPolicy::RemoteSessionOwner
@@ -9666,8 +9693,7 @@ impl RpcDispatcher {
         let req: SessionListParams = parse_params(params)?;
         let visible_ids = self.owner_visible_session_ids().await;
         let principal = self
-            .auth
-            .as_ref()
+            .authentication()
             .ok_or_else(|| {
                 rpc_err(
                     AUTH_REQUIRED,
@@ -9804,8 +9830,7 @@ impl RpcDispatcher {
             return Ok(None);
         };
         let principal = self
-            .auth
-            .as_ref()
+            .authentication()
             .map(|auth| auth.principal.id.clone())
             .ok_or_else(|| {
                 rpc_err(
@@ -9848,8 +9873,7 @@ impl RpcDispatcher {
             return Ok(None);
         };
         let principal = self
-            .auth
-            .as_ref()
+            .authentication()
             .map(|auth| auth.principal.id.clone())
             .ok_or_else(|| {
                 rpc_err(
@@ -9878,6 +9902,7 @@ impl RpcDispatcher {
         let authority = Arc::new(RpcHistoryAuthority {
             admission: PromptAdmission {
                 dispatcher: self.spawn_handle(),
+                principal_id: self.authentication().map(|auth| auth.principal.id.clone()),
                 admitted: record.cloned(),
                 agent_alias: alias.clone(),
                 workspace,
@@ -10819,7 +10844,7 @@ impl RpcDispatcher {
             ) {
                 Ok(tx) if tx.is_closed() => ApprovalResolution::ReceiverClosed,
                 Ok(tx) => {
-                    let actor = self.auth.as_ref().map_or_else(
+                    let actor = self.authentication().map_or_else(
                         || zeroclaw_api::session_events::EventActor::System {
                             component: "approval_identity_unavailable".into(),
                         },
@@ -10849,10 +10874,9 @@ impl RpcDispatcher {
                             .await?;
                         let lease = self.ctx.auth.hold_authority();
                         let grants = self
-                            .auth
-                            .as_ref()
+                            .authentication()
                             .map(|auth| {
-                                current_authority_under(&lease, auth, Method::SessionApprove)
+                                current_authority_under(&lease, &auth, Method::SessionApprove)
                                     .map_err(|denied| {
                                         self.audit_auth_denial(Method::SessionApprove, &denied);
                                         rpc_err(denied.code, denied.message)
@@ -11142,7 +11166,7 @@ impl RpcDispatcher {
         // One query, then drop what this principal is not entitled to see.
         // An operator-level principal keeps the whole list; a scoped one sees
         // only its own agents' rows, and legacy ownerless rows are nobody's.
-        if let Some(auth) = self.auth.as_ref() {
+        if let Some(auth) = self.authentication() {
             jobs.retain(|job| auth.grants.may_use_agent(&job.agent_alias));
         }
         to_result(CronListResult { jobs })
@@ -11179,7 +11203,7 @@ impl RpcDispatcher {
         // supervised-autonomy gate as the CLI and the gateway, so a medium- or
         // high-risk command is refused here instead of being stored as though
         // an operator had approved it.
-        let auth = self.auth.as_ref().ok_or_else(|| {
+        let auth = self.authentication().ok_or_else(|| {
             rpc_err(
                 AUTH_REQUIRED,
                 crate::i18n::get_required_cli_string("rpc-auth-first-call-initialize"),
@@ -11199,7 +11223,7 @@ impl RpcDispatcher {
                 // The config writer serializes policy changes, but a credential
                 // can expire or reach its revalidation deadline while SQLite waits.
                 let authority = self.ctx.auth.hold_authority();
-                current_authority_under(&authority, auth, Method::CronAdd)
+                current_authority_under(&authority, &auth, Method::CronAdd)
                     .map(|_| authority)
                     .map_err(|error| {
                         self.audit_auth_denial(Method::CronAdd, &error);
@@ -11265,10 +11289,9 @@ impl RpcDispatcher {
                 let live = self.ctx.config.read();
                 let lease = self.ctx.auth.hold_authority();
                 let auth = self
-                    .auth
-                    .as_ref()
+                    .authentication()
                     .ok_or_else(|| rpc_err(AUTH_REQUIRED, "First call must be 'initialize'"))?;
-                let grants = current_authority_under(&lease, auth, Method::CronPatch)
+                let grants = current_authority_under(&lease, &auth, Method::CronPatch)
                     .map_err(|error| rpc_err(error.code, error.message))?;
                 if !grants.may_use_agent(&req.agent)
                     || (!grants.admin && !live.agents.contains_key(&req.agent))
@@ -13543,7 +13566,7 @@ impl RpcDispatcher {
             .sessions
             .with_current_sessions(|sessions| {
                 let grants = self.recheck_authority_after_admission(Method::ConfigStatus)?;
-                let scoped_principal = self.auth.as_ref().filter(|auth| {
+                let scoped_principal = self.authentication().filter(|auth| {
                     auth.principal.is_authenticated()
                         && grants.as_ref().is_some_and(|grants| !grants.admin)
                 });
@@ -13563,7 +13586,7 @@ impl RpcDispatcher {
                         ConfigApplicationTarget::Session { id, generation } => {
                             sessions.get(id).is_some_and(|session| {
                                 session.generation == *generation
-                                    && scoped_principal.is_none_or(|auth| {
+                                    && scoped_principal.as_ref().is_none_or(|auth| {
                                         session.owner_principal_id.as_deref()
                                             == Some(auth.principal.id.as_str())
                                     })
@@ -13676,15 +13699,15 @@ impl RpcDispatcher {
     /// [`sees_every_principal`]. An unbound dispatcher (the direct unit-test
     /// handlers) is not checked.
     fn require_global_stream_access(&self, method: Method) -> Result<(), JsonRpcError> {
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.authentication() else {
             return Ok(());
         };
-        let denied = match current_authority(&self.ctx.auth, auth, method) {
-            Ok(grants) if sees_every_principal(auth, &grants) => return Ok(()),
+        let denied = match current_authority(&self.ctx.auth, &auth, method) {
+            Ok(grants) if sees_every_principal(&auth, &grants) => return Ok(()),
             Ok(_) => crate::rpc::auth::AuthDenied::forbidden(GLOBAL_STREAM_SCOPED_DENIAL),
             Err(denied) => denied,
         };
-        audit_denial(Some(auth), method, &denied);
+        audit_denial(Some(&auth), method, &denied);
         Err(rpc_err(denied.code, denied.message))
     }
 
@@ -13756,7 +13779,7 @@ impl RpcDispatcher {
             notification_method,
             method,
             inbound: Arc::clone(&self.ctx.auth),
-            binding: self.auth.clone(),
+            binding: self.authentication().map(|auth| auth.as_ref().clone()),
             registry: Arc::clone(&self.subscriptions),
         };
         zeroclaw_spawn::spawn!(deliver_subscription(delivery));
@@ -13914,7 +13937,7 @@ impl RpcDispatcher {
         } else {
             self.authorize_attachment_sources(
                 Method::FileAttach,
-                self.stamped_grants(),
+                self.stamped_grants().as_ref(),
                 &target.agent_alias,
                 &req.files,
             )?
@@ -14091,10 +14114,10 @@ impl RpcDispatcher {
         lease: &crate::rpc::auth::AuthorityLease<'_>,
     ) -> Result<(), JsonRpcError> {
         // Only the direct unit-test handlers run unbound.
-        let Some(auth) = self.auth.as_ref() else {
+        let Some(auth) = self.authentication() else {
             return Ok(());
         };
-        let grants = current_authority_under(lease, auth, method).map_err(|denied| {
+        let grants = current_authority_under(lease, &auth, method).map_err(|denied| {
             self.audit_auth_denial(method, &denied);
             rpc_err(denied.code, denied.message)
         })?;
@@ -14292,7 +14315,7 @@ impl RpcDispatcher {
             return Ok(());
         };
         if executes {
-            self.refuse_constrained_principal_for_sop(method, grants)?;
+            self.refuse_constrained_principal_for_sop(method, &grants)?;
         }
         let agents = {
             let config = self.ctx.config.read();
@@ -14301,7 +14324,7 @@ impl RpcDispatcher {
         for alias in &agents {
             if executes {
                 let config = self.ctx.config.read();
-                self.selector_session_agent_with_grants(method, grants, &config, alias)?;
+                self.selector_session_agent_with_grants(method, &grants, &config, alias)?;
             } else {
                 self.selector_agent(method, alias)?;
             }
@@ -14367,8 +14390,8 @@ impl RpcDispatcher {
         // Callers use a nonblocking store and drop this before any await.
         let config = self.ctx.config.read();
         let lease = self.ctx.auth.hold_authority();
-        if let Some(auth) = self.auth.as_ref() {
-            let grants = current_authority_under(&lease, auth, method)
+        if let Some(auth) = self.authentication() {
+            let grants = current_authority_under(&lease, &auth, method)
                 .map_err(|denied| rpc_err(denied.code, denied.message))?;
             self.refuse_constrained_principal_for_sop(method, &grants)?;
         }
@@ -14730,7 +14753,7 @@ impl RpcDispatcher {
         let _guard = span.enter();
 
         if let Some(grants) = self.stamped_grants() {
-            self.refuse_constrained_principal_for_sop(Method::SopsDecide, grants)?;
+            self.refuse_constrained_principal_for_sop(Method::SopsDecide, &grants)?;
         }
 
         let mut resolved_outcome = None;
@@ -16576,7 +16599,7 @@ mod tests {
                 .rehydrate_reaped_session_under_guard(
                     sid,
                     None,
-                    dispatcher.stamped_grants(),
+                    dispatcher.stamped_grants().as_ref(),
                     Method::SessionPrompt,
                 )
                 .await
@@ -18394,8 +18417,7 @@ mod tests {
 
     fn native_token_hash(dispatcher: &RpcDispatcher) -> String {
         dispatcher
-            .auth
-            .as_ref()
+            .authentication()
             .and_then(|auth| auth.native_token_hash.clone())
             .expect("a paired-token connection records its token hash")
     }
@@ -18789,7 +18811,7 @@ mod tests {
             let config = cron_roster_config_in(&tmp, 4242);
             seed_shell_cron_job(&config, "alpha", "existing");
             let ctx = enforcement_ctx(config.clone());
-            let (mut caller, _rx) = roster_peer(&ctx, 4242).await;
+            let (caller, _rx) = roster_peer(&ctx, 4242).await;
             let writer = rusqlite::Connection::open(config.data_dir.join("cron/jobs.db")).unwrap();
             writer.execute_batch("BEGIN IMMEDIATE").unwrap();
             crate::cron::reset_write_connection_count_for_tests(&config);
@@ -18799,9 +18821,11 @@ mod tests {
                 .unwrap()
                 .as_secs()
                 + 2;
-            let principal = &mut caller.auth.as_mut().unwrap().principal;
+            let mut binding = caller.auth.write();
+            let principal = &mut Arc::make_mut(binding.as_mut().unwrap()).principal;
             principal.expires_at = Some(if expires { deadline } else { deadline + 60 });
             principal.revalidate_by = Some(if due { deadline } else { deadline + 60 });
+            drop(binding);
             let add = zeroclaw_spawn::spawn!(async move {
                 caller
                     .handle_cron_add(&json!({
@@ -19241,6 +19265,7 @@ mod tests {
         // Establish alice's bound grants.
         let _ = session_new_with_cwd(&mut alice, &mut rx, "s-bind", &inside).await;
         let grants = alice.stamped_grants();
+        let grants = grants.as_ref();
         assert!(
             grants.is_some_and(|grants| !grants.admin),
             "alice is scoped"
@@ -20590,7 +20615,9 @@ mod tests {
                 );
                 let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
                 if change == "expiry" {
-                    alice.auth.as_mut().unwrap().principal.expires_at = Some(
+                    Arc::make_mut(alice.auth.write().as_mut().unwrap())
+                        .principal
+                        .expires_at = Some(
                         std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap()
@@ -30436,6 +30463,9 @@ mod tests {
             .expect("session");
         let admission = PromptAdmission {
             dispatcher: dispatcher.spawn_handle(),
+            principal_id: dispatcher
+                .authentication()
+                .map(|auth| auth.principal.id.clone()),
             admitted: dispatcher
                 .resolve_session_record_for_mode(sid, None, None)
                 .await
@@ -30510,6 +30540,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompt_admission_observes_revalidation_but_cannot_change_identity() {
+        let directory = tempfile::TempDir::new().expect("directory");
+        let config = session_cwd_config(&directory, 4242, None);
+        let workspace = config.agent_workspace_dir("test-agent");
+        let ctx = enforcement_ctx(config);
+        let (mut dispatcher, mut receiver) = roster_peer(&ctx, 4242).await;
+        let id = "shared-authentication";
+        let created = session_new_with_cwd(&mut dispatcher, &mut receiver, id, &workspace).await;
+        assert!(created.get("error").is_none(), "{created}");
+        let admission = PromptAdmission {
+            dispatcher: dispatcher.spawn_handle(),
+            principal_id: dispatcher
+                .authentication()
+                .map(|auth| auth.principal.id.clone()),
+            admitted: dispatcher
+                .authorize_session_owner(id, Method::SessionPrompt)
+                .await
+                .expect("session owner"),
+            agent_alias: "test-agent".into(),
+            workspace: Some(workspace.to_string_lossy().into_owned()),
+            has_environment: false,
+        };
+        assert!(admission.check().is_ok());
+        dispatcher.expire_credential_for_test();
+        assert!(
+            admission.check().is_err(),
+            "expiry still binds running work"
+        );
+        dispatcher
+            .handle_initialize(&json!({}))
+            .await
+            .expect("revalidate the same peer");
+        assert!(
+            admission.check().is_ok(),
+            "running work sees the renewed binding"
+        );
+        dispatcher.set_authenticated_for_test();
+        assert_eq!(
+            admission.check().unwrap_err().code,
+            AUTH_REQUIRED,
+            "another identity cannot inherit an admitted prompt"
+        );
+        *dispatcher.auth.write() = None;
+        assert_eq!(
+            admission.check().unwrap_err().code,
+            AUTH_REQUIRED,
+            "clearing authentication cannot turn admitted work into a trusted-local bypass"
+        );
+    }
+
+    #[tokio::test]
     async fn rpc_tool_authority_evidence_rechecks_published_principal_ceiling() {
         use zeroclaw_kernel::session::PermissionResolver;
 
@@ -30528,6 +30609,9 @@ mod tests {
         let authority = RpcHistoryAuthority {
             admission: PromptAdmission {
                 dispatcher: dispatcher.spawn_handle(),
+                principal_id: dispatcher
+                    .authentication()
+                    .map(|auth| auth.principal.id.clone()),
                 admitted: record,
                 agent_alias: "test-agent".into(),
                 workspace: Some(workspace.to_string_lossy().into_owned()),
@@ -30536,8 +30620,7 @@ mod tests {
             method: Method::SessionPrompt,
             target_agent: None,
             principal: dispatcher
-                .auth
-                .as_ref()
+                .authentication()
                 .expect("binding")
                 .principal
                 .id
@@ -30589,8 +30672,7 @@ mod tests {
             let config_revision = dispatcher.ctx.config.revision();
             let generation = dispatcher.ctx.auth.generation();
             let principal = dispatcher
-                .auth
-                .as_ref()
+                .authentication()
                 .expect("binding")
                 .principal
                 .id
@@ -30603,6 +30685,9 @@ mod tests {
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: PromptAdmission {
                     dispatcher: dispatcher.spawn_handle(),
+                    principal_id: dispatcher
+                        .authentication()
+                        .map(|auth| auth.principal.id.clone()),
                     admitted: None,
                     agent_alias: "test-agent".into(),
                     workspace: Some(
@@ -31474,7 +31559,7 @@ mod tests {
 
         assert!(sessions.remove(current).await);
         dispatcher
-            .rehydrate_reaped_session(current, dispatcher.stamped_grants())
+            .rehydrate_reaped_session(current, dispatcher.stamped_grants().as_ref())
             .await
             .expect("an operator's rehydration is never refused")
             .expect("real RPC rehydration should rebuild the ACP agent");
@@ -31633,7 +31718,7 @@ mod tests {
 
         assert!(sessions.remove("alice-acp").await);
         let rehydrated = alice
-            .rehydrate_reaped_session("alice-acp", alice.stamped_grants())
+            .rehydrate_reaped_session("alice-acp", alice.stamped_grants().as_ref())
             .await
             .expect("alice may rehydrate her own session")
             .expect("the reaped session rehydrates");
