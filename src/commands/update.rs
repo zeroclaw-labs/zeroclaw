@@ -2840,6 +2840,57 @@ mod tests {
             "commands::update::tests::windows_runtime_tests::windows_update_runtime_child";
         const POLL_INTERVAL: Duration = Duration::from_millis(10);
         const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+        const SHARING_VIOLATION_RETRIES: usize = 50;
+        const SHARING_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+        fn is_sharing_violation(error: &anyhow::Error) -> bool {
+            error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|io_error| io_error.raw_os_error())
+                    == Some(32)
+            })
+        }
+
+        fn retry_sharing_violation<T>(
+            mut operation: impl FnMut() -> std::io::Result<T>,
+            description: &str,
+        ) -> T {
+            for attempt in 0..=SHARING_VIOLATION_RETRIES {
+                match operation() {
+                    Ok(value) => return value,
+                    Err(error)
+                        if error.raw_os_error() == Some(32)
+                            && attempt < SHARING_VIOLATION_RETRIES =>
+                    {
+                        std::thread::sleep(SHARING_RETRY_INTERVAL);
+                    }
+                    Err(error) => panic!(
+                        "{description} failed after {attempt} sharing-violation retries: {error}"
+                    ),
+                }
+            }
+            unreachable!("retry loop returns or panics")
+        }
+
+        async fn rollback_with_sharing_retry(backup: &Path, target: &Path) -> anyhow::Result<()> {
+            for attempt in 0..=SHARING_VIOLATION_RETRIES {
+                match rollback_binary(backup, target).await {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if is_sharing_violation(&error) && attempt < SHARING_VIOLATION_RETRIES =>
+                    {
+                        std::thread::sleep(SHARING_RETRY_INTERVAL);
+                    }
+                    Err(error) => {
+                        return Err(error.context(format!(
+                            "rollback failed after {attempt} sharing-violation retries"
+                        )));
+                    }
+                }
+            }
+            unreachable!("retry loop returns or returns an error")
+        }
 
         struct LockedTestExecutable {
             child: Option<Child>,
@@ -3043,7 +3094,10 @@ mod tests {
                 parent_sidecar, preexisting_sidecar,
                 "parent sidecar must not collide with a sidecar from another process"
             );
-            std::fs::rename(&preexisting_seed, &preexisting_sidecar).unwrap();
+            retry_sharing_violation(
+                || std::fs::rename(&preexisting_seed, &preexisting_sidecar),
+                "rename pre-existing test executable",
+            );
 
             let new = tmp.path().join("replacement.bin");
             std::fs::write(&new, b"replacement bytes").unwrap();
@@ -3085,7 +3139,7 @@ mod tests {
             assert!(!sidecar_path(&target, "old").exists());
 
             let rollback_sidecar = sidecar_path(&target, "rollback-old");
-            rollback_binary(&backup, &target).await.unwrap();
+            rollback_with_sharing_retry(&backup, &target).await.unwrap();
             assert_eq!(std::fs::read(&target).unwrap(), b"backup bytes");
             assert!(
                 rollback_sidecar.is_file(),
