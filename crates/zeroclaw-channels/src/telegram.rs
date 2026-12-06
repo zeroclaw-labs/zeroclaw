@@ -2211,6 +2211,10 @@ pub struct TelegramChannel {
     mention_only: bool,
     /// When true, final replies use Bot API `sendRichMessage`.
     rich_messages: bool,
+    /// When true, each voice-note transcript is echoed back to the sender.
+    /// Fallback for a handle with no live-config authority; see
+    /// `send_transcript_enabled`.
+    send_transcript: bool,
     /// When `false`, group-chat sessions are shared per chat/topic instead of
     /// per sender. See `with_per_user_session`.
     per_user_session: bool,
@@ -3868,6 +3872,7 @@ impl TelegramChannel {
             typing_handle: Mutex::new(None),
             mention_only,
             rich_messages: false,
+            send_transcript: false,
             per_user_session: true,
             passive_group_context: false,
             bot_username: Mutex::new(None),
@@ -3987,6 +3992,32 @@ impl TelegramChannel {
             .telegram
             .get(&self.alias)
             .is_some_and(|telegram| telegram.rich_messages)
+    }
+
+    /// Echo each voice-note transcript back to the sender when `enabled`.
+    ///
+    /// This value is only the fallback for a handle with no live-config
+    /// authority. A wired authority is read when the transcript arrives.
+    pub fn with_send_transcript(mut self, enabled: bool) -> Self {
+        self.send_transcript = enabled;
+        self
+    }
+
+    /// Whether a transcribed voice note is echoed to its sender.
+    ///
+    /// A long-lived channel reads `channels.telegram.<alias>.send_transcript`
+    /// from the live config. The constructor snapshot is used only when no
+    /// authority is wired, as with one-shot handles and tests.
+    fn send_transcript_enabled(&self) -> bool {
+        let Some(authority) = &self.persist else {
+            return self.send_transcript;
+        };
+        let config = authority.live_handle();
+        let cfg = config.read();
+        cfg.channels
+            .telegram
+            .get(&self.alias)
+            .is_some_and(|telegram| telegram.send_transcript)
     }
 
     /// Set by the orchestrator from `[channels.telegram.<alias>].per_user_session`.
@@ -6905,6 +6936,46 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
     }
 
+    /// Show the sender what was heard in their voice note.
+    ///
+    /// Sent straight to the chat through `send_text_chunks`, never through the
+    /// agent reply, so it cannot reach the model or the TTS reply. Best effort
+    /// and bounded by the same ceiling as [`Self::notify_voice_drop`]: a failed
+    /// or stalled echo is logged and the voice message is still processed.
+    /// The transcript itself stays out of the log.
+    async fn notify_voice_transcript(&self, chat_id: &str, thread_id: Option<&str>, text: &str) {
+        let notice = i18n::get_required_cli_string_with_args(
+            "channel-telegram-voice-transcript",
+            &[("transcript", text)],
+        );
+        let attempt = self.send_text_chunks(&notice, chat_id, thread_id, 0);
+        match tokio::time::timeout(self.voice_drop_notice_timeout, attempt).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "error": zeroclaw_runtime::security::scrub(&format!("{}", e)),
+                        })),
+                    "Failed to echo voice transcript to sender"
+                );
+            }
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "timeout_secs": self.voice_drop_notice_timeout.as_secs_f64(),
+                        })),
+                    "Timed out echoing voice transcript to sender; abandoning the echo"
+                );
+            }
+        }
+    }
+
     /// Attempt to parse a Telegram update as a voice message and transcribe it.
     /// Returns `SkipPermanent` if the message is not a voice message, transcription is
     /// disabled, or the message exceeds duration limits; `RetryTransient` if download or
@@ -7082,6 +7153,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 cache.clear();
             }
             cache.insert(format!("{chat_id}:{message_id}"), text.clone());
+        }
+
+        if self.send_transcript_enabled() {
+            self.notify_voice_transcript(&chat_id, thread_id.as_deref(), &text)
+                .await;
         }
 
         let content = if let Some(quote) = self.extract_reply_context(message) {
@@ -22708,6 +22784,152 @@ mod tests {
         };
         assert_eq!(message.platform_sender_id.as_deref(), Some("123"));
         assert_eq!(message.content, "[Voice] hello from voice");
+    }
+
+    /// A Telegram mock that serves a transcribable voice note and records
+    /// every `sendMessage`, plus a channel wired to it.
+    async fn voice_transcript_fixture(
+        send_transcript: bool,
+        transcript: &str,
+        send_message_status: u16,
+    ) -> (wiremock::MockServer, TelegramChannel) {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {"file_path": "voice/file.ogg"}
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/voice/file\.ogg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 100]))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/transcribe$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": transcript })),
+            )
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(send_message_status).set_body_json(
+                serde_json::json!({
+                    "ok": send_message_status == 200,
+                    "result": { "message_id": 77 }
+                }),
+            ))
+            .mount(&mock_server)
+            .await;
+
+        let tc = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            api_url: format!("{}/transcribe", mock_server.uri()),
+            max_duration_secs: 120,
+            ..Default::default()
+        };
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri())
+        .with_transcription(tc)
+        .with_send_transcript(send_transcript);
+        (mock_server, ch)
+    }
+
+    #[tokio::test]
+    async fn send_transcript_echoes_to_the_same_topic_without_touching_content() {
+        let (mock_server, ch) = voice_transcript_fixture(true, "book a table for two", 200).await;
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 6,
+                "message_thread_id": 42,
+                "is_topic_message": true,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 123, "username": "alice" },
+                "chat": { "id": -1004389982480_i64, "type": "supergroup" }
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a transcribed voice note must still reach the agent");
+        assert_eq!(
+            msg.content, "[Voice] book a table for two",
+            "the echo must never become part of the agent-facing content"
+        );
+
+        let sent: Vec<serde_json::Value> = mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/sendMessage"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 1, "exactly one echo message: {sent:?}");
+        assert_eq!(sent[0]["chat_id"], "-1004389982480");
+        assert_eq!(sent[0]["message_thread_id"], "42");
+        let text = sent[0]["text"].as_str().unwrap();
+        assert!(text.contains("book a table for two"), "echo text: {text}");
+    }
+
+    #[tokio::test]
+    async fn send_transcript_off_sends_nothing_extra() {
+        let (mock_server, ch) = voice_transcript_fixture(false, "book a table for two", 200).await;
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 7,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 123, "username": "alice" },
+                "chat": { "id": 456, "type": "private" }
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a transcribed voice note must reach the agent");
+        assert_eq!(msg.content, "[Voice] book a table for two");
+        assert!(
+            !mock_server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.url.path().ends_with("/sendMessage")),
+            "with send_transcript off the sender must not get an echo"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_transcript_echo_failure_does_not_drop_the_voice_message() {
+        let (_mock_server, ch) = voice_transcript_fixture(true, "book a table for two", 500).await;
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 8,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 123, "username": "alice" },
+                "chat": { "id": 456, "type": "private" }
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a failed echo must not drop the voice message");
+        assert_eq!(msg.content, "[Voice] book a table for two");
     }
 
     // ─────────────────────────────────────────────────────────────────────

@@ -279,6 +279,7 @@ mod tests {
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         let entries = all_integrations(&config);
