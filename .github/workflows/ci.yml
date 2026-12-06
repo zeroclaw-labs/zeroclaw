@@ -1758,6 +1758,14 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 
+      - name: Run opt-in native SSH broker regressions
+        run: |
+          cargo test --locked -p zeroclaw-tools --features task-ssh-broker --lib task_ssh_broker::tests
+          cargo check --locked -p zeroclaw-tools --features task-ssh-broker --bin zeroclaw-ssh-task
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+
       - name: Verify config-only feature cannot compile a concrete tool
         run: >-
           cargo nextest run --locked -p zeroclaw-tools --no-default-features

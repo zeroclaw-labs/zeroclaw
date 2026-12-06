@@ -150,15 +150,29 @@ The following built-in capabilities are available when compiled and selected, wh
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
 
 In **Settings → Secrets**, operators can create, replace, and delete
+
+In **Config → Storage → Secrets**, operators can create, replace, and delete
 **Username and password credentials** (HTTP Basic) and **API token
 credentials** (Bearer or `X-API-Key`). Each alias is bound to one exact HTTPS
 origin, including any non-default port. The tool's existing domain policy
 still applies. The editor lists only aliases, types, and origins.
 
+If a stored record cannot be read, other credentials remain visible. The
+unreadable alias is listed separately with deletion as its only action; delete
+and recreate it to restore access. Secret values and decoding errors are never
+included in the catalog response.
+Because an unreadable record's kind is unknown, its alias appears in both the
+username/password and API-token tabs; these are the same record, not duplicates.
+Replacing it or changing its grant returns **422**, which requires operator
+repair rather than retrying. A temporary configuration-admission failure returns
+**503** instead.
+
 For example, register an API token as `INVENTORY_API` for
 `https://inventory.example.com`. In chat, ask: “Read the inventory status at
 `https://inventory.example.com/status` using `INVENTORY_API`.” The
 `http_request` tool accepts the alias as its `credential` argument. The
+
+`http_request` tool accepts a granted alias as its `credential` argument. New aliases require an explicit HTTP Request grant. The
 operator enters the token in the editor, and the tool adds it to the request.
 A username and password credential uses the same reference flow for a
 service that accepts HTTP Basic. Browser form logins are outside this flow.
@@ -181,6 +195,7 @@ HTTP call and is never saved to the ZeroClaw configuration. The alias and refere
 are stored in the encrypted local record. Rotate external values at their source.
 Deleting an alias removes the ZeroClaw binding.
 
+
 Credential records and grants must be changed through the dedicated operator
 credential API. Generic gateway configuration writes and RPC configuration
 writes (including `config/set`, `config/set-many`, and retained map mutations)
@@ -192,6 +207,8 @@ JSON and wrapped or streamed replies, including JSONP and NDJSON, alongside
 literal values in text. Malformed quotation runs are scanned in linear time. Undecodable quoted
 spans and incomplete escaped tails are omitted rather than exposed.
 This does not make remote content trusted instructions.
+
+
 
 ### Parallel provider
 
@@ -296,7 +313,7 @@ Register via the runtime's tool factory. See [Developing → Plugin protocol](..
 
 Tool descriptions are [Mozilla Fluent](https://projectfluent.org/) strings: one per tool, localised per locale. This keeps tool descriptions terse in the model's context window while allowing UI localisation.
 
-Source of truth: `crates/zeroclaw-runtime/locales/en/tools.ftl`. Translations are generated and maintained via `cargo fluent fill --locale <code>` (see [Maintainers → Docs & Translations](../maintainers/docs-and-translations.md)).
+Source of truth: `crates/zeroclaw-i18n/locales/en/tools.ftl`. Translations are generated and maintained via `cargo fluent fill --locale <code>` (see [Maintainers → Docs & Translations](../maintainers/docs-and-translations.md)).
 
 ## Risk and approval
 
@@ -330,3 +347,20 @@ See [Autonomy levels](../security/autonomy.md) for the full set of per-profile f
 - [ACP](../channels/acp.md)
 - [Browser automation](./browser.md)
 - [Security → Overview](../security/overview.md)
+
+### HTTP credential grant scope
+
+A granted alias can be used against its exact HTTPS origin with any method and
+path by every agent, channel, cron job or delegated run authorized to call
+`http_request`. This initial HTTP slice does not provide per-agent or per-operation
+grants; the broader contract is tracked in RFC #12422. Response redaction covers
+literal and JSON-decoded values only. A service that echoes a credential
+URL-encoded or HTML-escaped can expose that value; authorize only trusted origins.
+Grant changes require the revision returned by the list API; refresh after a
+conflict. Changing the origin or credential kind clears the grant. Delete remains
+available when the encryption key is missing, including for unreadable aliases.
+
+Authorization `Token` records require a binary supporting that scheme. Before
+rolling back to an older binary, revoke and delete Token aliases or explicitly
+replace them with a supported scheme. An older binary cannot interpret the Token
+record; retain a compatible encrypted configuration backup for rollback.

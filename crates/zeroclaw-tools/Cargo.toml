@@ -76,6 +76,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_F
 libc = "0.2"
 
 [features]
+task-ssh-broker = ["tokio/signal"]
 default = []
 browser-native = ["tools-external", "dep:fantoccini"]
 tools-external = ["zeroclaw-config/tools-external"]
@@ -115,3 +116,8 @@ tokio-test = "0.4"
 serial_test = "3"
 # flate2 / brotli are regular dependencies (see `http_decode`); the tests reuse
 # them to produce deterministic gzip/deflate/brotli fixtures.
+
+[[bin]]
+name = "zeroclaw-ssh-task"
+path = "src/bin/zeroclaw-ssh-task.rs"
+required-features = ["task-ssh-broker"]

@@ -43,7 +43,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
     let active = true;
     void listHttpCredentials().then(
       (result) => { if (active) setCatalog(result); },
-      () => { if (active) setMessage(t("plugin_tls.operator")); },
+      () => { if (active) setMessage(t("http_credentials.load_failed")); },
     );
     return () => { active = false; };
   }, []);
@@ -54,8 +54,13 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
     setMessage("");
     try {
       await changeHttpCredential(mutation);
-      setCatalog(await listHttpCredentials());
       setMessage(t(mutation.operation === "delete" ? "plugin_tls.deleted" : "plugin_tls.saved"));
+      try {
+        setCatalog(await listHttpCredentials());
+      } catch {
+        setCatalog(undefined);
+        setMessage(t("http_credentials.saved_refresh_failed"));
+      }
     } catch {
       setMessage(t("plugin_tls.failed"));
     } finally {
@@ -89,20 +94,31 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
   const inputClass = "block w-full rounded-md border border-border bg-background px-3 py-2";
   return (
     <section className="space-y-4">
-      <p className="text-sm">{t(kind === "ssh_key" ? "http_credentials.ssh_pending" : kind === "totp" ? "http_credentials.totp_hint" : kind === "user_password" ? "http_credentials.service_hint" : "http_credentials.hint")}</p>
+      <p className="text-sm">{t("http_credentials.hint")}</p>
       {message && <p role="status">{message}</p>}
       {!catalog && !message && <p>{t("plugin_tls.loading")}</p>}
       {catalog && !catalog.encryption_enabled && <p>{t("plugin_tls.encryption")}</p>}
-      {catalog && rows.length === 0 && <p>{t("http_credentials.empty")}</p>}
+      {catalog && rows.length === 0 && !catalog.unavailable_credentials?.length && <p>{t("http_credentials.empty")}</p>}
+      {(catalog?.unavailable_credentials ?? []).map((name) => (
+        <div key={`unavailable-${name}`} className="space-y-2 rounded-md border p-3">
+          <p className="break-all font-medium">{name}</p>
+          <p role="status" className="text-sm">{t("http_credentials.unavailable")}</p>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(null); setRemoving({ name }); }}>
+            {t("plugin_tls.delete")}
+          </Button>
+        </div>
+      ))}
       {rows.map((row) => (
         <div key={row.name} className="space-y-2 rounded-md border p-3">
           <p className="break-all font-medium">{row.name}</p>
-          <p className="break-all text-sm">{row.origin && `${row.origin.replace(/^service:/, "")} · `}{t(`http_credentials.source_${row.source}`)}</p>
-          {row.destinations?.map((destination) => (
-            <p key={JSON.stringify(destination)} className="text-sm">{destination.username}@{destination.host}:{destination.port}</p>
-          ))}
+          <p className="break-all text-sm">{row.origin} · {t("plugin_tls.configured")}</p>
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" disabled={disabled} onClick={() => { setRemoving(null); setHeader(row.header ?? "bearer"); setSource(row.source); setEditing(row); }}>
+            <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
+              void update({ name: row.name, operation: "replace", permissions: { expected_revision: row.revision, http_allowed: !row.http_allowed } });
+            }}>
+              {t(row.http_allowed ? "http_credentials.revoke" : "http_credentials.grant")}
+            </Button>
+            <Button size="sm" disabled={disabled} onClick={() => { setRemoving(null); setEditing(row); }}>
               {t("plugin_tls.replace")}
             </Button>
             <Button size="sm" variant="ghost" disabled={disabled} onClick={() => { setEditing(null); setRemoving(row); }}>
@@ -191,7 +207,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
       {removing && (
         <div className="flex flex-wrap items-center gap-2">
           <span>{removing.name}</span>
-          <Button disabled={disabled} onClick={() => {
+          <Button disabled={busy} onClick={() => {
             setRemoving(null);
             void update({ name: removing.name, operation: "delete" });
           }}>{t("plugin_tls.delete")}</Button>
