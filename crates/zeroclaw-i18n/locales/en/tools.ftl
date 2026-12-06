@@ -307,6 +307,7 @@ tool-http-credential-reference = Invalid external credential reference
 tool-http-credential-lookup = External credential lookup failed
 tool-http-credential-timeout = External credential lookup timed out
 tool-http-credential-value = Invalid external credential value
+
 tool-http-credential-store = Credential store unavailable
 tool-http-credential-missing = Scoped HTTP credential unavailable
 tool-http-credential-invalid = Invalid stored HTTP credential
@@ -332,6 +333,9 @@ tool-native-ssh-connection = The managed SSH connection could not be established
 tool-browser-credential-submitted = Credential submitted
 tool-browser-credential-operation-completed = Managed browser operation completed
 tool-browser-credential-submission-failed = Managed browser credential submission failed
+
+
+tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
 
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 

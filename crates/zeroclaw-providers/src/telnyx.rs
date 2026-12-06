@@ -13,8 +13,11 @@ pub struct TelnyxModelProvider {
     alias: String,
     /// Telnyx API key
     api_key: Option<String>,
+    max_tokens: Option<u32>,
     /// HTTP client for API requests
     client: Client,
+    #[cfg(test)]
+    test_chat_url: Option<String>,
 }
 
 /// Typed builder for [`TelnyxModelProvider`].
@@ -25,6 +28,7 @@ pub struct TelnyxModelProvider {
 pub struct TelnyxBuilder {
     alias: String,
     api_key: Option<String>,
+    max_tokens: Option<u32>,
 }
 
 impl TelnyxBuilder {
@@ -35,15 +39,24 @@ impl TelnyxBuilder {
         self
     }
 
+    /// Optional cap on generated tokens.
+    pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
     pub fn build(self) -> TelnyxModelProvider {
         TelnyxModelProvider {
             alias: self.alias,
             api_key: resolve_telnyx_api_key(self.api_key.as_deref()),
+            max_tokens: self.max_tokens,
             client: Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
+            #[cfg(test)]
+            test_chat_url: None,
         }
     }
 }
@@ -55,6 +68,7 @@ impl TelnyxModelProvider {
         TelnyxBuilder {
             alias: alias.to_string(),
             api_key: None,
+            max_tokens: None,
         }
     }
 
@@ -90,6 +104,10 @@ impl TelnyxModelProvider {
 
     /// Build the chat completions URL
     fn chat_url(&self) -> String {
+        #[cfg(test)]
+        if let Some(url) = &self.test_chat_url {
+            return url.clone();
+        }
         format!("{}/chat/completions", BASE_URL)
     }
 }
@@ -119,6 +137,8 @@ struct ChatRequest {
     messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -188,6 +208,7 @@ impl ModelProvider for TelnyxModelProvider {
             model: model.to_string(),
             messages,
             temperature,
+            max_tokens: self.max_tokens,
         };
 
         let response = self
@@ -255,6 +276,7 @@ impl ModelProvider for TelnyxModelProvider {
             model: model.to_string(),
             messages: api_messages,
             temperature,
+            max_tokens: self.max_tokens,
         };
 
         let response = self
@@ -398,6 +420,7 @@ mod tests {
                 },
             ],
             temperature: Some(0.7),
+            max_tokens: None,
         };
 
         let json = serde_json::to_string(&req).unwrap();
@@ -411,5 +434,43 @@ mod tests {
         let json = r#"{"choices":[{"message":{"content":"Hello from Telnyx!"}}]}"#;
         let resp: ChatResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.choices[0].message.content, "Hello from Telnyx!");
+    }
+
+    #[tokio::test]
+    async fn sends_configured_token_cap_on_both_chat_paths() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/chat/completions", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"choices": [{"message": {"content": body.to_string()}}]}))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server_guard = scopeguard::guard(server, |server| server.abort());
+
+        for cap in [Some(1536), None] {
+            let mut provider = TelnyxModelProvider::builder("test")
+                .api_key(Some("test-key"))
+                .max_tokens(cap)
+                .build();
+            provider.test_chat_url = Some(url.clone());
+
+            let model = "test-model";
+            let direct = provider
+                .chat_with_system(None, "hello", model, None)
+                .await?;
+            let history = provider
+                .chat_with_history(&[ChatMessage::user("hello")], model, None)
+                .await?;
+            for echo in [direct, history] {
+                let body: Value = serde_json::from_str(&echo)?;
+                assert_eq!(body.get("max_tokens"), cap.map(Value::from).as_ref());
+            }
+        }
+        Ok(())
     }
 }

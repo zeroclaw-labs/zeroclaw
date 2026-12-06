@@ -806,9 +806,7 @@ impl SqliteMemory {
         }
 
         let _ = write!(sql, " ORDER BY score LIMIT ?{param_idx}");
-        #[allow(clippy::cast_possible_wrap)]
-        let limit_i64 = limit as i64;
-        param_values.push(Box::new(limit_i64));
+        param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(AsRef::as_ref).collect();
 
@@ -1026,8 +1024,7 @@ impl SqliteMemory {
                 idx += 1;
             }
             let _ = write!(sql, " ORDER BY m.updated_at DESC LIMIT ?{idx}");
-            #[allow(clippy::cast_possible_wrap)]
-            param_values.push(Box::new(limit as i64));
+            param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
 
             let mut stmt = conn.prepare(&sql)?;
             let params_ref: Vec<&dyn rusqlite::types::ToSql> =
@@ -1150,6 +1147,8 @@ impl SqliteMemory {
             // (stock `embedding_provider = "none"` => Noop embedder, and
             // explicit `search_mode = "bm25"`) keeps its strict session filter.
             let vector_live = query_embedding.is_some();
+            // Runtime profiles use usize::MAX for unlimited recall.
+            let candidate_limit = limit.saturating_mul(2);
 
             // FTS5 BM25 keyword search (skip for embedding-only mode)
             let keyword_results = if search_mode == SearchMode::Embedding {
@@ -1159,20 +1158,20 @@ impl SqliteMemory {
                     Self::fts5_search_for_session_and_agents(
                         &conn,
                         &query,
-                        limit * 2,
+                        candidate_limit,
                         session_ref,
                         agent_filter,
                     )
                     .unwrap_or_default()
                 } else {
-                    Self::fts5_search_scoped(&conn, &query, limit * 2, None, Some(agent_filter))
+                    Self::fts5_search_scoped(&conn, &query, candidate_limit, None, Some(agent_filter))
                         .unwrap_or_default()
                 }
             } else if vector_live {
-                Self::fts5_search_for_session(&conn, &query, limit * 2, session_ref)
+                Self::fts5_search_for_session(&conn, &query, candidate_limit, session_ref)
                     .unwrap_or_default()
             } else {
-                Self::fts5_search(&conn, &query, limit * 2).unwrap_or_default()
+                Self::fts5_search(&conn, &query, candidate_limit).unwrap_or_default()
             };
 
             // Vector similarity search (skip for BM25-only mode)
@@ -1180,10 +1179,10 @@ impl SqliteMemory {
                 Vec::new()
             } else if let Some(ref qe) = query_embedding {
                 if let Some(agent_filter) = agent_filter {
-                    Self::vector_search_for_agents(&conn, qe, limit * 2, None, session_ref, agent_filter)
+                    Self::vector_search_for_agents(&conn, qe, candidate_limit, None, session_ref, agent_filter)
                         .unwrap_or_default()
                 } else {
-                    Self::vector_search(&conn, qe, limit * 2, None, session_ref).unwrap_or_default()
+                    Self::vector_search(&conn, qe, candidate_limit, None, session_ref).unwrap_or_default()
                 }
             } else {
                 Vec::new()
@@ -1230,23 +1229,16 @@ impl SqliteMemory {
             // instead of N round-trips (N+1 pattern).
             let mut results = Vec::new();
             if !merged.is_empty() {
-                let placeholders: String = (1..=merged.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!(
+                // Bind one JSON array so large result sets fit SQLite's parameter limit.
+                let ids: Vec<_> = merged.iter().map(|scored| scored.id.as_str()).collect();
+                let ids_json = serde_json::to_string(&ids)?;
+                let mut stmt = conn.prepare(
                     "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                      FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND m.id IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let id_params: Vec<Box<dyn rusqlite::types::ToSql>> = merged
-                    .iter()
-                    .map(|s| Box::new(s.id.clone()) as Box<dyn rusqlite::types::ToSql>)
-                    .collect();
-                let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                    id_params.iter().map(AsRef::as_ref).collect();
-                let rows = stmt.query_map(params_ref.as_slice(), |row| {
+                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL \
+                       AND m.id IN (SELECT value FROM json_each(?1))"
+                )?;
+                let rows = stmt.query_map([ids_json], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1431,8 +1423,7 @@ impl SqliteMemory {
                             param_values.push(Box::new(agent_id.clone()));
                         }
                     }
-                    #[allow(clippy::cast_possible_wrap)]
-                    param_values.push(Box::new(sql_limit as i64));
+                    param_values.push(Box::new(i64::try_from(sql_limit).unwrap_or(i64::MAX)));
                     let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                         param_values.iter().map(AsRef::as_ref).collect();
                     let rows = stmt.query_map(params_ref.as_slice(), |row| {
@@ -2473,8 +2464,8 @@ impl Memory for SqliteMemory {
         .await??;
 
         let mut count = 0;
-        for (id, content) in &entries {
-            let embedding = match self.get_or_compute_embedding(content).await {
+        for (id, content) in entries {
+            let embedding = match self.get_or_compute_embedding(&content).await {
                 Ok(embedding) => embedding,
                 Err(_) => {
                     ::zeroclaw_log::record!(
@@ -2493,17 +2484,15 @@ impl Memory for SqliteMemory {
             if let Some(emb) = embedding {
                 let bytes = vector::vec_to_bytes(&emb);
                 let conn = self.conn.clone();
-                let id = id.clone();
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let conn = conn.lock();
-                    conn.execute(
-                        "UPDATE memories SET embedding = ?1 WHERE id = ?2",
-                        params![bytes, id],
-                    )?;
-                    Ok(())
+                // The row may have been edited or filled while inference was in flight.
+                count += tokio::task::spawn_blocking(move || {
+                    conn.lock().execute(
+                        "UPDATE memories SET embedding = ?1
+                         WHERE id = ?2 AND content = ?3 AND embedding IS NULL",
+                        params![bytes, id, content],
+                    )
                 })
                 .await??;
-                count += 1;
             }
         }
 
@@ -2723,6 +2712,48 @@ impl Memory for SqliteMemory {
             agent_id,
         )
         .await
+    }
+
+    async fn supersede_for_agent(
+        &self,
+        superseded_ids: &[String],
+        replacement: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<()> {
+        if superseded_ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.clone();
+        let ids = superseded_ids.to_vec();
+        let replacement = replacement.to_owned();
+        let agent_id = agent_id.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut conn = conn.lock();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // query_one also rejects a key which is another owned row's ID.
+            let winner: String = tx
+                .query_one(
+                    "SELECT id FROM memories WHERE agent_id = ?1 AND principal_id IS NULL
+                 AND superseded_by IS NULL AND (id = ?2 OR key = ?2)",
+                    params![agent_id, replacement],
+                    |row| row.get(0),
+                )
+                .context("expected one active replacement in the agent's shared memory")?;
+            for id in ids {
+                let changed = tx.execute(
+                    "UPDATE memories SET superseded_by = ?1 WHERE id = ?2 AND id != ?1
+                     AND agent_id = ?3 AND principal_id IS NULL AND superseded_by IS NULL",
+                    params![winner, id, agent_id],
+                )?;
+                anyhow::ensure!(
+                    changed == 1,
+                    "expected a distinct active predecessor in the agent's shared memory"
+                );
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?
     }
 
     async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
@@ -4841,6 +4872,138 @@ mod tests {
         mem.swap_embedder(Arc::new(FixedEmbedding(4)));
         assert_eq!(mem.reindex().await.unwrap(), 1);
         assert_eq!(mem.reindex().await.unwrap(), 0);
+    }
+
+    const OLD_TEXT: &str = "orbital draft";
+
+    #[derive(Default)]
+    struct PausedKeyedEmbedding {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for PausedKeyedEmbedding {
+        fn name(&self) -> &str {
+            KeyedEmbedding.name()
+        }
+        fn dimensions(&self) -> usize {
+            KeyedEmbedding.dimensions()
+        }
+        async fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            if texts.contains(&OLD_TEXT) {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
+            KeyedEmbedding.embed(texts).await
+        }
+    }
+
+    async fn reindex_during_write(
+        mem: &SqliteMemory,
+        write: impl Future<Output = anyhow::Result<()>>,
+    ) -> usize {
+        let embedder = Arc::new(PausedKeyedEmbedding::default());
+        mem.swap_embedder(embedder.clone());
+        let concurrent_write = async {
+            embedder.started.notified().await;
+            write.await.unwrap();
+            embedder.resume.notify_one();
+        };
+        let (repaired, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(mem.reindex(), concurrent_write)
+        })
+        .await
+        .expect("the write must finish while repair inference is paused");
+        repaired.unwrap()
+    }
+
+    #[tokio::test]
+    async fn reindex_preserves_concurrent_edit_and_repairs_unchanged_row() {
+        let (tmp, mem) = temp_sqlite(); // Noop embedder: both rows start without vectors.
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store("control", "garden path", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let id = mem.get("note").await.unwrap().unwrap().id;
+
+        let repaired = reindex_during_write(
+            &mem,
+            mem.store("note", "oak grove", MemoryCategory::Core, None),
+        )
+        .await;
+        drop(mem);
+
+        let reopened = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(KeyedEmbedding),
+            1.0,
+            0.0,
+            1000,
+            None,
+            SearchMode::Embedding,
+        )
+        .unwrap();
+        let note = reopened.get("note").await.unwrap().unwrap();
+        assert_eq!(note.id, id);
+        assert_eq!(note.content, "oak grove");
+        // Probe the two orthogonal axes without keyword matches. The untouched
+        // control must now have a vector, and neither row should hit the old axis.
+        let current = reopened
+            .recall("woodland", 10, None, None, None)
+            .await
+            .unwrap();
+        assert!(current.iter().any(|entry| entry.key == "control"));
+        assert!(current.iter().any(|entry| entry.id == id));
+        assert!(
+            reopened
+                .recall("orbital probe", 10, None, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(repaired, 1, "only the untouched control was repaired");
+    }
+
+    #[tokio::test]
+    async fn reindex_skips_changed_text_even_if_embedding_is_still_null() {
+        let (tmp, mem) = temp_sqlite();
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let noop_writer = SqliteMemory::new("test", tmp.path()).unwrap();
+        let repaired = reindex_during_write(
+            &mem,
+            noop_writer.store("note", "oak grove", MemoryCategory::Core, None),
+        )
+        .await;
+        assert_eq!(repaired, 0);
+        assert_eq!(
+            count_scalar(
+                &mem,
+                "SELECT COUNT(*) FROM memories WHERE embedding IS NULL"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn reindex_skips_already_filled_row_even_if_text_is_unchanged() {
+        let (tmp, mem) = temp_sqlite();
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let writer = SqliteMemory::new("test", tmp.path()).unwrap();
+        writer.swap_embedder(Arc::new(KeyedEmbedding));
+        let repaired = reindex_during_write(
+            &mem,
+            writer.store("note", OLD_TEXT, MemoryCategory::Core, None),
+        )
+        .await;
+        assert_eq!(repaired, 0);
     }
 
     // ── Embedding identity primitives──────────────

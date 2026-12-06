@@ -389,7 +389,7 @@ fn scoped_validate(
 /// Map a config-commit admission/allocate failure (generation closing,
 /// exhausted revision space) to the HTTP error surface. Refused before
 /// any disk state changed, so the message says exactly that.
-fn config_commit_admission_error(
+pub(crate) fn config_commit_admission_error(
     error: zeroclaw_runtime::live_config_authority::ConfigCommitError,
 ) -> ConfigApiError {
     ConfigApiError::new(
@@ -1044,7 +1044,10 @@ async fn admitted_plugin_tls_slots(
         use zeroclaw_plugins::{host::PluginHost, instance::PluginInstanceId};
 
         static DISCOVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        let permit = DISCOVERY.try_acquire().ok()?;
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(2), DISCOVERY.acquire())
+            .await
+            .ok()?
+            .ok()?;
         let directory = config.plugins.resolved_plugins_dir();
         let mode = PluginHost::resolve_signature_mode(&config.plugins.security.signature_mode);
         let keys = config.plugins.security.trusted_publisher_keys.clone();
@@ -1341,7 +1344,7 @@ async fn mutate_plugin_tls_credential_inner(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
             serde_json::json!({
-                "actor": "operator",
+                "actor": crate::principal_gate::request_principal_id(principal),
                 "consumer": mutation.instance,
                 "credential": mutation.property,
                 "operation": operation,
@@ -1480,6 +1483,7 @@ pub async fn list_http_credentials(
             };
             let store = SecretStore::new(dir, config.secrets.encrypt);
             let mut rows = Vec::new();
+            let mut unavailable = Vec::new();
             for (name, stored) in &config.http_request.scoped_credentials {
                 let decoded = if stored.starts_with("enc2:") {
                     store.decrypt(stored)
@@ -1490,7 +1494,8 @@ pub async fn list_http_credentials(
                 let Ok(record) = decoded.and_then(|value| {
                     serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
                 }) else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    unavailable.push(name);
+                    continue;
                 };
                 let kind = scoped_credential_kind(&record.auth);
                 let header = match &record.auth {
@@ -1513,7 +1518,8 @@ pub async fn list_http_credentials(
             rows.sort_by_key(|(name, _)| *name);
             Json(serde_json::json!({
                 "encryption_enabled": config.secrets.encrypt,
-                "credentials": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()
+                "credentials": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                "unavailable_credentials": unavailable
             }))
             .into_response()
         }
@@ -1546,17 +1552,28 @@ pub async fn mutate_http_credential(
             let Some(dir) = config.config_path.parent() else {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             };
-            if !config.secrets.encrypt || !dir.join(".secret_key").is_file() {
+            if !matches!(mutation.operation, CredentialOperation::Delete)
+                && (!config.secrets.encrypt
+                    || SecretStore::new(dir, true)
+                        .keyed_digest(b"http-credential-editor-readiness", b"")
+                        .is_err())
+            {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
             if !ScopedHttpCredential::valid_name(&mutation.name)
-                || config.http_request.secrets.contains_key(&mutation.name)
+                || (matches!(mutation.operation, CredentialOperation::Create)
+                    && config.http_request.secrets.contains_key(&mutation.name))
             {
                 return StatusCode::BAD_REQUEST.into_response();
             }
             let credentials = &mut config.http_request.scoped_credentials;
             let present = credentials.contains_key(&mutation.name);
             if let Some(permissions) = mutation.permissions {
+                if permissions.expected_revision.as_deref()
+                    != Some(format!("{:?}", guard.published_revision()).as_str())
+                {
+                    return StatusCode::CONFLICT.into_response();
+                }
                 if mutation.credential.is_some()
                     || !matches!(mutation.operation, CredentialOperation::Replace)
                 {
@@ -1757,7 +1774,7 @@ pub async fn mutate_http_credential(
                         ScopedHttpCredential::password_service(&credential.origin)
                     }
                     ScopedHttpAuth::ApiKey { .. } => {
-                        ScopedHttpCredential::https_origin(&credential.origin)
+                        ScopedHttpCredential::configured_https_origin(&credential.origin)
                             .filter(|origin| credential.origin.trim_end_matches('/') == origin)
                     }
                 };
@@ -5572,6 +5589,10 @@ mod tests {
                 .as_str()
                 .is_some_and(|message| message.contains("strict validation")),
             "the refusal must come from strict validation, not parse or hydration: {body}"
+        );
+        assert!(
+            body["message"].as_str().unwrap().contains("input_per_mtok"),
+            "{body}"
         );
         // The original file is untouched — no replacement happened.
         assert_eq!(
