@@ -1387,6 +1387,42 @@ struct BrowserCredentialPermission {
     origins: Option<Vec<String>>,
 }
 
+fn remove_ssh_factor_grants(
+    profiles: &mut Vec<zeroclaw_config::ssh_auth_profile::SshAuthProfile>,
+    removed: &str,
+) {
+    profiles.retain(|profile| match &profile.authentication {
+        zeroclaw_config::ssh_auth_profile::SshAuthentication::Portable {
+            primary_alias,
+            totp_alias,
+            ..
+        } => primary_alias != removed && totp_alias.as_deref() != Some(removed),
+        _ => false,
+    });
+}
+
+#[test]
+fn deleted_factor_alias_cannot_restore_an_existing_ssh_grant_when_recreated() {
+    let record = |factor: &str| {
+        serde_json::json!({
+            "destination": {"host": "ssh.example.test", "port": 22, "username": "fixture"},
+            "authentication": {"mode": "portable", "sequence": "password_then_totp", "primary_alias": "LOGIN", "totp_alias": factor}
+        })
+    };
+    let mut profiles = vec![
+        serde_json::from_value(record("OTP")).unwrap(),
+        serde_json::from_value(record("OTHER_OTP")).unwrap(),
+    ];
+    remove_ssh_factor_grants(&mut profiles, "OTP");
+    assert_eq!(profiles.len(), 1);
+    let saved = serde_json::to_string(&profiles).unwrap();
+    let mut reloaded: Vec<zeroclaw_config::ssh_auth_profile::SshAuthProfile> =
+        serde_json::from_str(&saved).unwrap();
+    remove_ssh_factor_grants(&mut reloaded, "OTP");
+    assert_eq!(reloaded.len(), 1);
+    assert!(!saved.contains("\"OTP\""));
+}
+
 fn validate_ssh_profiles(
     anchor: &str,
     profiles: &[zeroclaw_config::ssh_auth_profile::SshAuthProfile],
@@ -2095,10 +2131,7 @@ pub async fn mutate_http_credential(
                     } else { Some(stored.clone()) };
                     let Some(mut record) = decoded.and_then(|value| serde_json::from_str::<ScopedHttpCredential>(&value).ok()) else { continue; };
                     let before = record.ssh_profiles.len();
-                    record.ssh_profiles.retain(|profile| match &profile.authentication {
-                        zeroclaw_config::ssh_auth_profile::SshAuthentication::Portable { primary_alias, totp_alias, .. } => primary_alias != &mutation.name && totp_alias.as_ref() != Some(&mutation.name),
-                        _ => false,
-                    });
+                    remove_ssh_factor_grants(&mut record.ssh_profiles, &mutation.name);
                     if record.ssh_profiles.len() != before {
                         let Ok(encoded) = serde_json::to_string(&record).map_err(anyhow::Error::from).and_then(|value| store.encrypt(&value)) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
                         *stored = encoded;
