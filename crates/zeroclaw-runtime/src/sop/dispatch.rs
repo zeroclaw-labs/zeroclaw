@@ -4168,9 +4168,9 @@ mod tests {
 
         #[tokio::test]
         async fn supervised_run_gates_before_the_first_step_that_executes() {
-            // #12514: a `supervised` run gates once, before its first executed
-            // step. Step 1 answered no is skipped, so the gate must move to
-            // step 2 instead of disappearing with the step it was tied to.
+            // A `supervised` run gates once, before its first executed step.
+            // Step 1 answered no is skipped, so the gate must move to step 2
+            // instead of disappearing with the step it was tied to.
             let model = Arc::new(Scripted {
                 answers: Some(Answers {
                     model: None,
