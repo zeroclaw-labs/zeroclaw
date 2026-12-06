@@ -3120,16 +3120,16 @@ impl TelegramChannel {
         {
             return false;
         }
-        // A topic-scoped grant applies only when the callback carries the same
-        // `message_thread_id`; a callback without a thread must not inherit the
-        // topic entry. Owner/chat/thread/message/alias checks live in
+        // A topic-scoped grant applies only when the callback's message carries
+        // the same `message_thread_id` and Telegram marks it as a topic
+        // message. A callback without either must not inherit the topic entry.
+        // Owner/chat/thread/message/alias checks live in
         // `model_picker_state_matches_callback`.
-        let chat_id = callback
-            .pointer("/message/chat/id")
+        let message = callback.get("message");
+        let chat_id = message
+            .and_then(|message| message.pointer("/chat/id"))
             .and_then(serde_json::Value::as_i64);
-        let thread_id = callback
-            .pointer("/message/message_thread_id")
-            .and_then(serde_json::Value::as_i64);
+        let thread_id = message.and_then(Self::message_topic_thread_id);
         if chat_id.is_some_and(|chat_id| self.is_topic_only_excluded(chat_id, thread_id)) {
             return false;
         }
@@ -17504,6 +17504,7 @@ mod tests {
             "message": {
                 "message_id": message,
                 "message_thread_id": thread,
+                "is_topic_message": true,
                 "chat": { "id": chat_id }
             },
             "data": TelegramChannel::model_picker_callback_data(token).unwrap(),
@@ -20297,12 +20298,15 @@ mod tests {
             false,
         )
         .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
-        let callback = |thread_id: Option<i64>| {
+        let callback = |thread_id: Option<i64>, is_topic: bool| {
             let mut message = serde_json::json!({
                 "chat": { "id": -100_200_300, "type": "supergroup" }
             });
             if let Some(thread_id) = thread_id {
                 message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
             }
             serde_json::json!({
                 "from": { "id": 777, "username": "stranger" },
@@ -20310,13 +20314,17 @@ mod tests {
             })
         };
 
-        assert!(ch.model_picker_callback_user_is_allowed(&callback(Some(42))));
+        assert!(ch.model_picker_callback_user_is_allowed(&callback(Some(42), true)));
         assert!(
-            !ch.model_picker_callback_user_is_allowed(&callback(Some(43))),
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(43), true)),
             "topic-only mode must reject a peer-authorized picker callback in another topic"
         );
         assert!(
-            !ch.model_picker_callback_user_is_allowed(&callback(None)),
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(42), false)),
+            "a callback thread without is_topic_message must not inherit the topic grant"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(None, false)),
             "topic-only mode must reject a picker callback without a thread"
         );
     }
@@ -20444,12 +20452,15 @@ mod tests {
     #[test]
     fn trusted_topic_model_picker_callback_is_allowed_only_in_that_topic() {
         let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
-        let callback = |thread_id: Option<i64>| {
+        let callback = |thread_id: Option<i64>, is_topic: bool| {
             let mut message = serde_json::json!({
                 "chat": { "id": -100_200_300, "type": "supergroup" }
             });
             if let Some(thread_id) = thread_id {
                 message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
             }
             serde_json::json!({
                 "from": { "id": 777, "username": "stranger" },
@@ -20458,15 +20469,19 @@ mod tests {
         };
 
         assert!(
-            ch.model_picker_callback_user_is_allowed(&callback(Some(42))),
+            ch.model_picker_callback_user_is_allowed(&callback(Some(42), true)),
             "the model picker must follow the trusted-topic grant"
         );
         assert!(
-            !ch.model_picker_callback_user_is_allowed(&callback(Some(43))),
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(43), true)),
             "the model picker must not follow another topic"
         );
         assert!(
-            !ch.model_picker_callback_user_is_allowed(&callback(None)),
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(42), false)),
+            "a callback thread without is_topic_message must not inherit the topic grant"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(None, false)),
             "a callback without a thread must not inherit the topic grant"
         );
 
@@ -20478,7 +20493,7 @@ mod tests {
         )
         .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
         assert!(
-            !denied.model_picker_callback_user_is_allowed(&callback(Some(42))),
+            !denied.model_picker_callback_user_is_allowed(&callback(Some(42), true)),
             "an ignore entry must win over the trusted-topic picker fallback"
         );
     }
