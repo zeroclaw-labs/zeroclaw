@@ -1410,6 +1410,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_credential_is_sensitive_and_confined_to_its_origin() {
+        use zeroclaw_config::schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential};
+        let directory = tempfile::tempdir().unwrap();
+        let mut tool = HttpRequestTool::new(
+            Arc::new(SecurityPolicy::default()),
+            vec!["*".into()],
+            1024,
+            10,
+            false,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        tool.scoped_credential_fixture(
+            directory.path(),
+            ScopedHttpCredential {
+                origin: "https://example.com".into(),
+                http_allowed: true,
+                auth: ScopedHttpAuth::ApiKey {
+                    value: "fixture-token".into(),
+                    header: ScopedApiKeyHeader::Token,
+                },
+            },
+        );
+        for origin in ["https://other.example/", "https://example.com/"] {
+            let target = ValidatedHttpRequestTarget {
+                url: origin.into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            let mut headers = HeaderMap::new();
+            let result = tool
+                .apply_scoped_credential(&mut headers, "TEST", &target)
+                .await;
+            if origin == "https://example.com/" {
+                let sensitive = result.unwrap();
+                assert_eq!(headers[AUTHORIZATION], "Token fixture-token");
+                assert!(headers[AUTHORIZATION].is_sensitive());
+                assert!(sensitive.contains(&"Token fixture-token".to_owned()));
+                assert!(sensitive.contains(&"fixture-token".to_owned()));
+            } else {
+                assert!(result.is_err());
+                assert!(headers.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn scoped_basic_grant_is_checked_before_inserting_authorization() {
         use zeroclaw_config::schema::{ScopedHttpAuth, ScopedHttpCredential};
         for allowed in [false, true] {
