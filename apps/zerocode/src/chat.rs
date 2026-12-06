@@ -4689,8 +4689,14 @@ impl Chat {
         // Enter (slash commands + submit), text input, cursor, backspace.
         // It does NOT handle approval, selection, session management, etc.
         if state.composer_owns_text_input() && !chat_action_bypasses_text_input {
-            let action = state.input_bar.handle_key(key);
+            let action = state
+                .input_bar
+                .handle_key_with_message_capacity(key, !state.message_queue.is_full());
             match action {
+                InputBarAction::QueueFull => {
+                    self.after_enqueue(Err(queue_full_notice()));
+                    return false;
+                }
                 InputBarAction::Submit { text, attachments } => {
                     state.clear_info_notice();
                     state.resume_queue();
@@ -6941,6 +6947,13 @@ fn resume_queue_chord_label() -> String {
             (action == ChatTabAction::PauseResumeQueue).then(|| chord.display())
         })
         .unwrap_or_default()
+}
+
+fn queue_full_notice() -> String {
+    crate::i18n::t_args(
+        "zc-queue-full",
+        &[("cap", &MessageQueue::CAPACITY.to_string())],
+    )
 }
 
 fn paused_queue_hint(reason: Option<QueuePauseReason>) -> String {
@@ -12749,10 +12762,7 @@ impl ChatState {
             self.surface_cleanup_report(cleanup_report);
             match error {
                 AdmissionError::Empty => crate::i18n::t("zc-queue-empty"),
-                AdmissionError::Full => crate::i18n::t_args(
-                    "zc-queue-full",
-                    &[("cap", &MessageQueue::CAPACITY.to_string())],
-                ),
+                AdmissionError::Full => queue_full_notice(),
             }
         })
     }
@@ -33230,6 +33240,90 @@ mod tests {
         assert!(s.queue_paused());
         assert!(!s.toggle_queue_pause());
         assert!(!s.queue_paused());
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn full_queue_rejects_the_send_without_consuming_the_draft() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let mut term = key_term();
+        let inject = crate::keymap::Chord::with_primary(KeyCode::Enter, KeyModifiers::NONE);
+        for (key, draft) in [
+            (KeyEvent::from(KeyCode::Enter), "  keep draft  "),
+            (
+                KeyEvent::new(KeyCode::Enter, inject.effective_modifiers()),
+                "  ",
+            ),
+        ] {
+            let (mut chat, mut requests) = test_chat();
+            let dir = tempfile::tempdir().unwrap();
+            let attachment = dir.path().join("draft.png");
+            std::fs::write(&attachment, b"test attachment").unwrap();
+            let mut active = state();
+            active.turn_in_flight = true;
+            for n in 0..MessageQueue::CAPACITY {
+                active
+                    .enqueue_message(format!("queued {n}"), Vec::new())
+                    .unwrap();
+            }
+            active
+                .input_bar
+                .load_for_edit(String::new(), vec![clipboard_att(&attachment, "draft.png")]);
+            for c in draft.chars() {
+                active
+                    .input_bar
+                    .handle_key(KeyEvent::from(KeyCode::Char(c)));
+            }
+            active.input_bar.move_cursor_left();
+            let cursor = active.input_bar.cursor();
+            chat.phase = ChatPhase::Active(Box::new(active));
+
+            chat.handle_key(key, &mut term).await;
+
+            let active = active_state(&mut chat);
+            assert_eq!(active.input_bar.input(), draft);
+            assert_eq!(active.input_bar.cursor(), cursor);
+            assert_eq!(active.input_bar.pending_attachments().len(), 1);
+            assert!(attachment.is_file());
+            assert_eq!(active.queue_len(), MessageQueue::CAPACITY);
+            assert!(
+                matches!(active.entries.last(), Some(ChatEntry::SystemMessage(text)) if text.as_ref().starts_with("Queue is full"))
+            );
+            assert!(
+                requests.try_recv().is_err(),
+                "no cancellation or submission on refusal"
+            );
+
+            // The dock's delete action frees a slot without editing the draft.
+            let id = active.message_queue.items()[0].id;
+            assert!(active.delete_queued_by_id(id));
+            chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+                .await;
+            let active = active_state(&mut chat);
+            assert_eq!(active.queue_len(), MessageQueue::CAPACITY);
+            let sent = active.message_queue.items().back().expect("queued draft");
+            assert_eq!(sent.text, draft);
+            assert_eq!(sent.attachments.len(), 1);
+            assert!(active.input_bar.pending_attachments().is_empty());
+            assert!(attachment.is_file());
+
+            // A local command still works at capacity, with surrounding space.
+            for c in "  /clear-queue 1  ".chars() {
+                chat.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut term)
+                    .await;
+            }
+            chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+                .await;
+            assert_eq!(
+                active_state(&mut chat).queue_len(),
+                MessageQueue::CAPACITY - 1
+            );
+        }
     }
 
     #[test]

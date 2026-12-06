@@ -241,6 +241,8 @@ pub(crate) enum InputBarAction {
         text: Option<String>,
         attachments: Vec<PendingAttachment>,
     },
+    /// The pane's message queue has no room; the draft remains in the composer.
+    QueueFull,
     /// Empty Enter (no text, no attachments). Carries no payload but is still
     /// a deliberate keystroke — the parent uses it to resume a paused queue so
     /// a silent pause can never trap the user.
@@ -1176,12 +1178,12 @@ impl InputBarState {
         true
     }
 
-    fn accept_completion_on_submit(&mut self) -> InputBarAction {
+    fn accept_completion_on_submit(&mut self, message_fits: bool) -> InputBarAction {
         let Some(idx) = self.autocomplete_index else {
-            return self.handle_enter();
+            return self.handle_enter_with_message_capacity(message_fits);
         };
         let Some(choice) = self.autocomplete_matches.get(idx).cloned() else {
-            return self.handle_enter();
+            return self.handle_enter_with_message_capacity(message_fits);
         };
         let target = self.autocomplete_target;
         self.apply_autocomplete_choice(&choice);
@@ -1190,7 +1192,7 @@ impl InputBarState {
         if fills_only {
             return InputBarAction::Consumed;
         }
-        self.handle_enter()
+        self.handle_enter_with_message_capacity(message_fits)
     }
 
     // ── Text editing ─────────────────────────────────────────
@@ -1552,6 +1554,14 @@ impl InputBarState {
 
     /// Process a key event. Returns an action for the parent pane.
     pub fn handle_key(&mut self, key: KeyEvent) -> InputBarAction {
+        self.handle_key_with_message_capacity(key, true)
+    }
+
+    pub(crate) fn handle_key_with_message_capacity(
+        &mut self,
+        key: KeyEvent,
+        message_fits: bool,
+    ) -> InputBarAction {
         use crate::keymap::{GlobalAction, InputBarAction as IbWidgetAction};
         let action = IbWidgetAction::from_chord(&key);
 
@@ -1711,17 +1721,17 @@ impl InputBarState {
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::Submit) if self.autocomplete_active => {
-                return self.accept_completion_on_submit();
+                return self.accept_completion_on_submit(message_fits);
             }
             Some(IbWidgetAction::NewLine) => {
                 self.push_input_char('\n');
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::Submit) => {
-                return self.handle_enter();
+                return self.handle_enter_with_message_capacity(message_fits);
             }
             Some(IbWidgetAction::Inject) => {
-                return self.handle_inject();
+                return self.handle_inject(message_fits);
             }
             Some(IbWidgetAction::HistoryPrev) => {
                 self.move_cursor_up();
@@ -1959,6 +1969,21 @@ impl InputBarState {
 
     // ── Private helpers ──────────────────────────────────────
 
+    fn has_message_to_send(&self) -> bool {
+        (!self.input.trim().is_empty() || self.has_pending_attachments())
+            && matches!(
+                self.command_registry.parse(&self.input),
+                SlashCommand::NotACommand
+            )
+    }
+
+    fn handle_enter_with_message_capacity(&mut self, message_fits: bool) -> InputBarAction {
+        if !message_fits && self.has_message_to_send() {
+            return InputBarAction::QueueFull;
+        }
+        self.handle_enter()
+    }
+
     fn handle_enter(&mut self) -> InputBarAction {
         let msg = self.take_input();
         if !msg.is_empty() {
@@ -2065,7 +2090,10 @@ impl InputBarState {
         self.handle_enter()
     }
 
-    fn handle_inject(&mut self) -> InputBarAction {
+    fn handle_inject(&mut self, message_fits: bool) -> InputBarAction {
+        if !message_fits && self.has_message_to_send() {
+            return InputBarAction::QueueFull;
+        }
         let msg = self.take_input();
         if !msg.is_empty() {
             if matches!(self.command_registry.parse(&msg), SlashCommand::NotACommand) {
@@ -2911,7 +2939,7 @@ mod tests {
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("/mod");
         assert!(matches!(
-            bar.accept_completion_on_submit(),
+            bar.accept_completion_on_submit(true),
             InputBarAction::Consumed
         ));
         assert_eq!(bar.input(), "/model ");
@@ -2923,7 +2951,7 @@ mod tests {
         bar.load_for_edit("/hel".into(), Vec::new());
         bar.update_autocomplete();
         assert!(matches!(
-            bar.accept_completion_on_submit(),
+            bar.accept_completion_on_submit(true),
             InputBarAction::OpenHelp
         ));
         bar.undo();
