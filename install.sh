@@ -365,6 +365,8 @@ install_prebuilt() {
   if ! curl -fsSL "$sha256_url" -o "$tmp_dir/SHA256SUMS" 2>/dev/null; then
     warn "Could not fetch SHA256SUMS — falling back to source build"
     rm -rf "$tmp_dir"
+    # tmp_dir is local to this function, so its trap cannot outlive a fallback.
+    trap - EXIT
     return 1
   fi
 
@@ -372,6 +374,7 @@ install_prebuilt() {
   if [ -z "$expected" ]; then
     warn "No pre-built binary published for $triple — falling back to source build"
     rm -rf "$tmp_dir"
+    trap - EXIT
     return 1
   fi
 
@@ -379,6 +382,7 @@ install_prebuilt() {
     {
       warn "Download failed — falling back to source build"
       rm -rf "$tmp_dir"
+      trap - EXIT
       return 1
     }
 
@@ -389,6 +393,7 @@ install_prebuilt() {
   else
     warn "No checksum tool available (sha256sum/shasum) — falling back to source build"
     rm -rf "$tmp_dir"
+    trap - EXIT
     return 1
   fi
 
