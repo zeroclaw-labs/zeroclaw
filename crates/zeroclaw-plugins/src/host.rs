@@ -3730,7 +3730,7 @@ pub fn migrate_plugins_dir(from: &Path, to: &Path) -> Result<PluginMigrationRepo
             return Err(fail_migration_stage(to, &root, tx, error));
         }
         #[cfg(test)]
-        migrate_fault::occupy_destination(&to.join(&name));
+        migrate_fault::occupy_destination(&to.join(name));
 
         if let Err(error) = tx.publish(&root, name) {
             let occupied = matches!(
