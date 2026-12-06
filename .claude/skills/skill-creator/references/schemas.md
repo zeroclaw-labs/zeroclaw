@@ -290,7 +290,9 @@ Output from Benchmark mode. Located at `benchmarks/<timestamp>/benchmark.json`.
   - `skill_name`: Name of the skill
   - `timestamp`: When the benchmark was run
   - `evals_run`: List of eval names or IDs
-  - `runs_per_configuration`: Number of runs per config (e.g. 3)
+  - `runs_per_configuration`: Replicates per eval and configuration when all grades are present and every eval has the same replication count. Otherwise null.
+  - `run_counts`: Attempted, graded, and missing eval/run pairs for each configuration. Missing includes a missing grade and a pair present only in another arm.
+  - `complete`: Whether every observed pair has a grade in each configuration. Incomplete reports omit the delta and the aggregation command exits 2.
 - `runs[]`: Individual run results
   - `eval_id`: Numeric eval identifier
   - `eval_name`: Human-readable eval name (used as section header in the viewer)

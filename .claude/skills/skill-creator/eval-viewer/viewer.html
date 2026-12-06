@@ -1131,7 +1131,14 @@
       if (metadata.skill_name) html += "<strong>" + escapeHtml(metadata.skill_name) + "</strong> &mdash; ";
       if (metadata.timestamp) html += metadata.timestamp + " &mdash; ";
       if (metadata.evals_run) html += "Evals: " + metadata.evals_run.join(", ") + " &mdash; ";
-      html += (metadata.runs_per_configuration || "?") + " runs per configuration";
+      if (metadata.run_counts) {
+        html += Object.entries(metadata.run_counts).map(([name, count]) =>
+          escapeHtml(name) + ": " + Number(count.attempted) + " attempted, " +
+          Number(count.graded) + " graded, " + Number(count.missing) + " missing"
+        ).join(" &mdash; ");
+      } else {
+        html += (metadata.runs_per_configuration || "?") + " runs per configuration";
+      }
       html += "</p>";
 
       // Summary table
