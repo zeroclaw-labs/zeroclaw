@@ -1,3 +1,4 @@
+use crate::multimodal;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelProvider, ProviderCapabilities, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
@@ -44,7 +45,56 @@ enum CompletionLimit {
 #[derive(Debug, Serialize)]
 struct Message {
     role: String,
-    content: String,
+    content: MessageContent,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum MessageContent {
+    Text(String),
+    Parts(Vec<MessagePart>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum MessagePart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlPart },
+}
+
+#[derive(Debug, Serialize)]
+struct ImageUrlPart {
+    url: String,
+}
+
+impl MessageContent {
+    fn user(content: &str) -> Self {
+        // Keep prompt-mode tool results in the same text form as native results.
+        if !content.contains(multimodal::IMAGE_MARKER_PREFIX)
+            || zeroclaw_api::tool_carrier::is_tool_result_carrier("user", content)
+        {
+            return Self::Text(content.to_string());
+        }
+
+        let (text, mut image_refs) = multimodal::parse_user_message_image_refs(content);
+        // Only lift inline image data. Loading files and fetching URLs belong
+        // to the shared multimodal preparation step.
+        image_refs.retain(|url| {
+            multimodal::split_base64_image_data_uri(url, multimodal::MAX_IMAGE_MARKER_BYTES).is_ok()
+        });
+        if image_refs.is_empty() {
+            return Self::Text(content.to_string());
+        }
+
+        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        if !text.is_empty() {
+            parts.push(MessagePart::Text { text });
+        }
+        parts.extend(image_refs.into_iter().map(|url| MessagePart::ImageUrl {
+            image_url: ImageUrlPart { url },
+        }));
+        Self::Parts(parts)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,7 +150,7 @@ struct NativeChatRequest {
 struct NativeMessage {
     role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<MessageContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -449,7 +499,8 @@ impl AzureOpenAiModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-                    let content = crate::request_payload::non_empty_string_field(&value, "content");
+                    let content = crate::request_payload::non_empty_string_field(&value, "content")
+                        .map(MessageContent::Text);
                     let reasoning_content = value
                         .get("reasoning_content")
                         .and_then(serde_json::Value::as_str)
@@ -473,7 +524,7 @@ impl AzureOpenAiModelProvider {
                     let content = value
                         .get("content")
                         .and_then(serde_json::Value::as_str)
-                        .map(ToString::to_string);
+                        .map(|text| MessageContent::Text(text.to_string()));
                     return NativeMessage {
                         role: "tool".to_string(),
                         content,
@@ -483,9 +534,14 @@ impl AzureOpenAiModelProvider {
                     };
                 }
 
+                let content = if m.role == "user" {
+                    MessageContent::user(&m.content)
+                } else {
+                    MessageContent::Text(m.content.clone())
+                };
                 NativeMessage {
                     role: m.role.clone(),
-                    content: Some(m.content.clone()),
+                    content: Some(content),
                     tool_call_id: None,
                     tool_calls: None,
                     reasoning_content: None,
@@ -588,13 +644,13 @@ impl ModelProvider for AzureOpenAiModelProvider {
         if let Some(sys) = system_prompt {
             messages.push(Message {
                 role: "system".to_string(),
-                content: sys.to_string(),
+                content: MessageContent::Text(sys.to_string()),
             });
         }
 
         messages.push(Message {
             role: "user".to_string(),
-            content: message.to_string(),
+            content: MessageContent::user(message),
         });
 
         let request = ChatRequest {
@@ -796,6 +852,104 @@ impl ::zeroclaw_api::attribution::Attributable for AzureOpenAiModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sends_inline_user_images_and_preserves_tool_result_text() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+
+        const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut provider = AzureOpenAiModelProvider::builder("test")
+            .resource_name("resource")
+            .deployment_name("deployment")
+            .credential(Some("test-key"))
+            .build();
+        provider.base_url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"choices": [{"message": {"content": body.to_string()}}]}))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server_guard = scopeguard::guard(server, |server| server.abort());
+
+        let caption = format!("Describe this image.\n\n[IMAGE:{IMAGE}]");
+        let system = "Be concise.";
+        let direct = provider
+            .chat_with_system(Some(system), &caption, "gpt-4o", None)
+            .await?;
+        let direct: Value = serde_json::from_str(&direct)?;
+        let expected_parts = json!([
+            {"type": "text", "text": "Describe this image."},
+            {"type": "image_url", "image_url": {"url": IMAGE}}
+        ]);
+        assert_eq!(direct["messages"][0]["content"], system);
+        assert_eq!(direct["messages"][1]["content"], expected_parts);
+
+        let raw_markers =
+            "[IMAGE:https://example.invalid/image.png] [IMAGE:data:image/png;base64,A]";
+        let text = provider
+            .chat_with_system(None, raw_markers, "gpt-4o", None)
+            .await?;
+        let text: Value = serde_json::from_str(&text)?;
+        assert_eq!(text["messages"][0]["content"], raw_markers);
+
+        let tool_text = format!("Marker from tool output: [IMAGE:{IMAGE}]");
+        let prompt_tool = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
+            &tool_text,
+            &[RenderedMarker {
+                target: IMAGE.to_string(),
+                kind: MarkerKind::Image,
+            }],
+        );
+        let messages = [
+            ChatMessage::user(caption),
+            ChatMessage::assistant(
+                json!({"tool_calls": [{"id": "call_fixture", "name": "fixture", "arguments": "{}"}]})
+                    .to_string(),
+            ),
+            ChatMessage {
+                role: "tool".to_string(),
+                content: json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
+            },
+            ChatMessage::user(&prompt_tool),
+        ];
+        let tools = [ToolSpec::new(
+            "fixture",
+            "Synthetic fixture",
+            json!({"type": "object", "properties": {}}),
+        )];
+        let structured = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: Some(&tools),
+                    thinking: None,
+                },
+                "gpt-4o",
+                None,
+            )
+            .await?;
+        let ToolsPayload::OpenAI { tools } = ModelProvider::convert_tools(&provider, &tools) else {
+            anyhow::bail!("expected native Azure tool definitions");
+        };
+        let tools_chat = provider
+            .chat_with_tools(&messages, &tools, "gpt-4o", None)
+            .await?;
+        for response in [structured, tools_chat] {
+            let body: Value = serde_json::from_str(&response.text.unwrap())?;
+            assert_eq!(body["messages"][0]["content"], expected_parts);
+            assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_fixture");
+            assert_eq!(body["messages"][2]["tool_call_id"], "call_fixture");
+            assert_eq!(body["messages"][2]["content"], tool_text);
+            assert_eq!(body["messages"][3]["content"], prompt_tool);
+            assert_eq!(body["tools"][0]["function"]["name"], "fixture");
+        }
+        Ok(())
+    }
 
     #[test]
     fn url_construction_default_version() {
@@ -1312,11 +1466,11 @@ mod tests {
             messages: vec![
                 Message {
                     role: "system".to_string(),
-                    content: "You are ZeroClaw".to_string(),
+                    content: MessageContent::Text("You are ZeroClaw".to_string()),
                 },
                 Message {
                     role: "user".to_string(),
-                    content: "hello".to_string(),
+                    content: MessageContent::user("hello"),
                 },
             ],
             temperature: Some(0.7),
@@ -1335,7 +1489,7 @@ mod tests {
         let req = ChatRequest {
             messages: vec![Message {
                 role: "user".to_string(),
-                content: "hello".to_string(),
+                content: MessageContent::user("hello"),
             }],
             temperature: Some(0.0),
             reasoning_effort: None,
