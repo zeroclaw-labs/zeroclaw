@@ -1651,6 +1651,9 @@ pub async fn mutate_http_credential(
                     {
                         return StatusCode::BAD_REQUEST.into_response();
                     }
+                    if mutation.openbao_write.is_some() && credential.origin != previous.origin {
+                        return StatusCode::CONFLICT.into_response();
+                    }
                     if let Some(write) = &mutation.openbao_write
                         && (previous
                             .source

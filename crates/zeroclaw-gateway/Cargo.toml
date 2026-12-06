@@ -111,6 +111,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 wiremock = "0.6"
 
 [features]
+vault-writers = []
 default = ["schema-export", "a2a"]
 # A2A (Agent2Agent) discovery surface: well-known catalog card + per-alias
 # agent cards. Default-on; the runtime surface stays default-closed via
