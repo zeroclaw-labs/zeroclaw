@@ -62,10 +62,20 @@ impl Tool for GlobSearchTool {
         // RateLimitedTool + PathGuardedTool wrappers at registration time
         // (see zeroclaw-runtime::tools::mod).
 
-        // Security: reject absolute paths unless under a readable allowed root
-        // (read-write or read-only); each match is still checked for readability.
-        if (pattern.starts_with('/') || pattern.starts_with('\\'))
-            && !self.security.is_under_any_allowed_root(pattern)
+        // Security: reject patterns that leave the workspace unless the resolved
+        // target is under a readable allowed root (read-write or read-only); each
+        // match is still checked for readability. Patterns that do not start
+        // with a separator are judged by the path the glob will walk: `~/x`
+        // (expanded to the home directory) and a Windows drive prefix (`C:\x`,
+        // `C:x`) lead outside the workspace. Patterns that start with `/` or `\`
+        // stay gated whatever they resolve to.
+        let resolved_pattern = self.security.resolve_tool_path(pattern);
+        let escapes_workspace = !resolved_pattern.starts_with(&self.security.workspace_dir);
+        let looks_absolute = pattern.starts_with('/') || pattern.starts_with('\\');
+        if (looks_absolute || escapes_workspace)
+            && !self
+                .security
+                .is_under_any_allowed_root(&resolved_pattern.to_string_lossy())
         {
             return Ok(ToolResult {
                 success: false,
@@ -83,13 +93,9 @@ impl Tool for GlobSearchTool {
             });
         }
 
-        // Build full pattern: use resolve_tool_path to handle tilde expansion
-        // and absolute paths correctly.
-        let full_pattern = self
-            .security
-            .resolve_tool_path(pattern)
-            .to_string_lossy()
-            .to_string();
+        // Build full pattern from the path resolved above (tilde expansion and
+        // absolute paths handled by resolve_tool_path).
+        let full_pattern = resolved_pattern.to_string_lossy().to_string();
 
         let entries = match glob::glob(&full_pattern) {
             Ok(paths) => paths,
@@ -571,5 +577,299 @@ mod tests {
             "write-only root must not surface through glob_search even via a workspace symlink; got: {}",
             result.output
         );
+    }
+
+    // ── Patterns that leave the workspace without starting with '/' or '\' ──
+
+    /// Policy for an agent that may read outside the workspace (`workspace_only
+    /// = false`, nothing forbidden), so only the pattern gate keeps a search
+    /// inside the allowed roots.
+    fn open_filesystem_policy(
+        workspace: PathBuf,
+        read_only_roots: Vec<PathBuf>,
+    ) -> Arc<SecurityPolicy> {
+        Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace,
+            workspace_only: false,
+            forbidden_paths: Vec::new(),
+            allowed_roots_read_only: read_only_roots,
+            ..SecurityPolicy::default()
+        })
+    }
+
+    /// The tool as registered in production: rate limit and path guard around it.
+    fn production_stack(security: &Arc<SecurityPolicy>) -> impl Tool {
+        crate::wrappers::RateLimitedTool::new(
+            crate::wrappers::PathGuardedTool::new(
+                GlobSearchTool::new(security.clone()),
+                security.clone(),
+            ),
+            security.clone(),
+        )
+    }
+
+    /// Same lookup `~` uses in `zeroclaw_config::policy` (`HOME`; on Windows
+    /// `USERPROFILE` first).
+    fn home_for_tilde() -> PathBuf {
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME");
+        PathBuf::from(home.expect("home directory for `~` expansion"))
+    }
+
+    /// A directory under the home directory holding `secret.txt`, and the
+    /// `~/<dir>/*.txt` pattern that reaches it.
+    fn tilde_target() -> (TempDir, String) {
+        let dir = TempDir::new_in(home_for_tilde()).unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "s").unwrap();
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let pattern = format!("~/{name}/*.txt");
+        (dir, pattern)
+    }
+
+    fn assert_rejected_as_absolute(result: &ToolResult) {
+        assert!(
+            !result.success,
+            "must be rejected: {:?}",
+            result.output.as_str()
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Absolute paths are not allowed"),
+            "unexpected error: {:?}",
+            result.error
+        );
+        assert!(!result.output.contains("secret.txt"));
+    }
+
+    #[tokio::test]
+    async fn glob_search_rejects_tilde_pattern_outside_allowed_roots() {
+        let workspace = TempDir::new().unwrap();
+        let (_dir, pattern) = tilde_target();
+        let security = open_filesystem_policy(workspace.path().to_path_buf(), Vec::new());
+
+        let result = GlobSearchTool::new(security)
+            .execute(json!({ "pattern": pattern }))
+            .await
+            .unwrap();
+
+        assert_rejected_as_absolute(&result);
+    }
+
+    #[tokio::test]
+    async fn glob_search_rejects_tilde_pattern_for_full_autonomy_profile_in_production_stack() {
+        let workspace = TempDir::new().unwrap();
+        let (_dir, pattern) = tilde_target();
+        // `level = Full` turns `workspace_only` off whatever the profile says.
+        let risk = zeroclaw_config::schema::RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            workspace_only: true,
+            forbidden_paths: Vec::new(),
+            ..Default::default()
+        };
+        let security = Arc::new(SecurityPolicy::from_profiles(&risk, None, workspace.path()));
+        assert!(!security.workspace_only);
+
+        let result = production_stack(&security)
+            .execute(json!({ "pattern": pattern }))
+            .await
+            .unwrap();
+
+        assert_rejected_as_absolute(&result);
+    }
+
+    #[tokio::test]
+    async fn glob_search_lists_tilde_pattern_under_an_allowed_root() {
+        let workspace = TempDir::new().unwrap();
+        let (dir, pattern) = tilde_target();
+        let security = open_filesystem_policy(
+            workspace.path().to_path_buf(),
+            vec![dir.path().to_path_buf()],
+        );
+
+        let result = production_stack(&security)
+            .execute(json!({ "pattern": pattern }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(
+            result.output.contains("secret.txt"),
+            "a `~/` pattern under an allowed root must still be listed; got: {}",
+            result.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_search_treats_drive_letter_pattern_as_a_relative_name_on_unix() {
+        let workspace = TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("C:\\x\\a.txt"), "literal").unwrap();
+        let security = test_security(workspace.path().to_path_buf());
+
+        let result = GlobSearchTool::new(security)
+            .execute(json!({ "pattern": "C:\\x\\*.txt" }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.contains("C:\\x\\a.txt"), "{}", result.output);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn glob_search_rejects_drive_letter_patterns_outside_allowed_roots() {
+        let workspace = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "s").unwrap();
+        let backslash = outside.path().join("*.txt").display().to_string();
+        let slash = backslash.replace('\\', "/");
+        assert!(
+            backslash.as_bytes()[1] == b':' && backslash.as_bytes()[2] == b'\\',
+            "fixture must be a plain drive-letter path: {backslash}"
+        );
+        let security = open_filesystem_policy(workspace.path().to_path_buf(), Vec::new());
+
+        for pattern in [backslash, slash] {
+            let direct = GlobSearchTool::new(security.clone())
+                .execute(json!({ "pattern": pattern }))
+                .await
+                .unwrap();
+            assert_rejected_as_absolute(&direct);
+            let guarded = production_stack(&security)
+                .execute(json!({ "pattern": pattern }))
+                .await
+                .unwrap();
+            assert_rejected_as_absolute(&guarded);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn glob_search_rejects_drive_relative_pattern_outside_allowed_roots() {
+        // `C:name\*.txt` has no separator after the colon: Windows resolves it
+        // against the current directory of that drive, not the workspace.
+        let workspace = TempDir::new().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let outside = tempfile::Builder::new().tempdir_in(&cwd).unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "s").unwrap();
+        let name = outside
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let drive = cwd.display().to_string().chars().next().unwrap();
+        assert!(
+            drive.is_ascii_alphabetic(),
+            "fixture needs a drive-letter working directory: {cwd:?}"
+        );
+        let pattern = format!("{drive}:{name}\\*.txt");
+        let security = open_filesystem_policy(workspace.path().to_path_buf(), Vec::new());
+
+        let direct = GlobSearchTool::new(security.clone())
+            .execute(json!({ "pattern": pattern }))
+            .await
+            .unwrap();
+        assert_rejected_as_absolute(&direct);
+        let guarded = production_stack(&security)
+            .execute(json!({ "pattern": pattern }))
+            .await
+            .unwrap();
+        assert_rejected_as_absolute(&guarded);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn glob_search_lists_drive_letter_pattern_under_an_allowed_root() {
+        let workspace = TempDir::new().unwrap();
+        let shared = TempDir::new().unwrap();
+        std::fs::write(shared.path().join("index.txt"), "i").unwrap();
+        let pattern = shared.path().join("*.txt").display().to_string();
+        let security = open_filesystem_policy(
+            workspace.path().to_path_buf(),
+            vec![shared.path().to_path_buf()],
+        );
+
+        let result = production_stack(&security)
+            .execute(json!({ "pattern": pattern }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.contains("index.txt"), "{}", result.output);
+    }
+
+    #[tokio::test]
+    async fn glob_search_lists_tilde_pattern_into_the_workspace_itself() {
+        let workspace = TempDir::new_in(home_for_tilde()).unwrap();
+        std::fs::write(workspace.path().join("secret.txt"), "s").unwrap();
+        let name = workspace
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let security = open_filesystem_policy(workspace.path().to_path_buf(), Vec::new());
+
+        let result = GlobSearchTool::new(security)
+            .execute(json!({ "pattern": format!("~/{name}/*.txt") }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.contains("secret.txt"), "{}", result.output);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn glob_search_resolves_a_rooted_pattern_without_drive_against_the_workspace_drive() {
+        // `\dir\*.txt` has a root but no drive: Windows reads it as `<drive>:\dir`,
+        // where the drive is the workspace's.
+        let workspace = TempDir::new().unwrap();
+        let shared = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(shared.path().join("index.txt"), "i").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "s").unwrap();
+        let rooted = |dir: &std::path::Path| {
+            let full = dir.join("*.txt").display().to_string();
+            assert_eq!(
+                &full[1..3],
+                ":\\",
+                "fixture must be a plain drive path: {full}"
+            );
+            full[2..].to_string()
+        };
+        let security = open_filesystem_policy(
+            workspace.path().to_path_buf(),
+            vec![shared.path().to_path_buf()],
+        );
+
+        let under_root = GlobSearchTool::new(security.clone())
+            .execute(json!({ "pattern": rooted(shared.path()) }))
+            .await
+            .unwrap();
+        assert!(under_root.success, "{:?}", under_root.error);
+        assert!(
+            under_root.output.contains("index.txt"),
+            "{}",
+            under_root.output
+        );
+
+        let elsewhere = GlobSearchTool::new(security)
+            .execute(json!({ "pattern": rooted(outside.path()) }))
+            .await
+            .unwrap();
+        assert_rejected_as_absolute(&elsewhere);
     }
 }
