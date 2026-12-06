@@ -4927,7 +4927,6 @@ impl Chat {
                 self.add_session_requested = true;
             }
             Some(ChatTabAction::SwitchSession) => {
-                // A listing failure shows an empty picker, as before.
                 Self::open_pane_session_picker(&self.rpc, self.pane_kind, state).await;
             }
             Some(ChatTabAction::ToggleThoughts)
@@ -5076,31 +5075,31 @@ impl Chat {
         rpc: &RpcClient,
         pane_kind: PaneKind,
     ) -> Result<Vec<SessionEntry>, String> {
-        if pane_kind == PaneKind::Acp {
-            rpc.acp_session_list()
-                .await
-                .map(|list| list.sessions)
-                .map_err(|e| e.to_string())
+        let sessions = if pane_kind == PaneKind::Acp {
+            rpc.acp_session_list().await.map(|list| list.sessions)
         } else {
-            rpc.session_list(None)
-                .await
-                .map(|list| {
-                    list.sessions
-                        .into_iter()
-                        .filter(|s| s.channel_id.is_none())
-                        .collect()
-                })
-                .map_err(|e| e.to_string())
-        }
+            rpc.session_list(None).await.map(|list| {
+                list.sessions
+                    .into_iter()
+                    .filter(|s| s.channel_id.is_none())
+                    .collect()
+            })
+        };
+        sessions.map_err(|error| {
+            crate::i18n::t_args(
+                "zc-chat-load-session-list-error",
+                &[("error", &error.to_string())],
+            )
+        })
     }
 
     /// Open the session picker over this pane's saved sessions (Ctrl+S and
-    /// bare `/load-session`). A listing failure shows an empty picker.
+    /// bare `/load-session`).
     async fn open_pane_session_picker(rpc: &RpcClient, pane_kind: PaneKind, state: &mut ChatState) {
-        let sessions = Self::list_pane_sessions(rpc, pane_kind)
-            .await
-            .unwrap_or_default();
-        state.open_session_list(sessions);
+        match Self::list_pane_sessions(rpc, pane_kind).await {
+            Ok(sessions) => state.open_session_list(sessions),
+            Err(error) => state.set_info_notice(error),
+        }
     }
 
     /// `/load-session <query>`: resolve `query` against this pane's store and
@@ -5117,10 +5116,7 @@ impl Chat {
         let sessions = match listed {
             Ok(sessions) => sessions,
             Err(error) => {
-                state.set_info_notice(crate::i18n::t_args(
-                    "zc-chat-load-session-list-error",
-                    &[("error", &error)],
-                ));
+                state.set_info_notice(error);
                 return;
             }
         };
@@ -12835,6 +12831,7 @@ impl ChatState {
 
     /// Open the session picker over `sessions`, selecting the first row.
     fn open_session_list(&mut self, sessions: Vec<SessionEntry>) {
+        self.clear_info_notice();
         let mut list_state = ListState::default();
         if !sessions.is_empty() {
             list_state.select(Some(0));
@@ -26405,6 +26402,72 @@ mod tests {
             rx.try_recv().is_err(),
             "switching must not cancel/close the old session"
         );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn saved_sessions_distinguish_list_errors_from_an_empty_store() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let mut term = key_term();
+        for (kind, method) in [
+            (PaneKind::Chat, method::SESSION_LIST),
+            (PaneKind::Acp, method::SESSION_LIST_ACP),
+        ] {
+            for command in [false, true] {
+                let (tx, mut rx) = mpsc::channel(2);
+                let rpc = Arc::new(RpcOutbound::new(tx));
+                let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+                let mut chat = Chat::new(client, kind);
+                chat.phase = ChatPhase::Active(Box::new(state()));
+                for failure in [true, false] {
+                    let key = if command {
+                        for c in "/load-session".chars() {
+                            chat.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut term)
+                                .await;
+                        }
+                        KeyEvent::from(KeyCode::Enter)
+                    } else {
+                        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+                    };
+                    tokio::join!(chat.handle_key(key, &mut term), async {
+                        let request = next_rpc_request(&mut rx, "list saved sessions").await;
+                        assert_eq!(request["method"], method);
+                        if failure {
+                            respond_err(&rpc, &request, -32000, "store is temporarily unavailable");
+                        } else {
+                            respond_ok(&rpc, &request, serde_json::json!({"sessions": []}));
+                        }
+                    });
+                    assert_eq!(chat.current_session_id(), Some("sess-1"));
+                    assert!(rx.try_recv().is_err());
+                    let state = active_state(&mut chat);
+                    if failure {
+                        assert!(matches!(state.session_overlay, SessionOverlay::None));
+                        let notice = &state
+                            .info_message
+                            .as_ref()
+                            .expect("listing error notice")
+                            .text;
+                        assert!(notice.starts_with("Failed to list saved sessions:"));
+                        assert!(notice.contains("store is temporarily unavailable"));
+                    } else {
+                        assert!(matches!(
+                            &state.session_overlay,
+                            SessionOverlay::List { sessions, .. } if sessions.is_empty()
+                        ));
+                        assert!(
+                            state.info_message.is_none(),
+                            "success clears the stale error"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // This test intentionally holds the process-global keymap test guard while
