@@ -618,6 +618,15 @@ pub fn run(args: Vec<String>) -> i32 {
             runtime.block_on(async {
                 if args.first().is_some_and(|arg| arg == "--supervise-master") {
                     ensure!(
+                        std::env::args_os()
+                            .next()
+                            .and_then(|path| PathBuf::from(path)
+                                .file_name()
+                                .map(|name| name.to_owned()))
+                            .is_some_and(|name| name != "ssh"),
+                        "supervisor unavailable through ssh wrapper"
+                    );
+                    ensure!(
                         args.len() > 5
                             && args[1] == "/usr/bin/setpriv"
                             && args[2] == "--pdeathsig"
