@@ -1016,6 +1016,7 @@ cli-plugin-channel-bind-hint-egress = パッケージ '{$name}' はチャネル�
 cli-plugin-not-found = プラグイン '{$name}' が見つかりません。
 cli-plugin-legacy-detected = 注意: レガシーな場所 ({$path}) にあるプラグインはエージェントに読み込まれません。`zeroclaw plugin migrate` を実行して {$target} に移動してください。
 cli-plugin-migrated = {$count} 個のプラグインを {$path} から {$target} に移動しました。
+cli-plugin-migrate-skipped = {$path} からの {$name} をスキップしました: {$target} には同名のパッケージ {$name} が既に存在します。
 cli-plugin-migrate-none = 移行する項目はありません。
 cli-plugin-install-already-installed = インストールに失敗しました: '{$name}' は既にインストールされており、インストールがパッケージを置き換えることはありません。次のコマンドで更新してください: {$command}
 cli-plugin-list-displaced = 注意: 中断された更新により '{$name}' が退避されたままのため、読み込まれていません。`{$command}` を実行すると元に戻してレジストリから更新し、`{$local}` を実行すると元に戻してパッケージディレクトリから更新します。

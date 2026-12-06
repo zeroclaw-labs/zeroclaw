@@ -1021,6 +1021,7 @@ cli-plugin-channel-bind-hint-egress = Le paquet « {$name} » fournit un canal, 
 cli-plugin-not-found = Plugin « {$name} » introuvable.
 cli-plugin-legacy-detected = Remarque : les plugins situés à un emplacement hérité ({$path}) ne sont pas chargés par l'agent. Exécutez `zeroclaw plugin migrate` pour les déplacer vers {$target}.
 cli-plugin-migrated = {$count} plugin(s) déplacé(s) de {$path} vers {$target}.
+cli-plugin-migrate-skipped = {$name} ignoré depuis {$path} : un paquet nommé {$name} existe déjà dans {$target}.
 cli-plugin-migrate-none = Rien à migrer.
 cli-plugin-install-already-installed = échec de l'installation : '{$name}' est déjà installé, et l'installation ne remplace jamais un paquet. Mettez-le à jour avec : {$command}
 cli-plugin-list-displaced = Remarque : une mise à jour interrompue a laissé '{$name}' déplacé, il n'est donc pas chargé. Exécutez `{$command}` pour le remettre en place et le mettre à jour depuis le registre, ou `{$local}` pour le remettre en place et le mettre à jour depuis un répertoire de paquet.

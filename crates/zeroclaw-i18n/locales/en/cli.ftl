@@ -1193,6 +1193,7 @@ cli-plugin-channel-bind-hint-egress = Package '{$name}' provides a channel, and 
 cli-plugin-not-found = Plugin '{$name}' not found.
 cli-plugin-legacy-detected = Note: plugins in a legacy location ({$path}) are not loaded by the agent — run `zeroclaw plugin migrate` to move them into {$target}.
 cli-plugin-migrated = Moved {$count} plugin(s) from {$path} to {$target}.
+cli-plugin-migrate-skipped = Skipped {$name} from {$path}: a package named {$name} already exists in {$target}.
 cli-plugin-migrate-none = Nothing to migrate.
 cli-plugin-install-already-installed = install failed: '{$name}' is already installed, and install never replaces a package. Update it with: {$command}
 cli-plugin-list-displaced = Note: an interrupted update left '{$name}' displaced, so it is not loaded. Run `{$command}` to put it back and update it from the registry, or `{$local}` to put it back and update it from a package directory instead.

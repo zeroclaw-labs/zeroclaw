@@ -14382,15 +14382,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let target_str = target.display().to_string();
                 let legacy_dirs = crate::config::schema::legacy_plugin_dirs_with_entries(&config);
                 let mut total = 0usize;
+                let mut skipped = 0usize;
                 for legacy in &legacy_dirs {
-                    let moved = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
-                    if moved > 0 {
+                    let report = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
+                    if report.moved > 0 {
                         println!(
                             "{}",
                             ta(
                                 "cli-plugin-migrated",
                                 &[
-                                    ("count", &moved.to_string()),
+                                    ("count", &report.moved.to_string()),
                                     ("path", &legacy.display().to_string()),
                                     ("target", &target_str),
                                 ],
@@ -14398,9 +14399,27 @@ Add pricing to the active provider profile or supply a catalog entry."
                             )
                         );
                     }
-                    total += moved;
+                    for name in &report.skipped {
+                        println!(
+                            "{}",
+                            ta(
+                                "cli-plugin-migrate-skipped",
+                                &[
+                                    ("name", name),
+                                    ("path", &legacy.display().to_string()),
+                                    ("target", &target_str),
+                                ],
+                                format!(
+                                    "Skipped {name} from {}: a package named {name} already exists in {target_str}.",
+                                    legacy.display()
+                                ),
+                            )
+                        );
+                    }
+                    skipped += report.skipped.len();
+                    total += report.moved;
                 }
-                if total == 0 {
+                if total == 0 && skipped == 0 {
                     println!("{}", t("cli-plugin-migrate-none", "Nothing to migrate."));
                 }
                 Ok(())

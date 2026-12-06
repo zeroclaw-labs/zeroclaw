@@ -1017,6 +1017,7 @@ cli-plugin-channel-bind-hint-egress = 软件包“{$name}”提供渠道，且�
 cli-plugin-not-found = 未找到插件“{$name}”。
 cli-plugin-legacy-detected = 注意：位于旧位置（{$path}）的插件未被代理加载。请运行 `zeroclaw plugin migrate` 将其移动到 {$target}。
 cli-plugin-migrated = 已将 {$count} 个插件从 {$path} 移动到 {$target}。
+cli-plugin-migrate-skipped = 已跳过来自 {$path} 的 {$name}：{$target} 中已存在名为 {$name} 的包。
 cli-plugin-migrate-none = 没有需要迁移的内容。
 cli-plugin-install-already-installed = 安装失败：'{$name}' 已安装，且安装绝不会替换软件包。请使用以下命令更新它：{$command}
 cli-plugin-list-displaced = 注意：一次中断的更新使 '{$name}' 处于移出状态，因此未被加载。运行 `{$command}` 可将其恢复并从注册表更新，运行 `{$local}` 可将其恢复并从软件包目录更新。
