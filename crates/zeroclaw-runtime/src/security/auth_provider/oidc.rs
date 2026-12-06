@@ -817,15 +817,32 @@ impl OidcAuthProvider {
         }
         // RFC 7662's active flag alone does not bind the result to the API
         // bearer purpose or to this daemon. Require both from the authority.
-        if !claims
-            .token_type
-            .as_deref()
-            .is_some_and(|token_type| token_type.eq_ignore_ascii_case("Bearer"))
-            || !audience_matches(claims.aud.as_ref(), &self.config.audience)
-        {
+        let bearer_purpose = match claims.token_type.as_deref() {
+            Some(token_type) => token_type.eq_ignore_ascii_case("Bearer"),
+            None => self.untyped_introspection_is_own_login_token(&claims),
+        };
+        if !bearer_purpose || !audience_matches(claims.aud.as_ref(), &self.config.audience) {
             return deny(DenyReason::BadCredential);
         }
         self.claims_to_identity(&claims, raw, VerifiedVia::Introspection)
+    }
+
+    /// Issuers built on fosite (Pocket ID) never write `token_type` in
+    /// their introspection answers. Its absence is accepted only for an
+    /// interactive client's own login token: `aud` is exactly the configured
+    /// audience, the answer's `client_id` is that same client, and that
+    /// client is declared in `interactive_clients`. The answer comes from an
+    /// introspection call authenticated as this client, which such issuers
+    /// only answer for tokens issued to it; refresh tokens are not issued
+    /// unless the entry requests `offline_access`.
+    fn untyped_introspection_is_own_login_token(&self, claims: &Claims) -> bool {
+        let audience = self.config.audience.as_str();
+        self.config
+            .interactive_clients
+            .iter()
+            .any(|client| client == audience)
+            && claims.client_id.as_deref() == Some(audience)
+            && audience_is_exactly(claims.aud.as_ref(), audience)
     }
 
     /// The operator's declaration for a verified client, if any.
@@ -3430,6 +3447,54 @@ mod tests {
             assert_eq!(
                 request.body,
                 b"token=opaque-token&token_type_hint=access_token"
+            );
+            idp.server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn untyped_introspection_accepted_only_for_own_interactive_login_token() {
+        // fosite-based issuers (Pocket ID) omit token_type; the answer is
+        // accepted only when aud is exactly the configured audience, which is
+        // also the answer's client_id and a declared interactive client.
+        for (aud, client_id, interactive, allowed) in [
+            (serde_json::json!(["zeroclaw"]), "zeroclaw", true, true),
+            (serde_json::json!("zeroclaw"), "zeroclaw", true, true),
+            (serde_json::json!(["zeroclaw"]), "zeroclaw", false, false),
+            (serde_json::json!(["zeroclaw"]), "other-client", true, false),
+            (
+                serde_json::json!(["zeroclaw", "other"]),
+                "zeroclaw",
+                true,
+                false,
+            ),
+            (serde_json::json!(["other"]), "zeroclaw", true, false),
+        ] {
+            let idp = start_idp().await;
+            Mock::given(method("POST"))
+                .and(path("/introspect"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "active": true,
+                    "sub": "bob",
+                    "aud": aud,
+                    "exp": now_unix() + 600,
+                    "client_id": client_id,
+                    "realm_access": {"roles": ["ops"]},
+                })))
+                .expect(1)
+                .mount(&idp.server)
+                .await;
+            let mut config = idp.config(OidcValidation::Introspection);
+            config.interactive_clients = if interactive {
+                vec!["zeroclaw".into()]
+            } else {
+                vec!["zerocode-cli".into()]
+            };
+            let provider = OidcAuthProvider::new("test", config).unwrap();
+            assert_eq!(
+                provider.verify(&bearer("opaque-token")).await.is_allowed(),
+                allowed,
+                "aud={aud}, client_id={client_id}, interactive={interactive}"
             );
             idp.server.verify().await;
         }
