@@ -1841,6 +1841,7 @@ tool-shell-ssh-broker-sandbox-unsupported = Sandboxed shell execution is unavail
 
 rpc-scoped-credentials-managed = Use the operator credential-management API to change credential records; no RPC configuration change was saved.
 
+
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly

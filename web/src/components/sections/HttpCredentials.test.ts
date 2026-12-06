@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createElement, act } from 'react';
+import { Window } from 'happy-dom';
+import { createJiti } from 'jiti';
+
+test('unreadable aliases offer confirmed deletion without hiding healthy credentials', async () => {
+  const dom = new Window();
+  const keys = ['window', 'document', 'localStorage', 'IS_REACT_ACT_ENVIRONMENT', 'fetch'] as const;
+  const previous = keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  Object.assign(globalThis, { window: dom, document: dom.document, localStorage: dom.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
+  dom.localStorage.setItem('zeroclaw_lang', 'en');
+  const mutations: unknown[] = [];
+  let unavailable = ['BROKEN'];
+  globalThis.fetch = async (_input, init) => {
+    if (init?.method === 'POST') {
+      mutations.push(JSON.parse(String(init.body)));
+      unavailable = [];
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ encryption_enabled: true, credentials: [
+      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_allowed: false },
+    ], unavailable_credentials: unavailable });
+  };
+  const { createRoot } = await import('react-dom/client');
+  const jiti = createJiti(import.meta.url, { jsx: { runtime: 'automatic' }, tsconfigPaths: true });
+  const { default: HttpCredentials } = await jiti.import<typeof import('./HttpCredentials.tsx')>('./HttpCredentials.tsx');
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(createElement(HttpCredentials, { kind: 'api_key' })); });
+    assert.match(container.textContent ?? '', /HEALTHY/);
+    const broken = Array.from(container.querySelectorAll('div')).find((el) => el.querySelector('p')?.textContent === 'BROKEN')!;
+    assert.ok(broken);
+    assert.equal(broken.querySelectorAll('button').length, 1);
+    assert.match(broken.textContent ?? '', /cannot be read/);
+    await act(async () => { broken.querySelector('button')!.click(); });
+    assert.deepEqual(mutations, [], 'opening confirmation must not delete');
+    const buttons = Array.from(container.querySelectorAll('button'));
+    const deleteButtons = buttons.filter((button) => button.textContent === 'Delete');
+    const confirm = deleteButtons[deleteButtons.length - 1]!;
+    await act(async () => { confirm.click(); });
+    assert.deepEqual(mutations, [{ name: 'BROKEN', operation: 'delete' }]);
+    assert.doesNotMatch(container.textContent ?? '', /BROKEN/);
+    assert.match(container.textContent ?? '', /HEALTHY/);
+  } finally {
+    await act(async () => { root.unmount(); });
+    await dom.happyDOM.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});

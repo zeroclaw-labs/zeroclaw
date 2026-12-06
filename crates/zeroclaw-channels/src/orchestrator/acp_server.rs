@@ -8781,6 +8781,110 @@ mod tests {
         );
     }
 
+    /// `(content, created_at)` of a session's `acp_messages` rows in id order,
+    /// read straight from the database file: no store reader exposes the time.
+    fn acp_message_times(workspace: &std::path::Path, session_uuid: &str) -> Vec<(String, String)> {
+        let conn =
+            rusqlite::Connection::open(workspace.join("sessions").join("acp-sessions.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.content, m.created_at
+                   FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
+                  WHERE s.session_uuid = ?1 ORDER BY m.id",
+            )
+            .unwrap();
+        stmt.query_map([session_uuid], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_load_restore_trim_keeps_created_at_of_the_retained_rows() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
+        let session_id = "session-load-restore-trim-times";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        let over_cap = vec![
+            ConversationMessage::Chat(ChatMessage::user("turn one request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn one answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn two request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn two answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn three request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn three answer")),
+        ];
+        store
+            .replace_messages_and_breadcrumb(session_id, &over_cap, false)
+            .unwrap();
+        let before = acp_message_times(cwd.path(), session_id);
+        assert_eq!(before.len(), 6);
+
+        let mut config = make_test_config(cwd.path());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .max_history_messages = Some(2);
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": session_id}))
+            .await
+            .expect("session/load must succeed");
+
+        let after = acp_message_times(cwd.path(), session_id);
+        let time_of = |rows: &[(String, String)], text: &str| {
+            rows.iter()
+                .find(|(content, _)| content == text)
+                .map(|(_, created_at)| created_at.clone())
+        };
+        for text in [
+            "turn two request",
+            "turn two answer",
+            "turn three request",
+            "turn three answer",
+        ] {
+            assert!(
+                time_of(&after, text).is_some(),
+                "{text} must survive the trim: {after:?}"
+            );
+            assert_eq!(
+                time_of(&after, text),
+                time_of(&before, text),
+                "{text} keeps the time it was first persisted"
+            );
+        }
+        assert!(
+            time_of(&after, "turn one request").is_none(),
+            "the trimmed turn is gone: {after:?}"
+        );
+        // The breadcrumb row is new: stamped when the trim happened.
+        assert_eq!(
+            after.len(),
+            5,
+            "breadcrumb plus two retained turns: {after:?}"
+        );
+        assert!(
+            !after[0].0.starts_with("turn "),
+            "the first row is the breadcrumb: {after:?}"
+        );
+        assert!(
+            after[0].1 > before[5].1,
+            "the breadcrumb is stamped after every row that already existed: {after:?}"
+        );
+    }
+
     #[tokio::test]
     async fn session_resume_persists_a_restore_time_trim_before_going_live() {
         // Same contract as `session_load_persists_a_restore_time_trim_before_going_live`
