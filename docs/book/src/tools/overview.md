@@ -361,3 +361,11 @@ Authorization `Token` records require a binary supporting that scheme. Before
 rolling back to an older binary, revoke and delete Token aliases or explicitly
 replace them with a supported scheme. An older binary cannot interpret the Token
 record; retain a compatible encrypted configuration backup for rollback.
+
+Vault provisioning requires the off-by-default `vault-writers` build feature.
+Provider I/O runs outside the configuration writer lock. Before publishing the
+local result, the gateway rechecks the accepted revision and write authority.
+A provider success followed by a concurrent configuration change or local save
+failure returns a partial-outcome response (424): verify the remote resource and
+relink it; do not repeat creation blindly. Cross-origin rotation of an existing
+vault reference is refused; revoke it and provision a separate reference instead.
