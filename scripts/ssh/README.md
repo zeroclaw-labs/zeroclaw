@@ -92,3 +92,11 @@ owner live outside the transitional runtime crate. The small turn-entry and
 shell-environment wiring requires maintainer ownership review, including any
 bounded holding-crate exception required before merge. This proposal does not
 grant itself such an exception or introduce a second task scheduler.
+
+The PATH wrapper must be a symlink to `zeroclaw-ssh-task`. OpenSSH child
+processes receive a PATH excluding that wrapper directory, so `ProxyCommand ssh`
+uses the system OpenSSH instead of recursively calling the task helper.
+With `ZEROCLAW_SSH_TASK_HELPER` set, each turn starts the helper and may wait up
+to five seconds for readiness even when no SSH command is used. OS-sandboxed
+shell, coding CLI and Git launches are refused daemon-wide while this opt-in is
+set, including launches outside the broker-owning turn; they never run unwrapped.
