@@ -395,11 +395,10 @@ export function AgentProvider({
     const persisted = loadChatHistory(sessionId);
     return persisted.length > 0 ? persistedToUiMessages(persisted) : [];
   });
-  // Session whose transcript has finished hydrating into `messages`. Null until
-  // the first hydration lands, and never equal to `sessionId` while a switch is
-  // in flight — which is what stops the mirror effect below from writing one
-  // conversation's transcript under another conversation's key.
-  const [hydratedSessionId, setHydratedSessionId] = useState<string | null>(null);
+  const [hydratedTranscript, setHydratedTranscript] = useState<{
+    sessionId: string;
+    version: number;
+  } | null>(null);
   // Whether the gateway stores transcripts, as reported by the hydration fetch.
   // Null until the first answer. When false there is no server-side record of a
   // conversation, so switching away from one strands it — the picker uses this
@@ -432,6 +431,10 @@ export function AgentProvider({
   // Bumped to reload the transcript after a socket that closed mid-turn opens
   // again: the turn may have finished on the server while no socket listened.
   const [transcriptVersion, setTranscriptVersion] = useState(0);
+  // A switch or reload makes the old transcript unavailable in the same
+  // render. The composer and storage mirror must wait for the new load.
+  const hydrated = hydratedTranscript?.sessionId === sessionId
+    && hydratedTranscript.version === transcriptVersion;
   const resyncOnOpenRef = useRef(false);
   const replayedCompletionRef = useRef<ReplayedCompletion | null>(null);
   // Set while the page shows a turn that runs on the gateway but streams to
@@ -620,15 +623,15 @@ export function AgentProvider({
     const sessionStartsAtRequest = sessionStartsRef.current;
     let cancelled = false;
     // This conversation's browser copy, read before the mirror effect can
-    // overwrite it: the mirror stays idle until `hydratedSessionId` matches
-    // `sid`. Unlike `messages`, which a session switch has just emptied, it
-    // still holds a prompt the gateway has not committed yet.
+    // overwrite it: the mirror stays idle until this load finishes. Unlike
+    // `messages`, which a session switch has just emptied, it still holds a
+    // prompt the gateway has not committed yet.
     const browserCopy = persistedToUiMessages(loadChatHistory(sid));
 
     // Nothing to load: the conversation lives only as long as its socket.
     if (perSocket) {
       setSessionPersistence(false);
-      setHydratedSessionId(sid);
+      setHydratedTranscript({ sessionId: sid, version: transcriptVersion });
       return;
     }
 
@@ -636,7 +639,7 @@ export function AgentProvider({
     // hydration starts unknown and only an affirmative gateway response opens
     // the transition actions.
     setSessionPersistence(null);
-    setHydratedSessionId(null);
+    setHydratedTranscript(null);
     hydrationFailedRef.current = null;
     if (pendingStartedOverRef.current !== sid) pendingStartedOverRef.current = null;
     const watch = new AbortController();
@@ -786,7 +789,7 @@ export function AgentProvider({
       } finally {
         if (pendingTurnCheckRef.current === watch) pendingTurnCheckRef.current = null;
         if (reloadTurnCheckRef.current?.watch === watch) reloadTurnCheckRef.current = null;
-        if (!cancelled) setHydratedSessionId(sid);
+        if (!cancelled) setHydratedTranscript({ sessionId: sid, version: transcriptVersion });
       }
 
       if (!watching) return;
@@ -824,9 +827,9 @@ export function AgentProvider({
 
   // Mirror transcript to localStorage (bounded); server remains source of truth when persistence is on
   useEffect(() => {
-    if (hydratedSessionId !== sessionId || !keepsLocalTranscripts()) return;
+    if (!hydrated || !keepsLocalTranscripts()) return;
     saveChatHistory(sessionId, uiMessagesToPersisted(messages));
-  }, [messages, hydratedSessionId, sessionId]);
+  }, [messages, hydrated, sessionId]);
 
   // Auto-clear a pending approval when its timeout elapses on the backend.
   // The gateway auto-denies after `timeout_secs`; without this effect the
@@ -968,7 +971,6 @@ export function AgentProvider({
             content: outcome?.kind === 'commit' ? outcome.content : '',
             thinking: outcome?.kind === 'commit' ? outcome.thinking : undefined,
           };
-          setHydratedSessionId(null);
           setTranscriptVersion((version) => version + 1);
         } else if (outcome?.kind === 'commit') {
           // `commit` includes reasoning-only turns: empty content but present
@@ -1786,7 +1788,7 @@ export function AgentProvider({
     // A -> B -> A before B's fetch lands would leave the marker on A while
     // `messages` is empty, and the mirror effect would write that empty
     // transcript over A's cache — the only copy when persistence is off.
-    setHydratedSessionId(null);
+    setHydratedTranscript(null);
     setSessionPersistence(null);
     setConnected(false);
     // Async delete/model operations consult these refs before React commits
@@ -2018,7 +2020,7 @@ export function AgentProvider({
     deleteMessage,
     clearAllMessages,
     sessionId,
-    hydrated: hydratedSessionId === sessionId,
+    hydrated,
     sessionPersistence,
     reservedSessionIds: reservedSessionIds ?? NO_RESERVED_SESSIONS,
     startNewSession,
