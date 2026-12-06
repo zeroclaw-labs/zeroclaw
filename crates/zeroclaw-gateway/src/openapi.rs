@@ -330,7 +330,7 @@ pub fn build_spec() -> serde_json::Value {
                         "type": "object",
                         "required": ["expected_revision"],
                         "properties": {
-                            "expected_revision": {"type": "string", "description": "Use the permission_revision from GET. Required when replacing http_origins, browser.origins, destinations, or ssh_profiles. A missing required or stale revision returns 409."},
+                            "expected_revision": {"type": "string", "description": "Use the permission_revision from GET. Required for every permission mutation, including legacy http_allowed and browser.origin forms. A missing or stale revision returns 409."},
                             "http_allowed": {"type": "boolean"},
                             "http_origins": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
                             "browser": {

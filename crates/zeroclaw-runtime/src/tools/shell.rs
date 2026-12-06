@@ -331,7 +331,7 @@ impl Tool for ShellTool {
                 let request: ManagedSshRequest = serde_json::from_value(ssh.clone())?;
                 let result = async {
                     anyhow::ensure!(
-                        self.sandbox.name() == "none",
+                        self.sandbox.name() == "none" && self.runtime.name() == "native",
                         "Managed SSH is unavailable in this sandbox"
                     );
                     self.security

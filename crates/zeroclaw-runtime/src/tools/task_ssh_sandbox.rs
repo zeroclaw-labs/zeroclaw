@@ -82,8 +82,6 @@ mod tests {
             Some(zeroclaw_tools::task_ssh::SshTask {
                 id: "synthetic-task".into(),
                 state_dir: "synthetic-state".into(),
-                #[cfg(feature = "portable-ssh")]
-                portable: None,
             }),
             async {
                 assert_eq!(

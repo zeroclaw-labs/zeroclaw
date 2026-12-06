@@ -9308,6 +9308,13 @@ pub struct BrowserConfig {
     /// unless a risk profile lists it explicitly.
     #[serde(default)]
     pub automation_enabled: bool,
+    /// Experimental catalog submission in a private task-owned managed browser.
+    /// Disabled independently of origin grants. Keep disabled for real credentials
+    /// pending the RFC and independent managed-browser acceptance.
+    /// Read from the catalog config on each submission, including after lookup.
+    #[serde(default)]
+    #[credential_class = "public_value"]
+    pub credential_submission_enabled: bool,
     /// Allowed domains for `browser_open` (exact or subdomain match)
     #[serde(default = "default_browser_allowed_domains")]
     pub allowed_domains: Vec<String>,
@@ -9385,6 +9392,7 @@ impl Default for BrowserConfig {
         Self {
             enabled: true,
             automation_enabled: false,
+            credential_submission_enabled: false,
             allowed_domains: vec!["*".into()],
             session_name: None,
             backend: default_browser_backend(),
@@ -40409,6 +40417,7 @@ default_temperature = 0.7
         let b = BrowserConfig {
             enabled: true,
             automation_enabled: true,
+            credential_submission_enabled: true,
             allowed_domains: vec!["example.com".into(), "docs.example.com".into()],
             session_name: None,
             backend: "auto".into(),
@@ -40432,6 +40441,7 @@ default_temperature = 0.7
         let parsed: BrowserConfig = toml::from_str(&toml_str).unwrap();
         assert!(parsed.enabled);
         assert!(parsed.automation_enabled);
+        assert!(parsed.credential_submission_enabled);
         assert_eq!(parsed.allowed_domains.len(), 2);
         assert_eq!(parsed.allowed_domains[0], "example.com");
         assert_eq!(parsed.backend, "auto");

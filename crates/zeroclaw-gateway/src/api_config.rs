@@ -1399,6 +1399,10 @@ fn validate_ssh_profiles(
     let mut destinations = std::collections::HashSet::new();
     for profile in profiles {
         profile.validate()?;
+        anyhow::ensure!(
+            matches!(&profile.authentication, SshAuthentication::Portable { .. }),
+            "Only portable SSH authentication profiles are supported"
+        );
         let dest = &profile.destination;
         anyhow::ensure!(
             destinations.insert((dest.host.to_ascii_lowercase(), dest.port, &dest.username)),

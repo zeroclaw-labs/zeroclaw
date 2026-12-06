@@ -1,5 +1,3 @@
-#[path = "task_ssh_factors.rs"]
-mod factors;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,13 +25,6 @@ use zeroclaw_config::{
 const SSH: &str = "/usr/bin/ssh";
 const FOREGROUND: [&str; 2] = ["-o", "ForkAfterAuthentication=no"];
 const FRAME_LIMIT: u64 = 16_384;
-
-const PAM_STEP_KEYS: [&str; 3] = [
-    "tool-native-ssh-pam-step-one",
-    "tool-native-ssh-pam-step-two",
-    "tool-native-ssh-pam-step-three",
-];
-const LEASE_ERROR_KEYS: [&str; 2] = ["tool-native-ssh-credential", "tool-native-ssh-connection"];
 
 fn message(key: &str) -> String {
     crate::i18n::get_required_tool_string(key)
@@ -168,68 +159,27 @@ fn record_at(
         .context("missing encrypted credential")?;
     let decoded = SecretStore::new(root, true).decrypt(stored)?;
     let record: ScopedHttpCredential = serde_json::from_str(&decoded)?;
-    ensure_scope(&record, effective)?;
-    enforce_selected_profile(&record, alias, effective)?;
-    let ScopedHttpAuth::SshKey { private_key, .. } = record.auth else {
+    let ScopedHttpAuth::SshKey {
+        private_key,
+        destinations,
+    } = record.auth
+    else {
         anyhow::bail!("wrong credential kind");
     };
+    let get = |key| ssh_setting(effective, key);
+    let port = get("port").and_then(|port| port.parse::<u16>().ok());
+    ensure!(
+        destinations.iter().any(|entry| get("hostname")
+            .is_some_and(|host| entry.host.eq_ignore_ascii_case(host))
+            && port == Some(entry.port)
+            && get("user") == Some(entry.username.as_str())),
+        "destination denied"
+    );
     Ok((
         format!("{:x}", Sha256::digest(stored)),
         record.source,
         private_key,
     ))
-}
-
-// Existing key records may predate named profiles. Once an operator
-// configures profiles for an alias, that alias must follow the exact profile.
-fn enforce_selected_profile(
-    record: &ScopedHttpCredential,
-    alias: &str,
-    effective: &str,
-) -> Result<()> {
-    use zeroclaw_config::ssh_auth_profile::SshAuthentication;
-
-    if record.ssh_profiles.is_empty() {
-        return Ok(());
-    }
-    let host = ssh_setting(effective, "hostname").context("missing effective hostname")?;
-    let port = ssh_setting(effective, "port")
-        .context("missing effective port")?
-        .parse::<u16>()?;
-    let username = ssh_setting(effective, "user").context("missing effective user")?;
-    let mut profiles = record
-        .ssh_profiles
-        .iter()
-        .filter(|profile| profile.destination.matches(host, port, username));
-    let profile = profiles
-        .next()
-        .context("No matching SSH authentication profile")?;
-    ensure!(
-        profiles.next().is_none(),
-        "Ambiguous SSH authentication profiles"
-    );
-    profile.validate()?;
-    match &profile.authentication {
-        SshAuthentication::PublicKey { key_alias } if key_alias == alias => Ok(()),
-        _ => anyhow::bail!("SSH authentication mode is unavailable"),
-    }
-}
-
-fn ensure_scope(record: &ScopedHttpCredential, effective: &str) -> Result<()> {
-    let host = ssh_setting(effective, "hostname").context("missing effective hostname")?;
-    let port = ssh_setting(effective, "port")
-        .context("missing effective port")?
-        .parse::<u16>()?;
-    let user = ssh_setting(effective, "user").context("missing effective user")?;
-    ensure!(
-        record.ssh_grants().is_some_and(|grants| {
-            grants
-                .iter()
-                .any(|destination| destination.matches(host, port, user))
-        }),
-        "destination denied"
-    );
-    Ok(())
 }
 
 fn ssh_setting<'a>(effective: &'a str, key: &str) -> Option<&'a str> {
@@ -458,6 +408,7 @@ async fn signer(
     source: ScopedCredentialSource,
     value: String,
     effective: &str,
+    recheck: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Child> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let loader_args = signer_loader_args(effective, home.as_deref())?;
@@ -473,6 +424,8 @@ async fn signer(
         }
         _ => anyhow::bail!("unsupported SSH credential source"),
     };
+    // Vault resolution may have waited across a catalog revocation.
+    recheck()?;
     let key = std::str::from_utf8(&bytes)?.trim_end();
     ensure!(
         bytes.len() as u64 <= FRAME_LIMIT
@@ -536,13 +489,13 @@ async fn open(
     host: &str,
     credential: Option<(ScopedCredentialSource, String)>,
     effective: &str,
-    factors: Option<&factors::Factors>,
+    recheck: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<OwnedMaster> {
     require_unused_socket(path)?;
     require_unused_socket(&path.with_extension("agent"))?;
     let socket = SocketPath(path.with_extension("agent"));
     let mut agent = if let Some((source, value)) = credential {
-        Some(signer(&socket.0, source, value, effective).await?)
+        Some(signer(&socket.0, source, value, effective, recheck).await?)
     } else {
         None
     };
@@ -557,11 +510,7 @@ async fn open(
             "-o",
             "ControlPersist=no",
             "-o",
-            if factors.is_some() {
-                "BatchMode=no"
-            } else {
-                "BatchMode=yes"
-            },
+            "BatchMode=yes",
             "-o",
             "ForwardAgent=no",
             "-o",
@@ -586,64 +535,12 @@ async fn open(
             "PreferredAuthentications=publickey",
         ]);
     }
-    let challenge_socket = path.with_extension("ask");
-    let listener = if let Some(factors) = factors {
-        require_unused_socket(&challenge_socket)?;
-        let listener = UnixListener::bind(&challenge_socket)?;
-        let cleanup = SocketPath(challenge_socket);
-        let use_pam = matches!(
-            factors.profile.authentication,
-            zeroclaw_config::ssh_auth_profile::SshAuthentication::Pam { .. }
-        );
-        command
-            .args([
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "-o",
-                "UpdateHostKeys=no",
-                "-o",
-                "NumberOfPasswordPrompts=1",
-                "-o",
-                "PubkeyAuthentication=no",
-                "-o",
-                "ClearAllForwardings=yes",
-                "-o",
-                "PermitLocalCommand=no",
-                "-o",
-                "ProxyCommand=none",
-                "-o",
-                "ProxyJump=none",
-                "-o",
-                "ForwardX11=no",
-                "-o",
-                if use_pam {
-                    "PreferredAuthentications=keyboard-interactive"
-                } else {
-                    "PreferredAuthentications=password"
-                },
-                "-o",
-                if use_pam {
-                    "KbdInteractiveAuthentication=yes"
-                } else {
-                    "PasswordAuthentication=yes"
-                },
-            ])
-            .env("SSH_ASKPASS", std::env::current_exe()?)
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .env(factors::ASKPASS_SOCKET, &cleanup.0);
-        Some((listener, cleanup))
-    } else {
-        None
-    };
+    recheck()?;
     let mut master = OwnedMaster::spawn(command.args(options).args(["--", host]))?;
-    timeout(Duration::from_secs(30), async {
-        if let (Some(factors), Some((listener, _cleanup))) = (factors, listener) {
-            factors.authenticate(listener, &mut master, path).await?;
-        } else {
-            while !path.exists() {
-                ensure!(master.try_wait()?.is_none(), "master exited");
-                sleep(Duration::from_millis(25)).await;
-            }
+    timeout(Duration::from_secs(15), async {
+        while !path.exists() {
+            ensure!(master.try_wait()?.is_none(), "master exited");
+            sleep(Duration::from_millis(25)).await;
         }
         Result::<()>::Ok(())
     })
@@ -698,36 +595,27 @@ async fn lease(
     let alias = request
         .credential
         .or_else(|| std::env::var("ZEROCLAW_SSH_DEFAULT_CREDENTIAL").ok());
-    let factors = alias
+    let credential = alias
         .as_deref()
-        .map(|alias| factors::select(alias, effective))
+        .map(|alias| record(alias, effective))
         .transpose()
-        .context("tool-native-ssh-credential")?
-        .flatten();
-    let credential = if factors.is_some() {
-        None
-    } else {
-        alias
-            .as_deref()
-            .map(|alias| record(alias, effective))
-            .transpose()
-            .context("tool-native-ssh-credential")?
+        .context("tool-native-ssh-credential")?;
+    let fingerprint =
+        serde_json::to_vec(&(host, effective, &alias, credential.as_ref().map(|c| &c.0)))?;
+    let recheck = || -> Result<()> {
+        if let (Some(alias), Some((revision, _, _))) = (alias.as_deref(), credential.as_ref()) {
+            ensure!(
+                record(alias, effective)?.0 == *revision,
+                "credential changed"
+            );
+        }
+        Ok(())
     };
-    let factor_fingerprint = factors
-        .as_ref()
-        .map(factors::Factors::fingerprint)
-        .transpose()?;
-    let fingerprint = serde_json::to_vec(&(
-        host,
-        effective,
-        alias,
-        credential.as_ref().map(|c| &c.0),
-        factor_fingerprint,
-    ))?;
     let key = format!("{:x}", Sha256::digest(fingerprint));
     let path = dir.join(&key[..24]);
     let entry = pool.lock().await.entry(path.clone()).or_default().clone();
     let mut state = entry.lock().await;
+    recheck().context("tool-native-ssh-credential")?;
     ensure!(!state.failed, "failed connection");
     if state.master.is_none() {
         state.failed = true;
@@ -736,14 +624,23 @@ async fn lease(
                 &path,
                 options,
                 host,
-                credential.map(|(_, source, value)| (source, value)),
+                credential
+                    .as_ref()
+                    .map(|(_, source, value)| (*source, value.clone())),
                 effective,
-                factors.as_ref(),
+                &recheck,
             )
             .await
             .context("tool-native-ssh-connection")?,
         );
         state.failed = false;
+    }
+    if let Err(error) = recheck() {
+        state.failed = true;
+        if let Some(mut master) = state.master.take() {
+            let _ = master.kill().await;
+        }
+        return Err(error.context("tool-native-ssh-credential"));
     }
     ensure!(
         state
@@ -754,9 +651,6 @@ async fn lease(
             .is_none(),
         "master exited"
     );
-    if let Some(factors) = &factors {
-        factors.revalidate()?;
-    }
     state.leases += 1;
     drop(state);
     Ok((path, entry))
@@ -876,10 +770,10 @@ async fn serve_inner(
                             state.idle_since = Some(Instant::now());
                         }
                         Err(error) => {
-                            let causes = error.chain().map(ToString::to_string).collect::<Vec<_>>();
-                            let key = PAM_STEP_KEYS.iter().chain(&LEASE_ERROR_KEYS)
-                                .find(|key| causes.iter().any(|cause| cause == **key))
-                                .copied().unwrap_or("tool-native-ssh-denied").to_owned();
+                            let key = error.chain()
+                                .map(|cause| cause.to_string())
+                                .find(|text| matches!(text.as_str(), "tool-native-ssh-credential" | "tool-native-ssh-connection"))
+                                .unwrap_or_else(|| "tool-native-ssh-denied".into());
                             let _ = write(&mut stream, &Reply {path:None, error:Some(key)}).await;
                         }
                     }
@@ -916,7 +810,12 @@ async fn client(mut args: Vec<String>) -> Result<i32> {
     let error_key = reply
         .error
         .as_deref()
-        .filter(|key| PAM_STEP_KEYS.contains(key) || LEASE_ERROR_KEYS.contains(key))
+        .filter(|key| {
+            matches!(
+                *key,
+                "tool-native-ssh-credential" | "tool-native-ssh-connection"
+            )
+        })
         .unwrap_or("tool-native-ssh-denied");
     let path = reply.path.context(message(error_key))?;
     let status = Command::new(SSH)
@@ -951,11 +850,6 @@ pub fn run(args: Vec<String>) -> i32 {
         .map_err(anyhow::Error::from)
         .and_then(|runtime| {
             runtime.block_on(async {
-                if let Some(socket) = std::env::var_os(factors::ASKPASS_SOCKET)
-                    && args.first().is_none_or(|arg| arg != "--supervise-master")
-                {
-                    return factors::askpass(socket.into(), &args).await;
-                }
                 if args.first().is_some_and(|arg| arg == "--supervise-master") {
                     ensure!(
                         args.len() > 5
@@ -985,12 +879,14 @@ pub fn run(args: Vec<String>) -> i32 {
         Ok(code) => code,
         Err(error) => {
             let display = error.to_string();
-            let allowed = PAM_STEP_KEYS
-                .iter()
-                .chain(&LEASE_ERROR_KEYS)
-                .chain(&["tool-native-ssh-arguments"])
-                .map(|key| message(key))
-                .find(|text| *text == display);
+            let allowed = [
+                "tool-native-ssh-credential",
+                "tool-native-ssh-connection",
+                "tool-native-ssh-arguments",
+            ]
+            .iter()
+            .map(|key| message(key))
+            .find(|text| *text == display);
             eprintln!(
                 "{}",
                 allowed.unwrap_or_else(|| message("tool-native-ssh-denied"))
@@ -1003,10 +899,11 @@ pub fn run(args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Entry, Pool, SecretStore, SocketPath, parse, record_at, retire_idle, serve_inner,
-        valid_task,
+        Entry, Pool, ScopedCredentialSource, SecretStore, SocketPath, parse, record_at,
+        retire_idle, serve_inner, valid_task,
     };
     use super::{OwnedMaster, require_unused_socket, signer_loader_args};
+    use anyhow::ensure;
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -1137,6 +1034,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoked_catalog_record_is_refused_before_starting_a_signer() {
+        let dir = tempfile::tempdir().unwrap();
+        let effective = "hostname build.example\nport 2222\nuser runner\nuserknownhostsfile /tmp/fixture-known-hosts\nglobalknownhostsfile none\n";
+        let auth = serde_json::json!({
+            "kind": "ssh_key",
+            "private_key": "synthetic-key",
+            "destinations": [{"host": "build.example", "port": 2222, "username": "runner"}]
+        });
+        write_catalog(dir.path(), auth.clone(), true, true);
+        let reviewed = record_at(dir.path(), "FIXTURE", effective).unwrap().0;
+        let path = dir.path().join("agent");
+        for replacement in [
+            serde_json::json!({"kind": "ssh_key", "private_key": "synthetic-key", "destinations": []}),
+            auth,
+        ] {
+            // The operator changes the saved record after its initial admission.
+            write_catalog(dir.path(), replacement, true, true);
+            let result = super::signer(
+                &path,
+                ScopedCredentialSource::Local,
+                "synthetic-key".into(),
+                effective,
+                &|| {
+                    let current = record_at(dir.path(), "FIXTURE", effective)?;
+                    ensure!(current.0 == reviewed, "credential changed");
+                    Ok(())
+                },
+            )
+            .await;
+            let error = result.expect_err("revoked or replaced admission must fail");
+            assert!(!error.to_string().contains("invalid SSH key"));
+            assert!(!path.exists(), "no signer starts for a stale admission");
+        }
+        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+        let result = super::signer(
+            &path,
+            ScopedCredentialSource::Local,
+            "synthetic-key".into(),
+            effective,
+            &|| record_at(dir.path(), "FIXTURE", effective).map(|_| ()),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn signer_rejects_prebound_socket_before_delivering_key() {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("fixture");
@@ -1154,7 +1098,8 @@ mod tests {
         let result = super::signer(
             &path, zeroclaw_config::schema::ScopedCredentialSource::Local,
             std::fs::read_to_string(&key).unwrap(),
-            "hostname fixture.example\nport 22\nuser fixture\nuserknownhostsfile /tmp/fixture-known-hosts\nglobalknownhostsfile none\n"
+            "hostname fixture.example\nport 22\nuser fixture\nuserknownhostsfile /tmp/fixture-known-hosts\nglobalknownhostsfile none\n",
+            &|| Ok(())
         ).await;
         assert!(result.is_err());
         assert_eq!(
@@ -1415,73 +1360,4 @@ mod tests {
         assert!(valid_task("0123456789abcdef0123456789abcdef"));
         assert!(!valid_task("../0123456789abcdef0123456789abc"));
     }
-}
-
-#[cfg(test)]
-#[test]
-fn scoped_ssh_admission_checks_hostname_port_and_user_for_each_factor() -> Result<()> {
-    for auth in [
-        serde_json::json!({"kind":"user_password","username":"fixture","password":"synthetic"}),
-        serde_json::json!({"kind":"totp","seed":"synthetic"}),
-    ] {
-        let mut entry: ScopedHttpCredential = serde_json::from_value(serde_json::json!({
-            "origin":"",
-            "auth":auth,
-            "ssh_factor_destinations":[{"host":"guest.example.test","port":2222,"username":"fixture"}]
-        }))?;
-        let allowed = "hostname GUEST.example.test
-port 2222
-user fixture";
-        ensure_scope(&entry, allowed)?;
-        for wrong in [
-            "hostname other.example.test
-port 2222
-user fixture",
-            "hostname guest.example.test
-port 22
-user fixture",
-            "hostname guest.example.test
-port 2222
-user other",
-        ] {
-            assert!(ensure_scope(&entry, wrong).is_err());
-        }
-        entry.ssh_factor_destinations.clear();
-        assert!(ensure_scope(&entry, allowed).is_err());
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn saved_ssh_profile_cannot_fall_back_to_another_mode_or_destination() -> Result<()> {
-    let mut record: ScopedHttpCredential = serde_json::from_value(serde_json::json!({
-        "origin":"",
-        "auth":{"kind":"ssh_key","private_key":"synthetic","destinations":[]},
-        "ssh_profiles":[{
-            "destination":{"host":"guest.example.test","port":2222,"username":"fixture"},
-            "authentication":{"mode":"public_key","key_alias":"KEY"}
-        }]
-    }))?;
-    let effective = "hostname guest.example.test
-port 2222
-user fixture";
-    enforce_selected_profile(&record, "KEY", effective)?;
-    assert!(enforce_selected_profile(&record, "OTHER", effective).is_err());
-    assert!(
-        enforce_selected_profile(
-            &record,
-            "KEY",
-            "hostname guest.example.test
-port 22
-user fixture"
-        )
-        .is_err()
-    );
-    record.ssh_profiles[0].authentication =
-        zeroclaw_config::ssh_auth_profile::SshAuthentication::Password {
-            password_alias: "PASSWORD".into(),
-        };
-    assert!(enforce_selected_profile(&record, "KEY", effective).is_err());
-    Ok(())
 }
