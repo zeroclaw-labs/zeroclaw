@@ -12,14 +12,16 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
   dom.localStorage.setItem('zeroclaw_lang', 'en');
   const mutations: unknown[] = [];
   let unavailable = ['BROKEN'];
+  let failRefresh = false;
   globalThis.fetch = async (_input, init) => {
     if (init?.method === 'POST') {
       mutations.push(JSON.parse(String(init.body)));
       unavailable = [];
       return new Response(null, { status: 204 });
     }
+    if (failRefresh) throw new Error('synthetic refresh failure');
     return Response.json({ encryption_enabled: true, credentials: [
-      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_allowed: false },
+      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_allowed: false, revision: 'revision-1' },
     ], unavailable_credentials: unavailable });
   };
   const { createRoot } = await import('react-dom/client');
@@ -44,6 +46,13 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
     assert.deepEqual(mutations, [{ name: 'BROKEN', operation: 'delete' }]);
     assert.doesNotMatch(container.textContent ?? '', /BROKEN/);
     assert.match(container.textContent ?? '', /HEALTHY/);
+    failRefresh = true;
+    const grant = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Grant HTTP'));
+    assert.ok(grant);
+    await act(async () => { grant.click(); });
+    assert.deepEqual(mutations.at(-1), { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: 'revision-1', http_allowed: true } });
+    assert.match(container.textContent ?? '', /change was saved.*list could not be refreshed/i);
+
   } finally {
     await act(async () => { root.unmount(); });
     await dom.happyDOM.close();
