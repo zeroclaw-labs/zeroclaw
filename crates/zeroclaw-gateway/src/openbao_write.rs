@@ -220,7 +220,7 @@ impl SecretWrite {
 const WRITER_TOKEN_PATH: &str = "ZEROCLAW_OPENBAO_WRITE_TOKEN_FILE";
 
 fn writer_token_path() -> Option<std::ffi::OsString> {
-    std::env::var_os(WRITER_TOKEN_PATH).or_else(|| std::env::var_os("BAO_TOKEN_PATH"))
+    std::env::var_os(WRITER_TOKEN_PATH)
 }
 
 pub(crate) fn managed_writer() -> bool {

@@ -1872,13 +1872,10 @@ pub async fn mutate_http_credential(
             .is_ok();
             if saved {
                 StatusCode::NO_CONTENT.into_response()
+            } else if has_external_write {
+                StatusCode::FAILED_DEPENDENCY.into_response()
             } else {
-                if has_external_write {
-                    StatusCode::FAILED_DEPENDENCY
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-                .into_response()
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
         }
         .await,
