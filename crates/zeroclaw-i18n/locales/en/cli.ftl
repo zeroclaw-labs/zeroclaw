@@ -1844,7 +1844,6 @@ rpc-scoped-credentials-managed = Use the operator credential-management API to c
 
 
 
-tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly
