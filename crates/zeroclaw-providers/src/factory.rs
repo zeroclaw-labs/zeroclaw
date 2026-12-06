@@ -329,7 +329,9 @@ pub fn apply_compat_options(
     // The configured `[multimodal]` policy. Without this the provider boundary
     // would re-normalize already-prepared messages under defaults and could
     // trim images the runtime had accepted under the operator's settings.
-    b = b.multimodal(opts.multimodal.clone());
+    b = b
+        .multimodal(opts.multimodal.clone())
+        .nat64_prefixes(opts.nat64_prefixes.clone());
     if opts.cache_passthrough {
         b = b.with_cache_passthrough();
     }
@@ -563,22 +565,23 @@ use zeroclaw_config::schema::{
     AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
     AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig,
     AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
-    BasetenModelProviderConfig, BedrockModelProviderConfig, CerebrasModelProviderConfig,
-    CheaperInferenceModelProviderConfig, CloudflareModelProviderConfig, CohereModelProviderConfig,
-    CopilotModelProviderConfig, CrusoeModelProviderConfig, CustomModelProviderConfig,
-    DeepinfraModelProviderConfig, DeepmystModelProviderConfig, DeepseekModelProviderConfig,
-    DoubaoModelProviderConfig, FeatherlessModelProviderConfig, FireworksModelProviderConfig,
-    FriendliModelProviderConfig, GeminiCliModelProviderConfig, GeminiModelProviderConfig,
-    GithubModelsModelProviderConfig, GlmModelProviderConfig, GrokCliModelProviderConfig,
-    GroqModelProviderConfig, HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint,
-    HailoOllamaModelProviderConfig, HuggingfaceModelProviderConfig, HunyuanModelProviderConfig,
-    HyperbolicModelProviderConfig, InceptionModelProviderConfig, KiloCliModelProviderConfig,
-    KiloModelProviderConfig, LambdaAiModelProviderConfig, LeptonModelProviderConfig,
-    LitellmModelProviderConfig, LlamacppModelProviderConfig, LmstudioModelProviderConfig,
-    ManifestModelProviderConfig, MinimaxModelProviderConfig, MistralModelProviderConfig,
-    MoonshotEndpoint, MoonshotModelProviderConfig, MorphModelProviderConfig,
-    NearaiModelProviderConfig, NebiusModelProviderConfig, NovitaModelProviderConfig,
-    NscaleModelProviderConfig, NvidiaModelProviderConfig, OllamaModelProviderConfig,
+    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
+    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
+    CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
+    DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
+    FeatherlessModelProviderConfig, FireworksModelProviderConfig, FriendliModelProviderConfig,
+    GeminiCliModelProviderConfig, GeminiModelProviderConfig, GithubModelsModelProviderConfig,
+    GlmModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
+    HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
+    HuggingfaceModelProviderConfig, HunyuanModelProviderConfig, HyperbolicModelProviderConfig,
+    InceptionModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
+    LambdaAiModelProviderConfig, LeptonModelProviderConfig, LitellmModelProviderConfig,
+    LlamacppModelProviderConfig, LmstudioModelProviderConfig, ManifestModelProviderConfig,
+    MinimaxModelProviderConfig, MistralModelProviderConfig, MoonshotEndpoint,
+    MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
+    NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
+    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
     OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
     OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
     QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
@@ -668,6 +671,19 @@ impl CompatFamilySpec for CheaperInferenceModelProviderConfig {
         zeroclaw_config::schema::CheaperInferenceEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
 }
+impl CompatFamilySpec for Bf16ModelProviderConfig {
+    const DISPLAY: &'static str = "bf16.ai";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::Bf16Endpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for ObscurifyModelProviderConfig {
+    const DISPLAY: &'static str = "Obscurify.ai";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::ObscurifyEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::ZEROROUTER_DEFAULT_URL;
@@ -753,12 +769,14 @@ impl CompatFamilySpec for SglangModelProviderConfig {
     const DEFAULT_URL: &'static str = "http://localhost:30000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for VllmModelProviderConfig {
     const DISPLAY: &'static str = "vLLM";
     const DEFAULT_URL: &'static str = "http://localhost:8000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for AstraiModelProviderConfig {
     const DISPLAY: &'static str = "Astrai";
@@ -782,6 +800,7 @@ impl CompatFamilySpec for LitellmModelProviderConfig {
     const DEFAULT_URL: &'static str = "http://localhost:4000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for CerebrasModelProviderConfig {
     const DISPLAY: &'static str = "Cerebras";
@@ -2067,6 +2086,7 @@ impl FamilyProviderFactory for CustomModelProviderConfig {
             .base_url(base_url)
             .credential(key)
             .auth_style(AuthStyle::Bearer)
+            .public_model_listing()
             .vision(true);
         if opts.native_tools != Some(true) {
             b = b.without_native_tools();
@@ -2633,7 +2653,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "the test still pins the deprecated get_default_url shim"
+    )]
     fn atlascloud_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{AtlasCloudEndpoint, ModelEndpoint};
         assert_eq!(
@@ -2644,6 +2667,30 @@ mod tests {
         assert_eq!(
             get_default_url("atlascloud"),
             Some("https://api.atlascloud.ai/v1")
+        );
+    }
+
+    #[test]
+    fn bf16_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{Bf16Endpoint, ModelEndpoint};
+        assert_eq!(
+            <Bf16ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            Bf16Endpoint::default().uri(),
+            "schema Bf16Endpoint and factory DEFAULT_URL disagree"
+        );
+    }
+
+    #[test]
+    fn obscurify_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, ObscurifyEndpoint};
+        assert_eq!(
+            <ObscurifyModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            ObscurifyEndpoint::default().uri(),
+            "schema ObscurifyEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            ObscurifyEndpoint::default().uri(),
+            "https://obscurify.ai/v1"
         );
     }
 

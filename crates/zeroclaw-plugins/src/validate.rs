@@ -76,6 +76,47 @@ pub async fn verify_component_loads(
     Ok(())
 }
 
+/// Probe a tool capability's guest-declared metadata.
+///
+/// Instantiation alone cannot tell the host the tool name: the guest declares
+/// it through `tool.metadata()`. This probe is separate from
+/// [`verify_component_loads`] so callers that only need the ABI check do not
+/// execute a guest export. Returns `None` for a manifest without the tool
+/// capability.
+#[cfg(feature = "plugins-wasmtime")]
+pub async fn probe_tool_metadata(
+    component: &AdmittedComponent,
+    manifest: &PluginManifest,
+    limits: crate::component::PluginLimits,
+) -> Result<Option<crate::runtime::ToolMetadata>> {
+    use crate::PluginCapability;
+    use crate::instance::PluginInstanceScope;
+
+    if !manifest.capabilities.contains(&PluginCapability::Tool) {
+        return Ok(None);
+    }
+
+    let scope = PluginInstanceScope::for_package_binding(
+        manifest,
+        PluginCapability::Tool,
+        manifest.permissions.iter().copied(),
+    )?;
+    let services = validation_services();
+    let mut plugin = crate::runtime::create_plugin(component, &scope, &services, limits).await?;
+    crate::runtime::call_tool_metadata(&mut plugin)
+        .await
+        .map(Some)
+}
+
+/// No-backend build: there is no guest to probe.
+#[cfg(not(feature = "plugins-wasmtime"))]
+pub async fn probe_tool_metadata(
+    _component: &AdmittedComponent,
+    _manifest: &PluginManifest,
+) -> Result<Option<()>> {
+    Ok(None)
+}
+
 /// No-backend build: nothing to instantiate against, so verification passes.
 ///
 /// There are no limits to take here: `PluginLimits` lives in the backend-only

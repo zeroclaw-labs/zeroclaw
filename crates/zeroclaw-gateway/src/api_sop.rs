@@ -1,4 +1,4 @@
-//! Out-of-band SOP approval surface (EPIC C, C6; EPIC G broker).
+//! Out-of-band SOP approval surface, routed through the approval broker.
 //!
 //! `GET /admin/sop/pending`, `GET /admin/sop/logs`, `POST /admin/sop/approve`,
 //! `POST /admin/sop/deny`.
@@ -8,10 +8,7 @@
 //! subject); a non-loopback caller needs `gateway.allow_remote_admin` + pairing
 //! and passes `require_auth`, attributed as an `http` principal. The principal
 //! is ALWAYS derived from the transport here, never from the request body.
-//! Resolution funnels through `resolve_via_broker` (EPIC G's authorization/
-//! quorum layer over the shared engine's `resolve_gate` chokepoint - a no-op
-//! pass-through when no `[sop.approval]` policy applies); `sop_engine = None`
-//! yields 503.
+//! Resolution funnels through `resolve_via_broker`; `sop_engine = None` yields 503.
 
 use std::net::SocketAddr;
 
@@ -71,9 +68,16 @@ fn authorize(
     peer: &SocketAddr,
     headers: &HeaderMap,
 ) -> Result<ApprovalPrincipal, JsonErr> {
-    let allow_remote = state.config.read().gateway.allow_remote_admin;
+    let (allow_remote, trust_forwarded) = {
+        let cfg = state.config.read();
+        (
+            cfg.gateway.allow_remote_admin,
+            cfg.gateway.trust_forwarded_headers,
+        )
+    };
     let require_pairing = state.pairing.require_pairing();
-    match admin_reload_gate(peer.ip().is_loopback(), allow_remote, require_pairing) {
+    let is_local = crate::request_is_local(Some(*peer), headers, trust_forwarded);
+    match admin_reload_gate(is_local, allow_remote, require_pairing) {
         AdminReloadGate::Allow => {
             // A loopback caller is always allowed, but if pairing is actually
             // REQUIRED and it ALSO presents a valid paired bearer token, capture
@@ -268,8 +272,7 @@ fn resolve(
     let engine = state.sop_engine.as_ref().ok_or_else(sop_disabled)?;
     let outcome = {
         let mut guard = engine.lock().map_err(|_| lock_poisoned())?;
-        // EPIC G: route through the broker (membership + quorum). With no
-        // `[sop.approval]` policy this is exactly `resolve_gate`.
+        // Route through the broker (membership + quorum).
         guard
             .resolve_via_broker_deferred(run_id, decision, principal)
             .map_err(|e| {

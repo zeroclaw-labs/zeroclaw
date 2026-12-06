@@ -48,6 +48,7 @@ mod relay_ingress;
 pub mod security_headers;
 pub mod session_queue;
 pub mod sse;
+mod startup_health;
 pub mod static_files;
 pub mod tls;
 pub mod version;
@@ -954,6 +955,12 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
                 .delete(api_config::handle_prop_delete)
                 .options(api_config::handle_options_prop),
         )
+        .route(
+            "/api/config/plugin-tls-credentials",
+            get(api_config::list_plugin_tls_credentials)
+                .post(api_config::mutate_plugin_tls_credential)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/config/list", get(api_config::handle_list))
         .route("/api/config/drift", get(api_config::handle_drift))
         .route(
@@ -985,7 +992,8 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
         .route("/api/config/catalog", get(api_sections::handle_catalog))
         .route(
             "/api/config/catalog/models",
-            get(api_sections::handle_catalog_models),
+            get(api_sections::handle_catalog_models)
+                .post(api_sections::handle_draft_catalog_models),
         )
         .route(
             "/api/config/status",
@@ -1507,6 +1515,80 @@ pub async fn run_gateway_with_plugin_webhooks(
     let actual_port = actual_addr.port();
     let display_addr = format!("{host}:{actual_port}");
 
+    // ── Pairing guard ──────────────────────────────────────
+    // Supervised runs share the daemon's live authority so pairing and
+    // revocation reach RPC authentication too; standalone constructs its
+    // own from config exactly as before. Either way the pairing-code policy
+    // is resolved from config in exactly one guard: startup pairing,
+    // `gateway get-paircode --new`, the dashboard pairing flow, and
+    // rotate-device all issue through it. Its code lifetime and brute-force
+    // limits are read from `[gateway.pairing_dashboard]` in live config on
+    // every use, in the daemon's guard as in this one.
+    let pairing = Arc::new(shared_pairing.unwrap_or_else(|| {
+        PairingGuard::new(
+            config.gateway.require_pairing,
+            &config.gateway.paired_tokens,
+            config.gateway.pairing_code,
+        )
+        .with_live_limits(PairingLimits::live(config_state.clone()))
+    }));
+
+    // ── TLS / mTLS setup ───────────────────────────────────────────
+    let tls_acceptor = match &config.gateway.tls {
+        Some(tls_cfg) if tls_cfg.enabled => {
+            let has_mtls = tls_cfg.client_auth.as_ref().is_some_and(|ca| ca.enabled);
+            if has_mtls {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    "TLS enabled with mutual TLS (mTLS) client verification"
+                );
+            } else {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    "TLS enabled (no client certificate requirement)"
+                );
+            }
+            Some(tls::build_tls_acceptor(tls_cfg)?)
+        }
+        _ => None,
+    };
+
+    // ── Startup health responder ───────────────────────────────────
+    // Everything from here to the accept loop can take a long time: the
+    // dashboard seed and the per-agent `/api/tools` listings connect every
+    // granted MCP server once. Health checks must not queue unanswered in
+    // the listen backlog meanwhile, or a liveness probe restarts the process
+    // during an MCP server outage. Serve `/health` (same body) until the
+    // router is ready and hold every other request for it; see
+    // `startup_health`. The pairing guard and the TLS acceptor are built
+    // above so the responder serves the same body over the same transport.
+    let startup_health = {
+        let pairing = Arc::clone(&pairing);
+        let prefix = config
+            .gateway
+            .path_prefix
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or("");
+        let router = startup_health::startup_router(prefix, move || {
+            let pairing = Arc::clone(&pairing);
+            async move { Json(public_health_body(&pairing)) }
+        });
+        let router = if tls_acceptor.is_some() {
+            router.layer(axum::middleware::from_fn(security_headers::apply_with_hsts))
+        } else {
+            router.layer(axum::middleware::from_fn(security_headers::apply))
+        };
+        startup_health::StartupHealthResponder::spawn(
+            listener,
+            prefix,
+            router,
+            tls_acceptor.clone(),
+        )
+    };
+
     // Seed the install-wide default provider from the first entry that
     // actually declares a `model`. Entries without one cannot serve as the
     // default (there is no model string to pair with the provider), so
@@ -1696,7 +1778,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                         security: &security,
                         built: all_tools_result,
                         // The gateway registers no skills today; unifying the two
-                        // skill loaders through this seam is the Epic F follow-up.
+                        // skill loaders through this seam is follow-up work.
                         skills: &[],
                         runtime: Arc::clone(&runtime),
                         caller_allowed: None,
@@ -1866,7 +1948,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             security: &security,
             built: agent_tools_result,
             // Same divergence note as the dashboard seed: no skills on the
-            // gateway until Epic F unifies the loaders.
+            // gateway until the two skill loaders are unified.
             skills: &[],
             runtime: Arc::clone(&runtime),
             caller_allowed: None,
@@ -2137,23 +2219,6 @@ pub async fn run_gateway_with_plugin_webhooks(
         None
     };
 
-    // ── Pairing guard ──────────────────────────────────────
-    // Supervised runs share the daemon's live authority so pairing and
-    // revocation reach RPC authentication too; standalone constructs its
-    // own from config exactly as before. Either way the pairing-code policy
-    // is resolved from config in exactly one guard: startup pairing,
-    // `gateway get-paircode --new`, the dashboard pairing flow, and
-    // rotate-device all issue through it. Its code lifetime and brute-force
-    // limits are read from `[gateway.pairing_dashboard]` in live config on
-    // every use, in the daemon's guard as in this one.
-    let pairing = Arc::new(shared_pairing.unwrap_or_else(|| {
-        PairingGuard::new(
-            config.gateway.require_pairing,
-            &config.gateway.paired_tokens,
-            config.gateway.pairing_code,
-        )
-        .with_live_limits(PairingLimits::live(config_state.clone()))
-    }));
     let rate_limit_max_keys = normalize_max_keys(
         config.gateway.rate_limit_max_keys,
         RATE_LIMIT_MAX_KEYS_DEFAULT,
@@ -2508,7 +2573,9 @@ pub async fn run_gateway_with_plugin_webhooks(
         pairing,
         trust_forwarded_headers: config.gateway.trust_forwarded_headers,
         rate_limiter,
-        auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::new()),
+        auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::with_max_keys(
+            rate_limit_max_keys,
+        )),
         idempotency_store,
         #[cfg(feature = "channel-whatsapp-cloud")]
         whatsapp: whatsapp_channel,
@@ -2967,27 +3034,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         app.layer(axum::middleware::from_fn(security_headers::apply))
     };
 
-    // ── TLS / mTLS setup ───────────────────────────────────────────
-    let tls_acceptor = match &config.gateway.tls {
-        Some(tls_cfg) if tls_cfg.enabled => {
-            let has_mtls = tls_cfg.client_auth.as_ref().is_some_and(|ca| ca.enabled);
-            if has_mtls {
-                ::zeroclaw_log::record!(
-                    INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    "TLS enabled with mutual TLS (mTLS) client verification"
-                );
-            } else {
-                ::zeroclaw_log::record!(
-                    INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    "TLS enabled (no client certificate requirement)"
-                );
-            }
-            Some(tls::build_tls_acceptor(tls_cfg)?)
-        }
-        _ => None,
-    };
+    // Hand the listener from the startup health responder to the accept
+    // loop below, with the connections it held for the real router.
+    let (listener, deferred) = startup_health.into_listener()?;
+    let mut deferred = Some(deferred);
 
     if let Some(readiness) = readiness {
         readiness.report_ready(actual_addr);
@@ -3014,7 +3064,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     };
     loop {
         tokio::select! {
-            conn = listener.accept() => {
+            conn = startup_health::accept_next(&listener, &mut deferred) => {
                 let (tcp_stream, remote_addr) = match conn {
                     Ok(pair) => pair,
                     Err(e) => match accept_error_action(&e, tls_acceptor.is_some()) {
@@ -3311,13 +3361,18 @@ fn public_health_snapshot() -> serde_json::Value {
 
 /// GET /health — always public (no secrets leaked)
 async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
-    let body = serde_json::json!({
+    Json(public_health_body(&state.pairing))
+}
+
+/// The public `/health` body, shared by [`handle_health`] and the startup
+/// health responder that answers before the router is ready.
+fn public_health_body(pairing: &PairingGuard) -> serde_json::Value {
+    serde_json::json!({
         "status": "ok",
-        "paired": state.pairing.is_paired(),
-        "require_pairing": state.pairing.require_pairing(),
+        "paired": pairing.is_paired(),
+        "require_pairing": pairing.require_pairing(),
         "runtime": public_health_snapshot(),
-    });
-    Json(body)
+    })
 }
 
 /// Prometheus content type for text exposition format.
@@ -3706,6 +3761,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    prior_history: Vec<zeroclaw_providers::ChatMessage>,
 ) -> anyhow::Result<GatewayChatOutcome> {
     if let Some(err) = needs_quickstart_for(&state.model) {
         return Err(err);
@@ -3717,6 +3773,10 @@ pub(crate) async fn run_gateway_chat_with_tools(
     // doesn't go through the cost-tracking scope.
     #[cfg(test)]
     {
+        // The mock provider doesn't assemble a real history, so `prior_history`
+        // is only consumed by the production runtime path. The transcript
+        // round-trip itself is covered by the webhook-ingress unit tests.
+        let _ = &prior_history;
         record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
         let response = state
             .model_provider
@@ -3772,7 +3832,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
             turn_usage.clone(),
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission(
+                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
                     config,
                     state.config.clone(),
                     &agent_alias,
@@ -3780,6 +3840,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
                     session_id,
                     zeroclaw_api::ingress::TurnOrigin::Interactive,
                     Some(execution_admission),
+                    prior_history,
                 ),
             ),
         ))
@@ -3963,26 +4024,32 @@ fn authorize_webhook_request(
     let mut secret_verified = false;
 
     if require_pairing {
-        if let Err(e) = state.auth_limiter.check_rate_limit(&rate_key) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"rate_key": rate_key})),
-                "webhook: auth rate limit exceeded for"
-            );
-            let err = serde_json::json!({
-                "error": format!("Too many auth attempts. Try again in {}s.", e.retry_after_secs),
-                "retry_after": e.retry_after_secs,
-            });
-            return Err((StatusCode::TOO_MANY_REQUESTS, Json(err)));
-        }
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
-        if !state.pairing.is_authenticated(token) {
+        let authenticated = match state
+            .auth_limiter
+            .check_paired_bearer(&rate_key, || state.pairing.token_is_paired(token))
+        {
+            Ok(authenticated) => authenticated,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"rate_key": rate_key})),
+                    "webhook: auth rate limit exceeded for"
+                );
+                let err = serde_json::json!({
+                    "error": format!("Too many auth attempts. Try again in {}s.", e.retry_after_secs),
+                    "retry_after": e.retry_after_secs,
+                });
+                return Err((StatusCode::TOO_MANY_REQUESTS, Json(err)));
+            }
+        };
+        if !authenticated {
             state.auth_limiter.record_attempt(&rate_key);
             ::zeroclaw_log::record!(
                 WARN,
@@ -4302,7 +4369,14 @@ async fn handle_webhook(
         .await;
     }
 
-    match run_gateway_chat_with_tools(&state, message, session_id.as_deref(), agent_override).await
+    match run_gateway_chat_with_tools(
+        &state,
+        message,
+        session_id.as_deref(),
+        agent_override,
+        Vec::new(),
+    )
+    .await
     {
         Ok(GatewayChatOutcome { response, .. }) => {
             let duration = started_at.elapsed();
@@ -4888,8 +4962,15 @@ async fn dispatch_gateway_turn_streaming_with_agent(
 ) -> anyhow::Result<String> {
     let config = state.config.read().clone();
     let agent_alias = require_gateway_chat_agent_alias(&config, agent_override)?;
+    // Same lifecycle authority the WebSocket turn passes: tools built for this
+    // turn, notably a plugin's `dispatch.wake`, admit and pin their targets
+    // against it rather than running without a lease.
+    let execution_capability = zeroclaw_runtime::AgentExecutionCapability::from_parts(
+        state.config.clone(),
+        state.agent_lifecycle.clone(),
+    );
     let mut agent =
-        zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel(
+        zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
             state.config.clone(),
             &agent_alias,
             None,
@@ -4899,6 +4980,7 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             state.sop_engine.clone(),
             state.sop_audit.clone(),
             Some(state.canvas_store.clone()),
+            Some(execution_capability),
         )
         .await?;
     #[cfg(test)]
@@ -5425,11 +5507,45 @@ fn gmail_bearer_matches(provided: &str, secret: &str) -> bool {
     zeroclaw_config::pairing::constant_time_eq(provided, secret)
 }
 
+#[cfg(feature = "channel-email")]
+fn gmail_webhook_authorized(
+    configured_secret: &str,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), &'static str> {
+    let secret = configured_secret.trim();
+    if secret.is_empty() {
+        return Err("Gmail push webhook_secret is not configured");
+    }
+    let provided_bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|auth| auth.strip_prefix("Bearer "));
+    let authorized = provided_bearer.is_some_and(|tok| gmail_bearer_matches(tok, secret))
+        || query_token.is_some_and(|tok| gmail_bearer_matches(tok, secret));
+    if authorized {
+        Ok(())
+    } else {
+        Err("Unauthorized")
+    }
+}
+
+#[cfg(feature = "channel-email")]
+#[derive(serde::Deserialize, Default)]
+struct GmailWebhookQuery {
+    token: Option<String>,
+}
+
 /// POST /webhook/gmail — incoming Gmail Pub/Sub push notification
+///
+/// Accepts the configured `webhook_secret` either via `Authorization: Bearer <secret>`
+/// or as the `?token=<secret>` query parameter (Google Cloud Pub/Sub's documented
+/// shared-secret push-endpoint pattern).
 #[cfg(feature = "channel-email")]
 async fn handle_gmail_push_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<GmailWebhookQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
     let Some(ref gmail_push) = state.gmail_push else {
@@ -5447,28 +5563,23 @@ async fn handle_gmail_push_webhook(
         );
     }
 
-    // Authenticate the webhook request using a shared secret.
-    let secret = gmail_push.config.webhook_secret.clone();
-    if !secret.is_empty() {
-        let provided = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|auth| auth.strip_prefix("Bearer "))
-            .unwrap_or("");
-
-        if !gmail_bearer_matches(provided, &secret) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"channel": "gmail_push"})),
-                "webhook: unauthorized request"
-            );
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Unauthorized"})),
-            );
-        }
+    // Authenticate the webhook request using a shared secret (fail closed when unconfigured).
+    if let Err(err_msg) = gmail_webhook_authorized(
+        &gmail_push.config.webhook_secret,
+        &headers,
+        query.token.as_deref(),
+    ) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"channel": "gmail_push", "reason": err_msg})),
+            "webhook: rejected gmail push request"
+        );
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": err_msg})),
+        );
     }
 
     let body_str = String::from_utf8_lossy(&body);
@@ -5571,8 +5682,17 @@ fn require_gateway_admin_token(
 async fn handle_admin_shutdown(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    require_localhost(&peer)?;
+    let trust_forwarded = state.config.read().gateway.trust_forwarded_headers;
+    if !request_is_local(Some(peer), &headers, trust_forwarded) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Admin endpoints are restricted to localhost"
+            })),
+        ));
+    }
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -5633,12 +5753,19 @@ async fn handle_admin_reload(
     // unless the operator opted in via `gateway.allow_remote_admin`, and even
     // then must pass pairing auth — which requires pairing to be enabled, so
     // opting in without pairing is rejected rather than left unauthenticated.
-    let allow_remote = state.config.read().gateway.allow_remote_admin;
+    let (allow_remote, trust_forwarded) = {
+        let cfg = state.config.read();
+        (
+            cfg.gateway.allow_remote_admin,
+            cfg.gateway.trust_forwarded_headers,
+        )
+    };
     // Source pairing status from the guard `require_auth` consults, not the
     // raw config field, so the gate's `RequireAuth` decision can never
     // diverge from what `require_auth` will actually enforce.
     let require_pairing = state.pairing.require_pairing();
-    match admin_reload_gate(peer.ip().is_loopback(), allow_remote, require_pairing) {
+    let is_local = request_is_local(Some(peer), &headers, trust_forwarded);
+    match admin_reload_gate(is_local, allow_remote, require_pairing) {
         AdminReloadGate::Allow => {}
         AdminReloadGate::RequireAuth => api::require_auth(&state, &headers)?,
         AdminReloadGate::Forbidden => {
@@ -7663,6 +7790,186 @@ path = "{trigger_path}"
                 result
             );
         }
+        handle.abort();
+    }
+
+    /// The gateway's startup tool listing connects every granted MCP server
+    /// once before the accept loop runs. While an MCP server accepts the
+    /// connection but does not answer, `/health` must still answer within a
+    /// 1s probe timeout and report the runtime components, or a liveness
+    /// probe restarts the process for as long as the MCP server is down.
+    #[tokio::test]
+    async fn run_gateway_answers_health_while_mcp_listing_connect_is_pending() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, McpBundleConfig, McpServerConfig, McpTransport, RiskProfileConfig,
+        };
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+
+        // Accepts the connection and holds `initialize` for 3s, then fails
+        // it: the listing skips the server and the gateway finishes setup.
+        let mcp = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({"method": "initialize"}),
+            ))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(3)))
+            .mount(&mcp)
+            .await;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.gateway.require_pairing = false;
+        config.memory.backend = "none".into();
+        config.mcp.enabled = true;
+        config.mcp.servers = vec![McpServerConfig {
+            name: "docs".into(),
+            transport: McpTransport::Http,
+            url: Some(mcp.uri()),
+            ..Default::default()
+        }];
+        config.mcp_bundles.insert(
+            "docsbundle".into(),
+            McpBundleConfig {
+                servers: vec!["docs".into()],
+                exclude: Vec::new(),
+            },
+        );
+        config
+            .risk_profiles
+            .insert("probe-profile".into(), RiskProfileConfig::default());
+        config.agents.insert(
+            "probe-agent".into(),
+            AliasedAgentConfig {
+                enabled: true,
+                risk_profile: "probe-profile".into(),
+                mcp_bundles: vec!["docsbundle".into()],
+                ..AliasedAgentConfig::default()
+            },
+        );
+
+        // Any runtime component set before the router is ready must show up.
+        let component = "startup-health-probe";
+        zeroclaw_runtime::health::mark_component_starting(component);
+
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(None);
+        let readiness = zeroclaw_runtime::daemon::GatewayReadinessReporter::new(move |addr| {
+            let _ = ready_tx.send(Some(addr));
+        });
+        let handle = zeroclaw_spawn::spawn!(async move {
+            run_gateway(
+                "127.0.0.1",
+                port,
+                config,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(readiness),
+            )
+            .await
+        });
+
+        // Precondition: the gateway's listing is blocked in `initialize`.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while mcp.received_requests().await.unwrap_or_default().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the gateway listing must connect the granted MCP server");
+
+        let get = |path: &'static str| async move {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let request =
+                    format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                response
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path} must answer within the 1s probe timeout"))
+        };
+
+        let health_body = |health: &str| -> serde_json::Value {
+            assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+            let (_, body) = health.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str(body).unwrap()
+        };
+
+        // During setup: the startup responder answers.
+        let body = health_body(&get("/health").await);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["require_pairing"], false);
+        assert_eq!(
+            body["runtime"]["components"][component]["status"], "starting",
+            "{body}"
+        );
+        // Not ready yet: a real route is held for the router, neither
+        // answered by the startup responder nor refused.
+        let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        held.write_all(
+            format!("GET /api/tools HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut byte = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), held.read(&mut byte))
+                .await
+                .is_err(),
+            "/api/tools must wait for the router while the gateway starts"
+        );
+        assert!(
+            ready_rx.borrow().is_none(),
+            "the gateway must still be in setup, waiting on the MCP listing"
+        );
+        assert!(!handle.is_finished());
+
+        // Handover: once `initialize` fails the listing finishes, readiness is
+        // reported, and the real router serves on the same port, starting
+        // with the request held during setup.
+        tokio::time::timeout(Duration::from_secs(20), ready_rx.wait_for(Option::is_some))
+            .await
+            .expect("the gateway must become ready once the MCP listing is done")
+            .unwrap();
+        assert_eq!(ready_rx.borrow().unwrap().port(), port);
+        let mut held_response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            held.read_to_string(&mut held_response),
+        )
+        .await
+        .expect("the held request must be served once the gateway is ready")
+        .unwrap();
+        assert!(held_response.starts_with("HTTP/1.1 200"), "{held_response}");
+        let tools = get("/api/tools").await;
+        assert!(tools.starts_with("HTTP/1.1 200"), "{tools}");
+        let body = health_body(&get("/health").await);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(
+            body["runtime"]["components"][component]["status"], "starting",
+            "{body}"
+        );
         handle.abort();
     }
 
@@ -11186,6 +11493,164 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
+    async fn webhook_sse_production_agent_tools_admit_against_the_gateway_lifecycle() {
+        // The streamed constructor must hand its tools the gateway's lifecycle
+        // authority, as the WebSocket turn does. A plugin's `dispatch.wake`
+        // pins and leases its target through it; `send_message_to_peer` admits
+        // its recipient through the same capability, which this fixture can
+        // drive without a WASM backend. With the recipient reserved for
+        // deletion the send must be refused; without the capability it was
+        // queued for an agent that is being deleted.
+        use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig};
+        use zeroclaw_config::policy::AutonomyLevel;
+
+        let peer_tool_stream = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_peer\",\"type\":\"function\",\"function\":{\"name\":\"send_message_to_peer\",\"arguments\":\"{\\\"channel\\\":\\\"telegram.prod\\\",\\\"target\\\":\\\"peer\\\",\\\"message\\\":\\\"hello\\\"}\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+data: [DONE]\n\n";
+        let request_bodies = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let responses = Arc::new(vec![
+            peer_tool_stream.to_string(),
+            PRODUCTION_FIXTURE_FINAL_STREAM.to_string(),
+            peer_tool_stream.to_string(),
+            PRODUCTION_FIXTURE_FINAL_STREAM.to_string(),
+        ]);
+        let app = {
+            let request_bodies = Arc::clone(&request_bodies);
+            Router::new().route(
+                "/v1/chat/completions",
+                post(
+                    move |axum::extract::Json(request): axum::extract::Json<serde_json::Value>| {
+                        let request_bodies = Arc::clone(&request_bodies);
+                        let responses = Arc::clone(&responses);
+                        async move {
+                            let index = {
+                                let mut bodies = request_bodies.lock();
+                                bodies.push(request);
+                                bodies.len() - 1
+                            };
+                            let body = responses
+                                .get(index)
+                                .or_else(|| responses.last())
+                                .cloned()
+                                .unwrap_or_default();
+                            (
+                                [(
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("text/event-stream"),
+                                )],
+                                Body::from(body),
+                            )
+                                .into_response()
+                        }
+                    },
+                ),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind recording provider fixture");
+        let address = listener.local_addr().expect("recording fixture address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve recording provider fixture");
+        });
+
+        // The recipient answers from its own provider, so a delivered message's
+        // turn cannot consume the sender's scripted responses.
+        let peer_provider = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
+        let tmp = tempfile::tempdir().expect("production gateway temp dir");
+        let (state, _tracker) =
+            production_sse_state(&tmp, &format!("http://{address}/v1"), 1.0, false);
+        {
+            let mut config = state.config.read().clone();
+            config.tools.optional = vec!["send_message_to_peer".to_string()];
+            let risk = config
+                .risk_profiles
+                .get_mut("fixture")
+                .expect("fixture risk profile");
+            risk.level = AutonomyLevel::Full;
+            risk.allowed_tools = vec!["send_message_to_peer".to_string()];
+            config
+                .runtime_profiles
+                .get_mut("fixture")
+                .expect("fixture runtime profile")
+                .max_tool_iterations = 2;
+            let web = config.agents.get_mut("web").expect("web agent");
+            web.channels = vec!["telegram.prod".into()];
+            let mut peer = web.clone();
+            peer.workspace.path = Some(tmp.path().join("peer-workspace"));
+            peer.model_provider = "custom.peer".into();
+            config.agents.insert("peer".to_string(), peer);
+            let mut peer_provider_config = config
+                .providers
+                .models
+                .custom
+                .get("fixture")
+                .expect("fixture provider")
+                .clone();
+            peer_provider_config.base.uri = Some(peer_provider.base_url());
+            config
+                .providers
+                .models
+                .custom
+                .insert("peer".to_string(), peer_provider_config);
+            config.peer_groups.insert(
+                "mesh".to_string(),
+                PeerGroupConfig {
+                    channel: "telegram".into(),
+                    agents: vec![AgentAlias::new("web"), AgentAlias::new("peer")],
+                    ..PeerGroupConfig::default()
+                },
+            );
+            state.config_authority.publish_for_test(config);
+        }
+
+        // The fixture does not echo tool results back into the next request,
+        // so the send is observed through its durable effect: a delivered
+        // peer message registers an inbox task for the recipient before the
+        // tool returns.
+        let data_dir = state.config.read().data_dir.clone();
+        let peer_tasks = || async {
+            zeroclaw_runtime::control_plane::ControlPlaneHandle::open(&data_dir)
+                .expect("open the gateway task store")
+                .store
+                .list_by_agent("peer")
+                .await
+                .expect("list peer tasks")
+        };
+
+        let deletion = state
+            .agent_lifecycle
+            .begin_delete("peer")
+            .expect("an idle peer can be reserved for deletion");
+        let text = collect_production_sse(&state, "message the peer", "peer-delete").await;
+        assert!(text.contains("event: done"), "{text}");
+        assert_eq!(
+            request_bodies.lock().len(),
+            2,
+            "one tool round, then the answer"
+        );
+        assert!(
+            peer_tasks().await.is_empty(),
+            "a peer reserved for deletion must not be sent a message"
+        );
+
+        // Control: with the reservation rolled back the same turn delivers,
+        // so the refusal above came from admission, not from a tool that
+        // never ran.
+        drop(deletion);
+        let text = collect_production_sse(&state, "message the peer", "peer-delete").await;
+        assert!(text.contains("event: done"), "{text}");
+        assert_eq!(
+            peer_tasks().await.len(),
+            1,
+            "an admitted peer send registers one inbox task"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn webhook_sse_production_budget_exhaustion_skips_provider_request() {
         let fixture = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
         let tmp = tempfile::tempdir().expect("production gateway temp dir");
@@ -13303,6 +13768,31 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
+    async fn shared_overflow_preserves_verified_webhook_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = admin_paircode_state(&tmp, false, false);
+        let token = format!("zc_{}", generate_test_secret());
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            std::slice::from_ref(&token),
+            PairingCodePolicy::default(),
+        ));
+        state.auth_limiter = Arc::new(auth_rate_limit::AuthRateLimiter::with_max_keys(1));
+        let peer: SocketAddr = "192.0.2.2:1234".parse().unwrap();
+        for _ in 0..auth_rate_limit::MAX_ATTEMPTS {
+            state.auth_limiter.record_attempt("192.0.2.1");
+        }
+        assert!(state.auth_limiter.check_rate_limit("192.0.2.1").is_err());
+        for _ in 0..auth_rate_limit::MAX_ATTEMPTS {
+            state.auth_limiter.record_attempt("192.0.2.2");
+        }
+        let rejected = authorize_webhook_request(&state, peer, &HeaderMap::new()).unwrap_err();
+        assert_eq!(rejected.0, StatusCode::TOO_MANY_REQUESTS);
+        let valid = authorize_webhook_request(&state, peer, &bearer_headers(&token)).unwrap();
+        assert!(valid.pairing_verified);
+    }
+
+    #[tokio::test]
     async fn sop_dispatch_succeeds_with_paired_bearer_token() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut state, provider) = webhook_sop_state(&tmp, "/sop/deploy");
@@ -15007,6 +15497,48 @@ data: [DONE]\n\n";
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
+    #[cfg(feature = "channel-email")]
+    #[test]
+    fn gmail_webhook_authorization_fails_closed_and_accepts_bearer_or_query_token() {
+        let empty_headers = HeaderMap::new();
+        // Empty or whitespace-only configured secret must fail closed.
+        assert_eq!(
+            gmail_webhook_authorized("", &empty_headers, None),
+            Err("Gmail push webhook_secret is not configured")
+        );
+        assert_eq!(
+            gmail_webhook_authorized("   ", &empty_headers, Some("anything")),
+            Err("Gmail push webhook_secret is not configured")
+        );
+        // Valid Pub/Sub `?token=` query parameter succeeds.
+        assert!(gmail_webhook_authorized("s3cr3t", &empty_headers, Some("s3cr3t")).is_ok());
+        assert!(gmail_webhook_authorized("s3cr3t", &empty_headers, Some("wrong")).is_err());
+
+        // Valid `Authorization: Bearer` header succeeds.
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer s3cr3t"),
+        );
+        assert!(gmail_webhook_authorized("s3cr3t", &bearer_headers, None).is_ok());
+    }
+
+    #[test]
+    fn request_is_local_respects_forwarded_headers_for_admin_routes() {
+        let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 44321)));
+        let mut proxied = HeaderMap::new();
+        proxied.insert(
+            "X-Forwarded-For",
+            axum::http::HeaderValue::from_static("203.0.113.42"),
+        );
+        // With trust_forwarded_headers = true, reverse-proxied traffic is NOT local.
+        assert!(!request_is_local(loopback, &proxied, true));
+        // Direct loopback without forwarded headers stays local.
+        assert!(request_is_local(loopback, &HeaderMap::new(), true));
+        // With trust_forwarded_headers = false, raw peer IP decides.
+        assert!(request_is_local(loopback, &proxied, false));
+    }
+
     #[test]
     fn admin_reload_gate_loopback_always_allowed() {
         // Loopback is allowed regardless of the opt-in or pairing flags.
@@ -15895,6 +16427,158 @@ data: [DONE]\n\n";
             needs_quickstart_channel_reply(),
             "unconfigured gateway sends the quickstart reply, not silence"
         );
+    }
+
+    /// Dispatch one verified Linq message through the shared lifecycle in
+    /// `Synchronous` mode so a test can await each turn deterministically
+    /// (FastAck spawns background tasks that are awkward to join).
+    #[cfg(feature = "channel-linq")]
+    async fn dispatch_linq_message(
+        state: &AppState,
+        channel: &Arc<dyn Channel>,
+        sender: &str,
+        content: &str,
+    ) {
+        let verified = webhook_ingress::authenticate(
+            &webhook_ingress::LINQ_WEBHOOK,
+            "default",
+            Some("secret"),
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            |_, _, _| true,
+        )
+        .expect("stub verification must succeed");
+
+        let verified = verified
+            .parse_messages(|body| {
+                assert_eq!(body, b"{}", "the parser receives the verified request body");
+                Ok::<_, ()>(vec![test_channel_message(sender, content)])
+            })
+            .expect("verified request should parse");
+
+        let (status, _body) = webhook_ingress::dispatch_verified_webhook(
+            state,
+            verified,
+            webhook_ingress::WebhookDispatchContext {
+                channel: Arc::clone(channel),
+                memory_key: linq_memory_key,
+                agent_override: None,
+                mode: webhook_ingress::WebhookDispatchMode::Synchronous,
+                suppress_reply_send: false,
+            },
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A model provider that blocks until `n` concurrent calls rendezvous, so a
+    /// concurrency test can force every turn to load its transcript before any
+    /// turn persists.
+    #[cfg(feature = "channel-linq")]
+    struct BarrierProvider {
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[async_trait]
+    impl ModelProvider for BarrierProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.barrier.wait().await;
+            Ok("ok".into())
+        }
+    }
+
+    #[cfg(feature = "channel-linq")]
+    impl ::zeroclaw_api::attribution::Attributable for BarrierProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "BarrierProvider"
+        }
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[tokio::test]
+    async fn webhook_history_persists_across_turns_end_to_end() {
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let mut state = linq_test_state("default", Some("secret"));
+        let backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+                .expect("sqlite session backend"),
+        );
+        state.session_backend = Some(backend.clone());
+        let channel: Arc<dyn Channel> = Arc::new(CapturingChannel::default());
+        let history_key = zeroclaw_channels::orchestrator::conversation_history_key(
+            &test_channel_message("+15551234567", "List SOPs"),
+        );
+
+        dispatch_linq_message(&state, &channel, "+15551234567", "List SOPs").await;
+        dispatch_linq_message(&state, &channel, "+15551234567", "Can you run it").await;
+
+        let loaded = backend.load(&history_key);
+        assert_eq!(loaded.len(), 4, "two turns must persist four messages");
+        assert_eq!(loaded[0].role, "user");
+        assert_eq!(loaded[0].content, "List SOPs");
+        assert_eq!(loaded[1].role, "assistant");
+        assert_eq!(loaded[1].content, "ok");
+        assert_eq!(loaded[2].role, "user");
+        assert_eq!(loaded[2].content, "Can you run it");
+        assert_eq!(loaded[3].role, "assistant");
+        assert_eq!(loaded[3].content, "ok");
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[tokio::test]
+    async fn concurrent_webhook_turns_do_not_lose_history() {
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let mut state = linq_test_state("default", Some("secret"));
+        let backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+                .expect("sqlite session backend"),
+        );
+        state.session_backend = Some(backend.clone());
+        // Both turns rendezvous in the provider before either persists, so each
+        // loads the same (empty) transcript; the per-key write lock plus its
+        // re-read must keep both turns.
+        state.model_provider = Arc::new(BarrierProvider {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        });
+        let channel: Arc<dyn Channel> = Arc::new(CapturingChannel::default());
+        let history_key = zeroclaw_channels::orchestrator::conversation_history_key(
+            &test_channel_message("+15551234567", "turn A"),
+        );
+
+        tokio::join!(
+            dispatch_linq_message(&state, &channel, "+15551234567", "turn A"),
+            dispatch_linq_message(&state, &channel, "+15551234567", "turn B"),
+        );
+
+        let loaded = backend.load(&history_key);
+        assert_eq!(
+            loaded.len(),
+            4,
+            "concurrent turns must not overwrite each other"
+        );
+        let user_turns: Vec<&str> = loaded
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(user_turns.len(), 2);
+        assert!(user_turns.contains(&"turn A"));
+        assert!(user_turns.contains(&"turn B"));
     }
 
     #[cfg(feature = "channel-linq")]

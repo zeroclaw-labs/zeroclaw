@@ -442,7 +442,7 @@ pub struct DelegateTool {
     /// `max_delegation_depth`. Each constructed sub-delegate tool carries the
     /// owner's effective ceiling tightened (min) with the next target's own
     /// profile cap, so a parent's cap binds its entire subtree and a chain
-    /// can only tighten. `None` resolves per use in `effective_max_depth`.
+    /// can only tighten. `None` resolves per use in `effective_max_depth_from_config`.
     max_delegation_depth: Option<u32>,
     /// Whether this instance may manage background delegate tasks
     /// (`check_result`, `list_results`, `cancel_task`, `await_sessions`).
@@ -2230,6 +2230,7 @@ impl DelegateTool {
                 resolved.max_tool_result_chars = max_tool_result_chars;
             }
             resolved.strict_tool_parsing = profile.strict_tool_parsing;
+            resolved.tool_call_dedup_exempt = profile.tool_call_dedup_exempt.clone();
         }
 
         resolved
@@ -2273,6 +2274,7 @@ impl DelegateTool {
                 resolved.max_tool_result_chars = max_tool_result_chars;
             }
             resolved.strict_tool_parsing = profile.strict_tool_parsing;
+            resolved.tool_call_dedup_exempt = profile.tool_call_dedup_exempt.clone();
         }
         resolved
     }
@@ -2304,11 +2306,7 @@ impl DelegateTool {
         };
         let profile = config.risk_profiles.get(risk_profile)?;
         Some(SecurityPolicy {
-            allowed_tools: if profile.allowed_tools.is_empty() {
-                None
-            } else {
-                Some(profile.allowed_tools.clone())
-            },
+            allowed_tools: profile.effective_allowed_tools(),
             excluded_tools: if profile.excluded_tools.is_empty() {
                 None
             } else {
@@ -2856,7 +2854,8 @@ impl Tool for DelegateTool {
     fn description(&self) -> &str {
         "Delegate a subtask to a specialized agent. Use when: a task benefits from a different model \
          (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single \
-         prompt by default; with agentic=true it can iterate with a filtered tool-call loop. \
+         prompt by default; a target whose runtime profile is agentic can iterate with a filtered \
+         tool-call loop. \
          Supports background execution (returns a task_id immediately), batched background waits \
          (await_sessions), and parallel execution (runs multiple agents concurrently). Bounded \
          sub-agents receive the delegate tool only when their risk profile's delegation_policy \
@@ -2973,6 +2972,16 @@ impl Tool for DelegateTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        // The schema is closed. Refuse an undeclared key before action
+        // dispatch or admission of the requested target, so a caller learns
+        // that an option it sent was not applied.
+        if let Some(refusal) = crate::tools::undeclared_arguments::refuse_undeclared_arguments(
+            &self.parameters_schema(),
+            &args,
+        ) {
+            return Ok(refusal);
+        }
+
         let action_value = args
             .get("action")
             .and_then(|v| v.as_str())
@@ -5832,8 +5841,8 @@ impl DelegateTool {
                     },
                     ResolvedRuntimeKnobs {
                         max_tool_iterations: loop_runtime.max_tool_iterations,
-                        excluded_tools: &[],
-                        dedup_exempt_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                        excluded_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                        dedup_exempt_tools: &loop_runtime.tool_call_dedup_exempt,
                         pacing: &pacing,
                         strict_tool_parsing: loop_runtime.strict_tool_parsing,
                         parallel_tools: loop_runtime.parallel_tools,
@@ -11515,6 +11524,53 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn resolve_tool_policy_from_config_honors_deny_all_tools_and_legacy_sentinel() {
+        let mut deny_flag_cfg = Config::default();
+        deny_flag_cfg.risk_profiles.insert(
+            "deny_flag".to_string(),
+            RiskProfileConfig {
+                deny_all_tools: true,
+                allowed_tools: vec![],
+                ..Default::default()
+            },
+        );
+        deny_flag_cfg.risk_profiles.insert(
+            "legacy_none".to_string(),
+            RiskProfileConfig {
+                allowed_tools: vec!["__none__".to_string()],
+                ..Default::default()
+            },
+        );
+        let tool = DelegateTool::new(HashMap::new(), None, test_security());
+
+        let flag_policy = tool
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "deny_flag")
+            .expect("deny_flag policy resolves from live config");
+        assert_eq!(flag_policy.allowed_tools, Some(Vec::new()));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &flag_policy,
+            "echo_tool"
+        ));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &flag_policy,
+            "server__tool"
+        ));
+
+        let sentinel_policy = tool
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "legacy_none")
+            .expect("legacy_none policy resolves from live config");
+        assert_eq!(sentinel_policy.allowed_tools, Some(Vec::new()));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &sentinel_policy,
+            "echo_tool"
+        ));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &sentinel_policy,
+            "server__tool"
+        ));
+    }
+
     #[tokio::test]
     async fn agentic_mode_padded_allowed_tool_name_remains_exact_and_runs_without_match() {
         // Tool identifiers are exact names, not forgiving user input. Padding an
@@ -11612,6 +11668,138 @@ mod tests {
         assert!(result.success);
         assert!(result.output.contains("(openrouter/model-test, agentic)"));
         assert!(result.output.contains("tool count matched: 1"));
+    }
+
+    /// Returns the same `echo_tool` call twice in one response, then a final
+    /// answer once tool results arrive, recording every tool message it sees.
+    struct DuplicateEchoCallsModelProvider {
+        tool_messages: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for DuplicateEchoCallsModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("unused".to_string())
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            let tool_messages: Vec<String> = request
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool")
+                .map(|message| message.content.clone())
+                .collect();
+            if !tool_messages.is_empty() {
+                self.tool_messages.lock().unwrap().extend(tool_messages);
+                return Ok(ChatResponse {
+                    text: Some("done".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            let call = |id: &str| ToolCall {
+                id: id.to_string(),
+                name: "echo_tool".to_string(),
+                arguments: r#"{"value":"same"}"#.to_string(),
+                extra_content: None,
+            };
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: vec![call("call_echo_1"), call("call_echo_2")],
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for DuplicateEchoCallsModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "DuplicateEchoCallsModelProvider"
+        }
+    }
+
+    async fn agentic_duplicate_echo_tool_messages(dedup_exempt: Vec<String>) -> Vec<String> {
+        let mut profiles = agentic_runtime_profiles(10);
+        profiles
+            .get_mut("agentic_test")
+            .expect("agentic_runtime_profiles defines agentic_test")
+            .tool_call_dedup_exempt = dedup_exempt;
+        let tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_runtime_profiles(profiles)
+            .with_risk_profiles(agentic_risk_profiles_with_approved_echo())
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+        let model_provider = DuplicateEchoCallsModelProvider {
+            tool_messages: std::sync::Mutex::new(Vec::new()),
+        };
+        let result = tool
+            .execute_agentic(
+                "agentic",
+                &agentic_agent_config(),
+                "openrouter",
+                "model-test",
+                &model_provider,
+                "run",
+                Some(0.2),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "delegated run failed: {:?}", result.error);
+        model_provider.tool_messages.into_inner().unwrap()
+    }
+
+    /// A delegated agentic run honours the target runtime profile's
+    /// `tool_call_dedup_exempt`: two identical calls to an exempt tool both run.
+    #[tokio::test]
+    async fn execute_agentic_applies_target_tool_call_dedup_exempt() {
+        let messages = agentic_duplicate_echo_tool_messages(vec!["echo_tool".to_string()]).await;
+        assert_eq!(
+            messages.iter().filter(|m| m.contains("echo:same")).count(),
+            2,
+            "both identical calls to an exempt tool must run, got: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.contains("Skipped duplicate tool call")),
+            "an exempt tool must not be deduplicated, got: {messages:?}"
+        );
+    }
+
+    /// Without an exemption, the second identical call is skipped as before.
+    #[tokio::test]
+    async fn execute_agentic_dedups_identical_calls_without_exemption() {
+        let messages = agentic_duplicate_echo_tool_messages(Vec::new()).await;
+        assert_eq!(
+            messages.iter().filter(|m| m.contains("echo:same")).count(),
+            1,
+            "only the first identical call runs, got: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("Skipped duplicate tool call 'echo_tool'")),
+            "the repeat must be reported as a skipped duplicate, got: {messages:?}"
+        );
     }
 
     /// The bounded agentic child turn gates image markers with the PARENT's
@@ -16554,6 +16742,82 @@ target = "memory_recall"
 
         assert!(!result.success);
         assert!(result.error.unwrap().contains("Unknown action"));
+    }
+
+    #[tokio::test]
+    async fn undeclared_argument_rejected_before_target_lookup() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        let args = json!({
+            "agent": "nonexistent",
+            "prompt": "test",
+            "model": "requested-model-id"
+        });
+        // The wording follows the active locale, so compare with what the
+        // entry check itself returns for this call.
+        let expected = crate::tools::undeclared_arguments::refuse_undeclared_arguments(
+            &tool.parameters_schema(),
+            &args,
+        )
+        .expect("the undeclared `model` argument is refused")
+        .error
+        .unwrap();
+
+        let result = tool.execute(args).await.unwrap();
+
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        // The whole error is the refusal: target lookup never ran, so
+        // `nonexistent` was not resolved.
+        assert_eq!(error, expected);
+        // The key's value is not echoed.
+        assert!(!error.contains("requested-model-id"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn undeclared_argument_rejected_for_management_and_parallel_calls() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        for args in [
+            json!({"action": "list_results", "model": "x"}),
+            json!({"parallel": ["researcher"], "prompt": "test", "effort": "high"}),
+        ] {
+            let expected = crate::tools::undeclared_arguments::refuse_undeclared_arguments(
+                &tool.parameters_schema(),
+                &args,
+            )
+            .expect("the undeclared argument is refused")
+            .error
+            .unwrap();
+            let result = tool.execute(args.clone()).await.unwrap();
+            assert!(!result.success, "{args}");
+            assert_eq!(result.error.unwrap(), expected, "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_advertised_argument_passes_the_entry_check() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        let schema = tool.parameters_schema();
+        let advertised: serde_json::Map<String, serde_json::Value> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|key| (key.clone(), json!(null)))
+            .collect();
+        assert!(!advertised.is_empty());
+
+        assert!(
+            crate::tools::undeclared_arguments::refuse_undeclared_arguments(
+                &schema,
+                &serde_json::Value::Object(advertised)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn description_names_no_argument_the_schema_does_not_declare() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        assert!(!tool.description().contains("agentic=true"));
     }
 
     #[tokio::test]

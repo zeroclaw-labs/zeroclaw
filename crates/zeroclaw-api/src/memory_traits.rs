@@ -145,8 +145,8 @@ impl std::fmt::Debug for MemoryEntry {
 
 /// Memory kind, orthogonal to [`MemoryCategory`].
 ///
-/// Epic A owns this shared type and storage field. Later epics classify writes
-/// into kinds and use them during recall and context assembly.
+/// This crate owns the shared type and storage field; writers (for example
+/// memory consolidation) classify entries into kinds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
@@ -532,7 +532,7 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     }
 
     /// Export every memory row attributed to `agent_alias`, for the agent-
-    /// deletion archive (export-then-delete,). Pairs with
+    /// deletion archive (export-then-delete). Pairs with
     /// [`Self::purge_agent`]: the surface exports these rows to the archive,
     /// then purges. Default: empty (backends without per-agent export).
     async fn export_agent(&self, _agent_alias: &str) -> anyhow::Result<Vec<MemoryEntry>> {
@@ -578,6 +578,19 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     /// soft-hide behavior; non-SQL backends remain source-compatible.
     async fn supersede(&self, _superseded_ids: &[String], _new_id: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Retire explicitly selected shared rows owned by `agent_id`. The replacement
+    /// is an active row ID or storage key belonging to the same agent; persist its
+    /// row ID. Reject an ambiguous target or an invalid batch without partial writes.
+    /// A read grant does not authorize this operation.
+    async fn supersede_for_agent(
+        &self,
+        _superseded_ids: &[String],
+        _replacement: &str,
+        _agent_id: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this memory backend does not support agent-scoped supersession")
     }
 
     /// Store a procedural "how to" trace from a tool-calling turn.
