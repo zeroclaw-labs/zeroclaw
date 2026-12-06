@@ -379,6 +379,12 @@ doas jexec zeroclaw service zeroclaw status
 
 ### Jail-specific notes
 
+- **Apply FreeBSD patches to a running thick jail.** If you installed the jail
+  from `base.txz`, run `doas freebsd-update -j zeroclaw fetch install` on the
+  host, then run `doas service jail restart zeroclaw` to restart the jail.
+  Use the jail's actual name in both commands if it differs from `zeroclaw`.
+  The restart interrupts services in that jail. See the
+  [FreeBSD Handbook's classic jail update steps](https://docs.freebsd.org/en/books/handbook/jails/#jails-updating).
 - **Edit jail files from the host with `tee`, not `cp /dev/stdin`.** Pipe through `… | doas tee /jails/zeroclaw/usr/local/etc/rc.d/zeroclaw >/dev/null`; `doas cp /dev/stdin …` can fail mid-copy with `cp: /dev/stdin: File changed`.
 - **The gateway binds inside the jail.** The daemon listens on loopback by default: to reach it from the host or LAN, launch zeroclaw with `--host 0.0.0.0` (edit `zeroclaw-run.sh`) and give the jail a reachable address, or proxy from the host.
 - **Prefer the hardened `rc.d` script in a jail.** You'll typically drive `service` non-interactively via `jexec`/`ssh`, which is exactly where the basic script's `start` hang and orphan-stacking bite: see [Hardening](#4-hardening-for-unattended-and-remote-operation). It also keeps `/var/run/zeroclaw` root-owned inside the jail so the unprivileged service user can't forge the supervisor pidfile.
