@@ -2070,6 +2070,24 @@ pub async fn mutate_http_credential(
                     let record: ScopedHttpCredential = serde_json::from_str(&value).ok()?;
                     Some(scoped_credential_kind(&record.auth))
                 });
+                // Removing a factor revokes every profile that named it. Reusing
+                // the alias later cannot silently restore an old SSH grant.
+                for stored in credentials.values_mut() {
+                    let decoded = if stored.starts_with("enc2:") {
+                        store.decrypt(stored).ok()
+                    } else { Some(stored.clone()) };
+                    let Some(mut record) = decoded.and_then(|value| serde_json::from_str::<ScopedHttpCredential>(&value).ok()) else { continue; };
+                    let before = record.ssh_profiles.len();
+                    record.ssh_profiles.retain(|profile| match &profile.authentication {
+                        zeroclaw_config::ssh_auth_profile::SshAuthentication::Portable { primary_alias, totp_alias, .. } => primary_alias != &mutation.name && totp_alias.as_ref() != Some(&mutation.name),
+                        _ => false,
+                    });
+                    if record.ssh_profiles.len() != before {
+                        let Ok(encoded) = serde_json::to_string(&record).map_err(anyhow::Error::from).and_then(|value| store.encrypt(&value)) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+                        *stored = encoded;
+                    }
+                }
+                config.mark_dirty("http_request.scoped_credentials");
             }
             let path = format!("http_request.scoped_credentials.{}", mutation.name);
             config.mark_dirty(&path);

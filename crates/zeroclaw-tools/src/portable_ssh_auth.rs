@@ -273,6 +273,15 @@ impl PortableSshBinding {
         };
         let value = resolve_scoped_value(record.source, reference).await?;
         self.revalidate()?;
+        zeroclaw_log::record!(INFO,
+            zeroclaw_log::Event::new("ssh_credential_factor_use", zeroclaw_log::Action::Note)
+                .with_attrs(serde_json::json!({
+                    "alias": binding.0,
+                    "host": self.destination.host,
+                    "port": self.destination.port,
+                    "factor": match factor { Factor::PrivateKey => "private_key", Factor::Password => "password", Factor::Totp => "totp" },
+                    "outcome": "resolved"
+                })), "SSH credential factor resolved");
         if factor == Factor::Totp {
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?

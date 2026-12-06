@@ -33,7 +33,7 @@ export function parseSshDestinations(value: string) {
 export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [editing, setEditing] = useState<HttpCredentialRow | "new" | null>(null);
-  const [removing, setRemoving] = useState<HttpCredentialRow | null>(null);
+  const [removing, setRemoving] = useState<Pick<HttpCredentialRow, "name"> | null>(null);
   const [header, setHeader] = useState<"bearer" | "x_api_key" | "token">("bearer");
   const [source, setSource] = useState<HttpCredentialSource>("local");
   const [busy, setBusy] = useState(false);

@@ -51,6 +51,20 @@ struct HttpRequestUrlPolicy {
     private_resolution_allowed: bool,
 }
 
+fn redact_response_with_limit(
+    body: String,
+    redact: &impl Fn(&str) -> String,
+    contains_credentials: bool,
+    truncated: bool,
+) -> String {
+    if contains_credentials && truncated {
+        return crate::i18n::get_required_tool_string(
+            "tool-http-request-authenticated-response-truncated",
+        );
+    }
+    redact_response_body(body, redact, contains_credentials)
+}
+
 fn redact_response_body(
     body: String,
     redact: &impl Fn(&str) -> String,
@@ -967,15 +981,12 @@ impl Tool for HttpRequestTool {
                 let headers_text = redact(&headers_text);
                 // An exact-value scrub cannot match the partial credential
                 // left when a decoded body is cut across the secret.
-                let response_text = if !sensitive.is_empty()
-                    && response_text.ends_with("... [Response truncated due to size limit] ...")
-                {
-                    crate::i18n::get_required_tool_string(
-                        "tool-http-request-authenticated-response-truncated",
-                    )
-                } else {
-                    redact_response_body(response_text, &redact, !sensitive.is_empty())
-                };
+                let response_text = redact_response_with_limit(
+                    response_text,
+                    &redact,
+                    !sensitive.is_empty(),
+                    truncated,
+                );
                 let body_error = body_error.as_deref().map(redact);
                 let output = format!(
                     "Status: {} {}\nResponse Headers: {}\n\nResponse Body:\n{}",
