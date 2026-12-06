@@ -16114,6 +16114,52 @@ mod tests {
     }
 
     #[test]
+    fn send_transcript_enabled_reads_live_config_not_the_snapshot() {
+        let mut enabled = Config::default();
+        let telegram = zeroclaw_config::schema::TelegramConfig {
+            send_transcript: true,
+            ..Default::default()
+        };
+        enabled
+            .channels
+            .telegram
+            .insert("home".to_string(), telegram);
+        let from_live = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_send_transcript(false)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(enabled));
+        assert!(from_live.send_transcript_enabled());
+
+        let mut disabled = Config::default();
+        disabled.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
+        let from_live_off = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_send_transcript(true)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(disabled));
+        assert!(!from_live_off.send_transcript_enabled());
+
+        let snapshot = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_send_transcript(true);
+        assert!(snapshot.send_transcript_enabled());
+    }
+
+    #[test]
     fn prepare_rich_markdown_keeps_currency_and_rewrites_images() {
         let prepared = prepare_rich_markdown(
             "Cost is $400 and $x^2$.\n\n![shot](https://example.com/a.png)\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n",
