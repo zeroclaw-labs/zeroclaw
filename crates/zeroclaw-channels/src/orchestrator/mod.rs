@@ -11056,7 +11056,7 @@ async fn process_channel_message_body(
                     ctx.as_ref(),
                     &history_key,
                     ChatMessage::assistant(
-                        "[Task interrupted. Verify recorded tool results and any operation without a result before retrying; do not repeat completed changes.]",
+                        "[Task interrupted. Verify any available tool results and external effects before retrying; do not repeat completed changes.]",
                     ),
                 );
             }
@@ -11709,7 +11709,7 @@ async fn process_channel_message_body(
                         ctx.as_ref(),
                         &history_key,
                         ChatMessage::assistant(
-                            "[Task failed. Verify recorded tool results and any operation without a result before retrying; do not repeat completed changes.]",
+                            "[Task failed. Verify any available tool results and external effects before retrying; do not repeat completed changes.]",
                         ),
                     );
                 }
@@ -11770,7 +11770,7 @@ async fn process_channel_message_body(
                     ctx.as_ref(),
                     &history_key,
                     ChatMessage::assistant(
-                        "[Task timed out. Verify recorded tool results and any operation without a result before retrying; do not repeat completed changes.]",
+                        "[Task timed out. Verify any available tool results and external effects before retrying; do not repeat completed changes.]",
                     ),
                 );
             }
