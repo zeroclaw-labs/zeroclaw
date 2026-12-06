@@ -143,3 +143,19 @@ The regression kills an isolated broker fixture with SIGKILL while a real
 TERM-ignoring proxy remains alive, then verifies both proxy and supervisor
 terminate within the bounded deadline. Normal EOF and idle cleanup remain
 covered separately. No Python supervisor is used by the native path.
+
+The PATH wrapper must be a symlink to `zeroclaw-ssh-task`. OpenSSH child
+processes receive a PATH excluding that wrapper directory, so `ProxyCommand ssh`
+uses the system OpenSSH instead of recursively calling the task helper.
+With `ZEROCLAW_SSH_TASK_HELPER` set, each turn starts the helper and may wait up
+to five seconds for readiness even when no SSH command is used. OS-sandboxed
+shell, coding CLI and Git launches are refused daemon-wide while this opt-in is
+set, including launches outside the broker-owning turn; they never run unwrapped.
+
+Build the experimental native broker explicitly with
+`cargo build -p zeroclaw-tools --features task-ssh-broker --bin zeroclaw-ssh-task`.
+The feature is off by default, including Tokio signal support for this broker.
+The native replacement remains gated on the parity checklist in #12518; the
+Python helper is retained until parity is demonstrated, then removed in this PR.
+The extra coding-CLI task-identity injection has been removed from this increment;
+its approved shared sandbox wrapper remains inherited from #11869.
