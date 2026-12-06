@@ -177,3 +177,49 @@ for version_line in 'zeroclaw 0.8.7 (99bd353)' 'zeroclaw 0.8.7 (v0.8.7-33-ge6e4b
   done
 done
 echo "PASS: installer entrypoint ($case_count offline cases; all five version display sites)"
+
+assert_prebuilt_failure() {
+  local error_case="$1" expected="$2"
+  local prefix="$fixture/$error_case" output="$fixture/$error_case.log"
+  mkdir -p "$prefix/.cargo"
+  case "$error_case" in
+    blocked-bin) touch "$prefix/.cargo/bin" ;;
+    blocked-dashboard)
+      mkdir -p "$prefix/.local/share/zeroclaw/web"
+      touch "$prefix/.local/share/zeroclaw/web/dist"
+      ;;
+  esac
+  if (
+    cd "$fixture/source"
+    env -i HOME="$prefix" SHELL=/bin/sh LC_ALL=C TMPDIR="$fixture/temp" \
+      PATH="$fixture/tools" FIXTURE_ROOT="$fixture" FIXTURE_VERSION='zeroclaw 0.8.7' \
+      /bin/sh "$INSTALL_SH" --prebuilt --no-modify-path --skip-quickstart </dev/null
+  ) >"$output" 2>&1; then
+    cat "$output" >&2
+    echo "FAIL: $error_case returned success" >&2
+    return 1
+  fi
+  assert_output "$output" "$expected"
+  if grep -Eq 'Done\.|source install' "$output"; then
+    cat "$output" >&2
+    echo "FAIL: $error_case continued after the installer error" >&2
+    return 1
+  fi
+}
+
+mkdir -p "$fixture/archive/web/dist"
+echo 'dashboard fixture' >"$fixture/archive/web/dist/index.html"
+tar -czf "$fixture/release.tar.gz" -C "$fixture/archive" zeroclaw web
+printf '%s  zeroclaw-x86_64-unknown-linux-gnu.tar.gz\n' \
+  "$(sha256sum "$fixture/release.tar.gz" | awk '{print $1}')" >"$fixture/SHA256SUMS"
+prebuilt_failure_status=0
+assert_prebuilt_failure blocked-bin 'Could not create the binary install directory' || prebuilt_failure_status=1
+assert_prebuilt_failure blocked-dashboard 'Could not create the dashboard directory' || prebuilt_failure_status=1
+
+# A matching checksum is not a substitute for a readable release archive.
+echo 'not a tar archive' >"$fixture/release.tar.gz"
+printf '%s  zeroclaw-x86_64-unknown-linux-gnu.tar.gz\n' \
+  "$(sha256sum "$fixture/release.tar.gz" | awk '{print $1}')" >"$fixture/SHA256SUMS"
+assert_prebuilt_failure invalid-archive 'Could not extract the release archive' || prebuilt_failure_status=1
+[[ "$prebuilt_failure_status" -eq 0 ]]
+echo 'PASS: prebuilt installer fails on archive extraction and destination errors'

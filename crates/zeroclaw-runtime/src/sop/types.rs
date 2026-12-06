@@ -1024,7 +1024,7 @@ pub struct SopToolCallDetail {
 
 impl SopRunDetail {
     pub fn from_run(run: &SopRun, active: bool) -> Self {
-        use crate::agent::turn::redact::{scrub_credentials, scrub_credentials_value};
+        use zeroclaw_infra::redact::{scrub_credentials, scrub_credentials_value};
         Self {
             run_id: run.run_id.clone(),
             sop_name: run.sop_name.clone(),
