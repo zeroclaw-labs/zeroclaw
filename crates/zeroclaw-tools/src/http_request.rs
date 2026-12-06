@@ -1455,6 +1455,7 @@ mod tests {
         tool.scoped_credential_fixture(
             directory.path(),
             ScopedHttpCredential {
+                ssh_factor_destinations: Vec::new(),
                 ssh_profiles: Vec::new(),
                 http_origins: None,
                 browser_origin: None,
@@ -1509,6 +1510,7 @@ mod tests {
             tool.scoped_credential_fixture(
                 directory.path(),
                 ScopedHttpCredential {
+                    ssh_factor_destinations: Vec::new(),
                     ssh_profiles: Vec::new(),
                     http_origins: None,
                     browser_origin: None,
@@ -1571,6 +1573,7 @@ mod tests {
         tool.scoped_credential_fixture(
             dir.path(),
             ScopedHttpCredential {
+                ssh_factor_destinations: Vec::new(),
                 ssh_profiles: Vec::new(),
                 http_origins: None,
                 browser_origin: None,
