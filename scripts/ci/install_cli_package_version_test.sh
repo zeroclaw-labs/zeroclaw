@@ -171,6 +171,8 @@ for version_line in 'zeroclaw 0.8.7 (99bd353)' 'zeroclaw 0.8.7 (v0.8.7-33-ge6e4b
         assert_output "$output" "zeroclaw found at $home/old-bin/zeroclaw (v$old_package_version)"
         assert_output "$output" "zeroclaw in your PATH is $home/old-bin/zeroclaw (v$old_package_version)"
         assert_output "$output" "It will shadow the v$package_version binary you just installed"
+      else
+        assert_output "$output" "zeroclaw at $home/old-bin/zeroclaw will shadow the v$package_version binary installed at $home/.cargo/bin/zeroclaw"
       fi
     fi
     [[ ! -e "$home/.profile" && ! -e "$home/.bashrc" ]]
