@@ -1625,9 +1625,6 @@ pub async fn mutate_http_credential(
                 _ => return StatusCode::CONFLICT.into_response(),
             };
             let mut external_write = None;
-                (CredentialOperation::Delete, None, true) => Verb::Delete,
-                _ => return StatusCode::CONFLICT.into_response(),
-            };
             let operation = match mutation.operation {
                 CredentialOperation::Create => "create",
                 CredentialOperation::Replace => "replace",
@@ -1789,11 +1786,6 @@ pub async fn mutate_http_credential(
                     return status.into_response();
                 }
             }
-            if persist_and_swap(&state, authorization, config, guard)
-                .await
-                .is_err()
-            {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             let audit = ScopedCredentialAudit {
                 actor: crate::principal_gate::request_principal_id(&principal).map(str::to_owned),
                 name: mutation.name,
