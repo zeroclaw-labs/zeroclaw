@@ -949,6 +949,7 @@ cli-plugin-namespace-changed = Se rechazó la operación del complemento porque 
 cli-plugin-list-entry-loads = {$name} v{$version} — {$description} [se carga]
 cli-plugin-list-entry-failed = {$name} v{$version} — {$description} [no se carga: {$error}]
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description} [sin componente que cargar]
+cli-plugin-list-entry-signature-refused = {$name} v{$version} — {$description} [no cargado: {$error}]
 cli-config-section-degraded = advertencia: la sección de configuración `{$section}` en {$path} está mal formada y se restableció a los valores predeterminados para esta ejecución. Los valores de esa sección NO están en efecto. Ejecuta `zeroclaw config migrate` para ver el error de análisis y luego repara el archivo.
 cli-config-migration-assumed-v1 = advertencia: {$path} no tiene `schema_version`, así que se leyó como esquema V1 y se migró desde ahí. La migración V1 reestructura las secciones escritas para una versión más reciente: las entradas de proveedores pueden quedar anidadas un nivel de más y las secciones de canales se combinan en un alias `default`. Si este archivo se escribió para un ZeroClaw más reciente, añade `schema_version` al principio con la versión para la que se escribió (restaura antes la copia `.backup` si `zeroclaw config migrate` ya lo reescribió).
 cli-config-retired-key-removed = advertencia: se eliminó la clave de configuración retirada `{$key}` de {$path}: {$reason}
@@ -1083,7 +1084,11 @@ cli-plugin-info-load-failed =
     Carga: no. {$error}
     Recompila el complemento con el WIT que incluye este host (consulta wit/v0) y vuelve a instalarlo.
 cli-plugin-info-load-not-applicable = Carga: no aplicable. Es un complemento solo de skill, así que no hay ningún componente que instanciar.
+cli-plugin-info-load-signature-refused = Carga: no. La política de firma rechazó el paquete en la detección, antes de admitir el componente: {$error}
 cli-plugin-info-load-failed-exit = el complemento '{$name}' no se carga en este host
+cli-plugin-info-signature-refused = El complemento '{$name}' v{$version} está instalado pero no cargado.
+cli-plugin-info-signature-refused-reason = Rechazado por signature_mode = strict: {$reason}
+cli-plugin-info-signature-refused-exit = el complemento '{$name}' está instalado pero la política de confianza lo rechaza
 cli-plugin-info-load-config-refused =
     Carga: no. El componente se instancia con el mundo WIT de este host, pero el runtime rechaza su configuración: {$error}
     La configuración es el mapa `config` de la fila [[plugins.entries]] llamada '{$key}'. Ajústala al config_schema del paquete instalado, o elimina sus valores si el paquete no declara ninguno.

@@ -179,8 +179,11 @@ host that loads plugins from anywhere you do not control should run `strict`.
 
 This policy is enforced uniformly: the same check that the host applies when you
 list plugins is the check the agent runtime applies when it builds the tool set,
-so a plugin you cannot see in `strict` mode is also a plugin the agent cannot
-call.
+so a plugin discovery refuses in `strict` mode is also a plugin the agent cannot
+call. Such a package is still installed, and `zeroclaw plugin info` and
+`zeroclaw plugin list --verify` report it with its refusal reason rather than as
+missing; the repeated discovery each subsystem runs at startup logs its skip
+warning once per unchanged package, not once per subsystem.
 
 ## Tool name conflicts
 

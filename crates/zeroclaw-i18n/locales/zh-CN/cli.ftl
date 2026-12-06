@@ -948,6 +948,7 @@ cli-plugin-namespace-changed = 由于文件系统归属已更改，插件操作�
 cli-plugin-list-entry-loads = {$name} v{$version} — {$description}（可加载）
 cli-plugin-list-entry-failed = {$name} v{$version} — {$description}（无法加载：{$error}）
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description}（没有可加载的组件）
+cli-plugin-list-entry-signature-refused = {$name} v{$version} — {$description}（未加载：{$error}）
 cli-config-section-degraded = 警告：{$path} 中的配置部分 `{$section}` 格式不正确，本次运行已重置为默认值。该部分中的值不会生效。请运行 `zeroclaw config migrate` 查看解析错误，然后修复文件。
 cli-config-migration-assumed-v1 = 警告：{$path} 没有 `schema_version`，因此按 V1 架构读取并从 V1 开始迁移。V1 迁移会重组为较新版本编写的配置段：提供商条目可能会多嵌套一层，各渠道配置会被合并到 `default` 别名中。如果此文件是为较新版本的 ZeroClaw 编写的，请在文件开头添加编写时对应版本的 `schema_version`（如果 `zeroclaw config migrate` 已经改写了该文件，请先恢复 `.backup` 副本）。
 cli-config-retired-key-removed = 警告：已从 {$path} 删除已停用的配置键 `{$key}`：{$reason}
@@ -1082,7 +1083,11 @@ cli-plugin-info-load-failed =
     加载：不可以。{$error}
     请使用此主机附带的 WIT（参见 wit/v0）重新构建插件并重新安装。
 cli-plugin-info-load-not-applicable = 加载：不适用。这是仅技能插件，没有可实例化的组件。
+cli-plugin-info-load-signature-refused = 加载：否。签名策略在发现时、组件准入前拒绝了该软件包：{$error}
 cli-plugin-info-load-failed-exit = 插件“{$name}”无法在此主机上加载
+cli-plugin-info-signature-refused = 插件“{$name}”v{$version} 已安装但未加载。
+cli-plugin-info-signature-refused-reason = 被 signature_mode = strict 拒绝：{$reason}
+cli-plugin-info-signature-refused-exit = 插件“{$name}”已安装但被信任策略拒绝
 cli-plugin-info-load-config-refused =
     加载：不可以。该组件能在此主机的 WIT 世界中实例化，但运行时拒绝了它的配置：{$error}
     该配置是名为“{$key}”的 [[plugins.entries]] 行的 `config` 映射。请使其符合已安装软件包的 config_schema；如果软件包未声明 config_schema，请删除其中的值。

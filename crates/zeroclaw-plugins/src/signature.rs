@@ -7,7 +7,7 @@ use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use super::error::PluginError;
 
 /// Signature mode controls how unsigned/unverified plugins are handled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Default)]
 pub enum SignatureMode {
     /// Reject plugins that are unsigned or fail verification.
     Strict,

@@ -1125,6 +1125,7 @@ cli-plugin-list-entry-failed = {$name} v{$version} — {$description} [does not 
 cli-plugin-list-entry-package-name-reserved = {$name} v{$version} — {$description} [will not register: package name '{$reserved}' is reserved by a built-in tool]
 cli-plugin-list-entry-tool-name-reserved = {$name} v{$version} — {$description} [will not register: tool name '{$reserved}' is reserved by a built-in tool]
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description} [no component to load]
+cli-plugin-list-entry-signature-refused = {$name} v{$version} — {$description} [not loaded: {$error}]
 cli-config-migration-assumed-v1 = warning: {$path} has no `schema_version`, so it was read as schema V1 and migrated from there. The V1 migration reshapes sections written for a newer version: provider entries can end up nested one level too deep, and channel sections are merged into a `default` alias. If this file was written for a newer ZeroClaw, add `schema_version` at the top with the version it was written for (restore the `.backup` copy first if `zeroclaw config migrate` already rewrote it).
 cli-config-retired-key-removed = warning: dropped retired config key `{$key}` from {$path}: {$reason}
 cli-config-capped-key-lowered = warning: lowered config key `{$key}` in {$path} to its maximum: {$reason}
@@ -1269,7 +1270,11 @@ cli-plugin-info-tool-name-reserved =
     Loads: no. The component instantiates against this host's WIT world, but the runtime will not register it: tool name '{$name}' is reserved by a built-in tool.
     Declare a different tool name in the plugin.
 cli-plugin-info-load-not-applicable = Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.
+cli-plugin-info-load-signature-refused = Loads: no. Signature policy refused the package at discovery, before component admission: {$error}
 cli-plugin-info-load-failed-exit = plugin '{$name}' does not load against this host
+cli-plugin-info-signature-refused = Plugin '{$name}' v{$version} is installed but not loaded.
+cli-plugin-info-signature-refused-reason = Refused by signature_mode = strict: {$reason}
+cli-plugin-info-signature-refused-exit = plugin '{$name}' is installed but trust policy refuses it
 cli-plugin-info-load-config-refused =
     Loads: no. The component instantiates against this host's WIT world, but the runtime refuses its configuration: {$error}
     The configuration is the `config` map of the [[plugins.entries]] row named '{$key}'. Make it match the installed package's config_schema, or remove its values if the package declares none.
