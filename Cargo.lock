@@ -14318,6 +14318,7 @@ dependencies = [
  "zeroclaw-eval",
  "zeroclaw-gateway",
  "zeroclaw-hardware",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-macros",
@@ -14472,6 +14473,7 @@ dependencies = [
  "x25519-dalek",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-memory",
@@ -14516,6 +14518,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2 0.10.9",
  "shellexpand",
  "tempfile",
@@ -14635,6 +14638,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-memory",
@@ -14671,6 +14675,20 @@ dependencies = [
  "zeroclaw-log",
  "zeroclaw-spawn",
  "zeroclaw-tools",
+]
+
+[[package]]
+name = "zeroclaw-i18n"
+version = "0.9.0"
+dependencies = [
+ "directories",
+ "fluent",
+ "serde_json",
+ "sys-locale",
+ "tempfile",
+ "toml 1.1.2+spec-1.1.0",
+ "zeroclaw-config",
+ "zeroclaw-log",
 ]
 
 [[package]]
@@ -14921,7 +14939,6 @@ dependencies = [
  "directories",
  "encoding_rs",
  "filetime",
- "fluent",
  "futures-util",
  "glob",
  "hex",
@@ -14957,7 +14974,6 @@ dependencies = [
  "shellexpand",
  "strum",
  "strum_macros",
- "sys-locale",
  "sysinfo",
  "tar",
  "tempfile",
@@ -14978,6 +14994,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-macros",
