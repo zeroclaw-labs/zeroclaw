@@ -113,7 +113,6 @@ and `structuredClone()`.
 
 See [credential provisioning](../tools/overview.md#provisioning-openbao-secrets-from-the-dashboard) for deployment and writer-identity setup.
 
-
 ## Browser voice controls
 
 Paired browsers can open **Config → Other → Browser Voice and Audio** to enable microphone and
