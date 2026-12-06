@@ -1030,6 +1030,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn draft_model_catalog_queries_the_typed_endpoint_without_writing_config() {
+        let server = MockServer::start().await;
+        let router = router_for(paired_config());
+
+        for family in [
+            "custom", "lmstudio", "llamacpp", "sglang", "vllm", "osaurus", "litellm",
+        ] {
+            let model = format!("typed-{family}");
+            Mock::given(http_method("GET"))
+                .and(http_path(format!("/{family}/v1/models")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{ "id": model }]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let (status, fields) = send(
+                &router,
+                "POST",
+                "/api/quickstart/fields",
+                Some("zc_paired"),
+                None,
+                Some(serde_json::json!({ "section": "model_provider", "type_key": family })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{family}: {fields}");
+            assert_eq!(fields["supports_catalog_uri"], true, "{family}: {fields}");
+            let (status, catalog) = send(
+                &router,
+                "POST",
+                "/api/config/catalog/models",
+                Some("zc_paired"),
+                None,
+                Some(serde_json::json!({
+                    "model_provider": family,
+                    "alias": "draft",
+                    "uri": format!("  {}/{family}/v1/  ", server.uri()),
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{family}: {catalog}");
+            assert_eq!(catalog["live"], true, "{family}: {catalog}");
+            assert_eq!(
+                catalog["models"],
+                serde_json::json!([model]),
+                "{family}: {catalog}"
+            );
+        }
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        let custom = requests
+            .iter()
+            .find(|request| request.url.path() == "/custom/v1/models")
+            .expect("custom endpoint received the catalog request");
+        assert!(!custom.headers.contains_key("authorization"));
+
+        let (status, _) = send(
+            &router,
+            "GET",
+            "/api/config/catalog/models?provider=custom&alias=draft",
+            Some("zc_paired"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "preview must not create a profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_model_catalog_preserves_the_saved_profile() {
+        let server = MockServer::start().await;
+        Mock::given(http_method("GET"))
+            .and(http_path("/saved/v1/models"))
+            .and(wiremock::matchers::header("x-catalog-profile", "saved"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "id": "served-by-saved-profile" }]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(http_path("/draft/v1/models"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut config = paired_config();
+        let provider = config
+            .providers
+            .models
+            .ensure("custom", "saved")
+            .expect("custom slot");
+        provider.uri = Some(format!("{}/saved/v1", server.uri()));
+        provider
+            .extra_headers
+            .insert("x-catalog-profile".into(), "saved".into());
+        let router = router_for(config);
+
+        let (read_status, saved) = send(
+            &router,
+            "GET",
+            "/api/config/catalog/models?provider=custom&alias=saved",
+            Some("zc_paired"),
+            None,
+            None,
+        )
+        .await;
+        let (preview_status, preview) = send(
+            &router,
+            "POST",
+            "/api/config/catalog/models",
+            Some("zc_paired"),
+            None,
+            Some(serde_json::json!({
+                "model_provider": "custom",
+                "alias": "saved",
+                "uri": format!("{}/draft/v1", server.uri()),
+            })),
+        )
+        .await;
+        assert_eq!(read_status, StatusCode::OK, "{saved}");
+        assert_eq!(preview_status, StatusCode::OK, "{preview}");
+        assert_eq!(
+            saved["models"],
+            serde_json::json!(["served-by-saved-profile"])
+        );
+        assert_eq!(preview, saved);
+    }
+
+    #[tokio::test]
+    async fn draft_model_catalog_rejects_unauthorized_or_invalid_overrides_without_dialing() {
+        let server = MockServer::start().await;
+        let uri = format!("{}/v1", server.uri());
+        let idp = introspection_idp(&["ops"]).await;
+        let mut config = oidc_config_with_reader_profile(&idp.uri());
+        config.gateway.paired_tokens = vec!["zc_paired".into()];
+        // The method floor accepts this authoring grant. The handler must
+        // still require the full config scope used by Quickstart apply.
+        config
+            .permission_profiles
+            .get_mut("config-reader")
+            .unwrap()
+            .grants
+            .insert(
+                Resource::Config,
+                vec![Verb::Read, Verb::Create, Verb::Update],
+            );
+        let router = router_for(config);
+        let draft = serde_json::json!({ "model_provider": "custom", "uri": uri });
+        let (status, _) = send(
+            &router,
+            "POST",
+            "/api/config/catalog/models",
+            None,
+            None,
+            Some(draft.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send(
+            &router,
+            "POST",
+            "/api/config/catalog/models",
+            Some("opaque-token"),
+            Some("oidc.test"),
+            Some(draft),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        for input in [
+            serde_json::json!({ "model_provider": "openai", "uri": uri }),
+            serde_json::json!({
+                "model_provider": "custom", "uri": format!("{uri}?fixture=ignored")
+            }),
+        ] {
+            let (status, body) = send(
+                &router,
+                "POST",
+                "/api/config/catalog/models",
+                Some("zc_paired"),
+                None,
+                Some(input),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(!body.to_string().contains("fixture=ignored"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn invalid_native_bearer_keeps_the_legacy_denial_shape() {
         let router = router_for(paired_config());
         let (status, body) =
