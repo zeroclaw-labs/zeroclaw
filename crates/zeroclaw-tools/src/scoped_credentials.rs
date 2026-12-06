@@ -123,6 +123,7 @@ pub(crate) fn decode_scoped_value(
         .ok_or_else(|| anyhow::Error::msg(scoped_credential_message("tool-http-credential-value")))
 }
 
+#[cfg(feature = "portable-ssh")]
 pub(crate) fn scoped_totp(seed: &str, timestamp: u64) -> anyhow::Result<String> {
     let normalized = seed.trim().trim_end_matches('=').to_ascii_uppercase();
     let secret = data_encoding::BASE32_NOPAD
