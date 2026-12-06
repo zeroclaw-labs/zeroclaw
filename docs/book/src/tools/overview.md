@@ -195,7 +195,6 @@ HTTP call and is never saved to the ZeroClaw configuration. The alias and refere
 are stored in the encrypted local record. Rotate external values at their source.
 Deleting an alias removes the ZeroClaw binding.
 
-
 Credential records and grants must be changed through the dedicated operator
 credential API. Generic gateway configuration writes and RPC configuration
 writes (including `config/set`, `config/set-many`, and retained map mutations)
@@ -207,8 +206,6 @@ JSON and wrapped or streamed replies, including JSONP and NDJSON, alongside
 literal values in text. Malformed quotation runs are scanned in linear time. Undecodable quoted
 spans and incomplete escaped tails are omitted rather than exposed.
 This does not make remote content trusted instructions.
-
-
 
 ### Parallel provider
 

@@ -33,7 +33,7 @@ export function parseSshDestinations(value: string) {
 export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [editing, setEditing] = useState<HttpCredentialRow | "new" | null>(null);
-  const [removing, setRemoving] = useState<HttpCredentialRow | null>(null);
+  const [removing, setRemoving] = useState<Pick<HttpCredentialRow, "name"> | null>(null);
   const [header, setHeader] = useState<"bearer" | "x_api_key" | "token">("bearer");
   const [source, setSource] = useState<HttpCredentialSource>("local");
   const [busy, setBusy] = useState(false);
@@ -94,7 +94,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
   const inputClass = "block w-full rounded-md border border-border bg-background px-3 py-2";
   return (
     <section className="space-y-4">
-      <p className="text-sm">{t("http_credentials.hint")}</p>
+      <p className="text-sm">{t(kind === "ssh_key" ? "http_credentials.ssh_pending" : kind === "totp" ? "http_credentials.totp_hint" : kind === "user_password" ? "http_credentials.service_hint" : "http_credentials.hint")}</p>
       {message && <p role="status">{message}</p>}
       {!catalog && !message && <p>{t("plugin_tls.loading")}</p>}
       {catalog && !catalog.encryption_enabled && <p>{t("plugin_tls.encryption")}</p>}
@@ -114,7 +114,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
           <p className="break-all text-sm">{row.origin} · {t("plugin_tls.configured")}</p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
-              void update({ name: row.name, operation: "replace", permissions: { expected_revision: row.revision, http_allowed: !row.http_allowed } });
+              void update({ name: row.name, operation: "replace", permissions: { expected_revision: row.permission_revision, http_allowed: !row.http_allowed } });
             }}>
               {t(row.http_allowed ? "http_credentials.revoke" : "http_credentials.grant")}
             </Button>
