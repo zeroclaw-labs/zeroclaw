@@ -17,11 +17,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
 
 /// Gemini model_provider supporting multiple authentication methods.
 pub struct GeminiModelProvider {
     /// `[providers.models.gemini.<alias>]` config-key alias.
     alias: String,
+    max_output_tokens: u32,
     auth: Option<GeminiAuth>,
     oauth_project: Arc<tokio::sync::Mutex<Option<String>>>,
     oauth_project_seed: Option<String>,
@@ -530,6 +532,7 @@ async fn refresh_gemini_cli_token_async(
 #[must_use]
 pub struct GeminiBuilder {
     alias: String,
+    max_output_tokens: u32,
     api_key: Option<String>,
     auth_service: Option<AuthService>,
     profile_override: Option<String>,
@@ -539,6 +542,14 @@ pub struct GeminiBuilder {
 }
 
 impl GeminiBuilder {
+    /// Use a positive output token cap, or the Gemini adapter's default.
+    pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_tokens
+            .filter(|&limit| limit > 0)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+        self
+    }
+
     /// Explicit API key (from `[providers.models.gemini.<alias>] api_key`).
     /// When set (and non-empty after trimming), takes precedence over every
     /// OAuth path.
@@ -636,6 +647,7 @@ impl GeminiBuilder {
 
         GeminiModelProvider {
             alias: self.alias,
+            max_output_tokens: self.max_output_tokens,
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: self.oauth_project_seed,
@@ -663,6 +675,7 @@ impl GeminiModelProvider {
     pub fn builder(alias: &str) -> GeminiBuilder {
         GeminiBuilder {
             alias: alias.to_string(),
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             api_key: None,
             auth_service: None,
             profile_override: None,
@@ -1172,6 +1185,22 @@ impl GeminiModelProvider {
         })
     }
 
+    fn generate_content_body(
+        &self,
+        contents: Vec<Content>,
+        system_instruction: Option<Content>,
+        temperature: Option<f64>,
+    ) -> GenerateContentRequest {
+        GenerateContentRequest {
+            contents,
+            system_instruction,
+            generation_config: GenerationConfig {
+                temperature,
+                max_output_tokens: self.max_output_tokens,
+            },
+        }
+    }
+
     async fn send_generate_content(
         &self,
         contents: Vec<Content>,
@@ -1245,14 +1274,7 @@ impl GeminiModelProvider {
             _ => (None, None),
         };
 
-        let request = GenerateContentRequest {
-            contents,
-            system_instruction,
-            generation_config: GenerationConfig {
-                temperature,
-                max_output_tokens: 8192,
-            },
-        };
+        let request = self.generate_content_body(contents, system_instruction, temperature);
 
         let url = Self::build_generate_content_url(model, auth);
 
@@ -1626,6 +1648,7 @@ mod tests {
     fn test_model_provider(auth: Option<GeminiAuth>) -> GeminiModelProvider {
         GeminiModelProvider {
             alias: "test".to_string(),
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,
@@ -1970,6 +1993,45 @@ mod tests {
         assert!(json.get("generationConfig").is_none());
         assert!(json.get("request").is_some());
         assert!(json["request"].get("generationConfig").is_some());
+    }
+
+    #[test]
+    fn generate_content_uses_configured_max_tokens() {
+        for (configured, expected) in [(None, 8192), (Some(0), 8192), (Some(1536), 1536)] {
+            let provider = GeminiModelProvider::builder("test")
+                .api_key(Some("test-key"))
+                .max_tokens(configured)
+                .build();
+            let model = "gemini-2.5-flash";
+            let body = provider.generate_content_body(
+                vec![Content {
+                    role: Some("user".into()),
+                    parts: vec![Part::text("hello")],
+                }],
+                None,
+                None,
+            );
+            let api_key_auth = provider.auth.as_ref().unwrap();
+            let oauth_auth = test_oauth_auth("mock-token");
+            for (auth, pointer) in [
+                (api_key_auth, "/generationConfig/maxOutputTokens"),
+                (&oauth_auth, "/request/generationConfig/maxOutputTokens"),
+            ] {
+                let url = GeminiModelProvider::build_generate_content_url(model, auth);
+                let request = provider
+                    .build_generate_content_request(auth, &url, &body, model, true, None, None)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let payload = request.body().and_then(reqwest::Body::as_bytes).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(payload).unwrap();
+                assert_eq!(
+                    json.pointer(pointer).unwrap(),
+                    expected,
+                    "configured {configured:?} at {pointer}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2546,6 +2608,7 @@ mod tests {
     async fn warmup_managed_oauth_requires_auth_service() {
         let model_provider = GeminiModelProvider {
             alias: "test".to_string(),
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             auth: Some(GeminiAuth::ManagedOAuth),
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,
