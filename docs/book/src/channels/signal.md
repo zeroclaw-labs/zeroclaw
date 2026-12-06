@@ -69,12 +69,12 @@ it is sent, and signal-cli's `textStyle` carries the styling:
 | `` `code` ``, fenced blocks | monospace |
 | `# heading` | a bold line |
 | `- item`, `* item` | `• item` |
-| `[text](url)` | `text (url)` |
+| a link: text in square brackets, then the address in parentheses | `text (address)` |
 
 The markers are removed from the text. `snake_case_name`, `2 * 3 * 4` and
 anything that does not pair stay as written, and so does a bare URL
-(`https://...` or `www.`), so a marker inside a link target cannot change where
-it points. Signal has no underline or spoiler style, so neither is produced.
+(`https://...` or `www.`) that is not inside a pair of markers. Signal has no
+underline or spoiler style, so neither is produced.
 Offsets are counted in UTF-16 units, as signal-cli requires. A reply with more
 than 512 styled ranges goes out as written. If signal-cli refuses the styles,
 the message is sent once more exactly as the model wrote it, so formatting does
