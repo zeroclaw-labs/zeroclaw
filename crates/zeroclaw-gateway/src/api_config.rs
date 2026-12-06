@@ -1776,6 +1776,40 @@ pub async fn mutate_http_credential(
             }
             let path = format!("http_request.scoped_credentials.{}", mutation.name);
             config.mark_dirty(&path);
+            if let Err(denied) = authorize_config_write(
+                &principal,
+                ConfigWriteSet::default().with(path.clone(), verb),
+                &guard,
+            ) {
+                return denied.into_response();
+            }
+            let expected_revision = guard.published_revision();
+            let has_external_write = external_write.is_some();
+            // Provider I/O must not hold the process-wide config writer.
+            drop(guard);
+            if let Some((reference, write)) = external_write {
+                if let Err(status) = write.apply(&reference, present).await {
+                    return status.into_response();
+                }
+            }
+            let Ok(guard) = state.begin_config_commit().await else {
+                return if has_external_write {
+                    StatusCode::FAILED_DEPENDENCY
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+                .into_response();
+            };
+            if guard.published_revision() != expected_revision {
+                // The provider may already have completed: do not overwrite a
+                // newer local revision or claim the remote effect rolled back.
+                return if has_external_write {
+                    StatusCode::FAILED_DEPENDENCY
+                } else {
+                    StatusCode::CONFLICT
+                }
+                .into_response();
+            }
             let authorization = match authorize_config_write(
                 &principal,
                 ConfigWriteSet::default().with(path, verb),
@@ -1784,11 +1818,6 @@ pub async fn mutate_http_credential(
                 Ok(authorization) => authorization,
                 Err(denied) => return denied.into_response(),
             };
-            if let Some((reference, write)) = external_write {
-                if let Err(status) = write.apply(&reference, present).await {
-                    return status.into_response();
-                }
-            }
             let audit = ScopedCredentialAudit {
                 actor: crate::principal_gate::request_principal_id(&principal).map(str::to_owned),
                 name: mutation.name,
@@ -1810,7 +1839,12 @@ pub async fn mutate_http_credential(
             if saved {
                 StatusCode::NO_CONTENT.into_response()
             } else {
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                if has_external_write {
+                    StatusCode::FAILED_DEPENDENCY
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+                .into_response()
             }
         }
         .await,
