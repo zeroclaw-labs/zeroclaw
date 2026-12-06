@@ -1602,6 +1602,7 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
                 .credential(key)
                 .api_version(api_version)
                 .reasoning_effort(opts.reasoning_effort.clone())
+                .max_tokens(opts.provider_max_tokens)
                 .build(),
         ))
     }
