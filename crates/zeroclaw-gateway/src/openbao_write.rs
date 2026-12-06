@@ -79,6 +79,9 @@ impl SecretWrite {
     }
 
     pub(crate) async fn apply(self, reference: &str, replace: bool) -> Result<(), StatusCode> {
+        if !cfg!(feature = "vault-writers") {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
         use reqwest::{Client, Url, redirect::Policy};
         let bad = StatusCode::BAD_REQUEST;
         let upstream = StatusCode::BAD_GATEWAY;
@@ -229,6 +232,9 @@ fn valid_token(token: &str) -> bool {
 }
 
 pub(crate) fn configured_prefix() -> Option<String> {
+    if !cfg!(feature = "vault-writers") {
+        return None;
+    }
     let prefix = std::env::var("ZEROCLAW_OPENBAO_WRITE_PREFIX").ok()?;
     let address = std::env::var("BAO_ADDR").ok()?;
     (address.starts_with("https://") && in_scope(&prefix, &format!("{prefix}/example/value")))

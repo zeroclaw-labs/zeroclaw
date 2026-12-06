@@ -439,10 +439,8 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, StatusC
 fn success(status: StatusCode) -> Result<(), StatusCode> {
     match status {
         s if s.is_success() => Ok(()),
-        StatusCode::CONFLICT
-        | StatusCode::NOT_FOUND
-        | StatusCode::FORBIDDEN
-        | StatusCode::UNAUTHORIZED => Err(status),
+        StatusCode::CONFLICT | StatusCode::NOT_FOUND => Err(status),
+        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => Err(UPSTREAM),
         _ => Err(UPSTREAM),
     }
 }

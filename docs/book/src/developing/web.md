@@ -174,6 +174,10 @@ If the version write fails, verify the resource in Google Cloud, then
 link the existing identifier and use **Replace** to add the version.
 Retried adds cannot replace an existing AWS or Google resource.
 
+Other external providers currently support the same reference editor
+with **Link existing secret**. The external creation action is enabled
+only for a backend with a provisioner.
+
 ## Browser voice controls
 
 Paired browsers can open **Config → Other → Browser Voice and Audio** to enable microphone and
