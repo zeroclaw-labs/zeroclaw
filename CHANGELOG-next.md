@@ -258,3 +258,10 @@ aarch64-linux-android            45,540,096  46,446,520    +906,424    +2.0%
 ## Full Changelog
 
 https://github.com/zeroclaw-labs/zeroclaw/compare/v0.8.7...v0.9.0
+
+## Pending dependency upgrade (#12322)
+
+Back up the Matrix store before upgrading to Matrix SDK 0.20. Older SDK versions
+may not read a store opened or migrated by 0.20. For rollback, stop the daemon,
+restore the pre-upgrade store and configuration backup, then use the older binary.
+The SQLite advisory remediation does not waive RUSTSEC-2026-0459.
