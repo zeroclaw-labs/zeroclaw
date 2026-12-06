@@ -52,6 +52,18 @@ Outside headless SOP steps, approving a tool does not approve the command it car
 
 `auto_approve`, `always_ask`, and `excluded_tools` live as flat lists of tool names on the risk profile (not nested tables). `always_ask` outranks Full autonomy, `auto_approve`, and a session-level "Always" grant: a listed tool (or `"*"`) still prompts. `excluded_tools` is also available per-channel (`channels.<type>.<alias>.excluded_tools`) to hide tools from specific surfaces without changing the profile.
 
+## Approval prompt preview length
+
+A channel approval prompt (Telegram, Slack, Discord, and the rest) shows each tool argument cut to `approval_preview_chars` characters, followed by `…`. The default is 80. Raise it on the risk profile when the operator needs to read more of a call, such as the content of a `file_write`, before approving it:
+
+```toml
+[risk_profiles.default]
+always_ask = ["file_write"]
+approval_preview_chars = 400
+```
+
+The limit applies to each argument value, so the prompt grows with the number of long arguments. Accepted values are 1 to 500. Channels refuse messages over their own size limit (Discord at 2,000 characters, Telegram at 4,096), and a prompt that can't be sent counts as a denial, so keep the value modest for tools that take several long arguments. The CLI prompt and the approval audit log keep the 80-character summary.
+
 ## Cross-channel approval routing
 
 By default an approval prompt is delivered through whichever channel initiated the conversation. To send a profile's tool approvals to a **distinct** approver channel instead (for example, an agent driven from a public channel whose risky actions must be approved by a separate ops channel, or by a different principal), set `approval_route` on the risk profile:

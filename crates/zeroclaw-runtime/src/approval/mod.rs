@@ -101,6 +101,8 @@ pub struct ApprovalManager {
     session_allowlist: Mutex<HashSet<String>>,
     /// Audit trail of approval decisions.
     audit_log: Mutex<Vec<ApprovalLogEntry>>,
+    /// Per-value character limit for approval prompts, from the risk profile.
+    preview_chars: usize,
 }
 
 fn normalized_always_ask(entries: &[String]) -> HashSet<String> {
@@ -124,6 +126,7 @@ impl ApprovalManager {
             propagate_runtime_command_approval: true,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: risk_profile.approval_preview_chars,
         }
     }
 
@@ -137,6 +140,7 @@ impl ApprovalManager {
             propagate_runtime_command_approval: true,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: risk_profile.approval_preview_chars,
         }
     }
 
@@ -161,6 +165,7 @@ impl ApprovalManager {
             propagate_runtime_command_approval: true,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: risk_profile.approval_preview_chars,
         }
     }
 
@@ -184,6 +189,7 @@ impl ApprovalManager {
             propagate_runtime_command_approval: self.propagate_runtime_command_approval,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: risk_profile.approval_preview_chars,
         }
     }
 
@@ -201,6 +207,7 @@ impl ApprovalManager {
             propagate_runtime_command_approval: self.propagate_runtime_command_approval,
             session_allowlist: Mutex::new(HashSet::new()),
             audit_log: Mutex::new(Vec::new()),
+            preview_chars: self.preview_chars,
         }
     }
 
@@ -333,6 +340,12 @@ impl ApprovalManager {
     pub fn prompt_cli(&self, request: &ApprovalRequest) -> io::Result<ApprovalResponse> {
         prompt_cli_interactive(request)
     }
+
+    /// Summarize tool arguments for a channel approval prompt, truncating each
+    /// value at the risk profile's `approval_preview_chars`.
+    pub fn preview_args(&self, args: &serde_json::Value) -> String {
+        summarize_args_with_limit(args, self.preview_chars)
+    }
 }
 
 // ── CLI prompt ───────────────────────────────────────────────────
@@ -414,6 +427,13 @@ fn read_approval_line_from<R: BufRead>(mut reader: R) -> io::Result<String> {
 }
 
 pub fn summarize_args(args: &serde_json::Value) -> String {
+    summarize_args_with_limit(
+        args,
+        zeroclaw_config::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
+    )
+}
+
+fn summarize_args_with_limit(args: &serde_json::Value, max_chars: usize) -> String {
     match args {
         serde_json::Value::Object(map) => {
             let mut parts: Vec<String> = Vec::with_capacity(map.len());
@@ -425,10 +445,10 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
                     "[redacted]".to_string()
                 } else {
                     match v {
-                        serde_json::Value::String(s) => truncate_for_summary(s, 80),
+                        serde_json::Value::String(s) => truncate_for_summary(s, max_chars),
                         other => {
                             let s = other.to_string();
-                            truncate_for_summary(&s, 80)
+                            truncate_for_summary(&s, max_chars)
                         }
                     }
                 };
@@ -443,10 +463,10 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
                     "[redacted]".to_string()
                 } else {
                     match v {
-                        serde_json::Value::String(s) => truncate_for_summary(s, 80),
+                        serde_json::Value::String(s) => truncate_for_summary(s, max_chars),
                         other => {
                             let s = other.to_string();
-                            truncate_for_summary(&s, 80)
+                            truncate_for_summary(&s, max_chars)
                         }
                     }
                 };
@@ -456,7 +476,7 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
         }
         other => {
             let s = other.to_string();
-            truncate_for_summary(&s, 120)
+            truncate_for_summary(&s, max_chars.max(120))
         }
     }
 }
@@ -867,6 +887,50 @@ mod tests {
         let args = serde_json::json!("just a string");
         let summary = summarize_args(&args);
         assert!(summary.contains("just a string"));
+    }
+
+    #[test]
+    fn manager_preview_follows_the_risk_profile_preview_length() {
+        let args = serde_json::json!({ "content": "x".repeat(300) });
+
+        let default_mgr = ApprovalManager::for_non_interactive(&RiskProfileConfig::default());
+        assert_eq!(
+            default_mgr.preview_args(&args),
+            format!("content: {}…", "x".repeat(80))
+        );
+
+        let widened = RiskProfileConfig {
+            approval_preview_chars: 200,
+            ..RiskProfileConfig::default()
+        };
+        let mgr = ApprovalManager::for_non_interactive(&widened);
+        assert_eq!(
+            mgr.preview_args(&args),
+            format!("content: {}…", "x".repeat(200))
+        );
+        assert_eq!(
+            mgr.for_new_turn().preview_args(&args),
+            mgr.preview_args(&args),
+            "a new turn keeps the profile's preview length"
+        );
+        assert_eq!(
+            default_mgr
+                .derive_for_risk_profile(&widened)
+                .preview_args(&args),
+            mgr.preview_args(&args),
+            "a derived manager takes the preview length from the new profile"
+        );
+    }
+
+    #[test]
+    fn audit_log_keeps_the_default_summary_length() {
+        let mgr = ApprovalManager::for_non_interactive(&RiskProfileConfig {
+            approval_preview_chars: 200,
+            ..RiskProfileConfig::default()
+        });
+        let args = serde_json::json!({ "content": "x".repeat(300) });
+        mgr.record_decision("file_write", &args, &ApprovalResponse::No, "telegram");
+        assert_eq!(mgr.audit_log()[0].arguments_summary, summarize_args(&args));
     }
 
     // ── non-interactive (channel) mode ────────────────────────
