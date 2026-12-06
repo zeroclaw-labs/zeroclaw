@@ -436,6 +436,16 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, StatusC
     req.send().await.map_err(|_| UPSTREAM)
 }
 
+#[test]
+fn provider_auth_failure_is_not_a_zeroclaw_session_failure() {
+    assert_eq!(
+        success(StatusCode::UNAUTHORIZED),
+        Err(StatusCode::BAD_GATEWAY)
+    );
+    assert_eq!(success(StatusCode::FORBIDDEN), Err(StatusCode::BAD_GATEWAY));
+    assert_eq!(success(StatusCode::CONFLICT), Err(StatusCode::CONFLICT));
+}
+
 fn success(status: StatusCode) -> Result<(), StatusCode> {
     match status {
         s if s.is_success() => Ok(()),
