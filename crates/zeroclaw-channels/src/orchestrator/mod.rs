@@ -6658,6 +6658,9 @@ async fn run_draft_updater_with_leak_detection(
 ) {
     use zeroclaw_runtime::agent::loop_::StreamDelta;
     let mut accumulated = String::new();
+    let multi_message_streaming = channel.supports_multi_message_streaming();
+    // MultiMessage narration seen since the last round boundary.
+    let mut pending_multi_narration = false;
     // Watermark of narration already run through outbound policy this stream, so
     // a completed turn crosses the (non-idempotent) hook exactly once across the
     // `Status` and `FlushBarrier` events.
@@ -6707,6 +6710,36 @@ async fn run_draft_updater_with_leak_detection(
                         &mut owned_guarded,
                     )
                     .await;
+                } else if multi_message_streaming && pending_multi_narration {
+                    pending_multi_narration = false;
+                    // The runtime closes the round with a single line break and
+                    // the draft sanitizer trims trailing whitespace, so build
+                    // the paragraph boundary the adapters flush on explicitly.
+                    let mut frame = redact_channel_outbound_leaks(
+                        &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                        &leak_detection,
+                        content_format,
+                    );
+                    if !frame.is_empty() {
+                        while accumulated.ends_with(['\n', '\r', ' ', '\t']) {
+                            accumulated.pop();
+                        }
+                        accumulated.push_str("\n\n");
+                        frame.push_str("\n\n");
+                        *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) = frame.clone();
+                        if let Err(e) = channel.update_draft(&reply_target, &draft_id, &frame).await
+                        {
+                            ::zeroclaw_log::record!(
+                                DEBUG,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                "Draft update failed"
+                            );
+                        }
+                    }
                 }
                 let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
                 if let Err(e) = channel
@@ -6750,6 +6783,9 @@ async fn run_draft_updater_with_leak_detection(
             StreamDelta::Reasoning(_) => {}
             StreamDelta::Text(text) => {
                 accumulated.push_str(&text);
+                if multi_message_streaming && !turn_flush_narration && !text.trim().is_empty() {
+                    pending_multi_narration = true;
+                }
                 let visible = redact_channel_outbound_leaks(
                     &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
                     &leak_detection,
@@ -30539,6 +30575,84 @@ BTC is currently around $65,000 based on latest tool output."#
         }
     }
 
+    /// Native-tools provider that narrates before a tool call, then answers.
+    /// The narration deliberately ends without a blank line.
+    struct NarratingToolProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for NarratingToolProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+
+        async fn chat_with_history(
+            &self,
+            _messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+
+        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+            zeroclaw_api::model_provider::ProviderCapabilities {
+                native_tool_calling: true,
+                vision: false,
+                prompt_caching: false,
+                extended_thinking: false,
+            }
+        }
+
+        async fn chat(
+            &self,
+            _request: zeroclaw_providers::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("Let me check the price.".to_string()),
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "call-1".to_string(),
+                        name: "mock_price".to_string(),
+                        arguments: r#"{"symbol":"BTC"}"#.to_string(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                })
+            } else {
+                Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("Bitcoin is $65,000.".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for NarratingToolProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "NarratingToolProvider"
+        }
+    }
+
     struct MockPriceTool;
 
     impl ::zeroclaw_api::attribution::Attributable for MockPriceTool {
@@ -31793,6 +31907,145 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!(reply.contains("BTC is currently around"));
         assert!(!reply.contains("\"tool_calls\""));
         assert!(!reply.contains("mock_price"));
+    }
+
+    /// End-to-end regression: a pre-tool narration must reach a MultiMessage
+    /// channel as its own message. This drives a real tool round through the
+    /// draft updater into a Discord/Matrix-compatible transport.
+    #[tokio::test]
+    async fn tool_round_narration_reaches_a_multi_message_channel() {
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(NarratingToolProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "msg-1".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "check the price".to_string(),
+                channel: "discord".into(),
+                timestamp: 1,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            [
+                "Let me check the price.".to_string(),
+                "Bitcoin is $65,000.".to_string(),
+            ],
+            "pre-tool narration must be delivered as its own message ahead of the answer"
+        );
+    }
+
+    /// The paragraph break is a MultiMessage presentation decision. An
+    /// edit-in-place draft keeps the runtime's single line boundary.
+    #[tokio::test]
+    async fn edit_in_place_draft_keeps_a_single_line_round_boundary() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("Bitcoin is $65,000.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            rx,
+        )
+        .await;
+
+        let drafts = channel_impl.draft_updates.lock().await;
+        assert!(
+            drafts.iter().all(|draft| !draft.contains("\n\n")),
+            "no paragraph break may reach an edit-in-place draft: {drafts:?}"
+        );
+        assert_eq!(
+            drafts.last().map(String::as_str),
+            Some("Checking the records.\nBitcoin is $65,000."),
+            "the single line boundary is kept between the rounds"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_message_status_promotes_the_round_boundary_to_a_paragraph() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("Bitcoin is $65,000.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            rx,
+        )
+        .await;
+
+        let drafts = channel_impl.draft_updates.lock().await;
+        assert!(
+            drafts.iter().any(|draft| draft.ends_with("\n\n")),
+            "the status boundary must promote the line break to a paragraph: {drafts:?}"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["Checking the records.".to_string()],
+            "the narration paragraph must be confirmed before the answer"
+        );
     }
 
     /// End-to-end multi_message regression: in MultiMessage stream mode the
