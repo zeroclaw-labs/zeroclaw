@@ -910,6 +910,18 @@ impl Tool for HttpRequestTool {
             })?),
             None => None,
         };
+        let audit_credential = |outcome: &str| {
+            if let Some(alias) = scoped {
+                zeroclaw_log::record!(INFO,
+                    zeroclaw_log::Event::new("http_credential_use", zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({
+                            "alias": alias,
+                            "origin": zeroclaw_config::schema::ScopedHttpCredential::https_origin(&target.url),
+                            "method": method_str,
+                            "outcome": outcome
+                        })), "HTTP credential use");
+            }
+        };
         let credential_result = match (scoped, auth_secret) {
             (Some(_), Some(_)) => Err(anyhow::Error::msg(scoped_credential_message(
                 "tool-http-credential-exclusive",
@@ -925,6 +937,7 @@ impl Tool for HttpRequestTool {
         let sensitive = match credential_result {
             Ok(sensitive) => sensitive,
             Err(error) => {
+                audit_credential("denied");
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
@@ -1008,6 +1021,11 @@ impl Tool for HttpRequestTool {
                 });
 
                 let http_error = status.is_client_error() || status.is_server_error();
+                audit_credential(if status.is_success() && body_error.is_none() {
+                    "success"
+                } else {
+                    "failed"
+                });
                 Ok(ToolResult {
                     success: status.is_success() && body_error.is_none(),
                     output: ToolOutput::json_with_text(data, output),
@@ -1021,6 +1039,7 @@ impl Tool for HttpRequestTool {
                 })
             }
             Err(e) => {
+                audit_credential("transport_failed");
                 let mut error = format!("HTTP request failed: {e}");
                 if let Some(variable) = ignored_environment_proxy {
                     error.push_str(&format!(
