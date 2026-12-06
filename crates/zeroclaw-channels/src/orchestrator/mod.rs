@@ -245,8 +245,10 @@ type HistoryCrumbMap = Arc<Mutex<lru::LruCache<String, bool>>>;
 type PendingNewSessionSet = Arc<Mutex<HashSet<String>>>;
 /// Maximum conversation senders kept in memory (LRU eviction beyond this).
 const MAX_CONVERSATION_SENDERS: usize = 1000;
-/// Maximum history messages to keep per sender.
-const MAX_CHANNEL_HISTORY: usize = 50;
+/// Maximum history messages to keep per sender. Shared with the gateway's
+/// direct webhook ingress so durable transcripts trim identically across the
+/// orchestrated and gateway-direct paths.
+pub const MAX_CHANNEL_HISTORY: usize = 50;
 /// Minimum user-message length (in chars) for auto-save to memory.
 /// Messages shorter than this (e.g. "ok", "thanks") are not stored,
 /// reducing noise in memory recall.
@@ -7944,6 +7946,14 @@ fn is_non_retryable_channel_listener_error(channel_name: &str, error: &anyhow::E
                 .is_some()
             {
                 return true;
+            }
+            // Network failures reaching the gateway (DNS, TCP connect, TLS,
+            // socket I/O) clear up on their own. Their context names the
+            // endpoint, for example `TCP connect to gateway.discord.gg:443`,
+            // and the provider heuristic below reads that port as an HTTP
+            // 4xx status, which would park the listener until a restart.
+            if error.chain().any(|cause| cause.is::<std::io::Error>()) {
+                return false;
             }
             zeroclaw_providers::reliable::is_non_retryable(error)
         }
@@ -16971,9 +16981,10 @@ fn hydrate_session_transcript(
             return Err(HydrationFailed);
         }
     };
-    // Structural check made BEFORE the cap below can remove it: whether the
-    // loaded transcript's leading message is physically the synthetic
-    // marker the durable flag says is present.
+    // Text check made BEFORE the cap below can remove the leading message:
+    // whether the loaded transcript's leading message is the synthetic marker.
+    // Only the legacy (`None`) inference below uses it; a recorded flag is
+    // reconciled structurally from `truncated` alone.
     let marker_present_pre_drain = msgs.first().is_some_and(|first| {
         first.role == "user"
             && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
@@ -17019,7 +17030,7 @@ fn hydrate_session_transcript(
     };
 
     let crumb_present = match durable_crumb {
-        Some(true) => !(truncated && marker_present_pre_drain),
+        Some(true) => !truncated,
         Some(false) => false,
         None => marker_present_post_cap,
     };
@@ -25300,6 +25311,63 @@ api_key = "anthropic-key"
             "the durable transcript must be truncated together with the flag, \
              so a later restart does not reload the marker this pass dropped"
         );
+    }
+
+    /// Shared body for the capped-transcript case where the durable flag says
+    /// the marker is present but the leading row is not recognisable as the
+    /// breadcrumb text (a different locale, or a head-slot summary). The cap
+    /// removes that leading row, so ownership must follow it down to `false`
+    /// structurally, without consulting the text.
+    fn assert_cap_drops_ownership_of_an_unrecognised_head_row(
+        store: &dyn zeroclaw_infra::session_backend::SessionBackend,
+        sender: &str,
+    ) {
+        let head = "[CONTEXT SUMMARY — 3 earlier turns (6 messages) compacted into the summary below]\n\nsummary body";
+        assert!(
+            !zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(head),
+            "fixture precondition: the head row must not be recognised as the breadcrumb"
+        );
+        store.append(sender, &ChatMessage::user(head)).unwrap();
+        for i in 0..MAX_CHANNEL_HISTORY {
+            let msg = if i % 2 == 0 {
+                ChatMessage::user(format!("turn {i}"))
+            } else {
+                ChatMessage::assistant(format!("reply {i}"))
+            };
+            store.append(sender, &msg).unwrap();
+        }
+        store.set_session_trim_breadcrumb(sender, true).unwrap();
+
+        let hydrated = hydrate_session_transcript(store, sender)
+            .expect("reconciliation must succeed")
+            .expect("session must hydrate");
+
+        assert!(
+            !hydrated.crumb_present,
+            "the cap removed the leading row the flag described, so ownership must be false \
+             even though that row's text was not recognised"
+        );
+        assert_eq!(hydrated.messages.len(), MAX_CHANNEL_HISTORY);
+        assert_eq!(
+            store.get_session_trim_breadcrumb(sender).unwrap(),
+            Some(false),
+            "the durable flag must be corrected together with the truncated transcript"
+        );
+        assert_eq!(store.load(sender).len(), MAX_CHANNEL_HISTORY);
+    }
+
+    #[test]
+    fn hydration_drops_ownership_when_the_cap_removes_an_unrecognised_head_row_jsonl() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap();
+        assert_cap_drops_ownership_of_an_unrecognised_head_row(&store, "chan_capped_unrecognised");
+    }
+
+    #[test]
+    fn hydration_drops_ownership_when_the_cap_removes_an_unrecognised_head_row_sqlite() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_cap_drops_ownership_of_an_unrecognised_head_row(&store, "chan_capped_unrecognised");
     }
 
     #[test]
@@ -47512,6 +47580,45 @@ api_key = "other-key"
     }
 
     #[test]
+    fn discord_listener_retries_network_failures_that_name_a_port() {
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let connect =
+            anyhow::Error::new(refused).context("TCP connect to gateway-us-east1-b.discord.gg:443");
+        assert!(
+            !is_non_retryable_channel_listener_error("discord", &connect),
+            "a failed gateway connect must be retried, not parked"
+        );
+        assert!(
+            !is_non_retryable_channel_listener_error("discord-alt", &connect),
+            "aliased Discord channels follow the same rule"
+        );
+
+        let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer");
+        let io_only = anyhow::Error::new(reset);
+        assert!(!is_non_retryable_channel_listener_error(
+            "discord", &io_only
+        ));
+    }
+
+    #[test]
+    fn discord_listener_still_parks_on_a_text_only_client_error() {
+        // No transport error in the chain: the provider heuristic still applies.
+        let rejected = anyhow::Error::msg("gateway preflight failed: HTTP 401 Unauthorized");
+        assert!(is_non_retryable_channel_listener_error(
+            "discord", &rejected
+        ));
+    }
+
+    #[cfg(feature = "channel-discord")]
+    #[test]
+    fn discord_listener_fatal_error_stays_non_retryable() {
+        let fatal = anyhow::Error::new(crate::discord::DiscordListenerFatalError::new(
+            "gateway closed with an authentication failure",
+        ));
+        assert!(is_non_retryable_channel_listener_error("discord", &fatal));
+    }
+
+    #[test]
     fn reply_intent_precheck_uses_structured_addressing_signal() {
         let marker_only = zeroclaw_api::channel::ChannelMessage {
             content: "[WeCom group message addressed to this bot via @danya]\n@danya say hi".into(),
@@ -52546,6 +52653,48 @@ This is an example JSON object for profile settings."#;
         assert!(
             component["restart_count"].as_u64().unwrap_or(0) >= 1,
             "Discord gateway 429 should back off through the retry path instead of parking"
+        );
+
+        drop(rx);
+        cancel.cancel();
+        let join = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        assert!(join.is_ok(), "listener should stop on cancel");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "channel-discord")]
+    #[tokio::test]
+    async fn supervised_listener_enters_retry_path_on_discord_gateway_connect_failure() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let channel_name = format!("discord-{}", uuid::Uuid::new_v4());
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        let channel: Arc<dyn Channel> = Arc::new(FailOnceChannel {
+            name: channel_name,
+            calls: Arc::clone(&calls),
+            err: Mutex::new(Some(
+                anyhow::Error::new(refused).context("TCP connect to gateway.discord.gg:443"),
+            )),
+        });
+
+        let component_name = format!("channel:{}", channel.name());
+        let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = spawn_supervised_listener(channel, None, tx, 1, 1, cancel.clone());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snapshot = zeroclaw_runtime::health::snapshot_json();
+        let component = &snapshot["components"][&component_name];
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(component["status"], "error");
+        assert!(
+            component["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("TCP connect to gateway.discord.gg:443")
+        );
+        assert!(
+            component["restart_count"].as_u64().unwrap_or(0) >= 1,
+            "a failed gateway connect must back off and retry instead of parking"
         );
 
         drop(rx);
