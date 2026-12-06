@@ -4662,6 +4662,19 @@ fn resync_history_after_trim_or_evict_cache(
     !reconciled
 }
 
+/// Longest reply still taken as quiet: the sentinel and a short reason.
+const QUIET_REPLY_MAX_CHARS: usize = 160;
+
+/// Whether a final reply is the quiet `NO_REPLY` sentinel (the cron one:
+/// bare, or with a reason) and nothing more. A long or multi-line text that
+/// merely starts with the sentinel is an answer, and is delivered.
+fn is_quiet_reply(response: &str) -> bool {
+    let text = response.trim();
+    zeroclaw_runtime::cron::scheduler::is_no_reply_sentinel(text)
+        && text.chars().count() <= QUIET_REPLY_MAX_CHARS
+        && !text.contains('\n')
+}
+
 /// Extract tool-call (assistant with tool_call content) and tool-result
 /// messages from the current turn in the LLM history, excluding the final
 /// assistant text response.  "Current turn" = everything after the last
@@ -10977,6 +10990,76 @@ async fn process_channel_message_body(
                         .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
                     &format!("Failed to cancel draft on {}", channel.name())
                 );
+            }
+        }
+        LlmExecutionResult::Completed(Ok(Ok(response))) if is_quiet_reply(&response) => {
+            // The model chose not to answer (`NO_REPLY`, the quiet sentinel
+            // cron announcements use). No reply is sent and any draft is
+            // withdrawn. The turn still happened: its tool calls are stored as
+            // for a delivered reply, the tool receipts block (the audit surface
+            // when enabled) is still sent, and the ack reaction below still
+            // completes: a missing ✅ would let the git channel replay the event.
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                    .with_attrs(::serde_json::json!({
+                        "channel": channel_composite,
+                        "sender": msg.sender,
+                        "message_id": msg.id,
+                    })),
+                "reply not sent: the model answered NO_REPLY"
+            );
+            if !history_resync_failed {
+                if ctx.agent_cfg.resolved.keep_tool_context_turns > 0 {
+                    for tool_msg in extract_current_turn_tool_messages(&history) {
+                        append_sender_turn(ctx.as_ref(), &history_key, tool_msg);
+                    }
+                }
+                // The marker a withheld reply already leaves, not the model's
+                // text: a reason after the sentinel has passed no leak check.
+                append_sender_turn(
+                    ctx.as_ref(),
+                    &history_key,
+                    ChatMessage::assistant(
+                        AssistantChannelOutcome::NoReply {
+                            kind: NoReplyKind::Informational,
+                            reason: None,
+                        }
+                        .history_marker(),
+                    ),
+                );
+            }
+            if let (Some(channel), Some(draft_id)) =
+                (target_channel.as_ref(), draft_message_id.as_deref())
+            {
+                let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
+            }
+            if ctx.show_receipts_in_response
+                && let Some(channel) = target_channel.as_ref()
+            {
+                let block = {
+                    let receipts = tool_receipts_collector
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    zeroclaw_runtime::agent::tool_receipts::render_receipts_block(&receipts)
+                };
+                if let Some(block) = block
+                    && let Err(e) = channel
+                        .send(
+                            &SendMessage::new(block, &msg.reply_target)
+                                .in_thread(msg.thread_ts.clone())
+                                .suppress_voice(),
+                        )
+                        .await
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "failed to send tool receipts block"
+                    );
+                }
             }
         }
         LlmExecutionResult::Completed(Ok(Ok(response))) => {
@@ -27789,6 +27872,175 @@ runtime_profile = "hinted"
         );
     }
 
+    /// Answers every turn with one fixed text.
+    struct FixedReplyModelProvider(&'static str);
+
+    #[async_trait::async_trait]
+    impl ModelProvider for FixedReplyModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(self.0.to_string())
+        }
+    }
+    impl ::zeroclaw_api::attribution::Attributable for FixedReplyModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "FixedReplyModelProvider"
+        }
+    }
+
+    fn fixed_reply_ctx(
+        channel: Arc<dyn Channel>,
+        reply: &'static str,
+    ) -> Arc<ChannelRuntimeContext> {
+        test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            Arc::new(FixedReplyModelProvider(reply)),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        )
+    }
+
+    /// A message that reaches the agent loop without the reply-intent
+    /// precheck, as a DM or a mention does.
+    fn message_on(channel: &str) -> zeroclaw_api::channel::ChannelMessage {
+        zeroclaw_api::channel::ChannelMessage {
+            channel: channel.into(),
+            explicitly_addressed: true,
+            ..message_sent_hook_test_message()
+        }
+    }
+
+    /// The quiet `NO_REPLY` forms the cron sentinel suppresses.
+    const QUIET_NO_REPLIES: [&str; 4] = [
+        "NO_REPLY",
+        "  no_reply\n",
+        "NO_REPLY: a /gh line, not for me",
+        "NO_REPLY[INFO]: chatter",
+    ];
+
+    #[tokio::test]
+    async fn a_no_reply_answer_is_not_sent_and_its_draft_is_withdrawn() {
+        for reply in QUIET_NO_REPLIES {
+            // A plain-send channel (Signal DMs).
+            let signal = Arc::new(SendMessageRecordingChannel {
+                channel_name: "signal",
+                ..SendMessageRecordingChannel::default()
+            });
+            process_channel_message(
+                fixed_reply_ctx(signal.clone(), reply),
+                message_on("signal"),
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(
+                signal.sent_messages.lock().await.is_empty(),
+                "{reply:?} must not be sent"
+            );
+
+            // A drafting channel (the git channel streams into a note).
+            let git = Arc::new(SendMessageRecordingChannel {
+                channel_name: "git",
+                drafts: true,
+                ..SendMessageRecordingChannel::default()
+            });
+            process_channel_message(
+                fixed_reply_ctx(git.clone(), reply),
+                message_on("git"),
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(git.sent_messages.lock().await.is_empty(), "{reply:?}");
+            assert!(git.finalized.lock().await.is_empty(), "{reply:?}");
+            assert!(
+                git.cancelled_drafts
+                    .lock()
+                    .await
+                    .contains(&"chat-42:draft-1".to_string()),
+                "{reply:?}: the placeholder draft must be withdrawn"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_reply_turn_is_recorded_and_its_ack_completes() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let runtime_ctx = fixed_reply_ctx(channel_impl.clone(), "NO_REPLY");
+        process_channel_message(
+            runtime_ctx.clone(),
+            message_on("test-channel"),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(channel_impl.sent_messages.lock().await.is_empty());
+        // ✅ replaces 👀 as for a delivered reply (the git channel reads the
+        // bot's ✅ as "handled" and would otherwise replay the event).
+        assert!(
+            channel_impl
+                .reactions_added
+                .lock()
+                .await
+                .iter()
+                .any(|(_, id, emoji)| id == "msg-1" && emoji == "\u{2705}"),
+            "the turn's ack must complete"
+        );
+        let histories = runtime_ctx
+            .conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            histories.iter().any(|(_, turns)| turns
+                .last()
+                .is_some_and(|t| t.role == "assistant" && t.content == "[No reply sent]")),
+            "the turn is closed in history, so the next one does not inherit it"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_other_answer_is_sent_unchanged() {
+        for reply in [
+            "ok",
+            "I answer NO_REPLY to /gh lines, but this one is for you.",
+            "NO_REPLY[FAIL]: the fetch timed out",
+            "NO_REPLYING",
+            // a sentinel followed by an answer is an answer, not silence
+            "NO_REPLY\nActually, here is what I found: the deploy finished at noon.",
+            "NO_REPLY: that command needs a reason longer than a quiet note can carry, so I am writing the whole explanation here for you to read: the build failed because the lockfile and the manifest disagree and nothing was changed.",
+        ] {
+            let signal = Arc::new(SendMessageRecordingChannel {
+                channel_name: "signal",
+                ..SendMessageRecordingChannel::default()
+            });
+            process_channel_message(
+                fixed_reply_ctx(signal.clone(), reply),
+                message_on("signal"),
+                CancellationToken::new(),
+            )
+            .await;
+            let sent: Vec<String> = signal
+                .sent_messages
+                .lock()
+                .await
+                .iter()
+                .map(|m| m.content.clone())
+                .collect();
+            assert_eq!(sent, [reply], "{reply:?} must be sent as is");
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum DeliveryLogOutcome {
         Delivered,
@@ -28863,6 +29115,50 @@ runtime_profile = "hinted"
         }
         fn alias(&self) -> &str {
             "ToolCallingModelProvider"
+        }
+    }
+
+    /// Calls a tool, then answers `NO_REPLY` once it has the result.
+    struct ToolThenNoReplyModelProvider;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ToolThenNoReplyModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(tool_call_payload())
+        }
+
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            let has_tool_results = messages
+                .iter()
+                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"));
+            if has_tool_results {
+                Ok("NO_REPLY".to_string())
+            } else {
+                Ok(tool_call_payload())
+            }
+        }
+    }
+    impl ::zeroclaw_api::attribution::Attributable for ToolThenNoReplyModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "ToolThenNoReplyModelProvider"
         }
     }
 
@@ -32712,6 +33008,176 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!(
             receipts_message.contains("mock_price"),
             "receipts block should name the tool that produced the receipt, got {receipts_message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_no_reply_after_tool_calls_still_stores_them_and_sends_the_receipts() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let mut channels_by_name = HashMap::new();
+        channels_by_name.insert(channel.name().to_string(), channel);
+
+        let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: Arc::new(channels_by_name),
+            model_provider: Arc::new(ToolThenNoReplyModelProvider),
+            model_provider_ref: Arc::new("test-provider".to_string()),
+            agent_alias: Arc::new("test-agent".to_string()),
+            memory: Arc::new(NoopMemory),
+            memory_strategy: Arc::new(
+                zeroclaw_runtime::agent::memory_strategy::DefaultMemoryStrategy::with_config(
+                    Arc::new(NoopMemory),
+                    zeroclaw_config::schema::MemoryConfig::default(),
+                    std::path::PathBuf::new(),
+                ),
+            ),
+            tools_registry: Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                    Box::new(MockPriceTool),
+                ]),
+            ),
+            observer: Arc::new(NoopObserver),
+            system_prompt: Arc::new("test-system-prompt".to_string()),
+            model: Arc::new("test-model".to_string()),
+            temperature: Some(0.0),
+            auto_save_memory: false,
+            max_tool_iterations: 10,
+            min_relevance_score: 0.0,
+            conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
+            ))),
+            pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            provider_cache: Arc::new(Mutex::new(HashMap::new())),
+            route_overrides: Arc::new(Mutex::new(HashMap::new())),
+            thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
+            scope_overrides: Arc::new(Mutex::new(HashMap::new())),
+            reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
+            provider_runtime_options: zeroclaw_providers::ModelProviderRuntimeOptions::default(),
+            workspace_dir: Arc::new(std::env::temp_dir()),
+            prompt_config: Arc::new(zeroclaw_config::schema::Config::default()),
+            live_config: zeroclaw_config::live::LiveConfig::new(
+                zeroclaw_config::schema::Config::default(),
+            )
+            .handle(),
+            message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
+            interrupt_on_new_message: InterruptOnNewMessageConfig {
+                telegram: false,
+                slack: false,
+                discord: false,
+                mattermost: false,
+                matrix: false,
+                whatsapp: false,
+            },
+            non_cli_excluded_tools: Arc::new(Vec::new()),
+            autonomy_level: AutonomyLevel::Full,
+            tool_call_dedup_exempt: Arc::new(Vec::new()),
+            multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            media_pipeline: zeroclaw_config::schema::MediaPipelineConfig::default(),
+            transcription_config: zeroclaw_config::schema::TranscriptionConfig::default(),
+            hooks: None,
+            model_routes: Arc::new(Vec::new()),
+            query_classification: zeroclaw_config::schema::QueryClassificationConfig::default(),
+            ack_reactions: true,
+            show_tool_calls: true,
+            session_store: None,
+            approval_manager: Arc::new(ApprovalManager::for_non_interactive(
+                &zeroclaw_config::schema::RiskProfileConfig {
+                    level: zeroclaw_config::autonomy::AutonomyLevel::Full,
+                    auto_approve: vec!["mock_price".to_string()],
+                    ..Default::default()
+                },
+            )),
+            activated_tools: None,
+            cost_tracking: None,
+            pacing: zeroclaw_config::schema::PacingConfig::default(),
+            max_tool_result_chars: 0,
+            context_token_budget: 0,
+            debouncer: Arc::new(zeroclaw_infra::debounce::MessageDebouncer::new(
+                Duration::ZERO,
+            )),
+            receipt_generator: Some(
+                zeroclaw_runtime::agent::tool_receipts::ReceiptGenerator::new(),
+            ),
+            show_receipts_in_response: true,
+            last_applied_config_stamp: Arc::new(Mutex::new(None)),
+            runtime_defaults_override: Arc::new(Mutex::new(None)),
+            persist_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sop_engine: None,
+            sop_audit: None,
+            sop_driver_sink: None,
+            agent_cfg: Arc::new(zeroclaw_config::schema::AliasedAgentConfig::default()),
+            agent_transcription_provider: String::new(),
+            security: Arc::new(SecurityPolicy::default()),
+        });
+
+        process_channel_message(
+            runtime_ctx.clone(),
+            zeroclaw_api::channel::ChannelMessage {
+                id: "msg-1".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-42".to_string(),
+                content: "What is the BTC price now?".to_string(),
+                channel: "test-channel".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        // No reply goes out, but the receipts block, the audit surface for the
+        // turn's tool calls, still does (beside the tool's own progress line).
+        let sent_messages = channel_impl.sent_messages.lock().await;
+        assert!(
+            sent_messages.iter().all(|m| !m.contains("NO_REPLY")),
+            "the sentinel reached the chat: {:?}",
+            sent_messages.as_slice()
+        );
+        let receipts: Vec<_> = sent_messages
+            .iter()
+            .filter(|m| m.contains("---\nTool receipts:"))
+            .collect();
+        assert_eq!(
+            receipts.len(),
+            1,
+            "one receipts block is sent, got {:?}",
+            sent_messages.as_slice()
+        );
+        assert_eq!(
+            sent_messages.last(),
+            receipts.first().copied(),
+            "the receipts block closes the turn, got {:?}",
+            sent_messages.as_slice()
+        );
+        drop(sent_messages);
+
+        // The tool call is stored as for a delivered reply, so the next turn
+        // does not repeat its side effects; the turn closes on the marker.
+        let histories = runtime_ctx
+            .conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_key, turns) = histories.iter().next().expect("the turn is recorded");
+        assert_eq!(
+            turns.last().map(|t| t.content.as_str()),
+            Some("[No reply sent]")
+        );
+        assert!(
+            turns
+                .iter()
+                .any(|t| t.role == "assistant" && t.content.contains("mock_price")),
+            "the tool call is kept, got {turns:?}"
         );
     }
 
