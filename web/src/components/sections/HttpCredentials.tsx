@@ -33,7 +33,7 @@ export function parseSshDestinations(value: string) {
 export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [editing, setEditing] = useState<HttpCredentialRow | "new" | null>(null);
-  const [removing, setRemoving] = useState<HttpCredentialRow | null>(null);
+  const [removing, setRemoving] = useState<Pick<HttpCredentialRow, "name"> | null>(null);
   const [header, setHeader] = useState<"bearer" | "x_api_key" | "token">("bearer");
   const [source, setSource] = useState<HttpCredentialSource>("local");
   const [linkExisting, setLinkExisting] = useState(false);
@@ -70,6 +70,8 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
     try {
       await changeHttpCredential(mutation);
       setMessage(t(mutation.operation === "delete" ? "plugin_tls.deleted" : "plugin_tls.saved"));
+      try { setCatalog(await listHttpCredentials()); }
+      catch { setCatalog(undefined); setMessage(t("http_credentials.saved_refresh_failed")); }
     } catch (error) {
       const status = error instanceof HttpError ? error.status : undefined;
       setMessage(t(status === 424 ? "http_credentials.external_partial"
@@ -120,7 +122,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
   const inputClass = "block w-full rounded-md border border-border bg-background px-3 py-2";
   return (
     <section className="space-y-4">
-      <p className="text-sm">{t("http_credentials.hint")}</p>
+      <p className="text-sm">{t(kind === "ssh_key" ? "http_credentials.ssh_pending" : kind === "totp" ? "http_credentials.totp_hint" : kind === "user_password" ? "http_credentials.service_hint" : "http_credentials.hint")}</p>
       {message && <p role="status">{message}</p>}
       {!catalog && !message && <p>{t("plugin_tls.loading")}</p>}
       {catalog && !catalog.encryption_enabled && <p>{t("plugin_tls.encryption")}</p>}
