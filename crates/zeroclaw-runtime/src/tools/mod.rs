@@ -3368,13 +3368,25 @@ fn all_tools_with_runtime_on_thread(
     // Unified forge operations tool, routes through the git channel via the
     // same late-bound channel map as the reaction tool. Resource/action grid
     // plus a raw catch-all over the channel's single forge_request transport.
-    register_tool!(
-        "git_forge",
-        Arc::new(GitForgeTool::new(
-            security.clone(),
-            Arc::clone(&reaction_handle)
-        ))
-    );
+    //
+    // A forge tool with no enabled git channel can only fail: registering it
+    // would advertise a callable tool whose every invocation errors, and under
+    // supervised autonomy the operator would be asked to approve a guaranteed
+    // failure.
+    if root_config
+        .channels
+        .git
+        .values()
+        .any(|channel| channel.enabled)
+    {
+        register_tool!(
+            "git_forge",
+            Arc::new(GitForgeTool::new(
+                security.clone(),
+                Arc::clone(&reaction_handle)
+            ))
+        );
+    }
 
     // Channel room-management tool — opt-in; owns its own late-bound channel map.
     let channel_room_tool_handle: PerToolChannelHandle = Arc::new(RwLock::new(HashMap::new()));
@@ -5918,6 +5930,76 @@ permissions = ["http_client"]
     }
 
     #[test]
+    fn git_forge_registers_only_when_a_git_channel_is_enabled() {
+        fn tool_names(git_enabled: bool) -> Vec<String> {
+            let tmp = TempDir::new().unwrap();
+            let security = Arc::new(SecurityPolicy::default());
+            let mem_cfg = MemoryConfig {
+                backend: "markdown".into(),
+                ..MemoryConfig::default()
+            };
+            let mem: Arc<dyn Memory> =
+                Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            let browser = BrowserConfig {
+                enabled: false,
+                allowed_domains: vec![],
+                session_name: None,
+                ..BrowserConfig::default()
+            };
+            let http = zeroclaw_config::schema::HttpRequestConfig::default();
+            // `root_config` is the snapshot tool registration reads; the
+            // channel gate must see the same one the runtime does.
+            let mut cfg = test_config(&tmp);
+            if git_enabled {
+                cfg.channels.git.insert(
+                    "work".into(),
+                    zeroclaw_config::schema::GitConfig {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            all_tools_with_runtime(
+                Arc::new(Config::default()),
+                &security,
+                &zeroclaw_config::schema::RiskProfileConfig::default(),
+                "test-agent",
+                Arc::new(NativeRuntime::new()),
+                mem,
+                None,
+                None,
+                &browser,
+                &http,
+                &zeroclaw_config::schema::WebFetchConfig::default(),
+                tmp.path(),
+                &HashMap::new(),
+                None,
+                &cfg,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("tool registry builds")
+            .tools
+            .into_iter()
+            .map(|tool| tool.name().to_string())
+            .collect()
+        }
+
+        assert!(
+            !tool_names(false).iter().any(|name| name == "git_forge"),
+            "a forge tool with no enabled git channel must not be advertised"
+        );
+        assert!(
+            tool_names(true).iter().any(|name| name == "git_forge"),
+            "an enabled git channel keeps the forge tool registered"
+        );
+    }
+
+    #[test]
     fn send_via_triggers_survive_production_registry_boxing() {
         // Regression: every arc in the registry is re-boxed as an
         // `ArcDelegatingTool`, which must forward `invocation_triggers()` —
@@ -5939,7 +6021,14 @@ permissions = ["http_client"]
             ..BrowserConfig::default()
         };
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
-        let cfg = test_config(&tmp);
+        let mut cfg = test_config(&tmp);
+        cfg.channels.email.insert(
+            "test".into(),
+            zeroclaw_config::scattered_types::EmailConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
 
         let tools = all_tools_with_runtime(
             Arc::new(Config::default()),
@@ -5970,7 +6059,7 @@ permissions = ["http_client"]
         let send_via = tools
             .iter()
             .find(|t| t.name() == "send_via")
-            .expect("send_via is always registered");
+            .expect("send_via is registered when an enabled channel exists");
         let triggers = send_via.invocation_triggers();
         assert!(
             triggers.iter().any(|t| t == "send this to"),
@@ -8421,6 +8510,15 @@ permissions = ["http_client"]
             "inventory".into(),
             DiscordConfig {
                 archive: true,
+                ..Default::default()
+            },
+        );
+        // Channel-routed tools are gated on an enabled channel that can
+        // service them, so the maximal config enables the git forge.
+        cfg.channels.git.insert(
+            "inventory".into(),
+            zeroclaw_config::schema::GitConfig {
+                enabled: true,
                 ..Default::default()
             },
         );
