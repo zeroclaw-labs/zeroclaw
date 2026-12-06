@@ -532,6 +532,7 @@ impl HttpRequestTool {
                 ScopedApiKeyHeader::Bearer => {
                     (AUTHORIZATION, format!("Bearer {value}"), vec![value])
                 }
+                ScopedApiKeyHeader::Token => (AUTHORIZATION, format!("Token {value}"), vec![value]),
                 ScopedApiKeyHeader::XApiKey => (
                     HeaderName::from_static("x-api-key"),
                     value.clone(),
@@ -765,7 +766,7 @@ impl Tool for HttpRequestTool {
                 },
                 "credential": {
                     "type": "string",
-                    "description": "Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, and HTTP Basic. Pass only the alias."
+                    "description": "Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias."
                 },
                 "auth_secret": {
                     "type": "string",

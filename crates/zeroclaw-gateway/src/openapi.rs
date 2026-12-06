@@ -280,7 +280,7 @@ pub fn build_spec() -> serde_json::Value {
                                     "required": ["kind"],
                                     "properties": {
                                         "kind": {"type": "string", "enum": ["api_key", "user_password"]},
-                                        "header": {"type": "string", "enum": ["bearer", "x_api_key"]},
+                                        "header": {"type": "string", "enum": ["bearer", "x_api_key", "token"]},
                                         "username": {"type": "string", "writeOnly": true},
                                         "value": {"type": "string", "writeOnly": true},
                                         "password": {"type": "string", "writeOnly": true}
