@@ -25433,6 +25433,13 @@ impl Config {
         self.cost.rates.validate()?;
 
         for (profile_alias, profile) in &self.runtime_profiles {
+            if profile.eval.enabled {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("runtime_profiles.{profile_alias}.eval.enabled"),
+                    "runtime_profiles.{profile_alias}.eval.enabled must be false: in-loop response scoring is not implemented"
+                );
+            }
             if profile.max_execution_tree_iterations == Some(0) {
                 validation_bail!(
                     InvalidNumericRange,
@@ -57318,6 +57325,28 @@ model_provider = \"ollama.default\"
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn runtime_profile_cannot_enable_unimplemented_response_scoring() {
+        let mut config = Config::default();
+        let profile = config.runtime_profiles.entry("quality".into()).or_default();
+        profile.eval.enabled = true;
+        let error = config
+            .validate()
+            .expect_err("reserved scoring option must fail validation");
+        assert!(
+            error
+                .to_string()
+                .contains("runtime_profiles.quality.eval.enabled")
+        );
+        config
+            .runtime_profiles
+            .get_mut("quality")
+            .unwrap()
+            .eval
+            .enabled = false;
+        config.validate().expect("disabled scoring remains valid");
     }
 
     #[tokio::test]
