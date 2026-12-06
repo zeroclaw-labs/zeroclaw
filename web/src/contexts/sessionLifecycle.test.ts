@@ -1304,21 +1304,15 @@ test('a paired browser falls back to its local transcript when the gateway has n
 
 test('a socket closed mid-turn stops the turn and reloads the transcript when it reopens', async () => {
   const runtime = new FakeSessionRuntime();
-  const mounted = await mountChat(runtime);
+  const mounted = await mountChat(runtime, true);
   await openSocket(runtime, 0);
   await settle();
   await act(async () => { mounted.context().sendMessage('hello'); });
   assert.equal(mounted.context().typing, true);
 
   // The session ends mid-turn (4401); the turn finishes on the server.
-  runtime.queueMessages('A', () => Promise.resolve({
-    session_id: 'A',
-    session_persistence: true,
-    messages: [
-      { role: 'user', content: 'hello', created_at: null },
-      { role: 'assistant', content: 'finished while away', created_at: null },
-    ],
-  }));
+  const answer = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => answer.promise);
   const callsBefore = runtime.messageCalls.length;
   await act(async () => { runtime.sockets[0]!.emitClose(4401); });
   assert.equal(mounted.context().typing, false);
@@ -1326,10 +1320,17 @@ test('a socket closed mid-turn stops the turn and reloads the transcript when it
   assert.equal(mounted.context().error, null);
 
   // The client reconnects (after re-auth) and the transcript catches up.
+  const focusBefore = composerFocusCalls;
   await openSocket(runtime, 0);
   await settle();
   assert.equal(runtime.messageCalls.length, callsBefore + 1);
+  assert.equal(textarea(mounted.renderer).props.disabled, true);
+  assert.equal(composerFocusCalls, focusBefore, 'reconnect waits for the transcript before refocusing');
+
+  await act(async () => { answer.resolve(answered('hello', 'finished while away')); });
   assert.ok(mounted.context().messages.some((m) => m.content === 'finished while away'));
+  assert.equal(textarea(mounted.renderer).props.disabled, false);
+  assert.equal(composerFocusCalls - focusBefore, 1, 'focus returns once the answer arrives');
   await unmount(mounted.renderer);
 });
 
@@ -1375,7 +1376,7 @@ const stateCallsFor = (runtime: FakeSessionRuntime, id: string) =>
 
 test('a socket that reopens while its turn still runs shows the turn and loads the answer once it ends', async () => {
   const runtime = new FakeSessionRuntime();
-  const mounted = await mountChat(runtime);
+  const mounted = await mountChat(runtime, true);
   await openSocket(runtime, 0);
   await settle();
   await act(async () => { mounted.context().sendMessage('hello'); });
@@ -1385,13 +1386,15 @@ test('a socket that reopens while its turn still runs shows the turn and loads t
   // answer yet, and the state route still reports the turn running.
   runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
   runtime.queueStates('A', 'running', 'running', 'idle');
-  runtime.queueMessages('A', () => Promise.resolve(answered('hello', 'finished while away')));
+  const answer = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => answer.promise);
   await act(async () => { runtime.sockets[0]!.emitClose(1006); });
   assert.equal(mounted.context().typing, false);
 
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
     const messageCallsBefore = runtime.messageCalls.length;
+    const focusBefore = composerFocusCalls;
     await openSocket(runtime, 0);
     await flushPromises();
     assert.equal(mounted.context().hydrated, true);
@@ -1411,10 +1414,16 @@ test('a socket that reopens while its turn still runs shows the turn and loads t
     await advancePoll();
     assert.equal(mounted.context().typing, false);
     assert.equal(runtime.messageCalls.length, messageCallsBefore + 2);
+    assert.equal(textarea(mounted.renderer).props.disabled, true);
+    assert.equal(composerFocusCalls, focusBefore, 'focus waits while the finished turn loads');
+
+    await act(async () => { answer.resolve(answered('hello', 'finished while away')); });
     assert.ok(
       mounted.context().messages.some((m) => m.content === 'finished while away'),
       'the answer appears without a page reload',
     );
+    assert.equal(textarea(mounted.renderer).props.disabled, false);
+    assert.equal(composerFocusCalls - focusBefore, 1, 'focus returns once the answer arrives');
     // The prompt shows once, and the page never sent it again: the gateway
     // ran it once, so no tool action can repeat from this page.
     assert.equal(

@@ -1,6 +1,7 @@
 # Task-owned SSH transports (Linux, opt-in)
 
-This adapter reuses an OpenSSH connection for commands addressed to the same
+For Linux operators provisioning SSH for trusted, explicitly opted-in agent
+workloads, this adapter reuses an OpenSSH connection for commands addressed to the same
 configured alias and identical effective OpenSSH configuration during one logical
 turn. Distinct aliases never share a master, even when their resolved endpoint is
 the same. Concurrent calls use separate channels over a matching connection.
@@ -50,6 +51,19 @@ When a turn owns a host SSH broker, the built-in shell refuses commands under
 an OS sandbox, including ordinary non-SSH commands. Unrelated turns without
 a broker remain governed by the configured sandbox policy.
 
+Setting `ZEROCLAW_SSH_TASK_HELPER` makes host task SSH and OS-sandboxed subprocess
+execution mutually exclusive throughout that daemon. The shared launch wrapper
+refuses shell, coding CLI and Git commands under an OS sandbox, including commands
+from unrelated turns without an SSH owner and commands submitted before a broker
+starts. Use separate isolated runtimes for those workloads. Disabling the helper
+requires removing its environment setting and PATH wrapper and restarting the daemon.
+
+Foreground parallel delegates awaited by the current turn reuse its SSH task
+owner. Tokio workers restore the captured task identity before entering their
+loop, so they do not silently start another helper with a different agent.
+The parent retains the lease and closes it at the task boundary. Detached
+background jobs do not inherit this owner and keep their own lifetime.
+
 Foreground parallel delegates awaited by the current turn reuse its SSH task
 owner. Tokio workers restore the captured task identity before entering their
 loop, so they do not silently start another helper with a different agent.
@@ -72,6 +86,8 @@ an operator's vault-backed agent if present. The adapter does not read a vault,
 copy a private key, change host-key trust, forward the agent or grant remote
 permissions. Identity, trust, forwarding and multiplexing overrides are refused.
 The operator remains responsible for target authorization and tool approvals.
+Agent-only means authentication and identity selection stay with the operator's
+OpenSSH configuration. The helper is not a destination allowlist or tenant boundary.
 
 Remote exit codes, stdin and stdout are preserved. A shell pipeline may still
 mask its left-hand command's status; capture the SSH status before filtering
@@ -116,6 +132,11 @@ To enable catalog-backed SSH credentials in the Rust broker:
    or set `ZEROCLAW_SSH_DEFAULT_CREDENTIAL` for a default alias. Keep the alias
    unset when rolling back to the agent-only Python helper.
 
+
+The Rust broker uses the operator-configured SSH agent and existing OpenSSH
+host aliases. It requires Linux, OpenSSH 8.7 or later, and util-linux setpriv. Configure the
+native executable using the helper path described above.
+
 The Rust broker reads the existing encrypted catalog with ZeroClaw's own
 configuration and secret store. OpenSSH still owns transport and host-key
 validation. Scoped credentials require OpenSSH 8.9 or newer. The signer
@@ -152,6 +173,9 @@ race during authentication.
 Each master owns a process group. Setup failure, cancellation, idle retirement
 and task shutdown terminate the group's proxy descendants as well as the master.
 
+
+Catalog-backed credential loading and broker-managed vault signing are not supported by this executable.
+
 ### Abrupt native broker death
 
 Each native master has a separate Rust supervisor in its own process group.
@@ -172,3 +196,20 @@ The regression kills an isolated broker fixture with SIGKILL while a real
 TERM-ignoring proxy remains alive, then verifies both proxy and supervisor
 terminate within the bounded deadline. Normal EOF and idle cleanup remain
 covered separately. No Python supervisor is used by the native path.
+
+
+The PATH wrapper must be a symlink to `zeroclaw-ssh-task`. OpenSSH child
+processes receive a PATH excluding that wrapper directory, so `ProxyCommand ssh`
+uses the system OpenSSH instead of recursively calling the task helper.
+With `ZEROCLAW_SSH_TASK_HELPER` set, each turn starts the helper and may wait up
+to five seconds for readiness even when no SSH command is used. OS-sandboxed
+shell, coding CLI and Git launches are refused daemon-wide while this opt-in is
+set, including launches outside the broker-owning turn; they never run unwrapped.
+
+Build the experimental native broker explicitly with
+`cargo build -p zeroclaw-tools --features task-ssh-broker --bin zeroclaw-ssh-task`.
+The feature is off by default, including Tokio signal support for this broker.
+The native replacement remains gated on the parity checklist in #12518; the
+Python helper is retained until parity is demonstrated, then removed in this PR.
+The extra coding-CLI task-identity injection has been removed from this increment;
+its approved shared sandbox wrapper remains inherited from #11869.

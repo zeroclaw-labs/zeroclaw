@@ -17,13 +17,14 @@ from pathlib import Path
 GATE = "scripts/ci/orphan_rust_sources_gate.py"
 # Files and trees (trailing slash) the Linux workspace Clippy does not compile.
 ALLOWED = (
+    "crates/zeroclaw-tools/src/task_ssh_broker.rs",  # task-ssh-broker; explicit Test (opt-in tools) step
+    "crates/zeroclaw-tools/src/bin/zeroclaw-ssh-task.rs",  # required-features = task-ssh-broker
     "apps/tauri/",  # zeroclaw-desktop, excluded from the workspace Clippy
     "firmware/",  # embedded crates outside the workspace
     "vendor/",  # vendored dependency, other platforms' sources
     "crates/zeroclaw-channels/src/voice_wake.rs",  # voice-wake feature, built by the build job
     "crates/zeroclaw-config/src/secrets/windows_key_file.rs",  # Windows only
     "crates/zeroclaw-gateway/src/voice_duplex.rs",  # gateway-voice-duplex feature, enabled by no job
-    "crates/zeroclaw-providers/src/glm.rs",  # known orphan, its module declaration was removed
     "crates/zeroclaw-runtime/src/security/seatbelt.rs",  # macOS only
 )
 

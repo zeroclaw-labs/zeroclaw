@@ -386,7 +386,8 @@ impl Tool for ShellTool {
         // A shared host broker must not be reachable from an OS sandbox,
         // even by discovering its socket in a shared directory such as /tmp.
         if self.sandbox.name() != "none"
-            && zeroclaw_tools::task_ssh::current().is_some_and(|task| !task.state_dir.is_empty())
+            && (super::task_ssh_sandbox::host_broker_configured()
+                || zeroclaw_tools::task_ssh::current().is_some())
         {
             return Ok(ToolResult {
                 success: false,

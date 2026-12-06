@@ -26,6 +26,14 @@ const SSH: &str = "/usr/bin/ssh";
 const FOREGROUND: [&str; 2] = ["-o", "ForkAfterAuthentication=no"];
 const FRAME_LIMIT: u64 = 16_384;
 
+fn openssh_path() -> Result<std::ffi::OsString> {
+    let helper = std::env::current_exe()?.canonicalize()?;
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    Ok(std::env::join_paths(std::env::split_paths(&path).filter(
+        |directory| directory.join("ssh").canonicalize().ok().as_ref() != Some(&helper),
+    ))?)
+}
+
 fn message(key: &str) -> String {
     crate::i18n::get_required_tool_string(key)
 }
@@ -363,13 +371,19 @@ impl OwnedMaster {
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        self.child.try_wait()
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.group = 0;
+        }
+        Ok(status)
     }
 
     async fn kill(&mut self) -> std::io::Result<()> {
         drop(self.input.take());
-        // Kill the group even if the leader has already exited: a proxy can
-        // ignore closed pipes and remain in the original process group.
+        // Reaping the supervisor releases its PID for reuse.
+        if self.try_wait()?.is_some() || self.group == 0 {
+            return Ok(());
+        }
         unsafe {
             libc::kill(-self.group, libc::SIGTERM);
         }
@@ -377,16 +391,23 @@ impl OwnedMaster {
         unsafe {
             libc::kill(-self.group, libc::SIGKILL);
         }
-        let result = self.child.wait().await.map(|_| ());
-        self.group = 0;
-        result
+        match timeout(Duration::from_secs(3), self.child.wait()).await {
+            Ok(result) => {
+                self.group = 0;
+                result.map(|_| ())
+            }
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ssh_task_supervisor_exit_timeout",
+            )),
+        }
     }
 }
 
 impl Drop for OwnedMaster {
     fn drop(&mut self) {
         drop(self.input.take());
-        if self.group > 0 {
+        if self.group > 0 && matches!(self.try_wait(), Ok(None)) {
             unsafe {
                 libc::kill(-self.group, libc::SIGKILL);
             }
@@ -500,6 +521,7 @@ async fn open(
         None
     };
     let mut command = child();
+    command.env("PATH", openssh_path()?);
     command
         .args([SSH, "-M", "-N", "-S"])
         .arg(path)
@@ -583,6 +605,7 @@ async fn lease(
         Duration::from_secs(10),
         output(
             Command::new(SSH)
+                .env("PATH", openssh_path()?)
                 .arg("-G")
                 .args(FOREGROUND)
                 .args(options)
@@ -819,6 +842,7 @@ async fn client(mut args: Vec<String>) -> Result<i32> {
         .unwrap_or("tool-native-ssh-denied");
     let path = reply.path.context(message(error_key))?;
     let status = Command::new(SSH)
+        .env("PATH", openssh_path()?)
         .arg("-S")
         .arg(path)
         .args(FOREGROUND)

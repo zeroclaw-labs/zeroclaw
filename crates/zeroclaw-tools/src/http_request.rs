@@ -689,14 +689,14 @@ impl HttpRequestTool {
         &self,
         response: reqwest::Response,
         method: reqwest::Method,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(String, bool)> {
         let limit = (self.max_response_size != 0).then_some(self.max_response_size);
         let (mut text, overflowed) =
             crate::http_decode::read_decoded_text(response, limit, Some(method)).await?;
         if overflowed {
             text.push_str("\n\n... [Response truncated due to size limit] ...");
         }
-        Ok(text)
+        Ok((text, overflowed))
     }
 }
 
@@ -982,11 +982,12 @@ impl Tool for HttpRequestTool {
                 // decoder failure (e.g. a 2xx advertising gzip with malformed
                 // bytes) is an operational failure, not a successful execution,
                 // so track it separately from the HTTP status.
-                let (response_text, body_error) =
+                let (response_text, truncated, body_error) =
                     match self.read_response_text(response, method).await {
-                        Ok(text) => (text, None),
+                        Ok((text, truncated)) => (text, truncated, None),
                         Err(e) => (
                             format!("[Failed to read response body: {e}]"),
+                            false,
                             Some(e.to_string()),
                         ),
                     };
@@ -1248,6 +1249,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authenticated_response_truncation_uses_reader_state_not_body_text() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let complete = "payload\n... [Response truncated due to size limit] ...";
+        for (body, limit, expected) in [
+            (complete, 4096, complete.to_owned()),
+            (
+                "Bearer fixture-secret-value",
+                8,
+                crate::i18n::get_required_tool_string(
+                    "tool-http-request-authenticated-response-truncated",
+                ),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let tool = HttpRequestTool::new(
+                Arc::new(SecurityPolicy::default()),
+                vec!["127.0.0.1".into()],
+                limit,
+                5,
+                true,
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+            let response = reqwest::Client::new()
+                .get(server.uri())
+                .send()
+                .await
+                .unwrap();
+            let (text, truncated) = tool
+                .read_response_text(response, reqwest::Method::GET)
+                .await
+                .unwrap();
+            let output = redact_response_with_limit(
+                text,
+                &|value| value.replace("Bearer fixture-secret-value", "[REDACTED]"),
+                true,
+                truncated,
+            );
+            assert_eq!(output, expected);
+            assert!(!output.contains("Bearer f"));
+        }
+    }
+
+    #[tokio::test]
     async fn response_limit_truncates_a_chunked_body_during_streaming() {
         let tool = HttpRequestTool::new(
             Arc::new(SecurityPolicy::default()),
@@ -1261,11 +1315,12 @@ mod tests {
         .unwrap();
         let response = chunked_response(&[b"hello", b" world", b" ignored"]).await;
 
-        let text = tool
+        let (text, truncated) = tool
             .read_response_text(response, reqwest::Method::GET)
             .await
             .unwrap();
 
+        assert!(truncated);
         assert!(text.starts_with("hello wo"));
         assert!(text.contains("[Response truncated due to size limit]"));
         assert!(!text.contains("ignored"));
@@ -1289,7 +1344,7 @@ mod tests {
             tool.read_response_text(response, reqwest::Method::GET)
                 .await
                 .unwrap(),
-            "hello world"
+            ("hello world".to_owned(), false)
         );
     }
 
@@ -1381,6 +1436,191 @@ mod tests {
             properties.contains_key("auth_secret"),
             "http_request schema must expose auth_secret"
         );
+    }
+
+    #[tokio::test]
+    async fn token_credential_is_sensitive_and_confined_to_its_origin() {
+        use zeroclaw_config::schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential};
+        let directory = tempfile::tempdir().unwrap();
+        let mut tool = HttpRequestTool::new(
+            Arc::new(SecurityPolicy::default()),
+            vec!["*".into()],
+            1024,
+            10,
+            false,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        tool.scoped_credential_fixture(
+            directory.path(),
+            ScopedHttpCredential {
+                http_origins: None,
+                browser_origin: None,
+                browser_origins: Vec::new(),
+                source: zeroclaw_config::schema::ScopedCredentialSource::Local,
+                origin: "https://example.com".into(),
+                http_allowed: true,
+                auth: ScopedHttpAuth::ApiKey {
+                    value: "fixture-token".into(),
+                    header: ScopedApiKeyHeader::Token,
+                },
+            },
+        );
+        for origin in ["https://other.example/", "https://example.com/"] {
+            let target = ValidatedHttpRequestTarget {
+                url: origin.into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            let mut headers = HeaderMap::new();
+            let result = tool
+                .apply_scoped_credential(&mut headers, "TEST", &target)
+                .await;
+            if origin == "https://example.com/" {
+                let sensitive = result.unwrap();
+                assert_eq!(headers[AUTHORIZATION], "Token fixture-token");
+                assert!(headers[AUTHORIZATION].is_sensitive());
+                assert!(sensitive.contains(&"Token fixture-token".to_owned()));
+                assert!(sensitive.contains(&"fixture-token".to_owned()));
+            } else {
+                assert!(result.is_err());
+                assert!(headers.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_basic_grant_is_checked_before_inserting_authorization() {
+        use zeroclaw_config::schema::{ScopedHttpAuth, ScopedHttpCredential};
+        for allowed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut tool = HttpRequestTool::new(
+                Arc::new(SecurityPolicy::default()),
+                vec!["*".into()],
+                1024,
+                10,
+                false,
+                vec![],
+                vec![],
+            )
+            .unwrap();
+            tool.scoped_credential_fixture(
+                directory.path(),
+                ScopedHttpCredential {
+                    http_origins: None,
+                    browser_origin: None,
+                    browser_origins: Vec::new(),
+                    source: zeroclaw_config::schema::ScopedCredentialSource::Local,
+                    origin: "https://example.com".into(),
+                    http_allowed: allowed,
+                    auth: ScopedHttpAuth::UserPassword {
+                        username: "fixture".into(),
+                        password: "fixture-password".into(),
+                    },
+                },
+            );
+            let target = ValidatedHttpRequestTarget {
+                url: "https://example.com/".into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            let mut headers = HeaderMap::new();
+            let result = tool
+                .apply_scoped_credential(&mut headers, "TEST", &target)
+                .await;
+            if allowed {
+                assert!(
+                    result
+                        .unwrap()
+                        .iter()
+                        .any(|value| value == "fixture-password")
+                );
+                assert_eq!(
+                    headers[AUTHORIZATION],
+                    "Basic Zml4dHVyZTpmaXh0dXJlLXBhc3N3b3Jk"
+                );
+                assert!(headers[AUTHORIZATION].is_sensitive());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    scoped_credential_message("tool-http-credential-not-granted")
+                );
+                assert!(headers.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_credential_cannot_cross_https_origins_from_local_store() {
+        use zeroclaw_config::schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = HttpRequestTool::new(
+            Arc::new(SecurityPolicy::default()),
+            vec!["*".into()],
+            1024,
+            10,
+            false,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        tool.scoped_credential_fixture(
+            dir.path(),
+            ScopedHttpCredential {
+                http_origins: None,
+                browser_origin: None,
+                browser_origins: Vec::new(),
+                source: zeroclaw_config::schema::ScopedCredentialSource::Local,
+                http_allowed: true,
+                origin: "https://example.com".into(),
+                auth: ScopedHttpAuth::ApiKey {
+                    value: "fixture-key".into(),
+                    header: ScopedApiKeyHeader::XApiKey,
+                },
+            },
+        );
+        let mut headers = HeaderMap::new();
+        for url in [
+            "http://example.com",
+            "https://other.example.com",
+            "https://example.com:8443",
+            "https://evil-example.com",
+            "https://example.com.evil.test",
+        ] {
+            let target = ValidatedHttpRequestTarget {
+                url: url.into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            assert!(
+                tool.apply_scoped_credential(&mut headers, "TEST", &target)
+                    .await
+                    .is_err()
+            );
+            assert!(headers.is_empty());
+        }
+        let target = ValidatedHttpRequestTarget {
+            url: "https://example.com/api".into(),
+            host: String::new(),
+            resolved_addrs: Vec::new(),
+        };
+        assert!(
+            tool.apply_scoped_credential(&mut headers, "TEST", &target)
+                .await
+                .is_ok()
+        );
+        assert_eq!(headers["x-api-key"], "fixture-key");
+        assert!(headers["x-api-key"].is_sensitive());
+        let mut forged = HeaderMap::new();
+        forged.insert(HOST, HeaderValue::from_static("another.example.com"));
+        assert!(
+            tool.apply_scoped_credential(&mut forged, "TEST", &target)
+                .await
+                .is_err()
+        );
+        assert!(!forged.contains_key("x-api-key"));
     }
 
     #[test]
@@ -2503,11 +2743,12 @@ api_token = "Bearer from-secret"
             .build()
             .expect("reqwest client");
         let response = client.get(&url).send().await.expect("request succeeds");
-        let text = tool
+        let (text, truncated) = tool
             .read_response_text(response, reqwest::Method::GET)
             .await
             .expect("body reads");
 
+        assert!(truncated);
         // The read stops at the 128-byte cap, nowhere near the 10 KiB decoded
         // body, and the over-limit marker is appended.
         assert!(
