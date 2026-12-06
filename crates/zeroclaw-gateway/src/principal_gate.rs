@@ -1534,7 +1534,6 @@ mod tests {
             let update = serde_json::json!({
                 "name": "TEST_HTTP",
                 "operation": "replace",
-                "permissions": { "http_allowed": allowed }
                 "permissions": { "expected_revision": revision, "http_allowed": allowed }
             });
             assert_eq!(
