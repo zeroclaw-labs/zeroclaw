@@ -581,15 +581,15 @@ use zeroclaw_config::schema::{
     MinimaxModelProviderConfig, MistralModelProviderConfig, MoonshotEndpoint,
     MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
     NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
-    NvidiaModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
-    OpenRouterModelProviderConfig, OpencodeModelProviderConfig, OsaurusModelProviderConfig,
-    OvhModelProviderConfig, PerplexityModelProviderConfig, QianfanModelProviderConfig,
-    QwenModelProviderConfig, RekaModelProviderConfig, SambanovaModelProviderConfig,
-    SglangModelProviderConfig, SiliconflowModelProviderConfig, StepfunModelProviderConfig,
-    SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
-    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
-    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
-    ZerorouterModelProviderConfig,
+    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
+    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
+    OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
+    QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
+    SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
+    StepfunModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
+    TogetherModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
+    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
+    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
 };
 
 #[must_use]
@@ -677,6 +677,13 @@ impl CompatFamilySpec for Bf16ModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const PUBLIC_MODEL_LISTING: bool = true;
 }
+impl CompatFamilySpec for ObscurifyModelProviderConfig {
+    const DISPLAY: &'static str = "Obscurify.ai";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::ObscurifyEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::ZEROROUTER_DEFAULT_URL;
@@ -762,12 +769,14 @@ impl CompatFamilySpec for SglangModelProviderConfig {
     const DEFAULT_URL: &'static str = "http://localhost:30000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for VllmModelProviderConfig {
     const DISPLAY: &'static str = "vLLM";
     const DEFAULT_URL: &'static str = "http://localhost:8000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for AstraiModelProviderConfig {
     const DISPLAY: &'static str = "Astrai";
@@ -791,6 +800,7 @@ impl CompatFamilySpec for LitellmModelProviderConfig {
     const DEFAULT_URL: &'static str = "http://localhost:4000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for CerebrasModelProviderConfig {
     const DISPLAY: &'static str = "Cerebras";
@@ -1503,6 +1513,7 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         Ok(Box::new(
             crate::gemini::GeminiModelProvider::builder(alias)
                 .api_key(key)
+                .max_tokens(opts.provider_max_tokens)
                 .managed_auth(auth_service, opts.auth_profile_override.clone())
                 .oauth_project_seed(self.oauth_project.clone())
                 .oauth_client(
@@ -1526,11 +1537,12 @@ impl FamilyProviderFactory for TelnyxModelProviderConfig {
         alias: &str,
         key: Option<&str>,
         _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
         Ok(Box::new(
             crate::telnyx::TelnyxModelProvider::builder(alias)
                 .api_key(key)
+                .max_tokens(opts.provider_max_tokens)
                 .build(),
         ))
     }
@@ -1591,6 +1603,7 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
                 .credential(key)
                 .api_version(api_version)
                 .reasoning_effort(opts.reasoning_effort.clone())
+                .max_tokens(opts.provider_max_tokens)
                 .build(),
         ))
     }
@@ -2076,6 +2089,7 @@ impl FamilyProviderFactory for CustomModelProviderConfig {
             .base_url(base_url)
             .credential(key)
             .auth_style(AuthStyle::Bearer)
+            .public_model_listing()
             .vision(true);
         if opts.native_tools != Some(true) {
             b = b.without_native_tools();
@@ -2666,6 +2680,20 @@ mod tests {
             <Bf16ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
             Bf16Endpoint::default().uri(),
             "schema Bf16Endpoint and factory DEFAULT_URL disagree"
+        );
+    }
+
+    #[test]
+    fn obscurify_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, ObscurifyEndpoint};
+        assert_eq!(
+            <ObscurifyModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            ObscurifyEndpoint::default().uri(),
+            "schema ObscurifyEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            ObscurifyEndpoint::default().uri(),
+            "https://obscurify.ai/v1"
         );
     }
 

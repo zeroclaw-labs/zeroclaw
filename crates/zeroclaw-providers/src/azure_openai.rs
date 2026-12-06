@@ -1,3 +1,4 @@
+use crate::multimodal;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelProvider, ProviderCapabilities, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
@@ -8,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use zeroclaw_api::tool::ToolSpec;
 
 const DEFAULT_API_VERSION: &str = "2024-08-01-preview";
+// Azure added max_completion_tokens in the 2024-09-01-preview API.
+const COMPLETION_TOKEN_LIMIT_API_VERSION: &str = "2024-09-01";
 
 pub struct AzureOpenAiModelProvider {
     /// `[providers.models.azure.<alias>]` config-key alias.
@@ -18,6 +21,7 @@ pub struct AzureOpenAiModelProvider {
     /// Operator-configured reasoning effort (minimal/low/medium/high).
     /// Sent only to models that accept it (GPT-5.x / o-series).
     reasoning_effort: Option<String>,
+    max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -27,14 +31,70 @@ struct ChatRequest {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_completion_tokens: Option<u32>,
+    #[serde(flatten)]
+    completion_limit: Option<CompletionLimit>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CompletionLimit {
+    MaxTokens(u32),
+    MaxCompletionTokens(u32),
 }
 
 #[derive(Debug, Serialize)]
 struct Message {
     role: String,
-    content: String,
+    content: MessageContent,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum MessageContent {
+    Text(String),
+    Parts(Vec<MessagePart>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum MessagePart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlPart },
+}
+
+#[derive(Debug, Serialize)]
+struct ImageUrlPart {
+    url: String,
+}
+
+impl MessageContent {
+    fn user(content: &str) -> Self {
+        // Keep prompt-mode tool results in the same text form as native results.
+        if !content.contains(multimodal::IMAGE_MARKER_PREFIX)
+            || zeroclaw_api::tool_carrier::is_tool_result_carrier("user", content)
+        {
+            return Self::Text(content.to_string());
+        }
+
+        let (text, mut image_refs) = multimodal::parse_user_message_image_refs(content);
+        // Only lift inline image data. Loading files and fetching URLs belong
+        // to the shared multimodal preparation step.
+        image_refs.retain(|url| {
+            multimodal::split_base64_image_data_uri(url, multimodal::MAX_IMAGE_MARKER_BYTES).is_ok()
+        });
+        if image_refs.is_empty() {
+            return Self::Text(content.to_string());
+        }
+
+        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        if !text.is_empty() {
+            parts.push(MessagePart::Text { text });
+        }
+        parts.extend(image_refs.into_iter().map(|url| MessagePart::ImageUrl {
+            image_url: ImageUrlPart { url },
+        }));
+        Self::Parts(parts)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,15 +142,15 @@ struct NativeChatRequest {
     tool_choice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_completion_tokens: Option<u32>,
+    #[serde(flatten)]
+    completion_limit: Option<CompletionLimit>,
 }
 
 #[derive(Debug, Serialize)]
 struct NativeMessage {
     role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<MessageContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,7 +257,7 @@ impl NativeResponseMessage {
 /// `deployment_name` — the two halves of Azure's deployment URL — are
 /// set via labelled chain methods and are both required at
 /// [`Self::build`] time. Credential, API-version override, and
-/// reasoning effort have sensible defaults.
+/// reasoning effort and the output cap are optional.
 #[must_use]
 pub struct AzureOpenAiBuilder {
     alias: String,
@@ -206,6 +266,7 @@ pub struct AzureOpenAiBuilder {
     credential: Option<String>,
     api_version: Option<String>,
     reasoning_effort: Option<String>,
+    max_tokens: Option<u32>,
 }
 
 impl AzureOpenAiBuilder {
@@ -247,6 +308,12 @@ impl AzureOpenAiBuilder {
         self
     }
 
+    /// Optional cap on generated tokens for this deployment.
+    pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
     /// # Panics
     /// Panics if [`Self::resource_name`] or [`Self::deployment_name`]
     /// was not called — Azure needs both to construct the deployment
@@ -271,6 +338,7 @@ impl AzureOpenAiBuilder {
             api_version: version,
             base_url,
             reasoning_effort: self.reasoning_effort,
+            max_tokens: self.max_tokens,
         }
     }
 }
@@ -287,6 +355,7 @@ impl AzureOpenAiModelProvider {
             credential: None,
             api_version: None,
             reasoning_effort: None,
+            max_tokens: None,
         }
     }
     fn chat_completions_url(&self) -> String {
@@ -294,6 +363,17 @@ impl AzureOpenAiModelProvider {
             "{}/chat/completions?api-version={}",
             self.base_url, self.api_version
         )
+    }
+
+    fn completion_limit(&self) -> Option<CompletionLimit> {
+        let cap = self.max_tokens?;
+        // Azure API versions use ISO dates with an optional preview suffix.
+        let version = self.api_version.trim_end_matches("-preview");
+        Some(if version < COMPLETION_TOKEN_LIMIT_API_VERSION {
+            CompletionLimit::MaxTokens(cap)
+        } else {
+            CompletionLimit::MaxCompletionTokens(cap)
+        })
     }
 
     /// Return the configured `reasoning_effort` when the model accepts it
@@ -419,7 +499,8 @@ impl AzureOpenAiModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-                    let content = crate::request_payload::non_empty_string_field(&value, "content");
+                    let content = crate::request_payload::non_empty_string_field(&value, "content")
+                        .map(MessageContent::Text);
                     let reasoning_content = value
                         .get("reasoning_content")
                         .and_then(serde_json::Value::as_str)
@@ -443,7 +524,7 @@ impl AzureOpenAiModelProvider {
                     let content = value
                         .get("content")
                         .and_then(serde_json::Value::as_str)
-                        .map(ToString::to_string);
+                        .map(|text| MessageContent::Text(text.to_string()));
                     return NativeMessage {
                         role: "tool".to_string(),
                         content,
@@ -453,9 +534,14 @@ impl AzureOpenAiModelProvider {
                     };
                 }
 
+                let content = if m.role == "user" {
+                    MessageContent::user(&m.content)
+                } else {
+                    MessageContent::Text(m.content.clone())
+                };
                 NativeMessage {
                     role: m.role.clone(),
-                    content: Some(m.content.clone()),
+                    content: Some(content),
                     tool_call_id: None,
                     tool_calls: None,
                     reasoning_content: None,
@@ -558,20 +644,20 @@ impl ModelProvider for AzureOpenAiModelProvider {
         if let Some(sys) = system_prompt {
             messages.push(Message {
                 role: "system".to_string(),
-                content: sys.to_string(),
+                content: MessageContent::Text(sys.to_string()),
             });
         }
 
         messages.push(Message {
             role: "user".to_string(),
-            content: message.to_string(),
+            content: MessageContent::user(message),
         });
 
         let request = ChatRequest {
             messages,
             temperature,
             reasoning_effort: self.reasoning_effort_for_model(model),
-            max_completion_tokens: None,
+            completion_limit: self.completion_limit(),
         };
 
         let response = self
@@ -636,7 +722,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools,
             reasoning_effort: self.reasoning_effort_for_model(model),
-            max_completion_tokens: None,
+            completion_limit: self.completion_limit(),
         };
 
         let response = self
@@ -710,7 +796,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
             reasoning_effort: self.reasoning_effort_for_model(model),
-            max_completion_tokens: None,
+            completion_limit: self.completion_limit(),
         };
 
         let response = self
@@ -766,6 +852,104 @@ impl ::zeroclaw_api::attribution::Attributable for AzureOpenAiModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sends_inline_user_images_and_preserves_tool_result_text() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+
+        const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut provider = AzureOpenAiModelProvider::builder("test")
+            .resource_name("resource")
+            .deployment_name("deployment")
+            .credential(Some("test-key"))
+            .build();
+        provider.base_url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"choices": [{"message": {"content": body.to_string()}}]}))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server_guard = scopeguard::guard(server, |server| server.abort());
+
+        let caption = format!("Describe this image.\n\n[IMAGE:{IMAGE}]");
+        let system = "Be concise.";
+        let direct = provider
+            .chat_with_system(Some(system), &caption, "gpt-4o", None)
+            .await?;
+        let direct: Value = serde_json::from_str(&direct)?;
+        let expected_parts = json!([
+            {"type": "text", "text": "Describe this image."},
+            {"type": "image_url", "image_url": {"url": IMAGE}}
+        ]);
+        assert_eq!(direct["messages"][0]["content"], system);
+        assert_eq!(direct["messages"][1]["content"], expected_parts);
+
+        let raw_markers =
+            "[IMAGE:https://example.invalid/image.png] [IMAGE:data:image/png;base64,A]";
+        let text = provider
+            .chat_with_system(None, raw_markers, "gpt-4o", None)
+            .await?;
+        let text: Value = serde_json::from_str(&text)?;
+        assert_eq!(text["messages"][0]["content"], raw_markers);
+
+        let tool_text = format!("Marker from tool output: [IMAGE:{IMAGE}]");
+        let prompt_tool = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
+            &tool_text,
+            &[RenderedMarker {
+                target: IMAGE.to_string(),
+                kind: MarkerKind::Image,
+            }],
+        );
+        let messages = [
+            ChatMessage::user(caption),
+            ChatMessage::assistant(
+                json!({"tool_calls": [{"id": "call_fixture", "name": "fixture", "arguments": "{}"}]})
+                    .to_string(),
+            ),
+            ChatMessage {
+                role: "tool".to_string(),
+                content: json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
+            },
+            ChatMessage::user(&prompt_tool),
+        ];
+        let tools = [ToolSpec::new(
+            "fixture",
+            "Synthetic fixture",
+            json!({"type": "object", "properties": {}}),
+        )];
+        let structured = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: Some(&tools),
+                    thinking: None,
+                },
+                "gpt-4o",
+                None,
+            )
+            .await?;
+        let ToolsPayload::OpenAI { tools } = ModelProvider::convert_tools(&provider, &tools) else {
+            anyhow::bail!("expected native Azure tool definitions");
+        };
+        let tools_chat = provider
+            .chat_with_tools(&messages, &tools, "gpt-4o", None)
+            .await?;
+        for response in [structured, tools_chat] {
+            let body: Value = serde_json::from_str(&response.text.unwrap())?;
+            assert_eq!(body["messages"][0]["content"], expected_parts);
+            assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_fixture");
+            assert_eq!(body["messages"][2]["tool_call_id"], "call_fixture");
+            assert_eq!(body["messages"][2]["content"], tool_text);
+            assert_eq!(body["messages"][3]["content"], prompt_tool);
+            assert_eq!(body["tools"][0]["function"]["name"], "fixture");
+        }
+        Ok(())
+    }
 
     #[test]
     fn url_construction_default_version() {
@@ -1282,16 +1466,16 @@ mod tests {
             messages: vec![
                 Message {
                     role: "system".to_string(),
-                    content: "You are ZeroClaw".to_string(),
+                    content: MessageContent::Text("You are ZeroClaw".to_string()),
                 },
                 Message {
                     role: "user".to_string(),
-                    content: "hello".to_string(),
+                    content: MessageContent::user("hello"),
                 },
             ],
             temperature: Some(0.7),
             reasoning_effort: None,
-            max_completion_tokens: None,
+            completion_limit: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"role\":\"system\""));
@@ -1305,11 +1489,11 @@ mod tests {
         let req = ChatRequest {
             messages: vec![Message {
                 role: "user".to_string(),
-                content: "hello".to_string(),
+                content: MessageContent::user("hello"),
             }],
             temperature: Some(0.0),
             reasoning_effort: None,
-            max_completion_tokens: None,
+            completion_limit: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("system"));
@@ -1489,6 +1673,76 @@ mod tests {
             .build();
         let result = p.warmup().await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn sends_configured_token_cap_using_the_api_versions_wire_field() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"choices": [{"message": {"content": body.to_string()}}]}))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server_guard = scopeguard::guard(server, |server| server.abort());
+
+        let messages = [ChatMessage::user("hello")];
+        for (api_version, wire_field) in [
+            (None, "max_tokens"),
+            (Some("2024-09-01-preview"), "max_completion_tokens"),
+            (Some("2024-10-21"), "max_completion_tokens"),
+        ] {
+            for cap in [Some(1536), None] {
+                let mut provider = AzureOpenAiModelProvider::builder("test")
+                    .resource_name("resource")
+                    .deployment_name("deployment")
+                    .credential(Some("test-key"))
+                    .api_version(api_version)
+                    .max_tokens(cap)
+                    .build();
+                provider.base_url.clone_from(&base_url);
+
+                let direct = provider
+                    .chat_with_system(None, "hello", "gpt-4o", None)
+                    .await?;
+                let chat = provider
+                    .chat(
+                        ProviderChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "gpt-4o",
+                        None,
+                    )
+                    .await?;
+                let tools = provider
+                    .chat_with_tools(&messages, &[], "gpt-4o", None)
+                    .await?;
+                for text in [
+                    direct.as_str(),
+                    chat.text.as_deref().expect("chat echo"),
+                    tools.text.as_deref().expect("tools echo"),
+                ] {
+                    let body: Value = serde_json::from_str(text)?;
+                    for field in ["max_tokens", "max_completion_tokens"] {
+                        let expected = cap.filter(|_| field == wire_field).map(Value::from);
+                        assert_eq!(
+                            body.get(field),
+                            expected.as_ref(),
+                            "{api_version:?} {field}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
