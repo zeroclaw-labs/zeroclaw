@@ -141,7 +141,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), or Firecrawl |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, or Autom |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -197,6 +197,30 @@ fallback is configured separately under `[web_fetch.firecrawl]` and uses its own
 key. Selecting this provider
 sends search queries to a third-party service. It does not change the default
 provider and is not used as an automatic fallback.
+
+### Autom provider
+
+[Autom](https://autom.dev) is an explicit, opt-in backend for `web_search_tool`
+that returns search engine results as structured JSON, with one key for several
+engines:
+
+```toml
+[web_search]
+search_provider = "autom"
+autom_api_key = "..."
+# Optional: google (default), google_news, bing, brave, duckduckgo, or yahoo.
+autom_engine = "google"
+```
+
+Search queries are sent to the engine's endpoint under `https://api.autom.dev/v1/`
+(for example `/v1/google/search` or `/v1/bing/search`). ZeroClaw sends the key
+only in the `x-api-key` header, and the request carries only the query: no
+paging or locale parameters. Each result is the title, link, and snippet of an
+organic result, plus the publication date when the engine reports one (Google
+News). An unknown `autom_engine` value fails the search instead of falling back
+to another engine. Selecting this provider sends search queries to a third-party
+service. It does not change the default provider and is not used as an
+automatic fallback.
 
 Additional first-party built-ins, included in full but not in minimal:
 

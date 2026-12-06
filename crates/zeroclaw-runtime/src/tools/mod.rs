@@ -2758,7 +2758,9 @@ fn all_tools_with_runtime_on_thread(
             ))
             .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
                 root_config,
-            )),
+            ))
+            .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
+            .with_autom_engine(root_config.web_search.autom_engine.clone()),
                 security.clone(),
             ))
         );
