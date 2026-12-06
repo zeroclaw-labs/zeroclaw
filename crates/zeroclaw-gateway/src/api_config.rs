@@ -1455,7 +1455,7 @@ pub async fn list_http_credentials(
                     serde_json::json!({
                         "name": name, "origin": record.origin, "kind": kind,
                         "header": header, "http_allowed": record.http_allowed,
-                        "revision": guard.published_revision().to_string()
+                        "revision": format!("{:?}", guard.published_revision())
                     }),
                 ));
             }
@@ -1535,7 +1535,7 @@ pub async fn mutate_http_credential(
                         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                     };
                     if permissions.expected_revision.as_deref()
-                        != Some(guard.published_revision().to_string().as_str())
+                        != Some(format!("{:?}", guard.published_revision()).as_str())
                     {
                         return StatusCode::CONFLICT.into_response();
                     }
