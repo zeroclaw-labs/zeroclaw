@@ -265,7 +265,7 @@ mod session_tool_marker_guard {
 
 pub mod task_ssh;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "task-ssh-broker"))]
 pub mod task_ssh_broker;
 
 /// Localized diagnostic for the broker entry point on unsupported platforms.

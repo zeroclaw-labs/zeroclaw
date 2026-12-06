@@ -335,6 +335,7 @@ tool-native-ssh-connection = The managed SSH connection could not be established
 
 
 tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
+
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
 tool-send-via-description-background =
