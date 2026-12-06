@@ -1,6 +1,7 @@
 use super::cron_common::{
     AT_DESCRIPTION, CRON_TZ_DESCRIPTION, cron_add_output, deserialize_schedule_arg,
 };
+use super::{AgentPeerGroupResolver, agent_peer_group_resolver};
 use crate::cron::{self, DeliveryConfig, JobType, Schedule, SessionTarget};
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
@@ -19,6 +20,8 @@ pub struct CronAddTool {
     /// this tool instance. Cron jobs created here are validated against
     /// this agent's risk profile and run as this agent.
     agent_alias: String,
+    /// Peer groups of the owning agent, read live from config at call time.
+    peer_groups: AgentPeerGroupResolver,
 }
 
 impl CronAddTool {
@@ -28,12 +31,21 @@ impl CronAddTool {
         agent_alias: impl Into<String>,
         runtime: Arc<dyn RuntimeAdapter>,
     ) -> Self {
+        let agent_alias = agent_alias.into();
+        let peer_groups = agent_peer_group_resolver(None, &config, &agent_alias);
         Self {
             config,
             security,
             runtime,
-            agent_alias: agent_alias.into(),
+            agent_alias,
+            peer_groups,
         }
+    }
+
+    /// Replace the snapshot resolver with one that reads the live config.
+    pub fn with_peer_group_resolver(mut self, peer_groups: AgentPeerGroupResolver) -> Self {
+        self.peer_groups = peer_groups;
+        self
     }
 
     #[cfg(test)]
@@ -427,6 +439,18 @@ impl Tool for CronAddTool {
             None => None,
         };
 
+        if let Err(e) = cron::validate_agent_delivery_scope(
+            &(self.peer_groups)(),
+            cron::current_delivery_origin().as_ref(),
+            delivery.as_ref(),
+        ) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(e.to_string()),
+            });
+        }
+
         let result = match job_type {
             JobType::Shell => {
                 let command = match args.get("command").and_then(serde_json::Value::as_str) {
@@ -573,6 +597,7 @@ mod tests {
     use super::*;
     use crate::security::AutonomyLevel;
     use tempfile::TempDir;
+    use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig, PeerUsername};
     use zeroclaw_config::schema::Config;
 
     const TEST_AGENT: &str = "test-agent";
@@ -586,6 +611,44 @@ mod tests {
         seed_test_agent(&mut config);
         tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
         Arc::new(config)
+    }
+
+    async fn test_config_with_peer_group(
+        tmp: &TempDir,
+        channel: &str,
+        peers: &[&str],
+    ) -> Arc<Config> {
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        seed_test_agent(&mut config);
+        config.peer_groups.insert(
+            "ops".to_string(),
+            PeerGroupConfig {
+                channel: channel.into(),
+                agents: vec![AgentAlias::new(TEST_AGENT)],
+                external_peers: peers.iter().map(|p| PeerUsername::new(*p)).collect(),
+                ..PeerGroupConfig::default()
+            },
+        );
+        tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+        Arc::new(config)
+    }
+
+    fn announce_args(job_type: &str, channel: &str, to: &str) -> serde_json::Value {
+        let mut args = json!({
+            "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
+            "job_type": job_type,
+            "delivery": { "mode": "announce", "channel": channel, "to": to }
+        });
+        if job_type == "agent" {
+            args["prompt"] = json!("report status");
+        } else {
+            args["command"] = json!("echo ok");
+        }
+        args
     }
 
     fn test_security(cfg: &Config) -> Arc<SecurityPolicy> {
@@ -690,7 +753,7 @@ mod tests {
     #[tokio::test]
     async fn shell_job_persists_delivery() {
         let tmp = TempDir::new().unwrap();
-        let cfg = test_config(&tmp).await;
+        let cfg = test_config_with_peer_group(&tmp, "discord", &["1234567890"]).await;
         let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
         let result = tool
             .execute(json!({
@@ -1289,7 +1352,7 @@ mod tests {
     #[tokio::test]
     async fn webhook_announce_job_persists_thread_id() {
         let tmp = TempDir::new().unwrap();
-        let cfg = test_config(&tmp).await;
+        let cfg = test_config_with_peer_group(&tmp, "webhook", &["user-42"]).await;
         let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
         let result = tool
             .execute(json!({
@@ -1316,6 +1379,144 @@ mod tests {
         assert_eq!(jobs[0].delivery.to.as_deref(), Some("user-42"));
         assert_eq!(jobs[0].delivery.thread_id.as_deref(), Some("conv-99"));
         assert!(jobs[0].delivery.best_effort);
+    }
+
+    #[tokio::test]
+    async fn announce_to_recipient_outside_peer_groups_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config_with_peer_group(&tmp, "email", &["ops@example.test"]).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        for job_type in ["shell", "agent"] {
+            let result = tool
+                .execute(announce_args(
+                    job_type,
+                    "email.default",
+                    "anyone@example.test",
+                ))
+                .await
+                .unwrap();
+
+            assert!(!result.success, "{job_type} job must be rejected");
+            let error = result.error.expect("rejection carries an error");
+            assert!(error.contains("anyone@example.test"), "{error}");
+        }
+        assert!(cron::list_jobs(&cfg).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn announce_to_peer_group_recipient_is_accepted() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config_with_peer_group(&tmp, "email", &["ops@example.test"]).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        for job_type in ["shell", "agent"] {
+            let result = tool
+                .execute(announce_args(job_type, "email.default", "ops@example.test"))
+                .await
+                .unwrap();
+            assert!(result.success, "{job_type}: {:?}", result.error);
+        }
+        assert_eq!(cron::list_jobs(&cfg).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn peer_group_of_another_agent_does_not_grant_a_recipient() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        seed_test_agent(&mut config);
+        config.peer_groups.insert(
+            "other".to_string(),
+            PeerGroupConfig {
+                channel: "email".into(),
+                agents: vec![AgentAlias::new("someone-else")],
+                external_peers: vec![PeerUsername::new("ops@example.test")],
+                ..PeerGroupConfig::default()
+            },
+        );
+        tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+        let cfg = Arc::new(config);
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        let result = tool
+            .execute(announce_args("agent", "email.default", "ops@example.test"))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+    }
+
+    #[tokio::test]
+    async fn announce_to_originating_conversation_is_accepted_without_a_peer_group_entry() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let origin = cron::DeliveryOrigin {
+            channel_type: "telegram".into(),
+            to: "-100123".into(),
+        };
+
+        let result = cron::TURN_DELIVERY_ORIGIN
+            .scope(
+                Some(origin),
+                tool.execute(announce_args("agent", "telegram.work", "-100123")),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let jobs = cron::list_jobs(&cfg).unwrap();
+        assert_eq!(jobs[0].delivery.to.as_deref(), Some("-100123"));
+    }
+
+    #[tokio::test]
+    async fn originating_conversation_does_not_license_a_different_recipient() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let origin = cron::DeliveryOrigin {
+            channel_type: "telegram".into(),
+            to: "-100123".into(),
+        };
+
+        let result = cron::TURN_DELIVERY_ORIGIN
+            .scope(
+                Some(origin),
+                tool.execute(announce_args("agent", "telegram.work", "-100999")),
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(cron::list_jobs(&cfg).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_groups_come_from_the_resolver_not_the_config_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let live_group = PeerGroupConfig {
+            channel: "email".into(),
+            agents: vec![AgentAlias::new(TEST_AGENT)],
+            external_peers: vec![PeerUsername::new("ops@example.test")],
+            ..PeerGroupConfig::default()
+        };
+        let resolver: AgentPeerGroupResolver = Arc::new(move || {
+            std::collections::HashMap::from([("ops".to_string(), live_group.clone())])
+        });
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT)
+            .with_peer_group_resolver(resolver);
+
+        let result = tool
+            .execute(announce_args("agent", "email.default", "ops@example.test"))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
     }
 
     #[tokio::test]

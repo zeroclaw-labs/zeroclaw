@@ -1,6 +1,8 @@
 use crate::security::SecurityPolicy;
 use anyhow::{Result, bail};
+use std::collections::HashMap;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
+use zeroclaw_config::multi_agent::PeerGroupConfig;
 use zeroclaw_config::policy::{CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
@@ -182,6 +184,109 @@ pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()>
         bail!("delivery.to is required for announce mode");
     }
 
+    Ok(())
+}
+
+/// The conversation a channel turn is serving. Scoped by the channel
+/// orchestrator around the whole turn, so `cron_add` / `cron_update` can tell
+/// "announce back to this conversation" (the default) from a recipient the
+/// model chose. The inbound sender was already authorized against the
+/// agent's peer groups, so this conversation is trusted by construction;
+/// `to` is a reply target (chat or channel id), not an `external_peers` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryOrigin {
+    /// Channel type, e.g. `telegram`. Any alias of the type matches: the
+    /// default delivery names the turn's instance, and a reply target is
+    /// only meaningful on its own type.
+    pub channel_type: String,
+    /// The conversation's reply target.
+    pub to: String,
+}
+
+tokio::task_local! {
+    pub static TURN_DELIVERY_ORIGIN: Option<DeliveryOrigin>;
+}
+
+/// The origin of the turn currently executing a tool, if a channel scoped one.
+pub(crate) fn current_delivery_origin() -> Option<DeliveryOrigin> {
+    TURN_DELIVERY_ORIGIN.try_with(Clone::clone).ok().flatten()
+}
+
+fn normalize_recipient(recipient: &str) -> String {
+    recipient.trim().trim_start_matches('@').to_lowercase()
+}
+
+/// A group reaches `channel` when its `channel` field covers it. A bare
+/// delivery channel names the sole instance of that type, so it matches a
+/// group scoped to any alias of the type.
+fn peer_group_reaches_channel(pg: &PeerGroupConfig, channel: &str) -> bool {
+    if channel.contains('.') {
+        crate::tools::peer_group_covers_channel(&pg.channel, channel)
+    } else {
+        pg.channel.as_str() == channel || pg.channel.split('.').next() == Some(channel)
+    }
+}
+
+/// Reject an `announce` delivery that reaches further than the agent could
+/// with `send_via`. `to` must be the conversation the turn is serving, or an
+/// `external_peers` entry (minus `ignore`) of a peer group the agent belongs
+/// to that covers `channel`. `peer_groups` is the agent's own groups.
+///
+/// Applies to agent-authored jobs only (`cron_add` / `cron_update`). Operator
+/// paths (CLI, gateway API, declarative config) are not scoped to an agent's
+/// peer groups and keep using [`validate_delivery_config`] alone. Missing
+/// fields are left for that function to report.
+pub(crate) fn validate_agent_delivery_scope(
+    peer_groups: &HashMap<String, PeerGroupConfig>,
+    origin: Option<&DeliveryOrigin>,
+    delivery: Option<&DeliveryConfig>,
+) -> Result<()> {
+    let Some(delivery) = delivery else {
+        return Ok(());
+    };
+    if !delivery.mode.eq_ignore_ascii_case("announce") {
+        return Ok(());
+    }
+    let (Some(channel), Some(to)) = (
+        delivery
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+        delivery
+            .to
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+    ) else {
+        return Ok(());
+    };
+
+    if origin.is_some_and(|origin| {
+        origin.to == to && channel.split('.').next() == Some(origin.channel_type.as_str())
+    }) {
+        return Ok(());
+    }
+
+    let recipient = normalize_recipient(to);
+    let reachable = peer_groups.values().any(|pg| {
+        peer_group_reaches_channel(pg, channel)
+            && pg
+                .external_peers
+                .iter()
+                .any(|peer| normalize_recipient(peer.as_str()) == recipient)
+            && !pg
+                .ignore
+                .iter()
+                .any(|peer| normalize_recipient(peer.as_str()) == recipient)
+    });
+    if !reachable {
+        bail!(
+            "delivery.to '{to}' is not a recipient this agent can reach on channel '{channel}': \
+             announce delivery may only target the conversation this turn is serving or an \
+             external peer of a peer group the agent belongs to on that channel"
+        );
+    }
     Ok(())
 }
 
@@ -662,6 +767,188 @@ mod validate_delivery_tests {
             best_effort: true,
         };
         validate_delivery_config(Some(&delivery)).expect("webhook without thread_id must validate");
+    }
+}
+
+#[cfg(test)]
+mod delivery_scope_tests {
+    use super::*;
+    use zeroclaw_config::multi_agent::{AgentAlias, PeerUsername};
+
+    fn group(channel: &str, peers: &[&str], ignore: &[&str]) -> PeerGroupConfig {
+        PeerGroupConfig {
+            channel: channel.into(),
+            agents: vec![AgentAlias::new("agent")],
+            external_peers: peers.iter().map(|p| PeerUsername::new(*p)).collect(),
+            ignore: ignore.iter().map(|p| PeerUsername::new(*p)).collect(),
+            ..PeerGroupConfig::default()
+        }
+    }
+
+    fn groups(entries: Vec<PeerGroupConfig>) -> HashMap<String, PeerGroupConfig> {
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, pg)| (format!("group{i}"), pg))
+            .collect()
+    }
+
+    fn announce(channel: &str, to: &str) -> DeliveryConfig {
+        DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some(channel.into()),
+            to: Some(to.into()),
+            thread_id: None,
+            best_effort: true,
+        }
+    }
+
+    fn check(
+        peer_groups: &HashMap<String, PeerGroupConfig>,
+        origin: Option<&DeliveryOrigin>,
+        delivery: &DeliveryConfig,
+    ) -> Result<()> {
+        validate_agent_delivery_scope(peer_groups, origin, Some(delivery))
+    }
+
+    #[test]
+    fn rejects_recipient_outside_every_peer_group() {
+        let pgs = groups(vec![group("email", &["ops@example.test"], &[])]);
+        let err = check(
+            &pgs,
+            None,
+            &announce("email.default", "anyone@example.test"),
+        )
+        .expect_err("recipient outside the peer groups must be rejected");
+        assert!(err.to_string().contains("anyone@example.test"), "{err}");
+    }
+
+    #[test]
+    fn rejects_when_agent_has_no_peer_groups() {
+        let err = check(&HashMap::new(), None, &announce("discord", "1234567890"))
+            .expect_err("no peer groups means no reachable recipient");
+        assert!(err.to_string().contains("1234567890"), "{err}");
+    }
+
+    #[test]
+    fn accepts_external_peer_on_dotted_and_bare_group_channels() {
+        let dotted = groups(vec![group("email.default", &["ops@example.test"], &[])]);
+        check(
+            &dotted,
+            None,
+            &announce("email.default", "ops@example.test"),
+        )
+        .expect("exact alias group reaches its alias");
+        check(&dotted, None, &announce("email", "ops@example.test"))
+            .expect("bare delivery channel names the sole instance of the type");
+
+        let bare = groups(vec![group("email", &["ops@example.test"], &[])]);
+        check(&bare, None, &announce("email.work", "ops@example.test"))
+            .expect("bare-type group covers every alias");
+        check(&bare, None, &announce("email", "ops@example.test"))
+            .expect("bare-type group covers the bare delivery channel");
+    }
+
+    #[test]
+    fn rejects_peer_of_a_group_on_a_different_channel() {
+        let pgs = groups(vec![group("telegram.work", &["alice"], &[])]);
+        check(&pgs, None, &announce("telegram.work", "alice")).expect("same alias");
+        check(&pgs, None, &announce("telegram.other", "alice"))
+            .expect_err("a group scoped to one alias does not reach another alias");
+        check(&pgs, None, &announce("discord", "alice"))
+            .expect_err("a group does not reach a different channel type");
+    }
+
+    #[test]
+    fn recipient_match_ignores_case_and_leading_at_sign() {
+        let pgs = groups(vec![group("telegram", &["@Alice"], &[])]);
+        check(&pgs, None, &announce("telegram", "alice")).expect("case-insensitive");
+        check(&pgs, None, &announce("telegram", "@ALICE")).expect("leading @ ignored");
+        check(&pgs, None, &announce("telegram", "bob")).expect_err("other peer");
+    }
+
+    #[test]
+    fn ignore_list_subtracts_a_peer() {
+        let pgs = groups(vec![group("telegram", &["alice"], &["alice"])]);
+        check(&pgs, None, &announce("telegram", "alice"))
+            .expect_err("an ignored peer is not a reachable recipient");
+    }
+
+    #[test]
+    fn ignore_in_one_group_does_not_block_another_group_that_lists_the_peer() {
+        let pgs = groups(vec![
+            group("telegram", &["alice"], &["alice"]),
+            group("telegram.work", &["alice"], &[]),
+        ]);
+        check(&pgs, None, &announce("telegram.work", "alice")).expect("second group allows it");
+    }
+
+    #[test]
+    fn originating_conversation_is_allowed_without_a_peer_group_entry() {
+        let origin = DeliveryOrigin {
+            channel_type: "telegram".into(),
+            to: "-100123".into(),
+        };
+        let delivery = announce("telegram.work", "-100123");
+        check(&HashMap::new(), Some(&origin), &delivery)
+            .expect("the conversation the turn serves is the default target");
+        check(
+            &HashMap::new(),
+            Some(&origin),
+            &announce("telegram", "-100123"),
+        )
+        .expect("bare type of the originating channel");
+    }
+
+    #[test]
+    fn origin_does_not_widen_to_another_recipient_or_channel_type() {
+        let origin = DeliveryOrigin {
+            channel_type: "telegram".into(),
+            to: "-100123".into(),
+        };
+        check(
+            &HashMap::new(),
+            Some(&origin),
+            &announce("telegram", "-100999"),
+        )
+        .expect_err("a different recipient is not the origin");
+        check(
+            &HashMap::new(),
+            Some(&origin),
+            &announce("discord", "-100123"),
+        )
+        .expect_err("the same id on another channel type is not the origin");
+    }
+
+    #[test]
+    fn delivery_none_and_absent_are_not_scoped() {
+        let none = DeliveryConfig::default();
+        check(&HashMap::new(), None, &none).expect("mode none delivers nothing");
+        validate_agent_delivery_scope(&HashMap::new(), None, None).expect("no delivery");
+    }
+
+    #[test]
+    fn missing_fields_are_left_to_validate_delivery_config() {
+        let missing_to = DeliveryConfig {
+            to: None,
+            ..announce("discord", "x")
+        };
+        check(&HashMap::new(), None, &missing_to).expect("reported by validate_delivery_config");
+        assert!(validate_delivery_config(Some(&missing_to)).is_err());
+    }
+
+    #[tokio::test]
+    async fn delivery_origin_is_visible_only_inside_its_scope() {
+        assert_eq!(current_delivery_origin(), None);
+        let origin = DeliveryOrigin {
+            channel_type: "slack".into(),
+            to: "C0123".into(),
+        };
+        let seen = TURN_DELIVERY_ORIGIN
+            .scope(Some(origin.clone()), async { current_delivery_origin() })
+            .await;
+        assert_eq!(seen, Some(origin));
+        assert_eq!(current_delivery_origin(), None);
     }
 }
 

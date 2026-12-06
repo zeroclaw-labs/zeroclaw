@@ -48,6 +48,19 @@ To let a scheduled agent use a tool unattended, add it to that profile's `auto_a
 
 Outside headless SOP steps, approving a tool does not approve the command it carries. If a cron agent job, heartbeat phase, or `spawn_subagent` child calls `shell`, `schedule`, `cron_add`, `cron_update`, or `cron_run`, the command is checked as unapproved, so on a `supervised` profile with `require_approval_for_medium_risk` (the default) a medium-risk command is refused even when the profile auto-approves the tool.
 
+### Cron announce recipients
+
+A cron job created or edited through `cron_add` or `cron_update` with `delivery = { mode = "announce", channel, to }` can only reach what the agent could reach with `send_via`. `to` must be either:
+
+- the conversation the turn is running in (the default when a channel turn omits `delivery.to`), or
+- an `external_peers` entry of a `[peer_groups.*]` group that lists the agent in `agents` and covers `channel`, unless the same group lists it under `ignore`.
+
+A group scoped to a bare channel type (`channel = "email"`) covers every alias of that type, and a dotted group (`channel = "email.work"`) covers only that alias. Recipients match case-insensitively and ignore a leading `@`. Any other `to` is refused with an error that names the recipient and channel, and no job is stored or changed.
+
+The check applies to agent-authored jobs only. Jobs created from the CLI, the gateway API, or declarative `[cron.*]` config are operator decisions and are not scoped to an agent's peer groups. Jobs that already exist are not re-checked when they run, so after upgrading, review any stored job whose `delivery.to` is not a conversation or peer group recipient, using `zeroclaw cron list`, and remove or recreate it.
+
+A cron agent job and a turn on a surface with no originating conversation (for example ACP or the gateway WebSocket) have no default target, so they can only announce to a peer group recipient.
+
 ## Per-tool overrides
 
 `auto_approve`, `always_ask`, and `excluded_tools` live as flat lists of tool names on the risk profile (not nested tables). `always_ask` outranks Full autonomy, `auto_approve`, and a session-level "Always" grant: a listed tool (or `"*"`) still prompts. `excluded_tools` is also available per-channel (`channels.<type>.<alias>.excluded_tools`) to hide tools from specific surfaces without changing the profile.

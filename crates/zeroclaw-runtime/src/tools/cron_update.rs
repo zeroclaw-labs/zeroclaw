@@ -2,6 +2,7 @@ use super::cron_common::{
     AT_DESCRIPTION, CRON_TZ_DESCRIPTION, cron_job_output, deserialize_patch_arg,
     patch_requests_owner_change,
 };
+use super::{AgentPeerGroupResolver, agent_peer_group_resolver};
 use crate::cron;
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
@@ -17,6 +18,8 @@ pub struct CronUpdateTool {
     runtime: Arc<dyn RuntimeAdapter>,
     /// Owning agent — risk profile gate for command updates.
     agent_alias: String,
+    /// Peer groups of the owning agent, read live from config at call time.
+    peer_groups: AgentPeerGroupResolver,
 }
 
 impl CronUpdateTool {
@@ -26,12 +29,21 @@ impl CronUpdateTool {
         agent_alias: impl Into<String>,
         runtime: Arc<dyn RuntimeAdapter>,
     ) -> Self {
+        let agent_alias = agent_alias.into();
+        let peer_groups = agent_peer_group_resolver(None, &config, &agent_alias);
         Self {
             config,
             security,
             runtime,
-            agent_alias: agent_alias.into(),
+            agent_alias,
+            peer_groups,
         }
+    }
+
+    /// Replace the snapshot resolver with one that reads the live config.
+    pub fn with_peer_group_resolver(mut self, peer_groups: AgentPeerGroupResolver) -> Self {
+        self.peer_groups = peer_groups;
+        self
     }
 
     #[cfg(test)]
@@ -292,6 +304,18 @@ impl Tool for CronUpdateTool {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
 
+        if let Err(e) = cron::validate_agent_delivery_scope(
+            &(self.peer_groups)(),
+            cron::current_delivery_origin().as_ref(),
+            patch.delivery.as_ref(),
+        ) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(e.to_string()),
+            });
+        }
+
         if let Some(blocked) = self.enforce_mutation_allowed("cron_update") {
             return Ok(blocked);
         }
@@ -324,6 +348,7 @@ mod tests {
     use super::*;
     use crate::security::AutonomyLevel;
     use tempfile::TempDir;
+    use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig, PeerUsername};
     use zeroclaw_config::schema::Config;
 
     const TEST_AGENT: &str = "test-agent";
@@ -361,6 +386,37 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    async fn test_config_with_peer_group(
+        tmp: &TempDir,
+        channel: &str,
+        peers: &[&str],
+    ) -> Arc<Config> {
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        seed_test_agent(&mut config);
+        config.peer_groups.insert(
+            "ops".to_string(),
+            PeerGroupConfig {
+                channel: channel.into(),
+                agents: vec![AgentAlias::new(TEST_AGENT)],
+                external_peers: peers.iter().map(|p| PeerUsername::new(*p)).collect(),
+                ..PeerGroupConfig::default()
+            },
+        );
+        tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+        Arc::new(config)
+    }
+
+    fn delivery_patch(job_id: &str, channel: &str, to: &str) -> serde_json::Value {
+        json!({
+            "job_id": job_id,
+            "patch": { "delivery": { "mode": "announce", "channel": channel, "to": to } }
+        })
     }
 
     fn test_security(cfg: &Config) -> Arc<SecurityPolicy> {
@@ -903,6 +959,83 @@ mod tests {
         }
         assert!(channel.is_match("telegram.work"));
         assert!(channel.is_match("dingtalk"));
+    }
+
+    #[tokio::test]
+    async fn delivery_patch_to_recipient_outside_peer_groups_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config_with_peer_group(&tmp, "email", &["ops@example.test"]).await;
+        let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        let result = tool
+            .execute(delivery_patch(
+                &job.id,
+                "email.default",
+                "anyone@example.test",
+            ))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        let error = result.error.expect("rejection carries an error");
+        assert!(error.contains("anyone@example.test"), "{error}");
+        let stored = cron::get_job(&cfg, &job.id).unwrap();
+        assert_eq!(stored.delivery.mode, "none");
+    }
+
+    #[tokio::test]
+    async fn delivery_patch_to_peer_group_recipient_is_accepted() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config_with_peer_group(&tmp, "email", &["ops@example.test"]).await;
+        let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        let result = tool
+            .execute(delivery_patch(&job.id, "email.default", "ops@example.test"))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let stored = cron::get_job(&cfg, &job.id).unwrap();
+        assert_eq!(stored.delivery.to.as_deref(), Some("ops@example.test"));
+    }
+
+    #[tokio::test]
+    async fn delivery_patch_to_originating_conversation_is_accepted() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let origin = cron::DeliveryOrigin {
+            channel_type: "telegram".into(),
+            to: "-100123".into(),
+        };
+
+        let result = cron::TURN_DELIVERY_ORIGIN
+            .scope(
+                Some(origin),
+                tool.execute(delivery_patch(&job.id, "telegram.work", "-100123")),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+    }
+
+    #[tokio::test]
+    async fn patch_without_delivery_is_not_scoped() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        let result = tool
+            .execute(json!({ "job_id": job.id, "patch": { "enabled": false } }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
     }
 
     #[tokio::test]

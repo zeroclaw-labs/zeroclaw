@@ -10718,6 +10718,15 @@ async fn process_channel_message_body(
                 }),
                 tool_loop,
             );
+            // Lets `cron_add` / `cron_update` tell the default "announce back
+            // to this conversation" from a recipient the model chose.
+            let tool_loop = zeroclaw_runtime::cron::TURN_DELIVERY_ORIGIN.scope(
+                Some(zeroclaw_runtime::cron::DeliveryOrigin {
+                    channel_type: msg.channel.to_string(),
+                    to: msg.reply_target.trim().to_string(),
+                }),
+                tool_loop,
+            );
             let tool_loop = scope_thread_id(thread_scope_id, tool_loop);
             let tool_loop = zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
                 attempt_allowlist.clone(),

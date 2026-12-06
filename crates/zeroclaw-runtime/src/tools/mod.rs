@@ -138,7 +138,7 @@ pub use zeroclaw_tools::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::screenshot::ScreenshotTool;
 pub use zeroclaw_tools::send_via::{
-    AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
+    AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle, peer_group_covers_channel,
 };
 pub use zeroclaw_tools::sessions::{
     AcpSessionReadView, SessionDeleteTool, SessionResetTool, SessionsCurrentTool,
@@ -1632,7 +1632,8 @@ pub fn all_tools(
 }
 
 /// Peer groups that include `agent_alias`, cloned from `config`. Used as the
-/// live resolver body for `send_via` authority (and the snapshot fallback).
+/// live resolver body for `send_via` and cron delivery authority (and the
+/// snapshot fallback).
 fn filter_agent_peer_groups(
     config: &Config,
     agent_alias: &str,
@@ -1643,6 +1644,22 @@ fn filter_agent_peer_groups(
         .filter(|(_, pg)| pg.agents.iter().any(|a| a.as_str() == agent_alias))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+/// Resolver for the peer groups that include `agent_alias`: read live from
+/// `live_config` when one exists, otherwise a snapshot of `root_config`.
+pub(crate) fn agent_peer_group_resolver(
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    root_config: &Config,
+    agent_alias: &str,
+) -> AgentPeerGroupResolver {
+    if let Some(live) = live_config {
+        let alias = agent_alias.to_string();
+        Arc::new(move || filter_agent_peer_groups(&live.read(), &alias))
+    } else {
+        let snapshot = filter_agent_peer_groups(root_config, agent_alias);
+        Arc::new(move || snapshot.clone())
+    }
 }
 
 struct RuntimeShellAssembly {
@@ -2242,12 +2259,19 @@ fn all_tools_with_runtime_on_thread(
     );
     register_tool!(
         "cron_add",
-        Arc::new(CronAddTool::new_with_runtime(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-            runtime.clone(),
-        ))
+        Arc::new(
+            CronAddTool::new_with_runtime(
+                config.clone(),
+                security.clone(),
+                agent_alias,
+                runtime.clone(),
+            )
+            .with_peer_group_resolver(agent_peer_group_resolver(
+                live_config.clone(),
+                root_config,
+                agent_alias,
+            ))
+        )
     );
     register_tool!(
         "cron_list",
@@ -2263,12 +2287,19 @@ fn all_tools_with_runtime_on_thread(
     );
     register_tool!(
         "cron_update",
-        Arc::new(CronUpdateTool::new_with_runtime(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-            runtime.clone(),
-        ))
+        Arc::new(
+            CronUpdateTool::new_with_runtime(
+                config.clone(),
+                security.clone(),
+                agent_alias,
+                runtime.clone(),
+            )
+            .with_peer_group_resolver(agent_peer_group_resolver(
+                live_config.clone(),
+                root_config,
+                agent_alias,
+            ))
+        )
     );
     register_tool!("cron_run", {
         let tool = CronRunTool::new_with_runtime_and_capability(
@@ -3401,13 +3432,8 @@ fn all_tools_with_runtime_on_thread(
     );
 
     if select_tool!("send_via") {
-        let agent_peer_groups: AgentPeerGroupResolver = if let Some(live) = live_config.clone() {
-            let alias = agent_alias.to_string();
-            Arc::new(move || filter_agent_peer_groups(&live.read(), &alias))
-        } else {
-            let snapshot = filter_agent_peer_groups(root_config, agent_alias);
-            Arc::new(move || snapshot.clone())
-        };
+        let agent_peer_groups =
+            agent_peer_group_resolver(live_config.clone(), root_config, agent_alias);
         register_tool!(
             "send_via",
             Arc::new(SendViaTool::new(
