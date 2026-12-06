@@ -2230,6 +2230,7 @@ impl DelegateTool {
                 resolved.max_tool_result_chars = max_tool_result_chars;
             }
             resolved.strict_tool_parsing = profile.strict_tool_parsing;
+            resolved.tool_call_dedup_exempt = profile.tool_call_dedup_exempt.clone();
         }
 
         resolved
@@ -2273,6 +2274,7 @@ impl DelegateTool {
                 resolved.max_tool_result_chars = max_tool_result_chars;
             }
             resolved.strict_tool_parsing = profile.strict_tool_parsing;
+            resolved.tool_call_dedup_exempt = profile.tool_call_dedup_exempt.clone();
         }
         resolved
     }
@@ -11666,6 +11668,138 @@ mod tests {
         assert!(result.success);
         assert!(result.output.contains("(openrouter/model-test, agentic)"));
         assert!(result.output.contains("tool count matched: 1"));
+    }
+
+    /// Returns the same `echo_tool` call twice in one response, then a final
+    /// answer once tool results arrive, recording every tool message it sees.
+    struct DuplicateEchoCallsModelProvider {
+        tool_messages: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for DuplicateEchoCallsModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("unused".to_string())
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            let tool_messages: Vec<String> = request
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool")
+                .map(|message| message.content.clone())
+                .collect();
+            if !tool_messages.is_empty() {
+                self.tool_messages.lock().unwrap().extend(tool_messages);
+                return Ok(ChatResponse {
+                    text: Some("done".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            let call = |id: &str| ToolCall {
+                id: id.to_string(),
+                name: "echo_tool".to_string(),
+                arguments: r#"{"value":"same"}"#.to_string(),
+                extra_content: None,
+            };
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: vec![call("call_echo_1"), call("call_echo_2")],
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for DuplicateEchoCallsModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "DuplicateEchoCallsModelProvider"
+        }
+    }
+
+    async fn agentic_duplicate_echo_tool_messages(dedup_exempt: Vec<String>) -> Vec<String> {
+        let mut profiles = agentic_runtime_profiles(10);
+        profiles
+            .get_mut("agentic_test")
+            .expect("agentic_runtime_profiles defines agentic_test")
+            .tool_call_dedup_exempt = dedup_exempt;
+        let tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_runtime_profiles(profiles)
+            .with_risk_profiles(agentic_risk_profiles_with_approved_echo())
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+        let model_provider = DuplicateEchoCallsModelProvider {
+            tool_messages: std::sync::Mutex::new(Vec::new()),
+        };
+        let result = tool
+            .execute_agentic(
+                "agentic",
+                &agentic_agent_config(),
+                "openrouter",
+                "model-test",
+                &model_provider,
+                "run",
+                Some(0.2),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "delegated run failed: {:?}", result.error);
+        model_provider.tool_messages.into_inner().unwrap()
+    }
+
+    /// A delegated agentic run honours the target runtime profile's
+    /// `tool_call_dedup_exempt`: two identical calls to an exempt tool both run.
+    #[tokio::test]
+    async fn execute_agentic_applies_target_tool_call_dedup_exempt() {
+        let messages = agentic_duplicate_echo_tool_messages(vec!["echo_tool".to_string()]).await;
+        assert_eq!(
+            messages.iter().filter(|m| m.contains("echo:same")).count(),
+            2,
+            "both identical calls to an exempt tool must run, got: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.contains("Skipped duplicate tool call")),
+            "an exempt tool must not be deduplicated, got: {messages:?}"
+        );
+    }
+
+    /// Without an exemption, the second identical call is skipped as before.
+    #[tokio::test]
+    async fn execute_agentic_dedups_identical_calls_without_exemption() {
+        let messages = agentic_duplicate_echo_tool_messages(Vec::new()).await;
+        assert_eq!(
+            messages.iter().filter(|m| m.contains("echo:same")).count(),
+            1,
+            "only the first identical call runs, got: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("Skipped duplicate tool call 'echo_tool'")),
+            "the repeat must be reported as a skipped duplicate, got: {messages:?}"
+        );
     }
 
     /// The bounded agentic child turn gates image markers with the PARENT's
