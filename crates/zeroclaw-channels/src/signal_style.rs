@@ -584,6 +584,31 @@ fn find_closer(
             j += 2;
             continue;
         }
+        // A bare URL is copied as written, so a marker inside it closes nothing. A run of `ch` that
+        // ends the address, before any trailing punctuation, is not part of it: it is the closer
+        // (`**https://x.org/a**.`).
+        if let Some(n) = bare_url_len(s, j, budget).filter(|&n| n > 0) {
+            let token_end = j + n;
+            let mut end = token_end;
+            while end > j
+                && matches!(
+                    s[end - 1],
+                    '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\'' | '"'
+                )
+            {
+                end -= 1;
+            }
+            let mut run_start = end;
+            while run_start > j && s[run_start - 1] == ch {
+                run_start -= 1;
+            }
+            j = if run_start < end {
+                run_start
+            } else {
+                token_end
+            };
+            continue;
+        }
         if c == '`' {
             let n = run_len(s, j, '`');
             j = match find_code_close(s, j + n, n, budget) {
@@ -842,6 +867,29 @@ To go further, I need one of these:\n\
         // only a URL at a word start counts: "xhttps://" is prose
         let got = markdown_to_signal("xhttps://a *b*");
         assert_eq!(got.text, "xhttps://a b");
+    }
+
+    #[test]
+    fn a_closer_never_lands_inside_a_bare_url() {
+        // the marker run that ends the URL token is the closer; the markers inside it are the address
+        let got = markdown_to_signal("*see https://x.org/a*b*");
+        assert_eq!(got.text, "see https://x.org/a*b");
+        assert_eq!(covered(&got), vec![pair("ITALIC", "see https://x.org/a*b")]);
+        let got = markdown_to_signal("_see https://x.org/a_b_");
+        assert_eq!(got.text, "see https://x.org/a_b");
+        assert_eq!(covered(&got), vec![pair("ITALIC", "see https://x.org/a_b")]);
+        let got = markdown_to_signal("~~gone https://x.org/a~~b~~");
+        assert_eq!(got.text, "gone https://x.org/a~~b");
+        assert_eq!(
+            covered(&got),
+            vec![pair("STRIKETHROUGH", "gone https://x.org/a~~b")]
+        );
+        // trailing punctuation does not hide the closer
+        let got = markdown_to_signal("**see https://x.org/a**.");
+        assert_eq!(got.text, "see https://x.org/a.");
+        assert_eq!(covered(&got), vec![pair("BOLD", "see https://x.org/a")]);
+        // nothing after the URL ends the span: the markers stay as written, the address intact
+        plain("**see https://x.org/a**b");
     }
 
     #[test]

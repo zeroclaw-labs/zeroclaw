@@ -73,8 +73,11 @@ it is sent, and signal-cli's `textStyle` carries the styling:
 
 The markers are removed from the text. `snake_case_name`, `2 * 3 * 4` and
 anything that does not pair stay as written, and so does a bare URL
-(`https://...` or `www.`) that is not inside a pair of markers. Signal has no
-underline or spoiler style, so neither is produced.
+(`https://...` or `www.`): markers inside one neither open nor close a style,
+except a run at its very end, which can close one (`**https://example.org**`).
+As in Markdown, a backslash before punctuation is an escape and is removed, so
+a literal backslash in front of punctuation is written twice (`C:\\_temp`).
+Signal has no underline or spoiler style, so neither is produced.
 Offsets are counted in UTF-16 units, as signal-cli requires. A reply with more
 than 512 styled ranges goes out as written. If signal-cli refuses the styles,
 the message is sent once more exactly as the model wrote it, so formatting does
