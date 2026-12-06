@@ -806,9 +806,7 @@ impl SqliteMemory {
         }
 
         let _ = write!(sql, " ORDER BY score LIMIT ?{param_idx}");
-        #[allow(clippy::cast_possible_wrap)]
-        let limit_i64 = limit as i64;
-        param_values.push(Box::new(limit_i64));
+        param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(AsRef::as_ref).collect();
 
@@ -1026,8 +1024,7 @@ impl SqliteMemory {
                 idx += 1;
             }
             let _ = write!(sql, " ORDER BY m.updated_at DESC LIMIT ?{idx}");
-            #[allow(clippy::cast_possible_wrap)]
-            param_values.push(Box::new(limit as i64));
+            param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
 
             let mut stmt = conn.prepare(&sql)?;
             let params_ref: Vec<&dyn rusqlite::types::ToSql> =
@@ -1150,6 +1147,8 @@ impl SqliteMemory {
             // (stock `embedding_provider = "none"` => Noop embedder, and
             // explicit `search_mode = "bm25"`) keeps its strict session filter.
             let vector_live = query_embedding.is_some();
+            // Runtime profiles use usize::MAX for unlimited recall.
+            let candidate_limit = limit.saturating_mul(2);
 
             // FTS5 BM25 keyword search (skip for embedding-only mode)
             let keyword_results = if search_mode == SearchMode::Embedding {
@@ -1159,20 +1158,20 @@ impl SqliteMemory {
                     Self::fts5_search_for_session_and_agents(
                         &conn,
                         &query,
-                        limit * 2,
+                        candidate_limit,
                         session_ref,
                         agent_filter,
                     )
                     .unwrap_or_default()
                 } else {
-                    Self::fts5_search_scoped(&conn, &query, limit * 2, None, Some(agent_filter))
+                    Self::fts5_search_scoped(&conn, &query, candidate_limit, None, Some(agent_filter))
                         .unwrap_or_default()
                 }
             } else if vector_live {
-                Self::fts5_search_for_session(&conn, &query, limit * 2, session_ref)
+                Self::fts5_search_for_session(&conn, &query, candidate_limit, session_ref)
                     .unwrap_or_default()
             } else {
-                Self::fts5_search(&conn, &query, limit * 2).unwrap_or_default()
+                Self::fts5_search(&conn, &query, candidate_limit).unwrap_or_default()
             };
 
             // Vector similarity search (skip for BM25-only mode)
@@ -1180,10 +1179,10 @@ impl SqliteMemory {
                 Vec::new()
             } else if let Some(ref qe) = query_embedding {
                 if let Some(agent_filter) = agent_filter {
-                    Self::vector_search_for_agents(&conn, qe, limit * 2, None, session_ref, agent_filter)
+                    Self::vector_search_for_agents(&conn, qe, candidate_limit, None, session_ref, agent_filter)
                         .unwrap_or_default()
                 } else {
-                    Self::vector_search(&conn, qe, limit * 2, None, session_ref).unwrap_or_default()
+                    Self::vector_search(&conn, qe, candidate_limit, None, session_ref).unwrap_or_default()
                 }
             } else {
                 Vec::new()
@@ -1230,23 +1229,16 @@ impl SqliteMemory {
             // instead of N round-trips (N+1 pattern).
             let mut results = Vec::new();
             if !merged.is_empty() {
-                let placeholders: String = (1..=merged.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!(
+                // Bind one JSON array so large result sets fit SQLite's parameter limit.
+                let ids: Vec<_> = merged.iter().map(|scored| scored.id.as_str()).collect();
+                let ids_json = serde_json::to_string(&ids)?;
+                let mut stmt = conn.prepare(
                     "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                      FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND m.id IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let id_params: Vec<Box<dyn rusqlite::types::ToSql>> = merged
-                    .iter()
-                    .map(|s| Box::new(s.id.clone()) as Box<dyn rusqlite::types::ToSql>)
-                    .collect();
-                let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                    id_params.iter().map(AsRef::as_ref).collect();
-                let rows = stmt.query_map(params_ref.as_slice(), |row| {
+                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL \
+                       AND m.id IN (SELECT value FROM json_each(?1))"
+                )?;
+                let rows = stmt.query_map([ids_json], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1431,8 +1423,7 @@ impl SqliteMemory {
                             param_values.push(Box::new(agent_id.clone()));
                         }
                     }
-                    #[allow(clippy::cast_possible_wrap)]
-                    param_values.push(Box::new(sql_limit as i64));
+                    param_values.push(Box::new(i64::try_from(sql_limit).unwrap_or(i64::MAX)));
                     let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                         param_values.iter().map(AsRef::as_ref).collect();
                     let rows = stmt.query_map(params_ref.as_slice(), |row| {
