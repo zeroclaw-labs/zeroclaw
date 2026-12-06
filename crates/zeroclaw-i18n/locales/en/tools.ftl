@@ -331,6 +331,7 @@ tool-native-ssh-connection = The managed SSH connection could not be established
 
 # Managed browser credentials
 tool-browser-credential-submitted = Credential submitted
+tool-browser-credential-operation-completed = Managed browser operation completed
 tool-browser-credential-submission-failed = Managed browser credential submission failed
 
 
