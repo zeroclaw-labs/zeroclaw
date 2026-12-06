@@ -1372,6 +1372,7 @@ struct HttpCredentialMutation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpCredentialGrant {
+    expected_revision: Option<String>,
     http_allowed: bool,
 }
 
@@ -1453,7 +1454,8 @@ pub async fn list_http_credentials(
                     name,
                     serde_json::json!({
                         "name": name, "origin": record.origin, "kind": kind,
-                        "header": header, "http_allowed": record.http_allowed
+                        "header": header, "http_allowed": record.http_allowed,
+                        "revision": guard.published_revision().to_string()
                     }),
                 ));
             }
@@ -1495,7 +1497,12 @@ pub async fn mutate_http_credential(
             let Some(dir) = config.config_path.parent() else {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             };
-            if !config.secrets.encrypt || !dir.join(".secret_key").is_file() {
+            if !matches!(mutation.operation, CredentialOperation::Delete)
+                && (!config.secrets.encrypt
+                    || SecretStore::new(dir, true)
+                        .keyed_digest(b"http-credential-editor-readiness", b"")
+                        .is_err())
+            {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
             if !ScopedHttpCredential::valid_name(&mutation.name)
@@ -1527,6 +1534,11 @@ pub async fn mutate_http_credential(
                     let Some(mut record) = existing() else {
                         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                     };
+                    if permissions.expected_revision.as_deref()
+                        != Some(guard.published_revision().to_string().as_str())
+                    {
+                        return StatusCode::CONFLICT.into_response();
+                    }
                     record.http_allowed = permissions.http_allowed;
                     (
                         Some(record),
@@ -1542,6 +1554,8 @@ pub async fn mutate_http_credential(
                         };
                         ScopedHttpCredential::https_origin(&record.origin).as_deref()
                             == Some(prior.origin.as_str())
+                            && std::mem::discriminant(&record.auth)
+                                == std::mem::discriminant(&prior.auth)
                             && prior.http_allowed
                     } else {
                         false

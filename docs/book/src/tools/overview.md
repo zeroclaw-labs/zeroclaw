@@ -320,3 +320,15 @@ See [Autonomy levels](../security/autonomy.md) for the full set of per-profile f
 - [ACP](../channels/acp.md)
 - [Browser automation](./browser.md)
 - [Security → Overview](../security/overview.md)
+
+### HTTP credential grant scope
+
+A granted alias can be used against its exact HTTPS origin with any method and
+path by every agent, channel, cron job or delegated run authorized to call
+`http_request`. This initial HTTP slice does not provide per-agent or per-operation
+grants; the broader contract is tracked in RFC #12422. Response redaction covers
+literal and JSON-decoded values only. A service that echoes a credential
+URL-encoded or HTML-escaped can expose that value; authorize only trusted origins.
+Grant changes require the revision returned by the list API; refresh after a
+conflict. Changing the origin or credential kind clears the grant. Delete remains
+available when the encryption key is missing, including for unreadable aliases.

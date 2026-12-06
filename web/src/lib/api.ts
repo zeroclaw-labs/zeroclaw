@@ -1353,6 +1353,7 @@ export type HttpCredentialRow = {
   kind: HttpCredentialKind;
   header?: "bearer" | "x_api_key" | null;
   http_allowed: boolean;
+  revision: string;
 };
 type HttpCredentialAuth =
   | { kind: "user_password"; username: string; password: string }
@@ -1368,7 +1369,7 @@ export function listHttpCredentials() {
 
 export function changeHttpCredential(mutation:
   | { name: string; operation: "create" | "replace"; credential: { origin: string; auth: HttpCredentialAuth } }
-  | { name: string; operation: "replace"; permissions: { http_allowed: boolean } }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string; http_allowed: boolean } }
   | { name: string; operation: "delete" }
 ) {
   return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });

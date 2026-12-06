@@ -404,6 +404,8 @@ const translations: Record<Locale, Record<string, string>> = {
     'http_credentials.token': "API token",
     'http_credentials.header': "Authentication header",
     'http_credentials.add': "Add credential",
+    'http_credentials.load_failed': 'Could not load HTTP credentials. Refresh and check operator access.',
+    'http_credentials.saved_refresh_failed': 'The change was saved, but the list could not be refreshed. Refresh before making another change.',
     'http_credentials.hint': "Grant HTTP Request access before using an alias. Credentials are sent only to the configured HTTPS origin.",
     'http_credentials.grant': "Grant HTTP Request access",
     'http_credentials.revoke': "Revoke HTTP Request access",

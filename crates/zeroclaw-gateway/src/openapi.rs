@@ -241,12 +241,13 @@ pub fn build_spec() -> serde_json::Value {
                             "unavailable_credentials": {"type": "array", "items": {"type": "string"}, "description": "Aliases with unreadable records. Only deletion is available; no secret material or decoding error is returned."},
                             "credentials": {"type": "array", "items": {
                                 "type": "object",
-                                "required": ["name", "origin", "kind", "http_allowed"],
+                                "required": ["name", "origin", "kind", "http_allowed", "revision"],
                                 "properties": {
                                     "name": {"type": "string"},
                                     "origin": {"type": "string"},
                                     "kind": {"type": "string"},
                                     "http_allowed": {"type": "boolean"},
+                                    "revision": {"type": "string"},
                                     "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", null]}
                                 }
                             }}
@@ -289,9 +290,10 @@ pub fn build_spec() -> serde_json::Value {
                         },
                         "permissions": {
                             "type": "object",
-                            "required": ["http_allowed"],
+                            "required": ["expected_revision", "http_allowed"],
                             "properties": {
-                                "http_allowed": {"type": "boolean"}
+                                "http_allowed": {"type": "boolean"},
+                                "expected_revision": {"type": "string"}
                             }
                         }
                     }
@@ -1199,7 +1201,10 @@ mod tests {
         }
         let permissions = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
             ["permissions"];
-        assert_eq!(permissions["required"], serde_json::json!(["http_allowed"]));
+        assert_eq!(
+            permissions["required"],
+            serde_json::json!(["expected_revision", "http_allowed"])
+        );
     }
 
     #[cfg(all(feature = "schema-export", feature = "a2a"))]

@@ -1528,11 +1528,13 @@ mod tests {
         assert!(disk.contains("enc2:"));
         assert!(!disk.contains("synthetic-credential"));
 
+        let mut revision = body["credentials"][0]["revision"].clone();
+        let stale_revision = revision.clone();
         for allowed in [true, false] {
             let update = serde_json::json!({
                 "name": "TEST_HTTP",
                 "operation": "replace",
-                "permissions": { "http_allowed": allowed }
+                "permissions": { "expected_revision": revision, "http_allowed": allowed }
             });
             assert_eq!(
                 send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(update))
@@ -1543,6 +1545,16 @@ mod tests {
             let (status, body) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body["credentials"][0]["http_allowed"], allowed);
+            revision = body["credentials"][0]["revision"].clone();
+            if allowed {
+                let stale = serde_json::json!({"name": "TEST_HTTP", "operation": "replace", "permissions": {"expected_revision": stale_revision, "http_allowed": false}});
+                assert_eq!(
+                    send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(stale))
+                        .await
+                        .0,
+                    StatusCode::CONFLICT
+                );
+            }
         }
     }
 
@@ -1888,7 +1900,7 @@ type = "string"
             assert!(body["credentials"][0].get("auth").is_none());
             if operation == "create" {
                 let (status, body) = send(&router, "POST", path, Some("zc_paired"), None, Some(
-                    serde_json::json!({"operation": "replace", "name": "example", "permissions": {"http_allowed": true}}),
+                    serde_json::json!({"operation": "replace", "name": "example", "permissions": {"expected_revision": body["credentials"][0]["revision"], "http_allowed": true}}),
                 )).await;
                 assert!(status.is_success(), "{status}: {body}");
             }

@@ -16,7 +16,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
     let active = true;
     void listHttpCredentials().then(
       (result) => { if (active) setCatalog(result); },
-      () => { if (active) setMessage(t("plugin_tls.operator")); },
+      () => { if (active) setMessage(t("http_credentials.load_failed")); },
     );
     return () => { active = false; };
   }, []);
@@ -27,8 +27,13 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
     setMessage("");
     try {
       await changeHttpCredential(mutation);
-      setCatalog(await listHttpCredentials());
       setMessage(t(mutation.operation === "delete" ? "plugin_tls.deleted" : "plugin_tls.saved"));
+      try {
+        setCatalog(await listHttpCredentials());
+      } catch {
+        setCatalog(undefined);
+        setMessage(t("http_credentials.saved_refresh_failed"));
+      }
     } catch {
       setMessage(t("plugin_tls.failed"));
     } finally {
@@ -66,7 +71,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
         <div key={`unavailable-${name}`} className="space-y-2 rounded-md border p-3">
           <p className="break-all font-medium">{name}</p>
           <p role="status" className="text-sm">{t("http_credentials.unavailable")}</p>
-          <Button size="sm" variant="ghost" disabled={disabled} onClick={() => { setEditing(null); setRemoving({ name }); }}>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(null); setRemoving({ name }); }}>
             {t("plugin_tls.delete")}
           </Button>
         </div>
@@ -77,7 +82,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
           <p className="break-all text-sm">{row.origin} · {t("plugin_tls.configured")}</p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
-              void update({ name: row.name, operation: "replace", permissions: { http_allowed: !row.http_allowed } });
+              void update({ name: row.name, operation: "replace", permissions: { expected_revision: row.revision, http_allowed: !row.http_allowed } });
             }}>
               {t(row.http_allowed ? "http_credentials.revoke" : "http_credentials.grant")}
             </Button>
@@ -131,7 +136,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
       {removing && (
         <div className="flex flex-wrap items-center gap-2">
           <span>{removing.name}</span>
-          <Button disabled={disabled} onClick={() => {
+          <Button disabled={busy} onClick={() => {
             setRemoving(null);
             void update({ name: removing.name, operation: "delete" });
           }}>{t("plugin_tls.delete")}</Button>

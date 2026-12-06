@@ -469,7 +469,7 @@ impl HttpRequestTool {
         }
     }
 
-    fn apply_scoped_credential(
+    async fn apply_scoped_credential(
         &self,
         headers: &mut HeaderMap,
         name: &str,
@@ -492,7 +492,7 @@ impl HttpRequestTool {
         let path = self.config_path.as_ref().ok_or_else(|| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
         })?;
-        let contents = std::fs::read_to_string(path).map_err(|_| {
+        let contents = tokio::fs::read_to_string(path).await.map_err(|_| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
         })?;
         let config: Config = toml::from_str(&contents).map_err(|_| {
@@ -893,16 +893,26 @@ impl Tool for HttpRequestTool {
             }
         };
         let scoped = match args.get("credential") {
-            Some(value) => Some(value.as_str().ok_or_else(|| {
-                anyhow::Error::msg(scoped_credential_message("tool-http-credential-argument"))
-            })?),
+            Some(value) => match value.as_str() {
+                Some(name) => Some(name),
+                None => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(scoped_credential_message("tool-http-credential-argument")),
+                    });
+                }
+            },
             None => None,
         };
         let credential_result = match (scoped, auth_secret) {
             (Some(_), Some(_)) => Err(anyhow::Error::msg(scoped_credential_message(
                 "tool-http-credential-exclusive",
             ))),
-            (Some(name), None) => self.apply_scoped_credential(&mut request_headers, name, &target),
+            (Some(name), None) => {
+                self.apply_scoped_credential(&mut request_headers, name, &target)
+                    .await
+            }
             (None, _) => self
                 .apply_auth_secret(&mut request_headers, auth_secret)
                 .map(|()| Vec::new()),
@@ -1398,8 +1408,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scoped_credential_cannot_cross_https_origins() {
+    #[tokio::test]
+    async fn scoped_basic_grant_is_checked_before_inserting_authorization() {
+        use zeroclaw_config::schema::{ScopedHttpAuth, ScopedHttpCredential};
+        for allowed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut tool = HttpRequestTool::new(
+                Arc::new(SecurityPolicy::default()),
+                vec!["*".into()],
+                1024,
+                10,
+                false,
+                vec![],
+                vec![],
+            )
+            .unwrap();
+            tool.scoped_credential_fixture(
+                directory.path(),
+                ScopedHttpCredential {
+                    origin: "https://example.com".into(),
+                    http_allowed: allowed,
+                    auth: ScopedHttpAuth::UserPassword {
+                        username: "fixture".into(),
+                        password: "fixture-password".into(),
+                    },
+                },
+            );
+            let target = ValidatedHttpRequestTarget {
+                url: "https://example.com/".into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            let mut headers = HeaderMap::new();
+            let result = tool
+                .apply_scoped_credential(&mut headers, "TEST", &target)
+                .await;
+            if allowed {
+                assert!(
+                    result
+                        .unwrap()
+                        .iter()
+                        .any(|value| value == "fixture-password")
+                );
+                assert_eq!(
+                    headers[AUTHORIZATION],
+                    "Basic Zml4dHVyZTpmaXh0dXJlLXBhc3N3b3Jk"
+                );
+                assert!(headers[AUTHORIZATION].is_sensitive());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    scoped_credential_message("tool-http-credential-not-granted")
+                );
+                assert!(headers.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_credential_cannot_cross_https_origins() {
         use zeroclaw_config::schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1439,6 +1506,7 @@ mod tests {
             };
             assert!(
                 tool.apply_scoped_credential(&mut headers, "TEST", &target)
+                    .await
                     .is_err()
             );
             assert!(headers.is_empty());
@@ -1450,6 +1518,7 @@ mod tests {
         };
         assert!(
             tool.apply_scoped_credential(&mut headers, "TEST", &target)
+                .await
                 .is_ok()
         );
         assert_eq!(headers["x-api-key"], "fixture-key");
@@ -1458,6 +1527,7 @@ mod tests {
         forged.insert(HOST, HeaderValue::from_static("another.example.com"));
         assert!(
             tool.apply_scoped_credential(&mut forged, "TEST", &target)
+                .await
                 .is_err()
         );
         assert!(!forged.contains_key("x-api-key"));
