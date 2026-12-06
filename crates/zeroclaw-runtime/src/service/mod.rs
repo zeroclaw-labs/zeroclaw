@@ -466,6 +466,18 @@ fn windows_owner_sid_matches(owner: &[u8], current_user: &[u8]) -> bool {
     !owner.is_empty() && owner == current_user
 }
 
+/// The owner is acceptable when it equals the token user SID or, when the
+/// token owner SID could be read, the token owner SID. TOKEN_OWNER is the
+/// identity that owns objects this process creates; for elevated admins
+/// and LocalSystem it is BUILTIN\Administrators, i.e. "created by some
+/// elevated admin process" rather than strictly this process. That is
+/// still safe: an unprivileged process cannot stamp that owner.
+#[cfg(any(windows, test))]
+fn owner_is_acceptable(owner: &[u8], user: &[u8], token_owner: Option<&[u8]>) -> bool {
+    windows_owner_sid_matches(owner, user)
+        || token_owner.is_some_and(|to| windows_owner_sid_matches(owner, to))
+}
+
 #[cfg(any(windows, test))]
 fn windows_acl_ace_flags(is_directory: bool) -> u32 {
     if is_directory { 0x1 | 0x2 } else { 0 }
@@ -562,40 +574,37 @@ fn enforce_windows_private_acl(file: &fs::File, path: &Path, is_directory: bool)
             let owner_sid =
                 unsafe { std::slice::from_raw_parts(owner_sid.cast::<u8>(), owner_sid_len) };
             // Ownership on objects this process creates comes from
-            // TOKEN_OWNER, not TOKEN_USER. They differ for elevated admins
-            // and LocalSystem services (SYSTEM's TOKEN_OWNER is
-            // BUILTIN\Administrators), so comparing the owner to the user SID
-            // wrongly rejected directories the service itself had just made.
-            // Accept either: TOKEN_OWNER is the "we created this" identity.
-            let mut token_owner_ok = false;
+            // TOKEN_OWNER, not TOKEN_USER; see owner_is_acceptable. A token
+            // owner we cannot read simply does not widen acceptance.
+            let mut token_owner: Option<&[u8]> = None;
+            let mut owner_storage: Vec<u64>;
             {
                 let mut tlen = 0u32;
                 let _ = unsafe { GetTokenInformation(token, TokenOwner, None, 0, &mut tlen) };
                 if tlen > 0 {
-                    let mut storage = vec![0u64; (tlen as usize).div_ceil(8)];
+                    owner_storage = vec![0u64; (tlen as usize).div_ceil(8)];
                     if unsafe {
                         GetTokenInformation(
                             token,
                             TokenOwner,
-                            Some(storage.as_mut_ptr().cast()),
+                            Some(owner_storage.as_mut_ptr().cast()),
                             tlen,
                             &mut tlen,
                         )
                     }
                     .is_ok()
                     {
-                        let tok_owner = unsafe { &*storage.as_ptr().cast::<TOKEN_OWNER>() };
+                        let tok_owner = unsafe { &*owner_storage.as_ptr().cast::<TOKEN_OWNER>() };
                         let olen = unsafe { GetLengthSid(tok_owner.Owner) } as usize;
                         if olen > 0 {
-                            let obytes = unsafe {
+                            token_owner = Some(unsafe {
                                 std::slice::from_raw_parts(tok_owner.Owner.0.cast::<u8>(), olen)
-                            };
-                            token_owner_ok = windows_owner_sid_matches(owner_sid, obytes);
+                            });
                         }
                     }
                 }
             }
-            if !windows_owner_sid_matches(owner_sid, current_sid_bytes) && !token_owner_ok {
+            if !owner_is_acceptable(owner_sid, current_sid_bytes, token_owner) {
                 bail!(
                     "{} is not owned by the current Windows user; refusing ACL hardening",
                     path.display()
@@ -4175,6 +4184,28 @@ mod bounded_service_log_tests {
         assert!(windows_owner_sid_matches(b"owner", b"owner"));
         assert!(!windows_owner_sid_matches(b"owner", b"other"));
         assert!(!windows_owner_sid_matches(b"", b""));
+    }
+
+    #[test]
+    fn owner_acceptance_covers_user_token_owner_and_rejects_foreign() {
+        // plain-user path: owner equals the token user
+        assert!(owner_is_acceptable(b"S-1-5-21-7", b"S-1-5-21-7", None));
+        // elevated admin / LocalSystem: owner is the token owner, not the user
+        assert!(owner_is_acceptable(
+            b"S-1-5-32-544",
+            b"S-1-5-18",
+            Some(b"S-1-5-32-544")
+        ));
+        // foreign owner: neither identity matches
+        assert!(!owner_is_acceptable(
+            b"S-1-5-21-999",
+            b"S-1-5-21-7",
+            Some(b"S-1-5-32-544")
+        ));
+        // unreadable token owner must not widen acceptance
+        assert!(!owner_is_acceptable(b"S-1-5-32-544", b"S-1-5-18", None));
+        // empty owner never passes
+        assert!(!owner_is_acceptable(b"", b"", Some(b"")));
     }
 
     #[cfg(unix)]
