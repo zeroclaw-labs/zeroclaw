@@ -539,6 +539,58 @@ mod tests {
         );
     }
 
+    // A workspace-relative pattern that reaches a read-write root through a
+    // workspace symlink must list the file with its absolute path, not drop it.
+    // With `workspace_only` set, the root is what makes the file readable, and
+    // the same symlink without the root must list nothing. Unix-only because
+    // it uses `std::os::unix::fs::symlink`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_search_lists_files_through_workspace_symlink_into_allowed_root() {
+        let workspace = TempDir::new().unwrap();
+        let allowed = TempDir::new().unwrap();
+        std::fs::write(allowed.path().join("allowed.txt"), "content").unwrap();
+        let allowed_canon = std::fs::canonicalize(allowed.path()).unwrap();
+
+        std::os::unix::fs::symlink(&allowed_canon, workspace.path().join("link")).unwrap();
+
+        let policy_with = |allowed_roots: Vec<std::path::PathBuf>| {
+            Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Supervised,
+                workspace_dir: workspace.path().to_path_buf(),
+                allowed_roots,
+                workspace_only: true,
+                ..SecurityPolicy::default()
+            })
+        };
+
+        let tool = GlobSearchTool::new(policy_with(vec![allowed_canon.clone()]));
+        let result = tool
+            .execute(json!({ "pattern": "link/*.txt" }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let expected = allowed_canon.join("allowed.txt");
+        assert!(
+            result.output.contains(&*expected.to_string_lossy()),
+            "match behind a workspace symlink into an allowed root must be listed with its absolute path; got: {}",
+            result.output
+        );
+
+        let tool = GlobSearchTool::new(policy_with(Vec::new()));
+        let result = tool
+            .execute(json!({ "pattern": "link/*.txt" }))
+            .await
+            .unwrap();
+
+        assert!(
+            !result.output.contains("allowed.txt"),
+            "without the allowed root the symlink target must not be listed; got: {}",
+            result.output
+        );
+    }
+
     // Symlink escape is a Unix-only concern; `std::os::unix::fs::symlink`
     // and the threat it exercises don't exist on Windows.
     #[cfg(unix)]
