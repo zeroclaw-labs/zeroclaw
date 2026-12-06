@@ -1061,18 +1061,17 @@ impl Chat {
         entries
     }
 
-    /// On transport loss, remove active-turn clipboard temporaries without
-    /// touching the composer or queued messages, so the cached pane stays
-    /// live across a reconnect. Surfaces any bounded cleanup failures on the
-    /// still-active pane.
+    /// On transport loss, release dispatched clipboard temporaries in every
+    /// tracked session while preserving draft and queued attachments.
     pub(crate) fn cleanup_active_turn_on_disconnect(&mut self) {
-        if let ChatPhase::Active(state) = &mut self.phase {
-            let report = state.cleanup_active_turn_attachments();
-            if let Some(notice) = report.notice() {
+        if let Some(notice) = self.cleanup_active_turn_temporaries().notice() {
+            if let ChatPhase::Active(state) = &mut self.phase {
                 // The current pane may be replaced after a successful
                 // reconnect, so retain the sanitized message for handoff.
                 self.reconnect_cleanup_notice = Some(notice.clone());
                 state.set_info_notice(notice);
+            } else {
+                eprintln!("zerocode: {notice}");
             }
         }
     }
@@ -1081,12 +1080,18 @@ impl Chat {
     /// This deliberately leaves composer and queued attachments untouched:
     /// those inputs are not active turns and may be user-selected files.
     pub(crate) fn cleanup_active_turn_on_shutdown(&mut self) {
+        let _ = self.cleanup_active_turn_temporaries();
+    }
+
+    fn cleanup_active_turn_temporaries(&mut self) -> CleanupReport {
+        let mut report = CleanupReport::default();
         if let ChatPhase::Active(state) = &mut self.phase {
-            let _ = state.cleanup_active_turn_attachments();
+            report.merge(state.cleanup_active_turn_attachments());
         }
         for state in &mut self.background {
-            let _ = state.cleanup_active_turn_attachments();
+            report.merge(state.cleanup_active_turn_attachments());
         }
+        report
     }
 
     /// Finalize the old pane only after every replacement pane has built.
@@ -32537,6 +32542,44 @@ mod tests {
             user_path.exists(),
             "normal exit must preserve user-selected files"
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_cleans_background_turn_without_touching_unsent_attachments() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let active = dir.path().join("active.png");
+        let draft = dir.path().join("draft.png");
+        let queued = dir.path().join("queued.png");
+        for path in [&active, &draft, &queued] {
+            std::fs::write(path, b"clipboard").expect("write clipboard temp");
+        }
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let client = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut background = state_for("background", "beta");
+        background.active_turn_attachments = vec![clipboard_att(&active, "active.png")];
+        background.input_bar.load_for_edit(
+            "draft".to_string(),
+            vec![clipboard_att(&draft, "draft.png")],
+        );
+        background
+            .enqueue_message(
+                "queued".to_string(),
+                vec![clipboard_att(&queued, "queued.png")],
+            )
+            .expect("enqueue message");
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.background.push(background);
+
+        chat.cleanup_active_turn_on_disconnect();
+
+        assert!(!active.exists());
+        assert!(draft.exists());
+        assert!(queued.exists());
+        let background = &chat.background[0];
+        assert_eq!(background.input_bar.input(), "draft");
+        assert_eq!(background.input_bar.pending_attachments().len(), 1);
+        assert_eq!(background.queue_len(), 1);
     }
 
     #[tokio::test]
