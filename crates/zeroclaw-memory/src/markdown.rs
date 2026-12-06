@@ -298,15 +298,19 @@ impl Memory for MarkdownMemory {
             })
             .collect();
 
-        scored.sort_by(|a, b| {
-            if keywords.is_empty() {
-                b.timestamp.as_str().cmp(a.timestamp.as_str())
-            } else {
+        if keywords.is_empty() {
+            // Files are already ordered by their timestamps. Within each file,
+            // later appends appear after earlier entries.
+            for entries in scored.chunk_by_mut(|a, b| a.timestamp == b.timestamp) {
+                entries.reverse();
+            }
+        } else {
+            scored.sort_by(|a, b| {
                 b.score
                     .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
-            }
-        });
+            });
+        }
         scored.truncate(limit);
         Ok(scored)
     }
