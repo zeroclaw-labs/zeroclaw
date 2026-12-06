@@ -278,7 +278,7 @@ def read_message(peer):
     while not data.endswith(b'\n'):
         part = peer.recv(4096)
         if not part:
-            raise EOFError('SSH client disconnected')
+            raise EOFError(translate('SSH client disconnected'))
         data.extend(part)
         if len(data) > 16384:
             raise ValueError(translate('SSH request too large'))
