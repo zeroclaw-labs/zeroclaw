@@ -1349,7 +1349,7 @@ export interface MapKeyResponse {
 export type HttpCredentialKind = "user_password" | "api_key" | "ssh_key" | "totp";
 export type HttpCredentialSource = "local" | "open_bao" | "one_password" | "azure" | "aws" | "google";
 export type SshDestination = { host: string; port: number; username: string };
-export type HttpCredentialRow = { reference?: string | null; name: string; revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; http_allowed?: boolean | null; header?: "bearer" | "x_api_key" | null };
+export type HttpCredentialRow = { revision: string; reference?: string | null; name: string; revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; http_allowed?: boolean | null; header?: "bearer" | "x_api_key" | null };
 type HttpCredentialAuth =
   | { kind: "totp"; seed: string }
   | { kind: "user_password"; username: string; password: string }

@@ -21,7 +21,9 @@ export default function CredentialPermissions() {
     setBusy(true);
     setMessage("");
     try {
-      await changeHttpCredential({ name, operation: "replace", permissions });
+      const row = rows?.find(candidate => candidate.name === name);
+      if (!row) throw new Error("Credential list is stale");
+      await changeHttpCredential({ name, operation: "replace", permissions: { ...permissions, expected_revision: row.revision } });
       setRows((await listHttpCredentials()).credentials);
       setMessage(t("plugin_tls.saved"));
     } catch {

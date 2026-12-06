@@ -1817,7 +1817,7 @@ pub async fn mutate_http_credential(
                         config
                             .http_request
                             .scoped_credentials
-                            .insert(mutation.name, ciphertext);
+                            .insert(mutation.name.clone(), ciphertext);
                     }
                     Ok(None) => {}
                     Err(status) => return status.into_response(),
