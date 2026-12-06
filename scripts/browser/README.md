@@ -72,3 +72,10 @@ Chromium executable to include the real-browser test. Its network fixture
 intercepts HTTPS-shaped requests; it does not prove a real TLS exchange. Rust
 tests cover private pipe filtering, distinct nested owners, error/cancellation
 cleanup, encrypted catalog admission and lookup revocation.
+
+Granting both password and TOTP aliases to the same origin can let the agent
+complete a two-factor login unattended. Enable both only when this is intended;
+each factor use is audited without its value. The private executor refuses all
+HTTP redirects, including same-origin redirects, before Chromium can follow or
+replay a submitted credential. A login requiring a redirect is unsupported and
+ends without confirmation; verify the external effect before retrying.

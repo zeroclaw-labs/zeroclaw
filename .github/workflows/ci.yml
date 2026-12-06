@@ -2243,6 +2243,7 @@ jobs:
       - name: Test private browser isolation and cleanup
         run: |
           export ZEROCLAW_TEST_CHROMIUM="$(node --input-type=module -e 'import { chromium } from "./scripts/browser/node_modules/playwright-core/index.mjs"; console.log(chromium.executablePath())')"
+          test -x "$ZEROCLAW_TEST_CHROMIUM"
           npm test --prefix scripts/browser
       - name: Run dashboard logic tests
         working-directory: web

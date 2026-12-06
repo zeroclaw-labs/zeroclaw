@@ -11,6 +11,16 @@ import { isAbsolute } from 'node:path';
 // No script body is accepted from the caller, including in the open message.
 const FORM_SOURCE = readFileSync(new URL('../../crates/zeroclaw-tools/src/browser_credential_form.js', import.meta.url), 'utf8');
 
+// Chromium routing observes only the first hop. Fetch without redirects and
+// refuse redirect responses before Chromium can replay a credential POST.
+export async function routePrivateRequest(route, origin) {
+  const destination = new URL(route.request().url());
+  if (destination.origin !== origin || destination.protocol !== 'https:') return route.abort();
+  const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+  if (response.status() >= 300 && response.status() < 400) return route.abort();
+  return route.fulfill({ response });
+}
+
 export class ManagedBrowser {
   #browser;
   #context;
@@ -46,11 +56,7 @@ export class ManagedBrowser {
           acceptDownloads: false, serviceWorkers: 'block', permissions: [],
           ignoreHTTPSErrors: false,
         });
-        await this.#context.route('**/*', route => {
-          const destination = new URL(route.request().url());
-          return destination.origin === this.#origin && destination.protocol === 'https:'
-            ? route.continue() : route.abort();
-        });
+        await this.#context.route('**/*', route => routePrivateRequest(route, this.#origin));
         await this.#context.routeWebSocket('**/*', socket => socket.close());
         this.#context.on('page', page => {
           if (this.#page && page !== this.#page) void page.close();

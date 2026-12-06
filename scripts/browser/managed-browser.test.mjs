@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { ManagedBrowser, serve } from './managed-browser.mjs';
+import { ManagedBrowser, serve, routePrivateRequest } from './managed-browser.mjs';
 import { chromium } from 'playwright-core';
 
 const origin = 'https://login.example.test';
@@ -162,4 +162,23 @@ test('real Chromium: independent contexts, pre-hook refusal, secret echo suppres
   for (const browser of browsers) assert.equal(browser.isConnected(), false);
   for (const context of contexts) assert.equal(context.pages().length, 0);
   await assert.rejects(first.command({ op: 'origin' }));
+});
+
+test('private requests refuse 307 and 308 before any redirect can replay credentials', async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    let fetched = 0, aborted = 0, fulfilled = 0;
+    await routePrivateRequest({
+      request: () => ({ url: () => origin + '/login' }),
+      fetch: async options => {
+        fetched++;
+        assert.deepEqual(options, { maxRedirects: 0, maxRetries: 0 });
+        return { status: () => status, headers: () => ({ location: 'https://elsewhere.example.test/' }) };
+      },
+      abort: async () => { aborted++; },
+      fulfill: async () => { fulfilled++; },
+    }, origin);
+    assert.equal(fetched, 1);
+    assert.equal(aborted, 1);
+    assert.equal(fulfilled, 0);
+  }
 });

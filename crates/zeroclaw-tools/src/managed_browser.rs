@@ -100,9 +100,27 @@ mod enabled {
         drop(lease);
         // Normal completion/errors await cleanup. If this future is cancelled,
         // EndLease still signals the independently supervised cleanup owner.
-        worker
-            .await
-            .context("Managed browser supervisor failed")??;
+        match worker.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => zeroclaw_log::record!(
+                WARN,
+                zeroclaw_log::Event::new(
+                    "managed_browser_cleanup_failed",
+                    zeroclaw_log::Action::Note
+                )
+                .with_attrs(serde_json::json!({"error": error.to_string()})),
+                "Managed browser cleanup failed"
+            ),
+            Err(error) => zeroclaw_log::record!(
+                WARN,
+                zeroclaw_log::Event::new(
+                    "managed_browser_supervisor_failed",
+                    zeroclaw_log::Action::Note
+                )
+                .with_attrs(serde_json::json!({"error": error.to_string()})),
+                "Managed browser supervisor failed"
+            ),
+        }
         result
     }
 
@@ -239,9 +257,16 @@ mod enabled {
 
         async fn close(mut self) -> Result<()> {
             drop(self.input.take()); // EOF is the helper's authoritative cleanup signal.
-            let status = tokio::time::timeout(Duration::from_secs(15), self.child.wait())
+            let status = match tokio::time::timeout(Duration::from_secs(15), self.child.wait())
                 .await
-                .context("Managed browser cleanup timed out")??;
+            {
+                Ok(status) => status?,
+                Err(_) => {
+                    self.child.start_kill()?;
+                    let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+                    anyhow::bail!("Managed browser cleanup timed out");
+                }
+            };
             anyhow::ensure!(status.success(), "Managed browser cleanup failed");
             Ok(())
         }
