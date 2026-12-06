@@ -643,12 +643,13 @@ pub fn load_skills_for_agent_audited(
 ) -> (Vec<Skill>, Vec<DroppedSkill>, Vec<ShadowedSkill>) {
     let (mut skills, mut dropped) = load_skills_with_config_audited(workspace_dir, config);
     let mut shadows: Vec<ShadowedSkill> = Vec::new();
+    let builtins = config.effective_builtin_skills(agent_alias);
     let Some(agent) = config.agent(agent_alias) else {
-        append_missing_builtin_skills(&mut skills);
+        append_missing_builtin_skills(&mut skills, builtins);
         return (skills, dropped, shadows);
     };
     if agent.skill_bundles.is_empty() {
-        append_missing_builtin_skills(&mut skills);
+        append_missing_builtin_skills(&mut skills, builtins);
         return (skills, dropped, shadows);
     }
     let install_root = config.install_root_dir();
@@ -707,7 +708,7 @@ pub fn load_skills_for_agent_audited(
 
     // Built-ins have the lowest precedence: an operator-provided skill with
     // the same name remains an intentional override.
-    append_missing_builtin_skills(&mut skills);
+    append_missing_builtin_skills(&mut skills, builtins);
     (skills, dropped, shadows)
 }
 
@@ -1440,7 +1441,10 @@ fn load_builtin_skill(source: &'static str) -> Option<Skill> {
     Some(skill_from_parsed_markdown(parsed, name, None))
 }
 
-fn append_missing_builtin_skills(skills: &mut Vec<Skill>) {
+fn append_missing_builtin_skills(skills: &mut Vec<Skill>, enabled: bool) {
+    if !enabled {
+        return;
+    }
     for definition in BUILTIN_SKILLS {
         let Some(skill) = load_builtin_skill(definition.source) else {
             ::zeroclaw_log::record!(
@@ -5536,6 +5540,84 @@ mod builtin_skill_tests {
         assert_eq!(matches[0].description, "Operator override");
         assert!(!is_builtin_skill(&matches[0]));
         assert!(matches[0].location.is_some());
+    }
+
+    fn config_with_builtin_skills(
+        workspace: &Path,
+        builtin_skills: bool,
+    ) -> zeroclaw_config::schema::Config {
+        let mut config = config_for(workspace);
+        config.runtime_profiles.insert(
+            "lean".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(builtin_skills),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "coder".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "lean".into(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn runtime_profile_can_leave_builtin_skills_out() {
+        let workspace = TempDir::new().unwrap();
+        let config = config_with_builtin_skills(workspace.path(), false);
+
+        let skills = load_skills_for_agent(workspace.path(), &config, "coder");
+        assert!(
+            !skills.iter().any(is_builtin_skill),
+            "builtin_skills = false must leave the built-in skills out"
+        );
+        assert!(
+            skills_to_prompt_with_mode(
+                &skills,
+                workspace.path(),
+                zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            )
+            .is_empty(),
+            "an agent with no skills must get no skills prompt section"
+        );
+
+        let other = load_skills_for_agent(workspace.path(), &config, "default");
+        assert!(
+            other.iter().any(is_builtin_skill),
+            "agents without the setting keep the built-in skills"
+        );
+
+        let kept = config_with_builtin_skills(workspace.path(), true);
+        assert!(
+            load_skills_for_agent(workspace.path(), &kept, "coder")
+                .iter()
+                .any(is_builtin_skill)
+        );
+    }
+
+    #[test]
+    fn operator_skill_named_like_a_builtin_still_loads_when_builtins_are_off() {
+        let workspace = TempDir::new().unwrap();
+        let skill_dir = workspace.path().join("skills/zeroclaw-docs");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: zeroclaw-docs\ndescription: Operator override\n---\n\n# Override\n",
+        )
+        .unwrap();
+        let config = config_with_builtin_skills(workspace.path(), false);
+
+        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "coder")
+            .into_iter()
+            .filter(|skill| skill.name == "zeroclaw-docs")
+            .collect();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].description, "Operator override");
+        assert!(!is_builtin_skill(&matches[0]));
     }
 
     #[test]

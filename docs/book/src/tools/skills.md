@@ -4,7 +4,7 @@ Skills are reusable instructions and optional tool definitions that ZeroClaw can
 
 Skills can come from four sources:
 
-- Built-in skills embedded in the current ZeroClaw binary. These are read-only, loaded for every agent, and updated with the binary.
+- Built-in skills embedded in the current ZeroClaw binary. These are read-only, loaded for every agent unless its runtime profile turns them off, and updated with the binary.
 - Per-agent workspace skills under `<install>/agents/<alias>/workspace/skills/<name>/`.
 - Shared skill bundles under `<install>/shared/skills/<bundle>/<name>/`. Agents load these when their config lists the bundle in `agents.<alias>.skill_bundles`.
 - The global skill directory under `<install>/data/skills/<name>/`. The CLI can install there as a fallback, but agents do not load global skills automatically.
@@ -12,6 +12,22 @@ Skills can come from four sources:
 Built-in skills have the lowest precedence. A workspace, community, or assigned-bundle skill with the same name intentionally overrides the built-in skill for that agent. Plugin skills use qualified names and do not shadow the built-in name. Built-ins are served directly from the running binary; ZeroClaw does not copy them into agent workspaces.
 
 The built-in `zeroclaw-docs` skill uses progressive disclosure: every agent receives its name and description, while `read_skill` loads the full instructions only when they are relevant. This applies even when the effective prompt-injection mode is `full`; when `read_skill` is unavailable, the instructions are inline instead. Other skills keep the configured behavior. An operator-provided skill named `zeroclaw-docs` overrides the built-in and follows the configured mode like any other operator skill.
+
+To leave the built-in skills out of an agent, set `builtin_skills = false` in its runtime profile. This suits agents that never operate ZeroClaw itself. A coding agent limited to the shell, for example, has no `read_skill`, so the full `zeroclaw-docs` instructions would otherwise be sent with every model call:
+
+```toml
+[agents.coder]
+risk_profile = "coder"
+runtime_profile = "coder"
+
+[risk_profiles.coder]
+allowed_tools = ["shell"]
+
+[runtime_profiles.coder]
+builtin_skills = false
+```
+
+Workspace and bundle skills still load, including one named `zeroclaw-docs`. Agents without the setting keep the built-in skills.
 
 Use bundles for skills an agent should load during runtime. A bundle is configured under `[skill_bundles.<alias>]`; when its `directory` is omitted, ZeroClaw resolves it to `<install>/shared/skills/<alias>/`.
 

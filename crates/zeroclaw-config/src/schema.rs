@@ -5338,6 +5338,18 @@ impl Config {
             .unwrap_or(self.skills.prompt_injection_mode)
     }
 
+    /// Whether an agent's skills include the ones built into ZeroClaw. The
+    /// agent's runtime profile decides through `builtin_skills`; an agent
+    /// without a profile, or whose profile leaves it unset, keeps them. The
+    /// skill loader reads this directly, so it is not copied into
+    /// [`ResolvedRuntime`].
+    #[must_use]
+    pub fn effective_builtin_skills(&self, agent_alias: &str) -> bool {
+        self.runtime_profile_for_agent(agent_alias)
+            .and_then(|p| p.builtin_skills)
+            .unwrap_or(true)
+    }
+
     /// Resolve an agent's `model_provider` reference (`"<type>.<alias>"`) to
     /// its concrete `ModelProviderConfig` entry. Returns `None` when the
     /// agent doesn't exist, the reference is unparseable, or the
@@ -15989,6 +16001,13 @@ pub struct RuntimeProfileConfig {
     /// the system-prompt builder and the `read_skill` tool-registration gate
     /// consult so they always agree on the effective mode.
     pub prompt_injection_mode: Option<SkillsPromptInjectionMode>,
+    /// Whether agents on this profile get the skills built into ZeroClaw
+    /// (today the `zeroclaw-docs` guide). `None` keeps them; `false` leaves
+    /// them out of the agent's skills, for agents that never operate ZeroClaw
+    /// itself, such as a coding agent limited to the shell. A workspace or
+    /// bundle skill with the same name still loads. Resolved through
+    /// [`Config::effective_builtin_skills`].
+    pub builtin_skills: Option<bool>,
     pub strict_tool_parsing: bool,
     #[nested]
     pub thinking: crate::scattered_types::ThinkingConfig,
@@ -16034,6 +16053,7 @@ impl Default for RuntimeProfileConfig {
             keep_tool_context_turns: None,
             memory_recall_limit: None,
             prompt_injection_mode: None,
+            builtin_skills: None,
             strict_tool_parsing: false,
             thinking: crate::scattered_types::ThinkingConfig::default(),
             history_pruning: crate::scattered_types::HistoryPrunerConfig::default(),
@@ -34062,6 +34082,35 @@ runtime_profile = "fast"
             parsed.effective_skills_prompt_mode("plain"),
             SkillsPromptInjectionMode::Full
         );
+    }
+
+    #[test]
+    async fn runtime_profile_builtin_skills_defaults_on_and_can_be_turned_off() {
+        let raw = r#"
+[runtime_profiles.lean]
+builtin_skills = false
+
+[runtime_profiles.plain]
+
+[agents.coder]
+runtime_profile = "lean"
+
+[agents.assistant]
+runtime_profile = "plain"
+
+[agents.bare]
+"#;
+        let mut parsed = parse_test_config(raw);
+
+        assert!(!parsed.effective_builtin_skills("coder"));
+        assert!(parsed.effective_builtin_skills("assistant"));
+        assert!(parsed.effective_builtin_skills("bare"));
+        assert!(parsed.effective_builtin_skills("missing"));
+
+        parsed
+            .set_prop("runtime_profiles.plain.builtin_skills", "false")
+            .expect("builtin_skills is settable on a runtime profile");
+        assert!(!parsed.effective_builtin_skills("assistant"));
     }
 
     #[test]
