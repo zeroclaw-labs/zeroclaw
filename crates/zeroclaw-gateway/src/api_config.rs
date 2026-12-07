@@ -2125,6 +2125,7 @@ pub async fn mutate_http_credential(
                 });
                 // Removing a factor revokes every profile that named it. Reusing
                 // the alias later cannot silently restore an old SSH grant.
+                let store = SecretStore::new(dir, true);
                 for stored in credentials.values_mut() {
                     let decoded = if stored.starts_with("enc2:") {
                         store.decrypt(stored).ok()
