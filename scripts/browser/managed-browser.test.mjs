@@ -182,3 +182,63 @@ test('private requests refuse 307 and 308 before any redirect can replay credent
     assert.equal(fulfilled, 0);
   }
 });
+
+test('real Chromium: credential POST 307/308 never reaches the redirect destination', { skip: !executable, timeout: 30_000 }, async () => {
+  const { createServer } = await import('node:http');
+  const { once } = await import('node:events');
+  const foreignPosts = [];
+  const foreign = createServer((request, response) => {
+    foreignPosts.push(request.method);
+    response.end('must not be reached');
+  });
+  foreign.listen(0, '127.0.0.1');
+  await once(foreign, 'listening');
+  const destination = `http://127.0.0.1:${foreign.address().port}/capture`;
+  const browser = await chromium.launch({ executablePath: executable, headless: true, chromiumSandbox: true });
+  try {
+    for (const status of [307, 308]) {
+      const received = [];
+      const upstream = createServer((request, response) => {
+        let body = '';
+        request.on('data', chunk => { body += chunk; });
+        request.on('end', () => {
+          received.push({ method: request.method, body });
+          response.writeHead(status, { Location: destination });
+          response.end();
+        });
+      });
+      upstream.listen(0, '127.0.0.1');
+      await once(upstream, 'listening');
+      const context = await browser.newContext();
+      try {
+        await context.route('**/*', async route => {
+          if (route.request().method() === 'GET' && route.request().url() === `${origin}/`) {
+            return route.fulfill({ contentType: 'text/html', body: '<form method="post" action="/login"><input name="password" type="password"><button>Sign in</button></form>' });
+          }
+          // Only the transport endpoint is substituted with a loopback fixture.
+          // The production origin check and redirect settings execute unchanged.
+          return routePrivateRequest({
+            request: () => route.request(),
+            fetch: options => route.fetch({ ...options, url: `http://127.0.0.1:${upstream.address().port}/login` }),
+            abort: () => route.abort(),
+            fulfill: options => route.fulfill(options),
+          }, origin);
+        });
+        const page = await context.newPage();
+        await page.goto(origin);
+        await page.locator('input').fill('SYNTHETIC_PASSWORD');
+        const failed = page.waitForEvent('requestfailed', request => request.method() === 'POST');
+        await page.locator('button').click();
+        await failed;
+        assert.deepEqual(received, [{ method: 'POST', body: 'password=SYNTHETIC_PASSWORD' }]);
+        assert.deepEqual(foreignPosts, []);
+      } finally {
+        await context.close();
+        await new Promise(resolve => upstream.close(resolve));
+      }
+    }
+  } finally {
+    await browser.close();
+    await new Promise(resolve => foreign.close(resolve));
+  }
+});
