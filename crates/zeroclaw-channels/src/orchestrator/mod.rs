@@ -11088,26 +11088,24 @@ async fn process_channel_message_body_inner(
                     })),
                 "reply not sent: the model answered NO_REPLY"
             );
-            if !history_resync_failed {
-                if ctx.agent_cfg.resolved.keep_tool_context_turns > 0 {
-                    for tool_msg in extract_current_turn_tool_messages(&history) {
-                        append_sender_turn(ctx.as_ref(), &history_key, tool_msg);
-                    }
+            if ctx.agent_cfg.resolved.keep_tool_context_turns > 0 {
+                for tool_msg in extract_current_turn_tool_messages(&history) {
+                    append_sender_turn(ctx.as_ref(), &history_key, tool_msg);
                 }
-                // The marker a withheld reply already leaves, not the model's
-                // text: a reason after the sentinel has passed no leak check.
-                append_sender_turn(
-                    ctx.as_ref(),
-                    &history_key,
-                    ChatMessage::assistant(
-                        AssistantChannelOutcome::NoReply {
-                            kind: NoReplyKind::Informational,
-                            reason: None,
-                        }
-                        .history_marker(),
-                    ),
-                );
             }
+            // Match normal completion: native history owns the durable commit,
+            // while the channel cache retains only the withheld-reply marker.
+            append_sender_turn(
+                ctx.as_ref(),
+                &history_key,
+                ChatMessage::assistant(
+                    AssistantChannelOutcome::NoReply {
+                        kind: NoReplyKind::Informational,
+                        reason: None,
+                    }
+                    .history_marker(),
+                ),
+            );
             if let (Some(channel), Some(draft_id)) =
                 (target_channel.as_ref(), draft_message_id.as_deref())
             {
