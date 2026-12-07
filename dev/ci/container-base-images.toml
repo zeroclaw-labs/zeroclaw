@@ -15,7 +15,7 @@ repo = "library/node"
 image_ref = "node"
 discover = true
 tag = "24-bookworm-slim"
-digest = "sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530"
+digest = "sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f"
 
 [[image]]
 zone = "base-arg-rust-slim"
@@ -51,7 +51,7 @@ registry = "gcr"
 repo = "distroless/cc-debian13"
 image_ref = "gcr.io/distroless/cc-debian13"
 tag = "nonroot"
-digest = "sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2"
+digest = "sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea"
 
 [[image]]
 zone = "base-arg-node-alpine"
@@ -60,7 +60,7 @@ registry = "dockerhub"
 repo = "library/node"
 image_ref = "node"
 tag = "24-alpine3.23"
-digest = "sha256:3946fb783fdce8a2812136ea694bc95c698c4f4096f3fd18568dc27a8ac389dc"
+digest = "sha256:5628fc5dfc8988bba1d56977ef27a39c4d42e3f33f6cf59c207e19e1379c8b35"
 
 [[image]]
 zone = "base-arg-rust-alpine"

@@ -3349,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "fill-translations"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -6308,7 +6308,7 @@ checksum = "f0efe882e02d206d8d279c20eb40e03baf7cb5136a1476dc084a324fbc3ec42d"
 
 [[package]]
 name = "neuro-api"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6327,7 +6327,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-buildinfo"
-version = "1.2.6"
+version = "1.2.7"
 
 [[package]]
 name = "neuro-channel-egress-plugin-fixture"
@@ -6355,7 +6355,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-channels"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -6442,14 +6442,14 @@ dependencies = [
 
 [[package]]
 name = "neuro-commands"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "neuro-config"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6496,7 +6496,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-desktop"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6517,7 +6517,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-dist"
-version = "1.2.6"
+version = "1.2.7"
 
 [[package]]
 name = "neuro-egress-plugin-fixture"
@@ -6529,7 +6529,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-eval"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6546,7 +6546,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-gateway"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6606,7 +6606,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-hardware"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6641,7 +6641,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-infra"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6661,7 +6661,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-log"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6683,7 +6683,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-log-attribution-macro-consumer"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "neuro-log",
  "neuro-log-attribution-macro-support",
@@ -6691,14 +6691,14 @@ dependencies = [
 
 [[package]]
 name = "neuro-log-attribution-macro-support"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "neuro-api",
 ]
 
 [[package]]
 name = "neuro-macros"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6707,7 +6707,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-memory"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6742,7 +6742,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-plugins"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6783,7 +6783,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-providers"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6827,7 +6827,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-relay-proto"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -6835,7 +6835,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-rpc-client"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "neuro-api",
  "neuro-rpc-proto",
@@ -6846,7 +6846,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-rpc-proto"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "neuro-api",
  "neuro-config",
@@ -6858,7 +6858,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-runtime"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6953,7 +6953,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-sop-graph"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "schemars 1.2.1",
  "serde",
@@ -6964,7 +6964,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-spawn"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "neuro-log",
  "serde_json",
@@ -6975,7 +6975,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-tls"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "chacha20poly1305 0.10.1",
@@ -6998,7 +6998,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-tool-call-parser"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "neuro-api",
  "neuro-log",
@@ -7060,7 +7060,7 @@ dependencies = [
 
 [[package]]
 name = "neuro-tools"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-imap",
@@ -7122,7 +7122,7 @@ dependencies = [
 
 [[package]]
 name = "neurolabs"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9725,7 +9725,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-composition-consumer"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14697,7 +14697,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -14872,7 +14872,7 @@ dependencies = [
 
 [[package]]
 name = "zerocode"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -14977,7 +14977,7 @@ dependencies = [
 
 [[package]]
 name = "zerorelay"
-version = "1.2.6"
+version = "1.2.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
