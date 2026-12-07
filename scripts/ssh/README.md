@@ -213,3 +213,8 @@ With the wrapper first on PATH, git, scp, sftp and `rsync -e ssh` are refused;
 use the explicit managed `ssh HOST COMMAND` interface. A readiness failure fails
 the turn before tool execution. Task broker variables are supplied only to the
 native runtime, never to Docker or another container runtime.
+
+`ZEROCLAW_SSH_DEFAULT_CREDENTIAL` applies its alias to every managed SSH call.
+Host aliases outside that credential's granted destinations are refused, even if
+they previously worked through the daemon agent. Leave it unset to select a
+credential explicitly per call.
