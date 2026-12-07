@@ -2095,6 +2095,49 @@ fn ordinary_stop_reply(
     zeroclaw_runtime::i18n::get_required_cli_string(key)
 }
 
+async fn deliver_matrix_ordinary_stop_completion(
+    context: Arc<ChannelRuntimeContext>,
+    channel: Arc<dyn Channel>,
+    message: ChannelMessage,
+    completions: impl Iterator<Item = Arc<InFlightTaskCompletion>>,
+    check_goal_status: bool,
+) {
+    let wait = Duration::from_secs(NOTICE_SEND_TIMEOUT_SECS);
+    if tokio::time::timeout(wait, async {
+        for completion in completions {
+            completion.wait().await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        // The acknowledgement still stands. Do not claim the turn ended
+        // when its registration has not released.
+        return;
+    }
+
+    let mut reply = channel_runtime_cli_string("channel-runtime-stop-finished");
+    if check_goal_status
+        && matches!(
+            tokio::time::timeout(
+                wait,
+                goal_execution::matrix_ordinary_stop_has_paused_goal(context, message.clone())
+            )
+            .await,
+            Ok(Ok(true))
+        )
+    {
+        reply.push('\n');
+        reply.push_str(&channel_runtime_cli_string("goal-mode-already-paused"));
+    }
+    send_notice_with_timeout(
+        channel,
+        stop_reply_message(&message, reply),
+        "stop_finished",
+    )
+    .await;
+}
+
 fn stop_reply_after_goal_error(mut reply: String, error: &anyhow::Error) -> String {
     use zeroclaw_goal::GoalDiagnosticTextGuard as _;
     use zeroclaw_runtime::goal_accounting::RuntimeGoalDiagnosticTextGuard;
@@ -13719,6 +13762,9 @@ async fn run_message_dispatch_loop_until_cancelled(
                     let context = Arc::clone(&ctx);
                     let message = msg.clone();
                     let reply_budget = Arc::clone(&stop_reply_budget);
+                    let mut stopped_completions = states.into_iter().flatten().flat_map(|state| {
+                        std::iter::once(state.completion).chain(state.superseded_completions)
+                    });
                     let (registered, registration) = tokio::sync::oneshot::channel();
                     notice_tasks.spawn(async move {
                         let lock_future = command_lock.lock_owned();
@@ -13761,6 +13807,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                             cancelled_bucket,
                             folded_into_another_scope,
                         );
+                        let check_goal_status = goal_pause_error.is_none();
                         if let Some(error) = goal_pause_error {
                             reply = stop_reply_after_goal_error(reply, &error);
                         }
@@ -13768,7 +13815,17 @@ async fn run_message_dispatch_loop_until_cancelled(
                             prepare_stop_acknowledgement(&context, &message, reply, &reply_budget)
                         {
                             let _reply_permit = reply_permit;
-                            send_notice_with_timeout(channel, send_msg, "stop_ack").await;
+                            send_notice_with_timeout(channel.clone(), send_msg, "stop_ack").await;
+                            if let Some(completion) = stopped_completions.next() {
+                                deliver_matrix_ordinary_stop_completion(
+                                    context,
+                                    channel,
+                                    message,
+                                    std::iter::once(completion).chain(stopped_completions),
+                                    check_goal_status,
+                                )
+                                .await;
+                            }
                         }
                     });
                     tokio::select! {

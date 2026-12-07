@@ -15029,19 +15029,58 @@ mod tests {
         );
     }
 
-    #[test]
-    fn goal_objective_reply_is_native_multiline_text() {
+    #[tokio::test]
+    async fn goal_objective_reply_has_icon_and_preserves_native_multiline_text() {
+        use ratatui::{Terminal, backend::TestBackend};
+
         let response: crate::wire::GoalResponse = serde_json::from_value(serde_json::json!({
             "kind": "objective",
             "status": "Finish the fixture\nThen verify its result."
         }))
         .unwrap();
         let rendered = goal_response_message(&response);
-        assert!(
-            rendered.contains("Objective: Finish the fixture\nThen verify its result."),
-            "{rendered}"
+        assert_eq!(
+            rendered,
+            "📝 Objective: Finish the fixture\nThen verify its result."
         );
-        assert!(!rendered.contains("Status:"));
+
+        let (mut chat, _writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.goal_completion_tx
+            .try_send(GoalCompletion {
+                session_id: "sess-1".into(),
+                releases_launch_barrier: false,
+                result: Ok(crate::wire::SessionGoalResult {
+                    response,
+                    resume_wait: None,
+                }),
+            })
+            .unwrap();
+        chat.drain_goal_completions();
+
+        let area = Rect::new(0, 0, 100, 30);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| chat.draw_with_dock(frame, area, None, None))
+            .unwrap();
+        let cells = overlay_text(&terminal, area);
+        let content_rows: Vec<_> = cells
+            .lines()
+            .map(|line| {
+                line.trim_start_matches('│')
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert!(
+            content_rows.windows(2).any(|rows| {
+                rows[0].starts_with("📝 Objective: Finish the fixture")
+                    && rows[1].starts_with("Then verify its result.")
+            }),
+            "{cells}"
+        );
+        assert_eq!(cells.matches("📝").count(), 1, "{cells}");
     }
 
     #[test]

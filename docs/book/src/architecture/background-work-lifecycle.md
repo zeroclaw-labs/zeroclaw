@@ -191,6 +191,11 @@ persistence, tool result pairing, and usage settlement. Status and other
 read-only commands do not interrupt the turn. Cancel, `pause now`, and `/stop` fence Goal execution
 immediately; they do not roll back an already-admitted external side effect.
 
+Matrix acknowledges a `/stop` of ordinary work before that work exits. It
+confirms the end separately after the stopped turn settles. If the same
+session already has a paused Goal that the sender can inspect, that
+confirmation also reports the pause without changing the Goal.
+
 A Goal started with `--paused` is stored as an operator pause without admitting
 any Goal work. An objective edit keeps the same task, session, epoch, lifecycle
 state, and accounting totals. A paused Goal stays paused until explicitly resumed.

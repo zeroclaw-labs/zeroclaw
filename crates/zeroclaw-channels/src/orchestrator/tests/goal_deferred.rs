@@ -54,7 +54,7 @@ async fn matrix_goal_objective_controls_use_owned_session_and_safe_replies() {
     let replies = channel.sent_messages.lock().await;
     assert_eq!(replies.len(), 9);
     assert!(replies[0].content.contains("Status: ⏸️ paused"));
-    assert!(replies[1].content.contains("Objective: Original criterion"));
+    assert_eq!(replies[1].content, "📝 Objective: Original criterion");
     assert!(!replies[1].content.contains("Status:"));
     assert_eq!(replies[2].content, "📝 Goal objective updated.");
     assert!(replies[3].content.contains("epoch: 1"));
@@ -389,6 +389,98 @@ async fn matrix_goal_stop_cancels_ordinary_turn_before_goal_lock() {
             .content
             .contains(&channel_runtime_cli_string("goal-mode-paused"))
     }));
+}
+
+/// Stopping an ordinary turn does not re-pause the session's Goal.
+#[tokio::test]
+async fn matrix_goal_stop_confirms_ordinary_turn_and_existing_pause() {
+    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
+        matrix_goal_stop_confirms_ordinary_turn_and_existing_pause
+    ))
+    .await
+    {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let handle =
+        zeroclaw_runtime::control_plane::ControlPlaneHandle::open(directory.path()).unwrap();
+    let registry = handle.goal_store().unwrap();
+    let channel = Arc::new(SendMessageRecordingChannel::matrix());
+    let provider = Arc::new(StopCancellationProbeProvider::default());
+    provider.probe.hold("m1");
+    let mut config = matrix_control_test_config();
+    config.data_dir = directory.path().to_owned();
+    configure_matrix_fixture_verifier(&mut config);
+    let mut context = test_runtime_ctx_with_config_agent_and_provider_ref(
+        channel.clone(),
+        provider.clone(),
+        config,
+        zeroclaw_config::schema::AliasedAgentConfig::default(),
+        "test-provider",
+        None,
+    );
+    Arc::get_mut(&mut context).unwrap().session_store = Some(Arc::new(
+        zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(directory.path()).unwrap(),
+    ));
+    let mut message = matrix_msg("@fixture:example.test");
+    let key = runtime_conversation_history_key(&context, &message);
+    foreground::install_goal_test_control_plane(&context.persist_locks, &key, handle);
+    message.content = "/goal start --paused --unlimited Verify the fixture".into();
+    route_matrix_goal_fixture_control(context.clone(), message.clone()).await;
+    let before = registry
+        .current_goal_for_session(&key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.status, zeroclaw_api::task::TaskStatus::Paused);
+
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let router = AgentRouter::single(context);
+    let dispatch = zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, router, 4));
+    message.id = "m1".into();
+    message.content = "Run an ordinary turn".into();
+    tx.send(message.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while provider.probe.entered_ids().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    message.id = "fixture-ordinary-stop".into();
+    message.content = "/stop".into();
+    tx.send(message).await.unwrap();
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), dispatch)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(provider.dropped.load(Ordering::SeqCst));
+    let replies = channel.sent_messages.lock().await;
+    let acknowledgement = channel_runtime_cli_string("channel-runtime-stop-sent");
+    let completed = format!(
+        "{}\n{}",
+        channel_runtime_cli_string("channel-runtime-stop-finished"),
+        channel_runtime_cli_string("goal-mode-already-paused"),
+    );
+    let stop_replies: Vec<_> = replies
+        .iter()
+        .filter_map(|reply| {
+            (reply.content == acknowledgement || reply.content == completed)
+                .then_some(reply.content.as_str())
+        })
+        .collect();
+    assert_eq!(stop_replies, [acknowledgement.as_str(), completed.as_str()]);
+    drop(replies);
+    let after = registry
+        .current_goal_for_session(&key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.execution_epoch, before.execution_epoch);
+    assert_eq!(after.status, zeroclaw_api::task::TaskStatus::Paused);
 }
 
 /// A held Goal command lease must not stall another Matrix conversation's

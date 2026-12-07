@@ -579,6 +579,37 @@ fn goal_stop_command_for_status(
         .then_some(zeroclaw_commands::goal::GoalCommand::Pause { immediate: true })
 }
 
+/// Reuse ordinary Goal status admission before mentioning a paused Goal in
+/// an ordinary Matrix stop notice. No Goal transition is performed here.
+pub(super) async fn matrix_ordinary_stop_has_paused_goal(
+    context: Arc<ChannelRuntimeContext>,
+    message: ChannelMessage,
+) -> Result<bool> {
+    let history_key = super::runtime_conversation_history_key(context.as_ref(), &message);
+    let Some(control_plane) = matrix_goal_control_plane(context.as_ref(), &history_key) else {
+        return Ok(false);
+    };
+    let registry = control_plane.goal_store()?;
+    if !registry
+        .current_goal_for_session(&history_key)
+        .await?
+        .is_some_and(|task| task.status == zeroclaw_api::task::TaskStatus::Paused)
+    {
+        return Ok(false);
+    }
+    let submission = submit_matrix_goal(
+        context,
+        history_key,
+        message,
+        zeroclaw_commands::goal::GoalCommand::Status,
+    )
+    .await?;
+    Ok(matches!(
+        submission.response(),
+        GoalResponse::Status(status) if status.status == zeroclaw_api::task::TaskStatus::Paused
+    ))
+}
+
 /// Dispose a Matrix session's Goal before the channel resets its history.
 ///
 /// A resident supervisor performs the required fence-and-drain ordering. If
