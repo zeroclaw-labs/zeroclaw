@@ -1667,7 +1667,7 @@ pub async fn list_http_credentials(
                 rows.push((
                     name,
                     serde_json::json!({
-                        "name": name, "permission_revision": format!("{:?}", guard.published_revision()), "ssh_profiles": record.ssh_profiles, "ssh_username": match &record.auth { ScopedHttpAuth::UserPassword { username, .. } => Some(username), _ => None }, "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_allowed": http_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>()
+                        "name": name, "revision": format!("{:?}", guard.published_revision()), "ssh_profiles": record.ssh_profiles, "ssh_username": match &record.auth { ScopedHttpAuth::UserPassword { username, .. } => Some(username), _ => None }, "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_allowed": http_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>()
                     }),
                 ));
             }

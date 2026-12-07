@@ -1358,7 +1358,7 @@ export type SshProfileAuth =
   | { mode: "password"; password_alias: string }
   | { mode: "pam"; password_alias?: string; totp_alias?: string; challenges: PamChallenge[] };
 export type SshAuthProfile = { destination: SshDestination; authentication: SshProfileAuth };
-export type HttpCredentialRow = { name: string; permission_revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; ssh_profiles?: SshAuthProfile[]; ssh_factor_uses?: { credential: string; destination: SshDestination }[]; ssh_username?: string | null; http_allowed?: boolean | null; http_origins?: string[]; browser_origin?: string | null; browser_origins?: string[]; header?: "bearer" | "x_api_key" | "token" | null };
+export type HttpCredentialRow = { name: string; revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; ssh_profiles?: SshAuthProfile[]; ssh_factor_uses?: { credential: string; destination: SshDestination }[]; ssh_username?: string | null; http_allowed?: boolean | null; http_origins?: string[]; browser_origin?: string | null; browser_origins?: string[]; header?: "bearer" | "x_api_key" | "token" | null };
 type HttpCredentialAuth =
   | { kind: "totp"; seed: string }
   | { kind: "user_password"; username: string; password: string }

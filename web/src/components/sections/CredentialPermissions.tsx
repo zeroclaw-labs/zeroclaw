@@ -105,7 +105,7 @@ export default function CredentialPermissions() {
       await changeHttpCredential({
         name: entry.alias,
         operation: "replace",
-        permissions: { ...permissions, expected_revision: current.permission_revision },
+        permissions: { ...permissions, expected_revision: current.revision },
       });
       setRows((await listHttpCredentials()).credentials);
       setDraft(undefined);

@@ -268,13 +268,13 @@ pub fn build_spec() -> serde_json::Value {
                         "encryption_enabled": {"type": "boolean"},
                         "credentials": {"type": "array", "items": {
                             "type": "object",
-                            "required": ["name", "origin", "kind", "source", "permission_revision"],
+                            "required": ["name", "origin", "kind", "source", "revision"],
                             "properties": {
                                 "name": {"type": "string"},
                                 "origin": {"type": "string"},
                                 "kind": {"type": "string"},
                                 "source": {"type": "string"},
-                                "permission_revision": {"type": "string", "description": "Current revision of the credential permission state."},
+                                "revision": {"type": "string", "description": "Accepted configuration revision, including its epoch. Treat this value as opaque."},
                                 "ssh_username": {"type": ["string", "null"], "description": "SSH login from a username/password alias."},
                                 "ssh_profiles": {"type": "array", "description": "SSH authorization metadata, including earlier profile formats when present.", "items": {"type": "object"}},
                                 "http_allowed": {"type": ["boolean", "null"]},
@@ -330,7 +330,7 @@ pub fn build_spec() -> serde_json::Value {
                         "type": "object",
                         "required": ["expected_revision"],
                         "properties": {
-                            "expected_revision": {"type": "string", "description": "Use the permission_revision from GET. Required for every permission mutation, including legacy http_allowed and browser.origin forms. A missing or stale revision returns 409."},
+                            "expected_revision": {"type": "string", "description": "Use the revision from GET. Required for every permission mutation, including legacy http_allowed and browser.origin forms. A missing or stale revision returns 409."},
                             "http_allowed": {"type": "boolean"},
                             "http_origins": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
                             "browser": {
@@ -1239,9 +1239,9 @@ mod tests {
         assert!(path["post"]["responses"]["409"].is_object());
         let row = &path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
             ["credentials"]["items"];
-        assert_eq!(row["properties"]["permission_revision"]["type"], "string");
+        assert_eq!(row["properties"]["revision"]["type"], "string");
         let required = row["required"].as_array().unwrap();
-        assert!(required.iter().any(|field| field == "permission_revision"));
+        assert!(required.iter().any(|field| field == "revision"));
         let update = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
             ["permissions"]["properties"];
         assert_eq!(update["expected_revision"]["type"], "string");
