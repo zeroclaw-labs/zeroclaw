@@ -1935,6 +1935,22 @@ pub async fn mutate_http_credential(
                 credential.browser_origins.clear();
                 credential.ssh_factor_destinations.clear();
                 credential.ssh_profiles.clear();
+                let destination = match &credential.auth {
+                    ScopedHttpAuth::SshKey { .. } | ScopedHttpAuth::Totp { .. } => {
+                        credential.origin.is_empty().then(String::new)
+                    }
+                    ScopedHttpAuth::UserPassword { .. } => {
+                        ScopedHttpCredential::password_service(&credential.origin)
+                    }
+                    ScopedHttpAuth::ApiKey { .. } => {
+                        ScopedHttpCredential::configured_https_origin(&credential.origin)
+
+                    }
+                };
+                let Some(destination) = destination else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                credential.origin = destination;
                 if let Some(previous) = credentials.get(&mutation.name) {
                     let store = SecretStore::new(dir, true);
                     let decoded = if previous.starts_with("enc2:") {
@@ -1953,9 +1969,8 @@ pub async fn mutate_http_credential(
                         return StatusCode::BAD_REQUEST.into_response();
                     }
                     if previous.origin == credential.origin {
-                        if previous.http_allowed || previous.http_origins.is_some() {
-                            credential.http_origins = Some(previous.http_grants().to_vec());
-                        }
+                        credential.http_allowed = previous.http_allowed;
+                        credential.http_origins = previous.http_origins;
                         credential.browser_origin = previous.browser_origin;
                         credential.browser_origins = previous.browser_origins;
                     }
@@ -1988,22 +2003,6 @@ pub async fn mutate_http_credential(
                         *current = prior;
                     }
                 }
-                let destination = match &credential.auth {
-                    ScopedHttpAuth::SshKey { .. } | ScopedHttpAuth::Totp { .. } => {
-                        credential.origin.is_empty().then(String::new)
-                    }
-                    ScopedHttpAuth::UserPassword { .. } => {
-                        ScopedHttpCredential::password_service(&credential.origin)
-                    }
-                    ScopedHttpAuth::ApiKey { .. } => {
-                        ScopedHttpCredential::configured_https_origin(&credential.origin)
-
-                    }
-                };
-                let Some(destination) = destination else {
-                    return StatusCode::BAD_REQUEST.into_response();
-                };
-                credential.origin = destination;
                 let valid = |value: &str| {
                     !value.trim().is_empty()
                         && value.len() <= 4096
