@@ -181,8 +181,7 @@ impl SlashCommandRegistry {
             (SlashCommandId::Attach, argument) => {
                 SlashCommand::Attach(argument.unwrap_or_default())
             }
-            (SlashCommandId::Detach, None) => SlashCommand::Detach(None),
-            (SlashCommandId::Detach, Some(argument)) => SlashCommand::Detach(argument.parse().ok()),
+            (SlashCommandId::Detach, argument) => SlashCommand::Detach(argument),
             (SlashCommandId::ListAttachments, None) => SlashCommand::ListAttachments,
             (SlashCommandId::ClearQueue, None) => SlashCommand::ClearQueue(None),
             (SlashCommandId::ClearQueue, Some(argument)) => {
@@ -241,6 +240,8 @@ pub(crate) enum InputBarAction {
         text: Option<String>,
         attachments: Vec<PendingAttachment>,
     },
+    /// The pane's message queue has no room; the draft remains in the composer.
+    QueueFull,
     /// Empty Enter (no text, no attachments). Carries no payload but is still
     /// a deliberate keystroke — the parent uses it to resume a paused queue so
     /// a silent pause can never trap the user.
@@ -288,7 +289,7 @@ pub(crate) enum InputBarAction {
 
 enum SlashCommand<'a> {
     Attach(&'a str),
-    Detach(Option<usize>),
+    Detach(Option<&'a str>),
     ListAttachments,
     /// `/clear-queue` (None = clear all) or `/clear-queue N` (Some(N), 1-based).
     /// A malformed index parses to `Some(0)` so the handler can reject it
@@ -908,13 +909,9 @@ impl InputBarState {
     }
 
     /// Purely local clipboard output; safe without a daemon connection.
-    pub(crate) fn copy_selection(&self) -> bool {
-        if let Some((start, end)) = self.selection.filter(|(start, end)| start < end) {
-            mouse::copy_osc52(&self.input[start..end]);
-            true
-        } else {
-            false
-        }
+    pub(crate) fn copy_selection(&self) -> Option<std::io::Result<clipboard::CopyOutcome>> {
+        let (start, end) = self.selection.filter(|(start, end)| start < end)?;
+        Some(clipboard::copy_text(&self.input[start..end]))
     }
 
     /// Resolve ownership through the same configured action table as dispatch.
@@ -1002,6 +999,10 @@ impl InputBarState {
         // Command-name completion: a single `/token` with no space yet.
         if text.starts_with('/') && !text.contains(' ') {
             let prefix = text.as_str();
+            let exact_match = self
+                .command_registry
+                .command_names()
+                .any(|cmd| cmd == prefix);
             self.autocomplete_target = AutocompleteTarget::Command;
             self.autocomplete_matches = self
                 .command_registry
@@ -1009,7 +1010,7 @@ impl InputBarState {
                 .filter(|cmd| cmd.starts_with(prefix) && *cmd != prefix)
                 .map(str::to_string)
                 .collect();
-            self.finalize_autocomplete();
+            self.finalize_autocomplete(exact_match);
             return;
         }
 
@@ -1041,6 +1042,7 @@ impl InputBarState {
             AutocompleteTarget::ModelProviderArg => &self.provider_catalog,
             AutocompleteTarget::Command => return,
         };
+        let exact_match = catalog.iter().any(|value| value == partial.trim_end());
         let needle = partial.to_ascii_lowercase();
         self.autocomplete_target = target;
         self.autocomplete_matches = catalog
@@ -1049,21 +1051,27 @@ impl InputBarState {
             .filter(|c| c.as_str() != partial)
             .cloned()
             .collect();
-        self.finalize_autocomplete();
+        self.finalize_autocomplete(exact_match);
     }
 
-    /// Shared tail of the autocomplete update: toggle visibility and clamp the
-    /// highlighted index.
-    fn finalize_autocomplete(&mut self) {
+    /// A complete name stays selected in the composer. Longer alternatives
+    /// stay available for Tab, the arrow keys, or the mouse.
+    fn finalize_autocomplete(&mut self, exact_match: bool) {
         self.autocomplete_active = !self.autocomplete_matches.is_empty();
-        if self.autocomplete_active && self.autocomplete_index.is_none() {
-            self.autocomplete_index = Some(0);
-        }
-        if let Some(idx) = self.autocomplete_index
-            && idx >= self.autocomplete_matches.len()
-        {
-            self.autocomplete_index = Some(self.autocomplete_matches.len().saturating_sub(1));
-        }
+        let max = self.autocomplete_matches.len().saturating_sub(1);
+        self.autocomplete_index = (self.autocomplete_active && !exact_match)
+            .then(|| self.autocomplete_index.unwrap_or(0).min(max));
+    }
+
+    fn move_autocomplete_selection(&mut self, up: bool) {
+        let max = self.autocomplete_matches.len().saturating_sub(1);
+        self.autocomplete_index = Some(self.autocomplete_index.map_or(0, |index| {
+            if up {
+                index.saturating_sub(1)
+            } else {
+                (index + 1).min(max)
+            }
+        }));
     }
 
     /// Replace the input's catalog cache for argument autocomplete. Called by
@@ -1161,28 +1169,20 @@ impl InputBarState {
                     }
                 }
             }
-            MouseEventKind::ScrollUp => {
-                if let Some(idx) = self.autocomplete_index {
-                    self.autocomplete_index = Some(idx.saturating_sub(1));
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                if let Some(idx) = self.autocomplete_index {
-                    let max = self.autocomplete_matches.len().saturating_sub(1);
-                    self.autocomplete_index = Some((idx + 1).min(max));
-                }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.move_autocomplete_selection(mouse.kind == MouseEventKind::ScrollUp);
             }
             _ => {}
         }
         true
     }
 
-    fn accept_completion_on_submit(&mut self) -> InputBarAction {
+    fn accept_completion_on_submit(&mut self, message_fits: bool) -> InputBarAction {
         let Some(idx) = self.autocomplete_index else {
-            return self.handle_enter();
+            return self.handle_enter_with_message_capacity(message_fits);
         };
         let Some(choice) = self.autocomplete_matches.get(idx).cloned() else {
-            return self.handle_enter();
+            return self.handle_enter_with_message_capacity(message_fits);
         };
         let target = self.autocomplete_target;
         self.apply_autocomplete_choice(&choice);
@@ -1191,7 +1191,7 @@ impl InputBarState {
         if fills_only {
             return InputBarAction::Consumed;
         }
-        self.handle_enter()
+        self.handle_enter_with_message_capacity(message_fits)
     }
 
     // ── Text editing ─────────────────────────────────────────
@@ -1553,6 +1553,14 @@ impl InputBarState {
 
     /// Process a key event. Returns an action for the parent pane.
     pub fn handle_key(&mut self, key: KeyEvent) -> InputBarAction {
+        self.handle_key_with_message_capacity(key, true)
+    }
+
+    pub(crate) fn handle_key_with_message_capacity(
+        &mut self,
+        key: KeyEvent,
+        message_fits: bool,
+    ) -> InputBarAction {
         use crate::keymap::{GlobalAction, InputBarAction as IbWidgetAction};
         let action = IbWidgetAction::from_chord(&key);
 
@@ -1623,15 +1631,20 @@ impl InputBarState {
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::CopySelection | IbWidgetAction::Cut) => {
-                if self.copy_selection() {
-                    if action == Some(IbWidgetAction::Cut) {
-                        self.edit(|state| {
-                            state.delete_selection();
-                        });
+                return match self.copy_selection() {
+                    Some(Ok(outcome)) => {
+                        if action == Some(IbWidgetAction::Cut) {
+                            self.edit(|state| {
+                                state.delete_selection();
+                            });
+                        }
+                        InputBarAction::StatusMessage(outcome.notice())
                     }
-                    return InputBarAction::Consumed;
-                }
-                return InputBarAction::NotHandled;
+                    Some(Err(error)) => {
+                        InputBarAction::StatusMessage(clipboard::copy_failure_notice(&error))
+                    }
+                    None => InputBarAction::NotHandled,
+                };
             }
             Some(IbWidgetAction::SelectAll) => {
                 self.selection_anchor = Some(0);
@@ -1690,40 +1703,34 @@ impl InputBarState {
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::AutocompleteAccept) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index
-                    && idx < self.autocomplete_matches.len()
+                if let Some(choice) = self
+                    .autocomplete_matches
+                    .get(self.autocomplete_index.unwrap_or(0))
+                    .cloned()
                 {
-                    let choice = self.autocomplete_matches[idx].clone();
                     self.apply_autocomplete_choice(&choice);
                     self.dismiss_autocomplete();
                 }
                 return InputBarAction::Consumed;
             }
-            Some(IbWidgetAction::HistoryPrev) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index {
-                    self.autocomplete_index = Some(idx.saturating_sub(1));
-                }
-                return InputBarAction::Consumed;
-            }
-            Some(IbWidgetAction::HistoryNext) if self.autocomplete_active => {
-                if let Some(idx) = self.autocomplete_index {
-                    let max = self.autocomplete_matches.len().saturating_sub(1);
-                    self.autocomplete_index = Some((idx + 1).min(max));
-                }
+            Some(IbWidgetAction::HistoryPrev | IbWidgetAction::HistoryNext)
+                if self.autocomplete_active =>
+            {
+                self.move_autocomplete_selection(action == Some(IbWidgetAction::HistoryPrev));
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::Submit) if self.autocomplete_active => {
-                return self.accept_completion_on_submit();
+                return self.accept_completion_on_submit(message_fits);
             }
             Some(IbWidgetAction::NewLine) => {
                 self.push_input_char('\n');
                 return InputBarAction::Consumed;
             }
             Some(IbWidgetAction::Submit) => {
-                return self.handle_enter();
+                return self.handle_enter_with_message_capacity(message_fits);
             }
             Some(IbWidgetAction::Inject) => {
-                return self.handle_inject();
+                return self.handle_inject(message_fits);
             }
             Some(IbWidgetAction::HistoryPrev) => {
                 self.move_cursor_up();
@@ -1961,6 +1968,21 @@ impl InputBarState {
 
     // ── Private helpers ──────────────────────────────────────
 
+    fn has_message_to_send(&self) -> bool {
+        (!self.input.trim().is_empty() || self.has_pending_attachments())
+            && matches!(
+                self.command_registry.parse(&self.input),
+                SlashCommand::NotACommand
+            )
+    }
+
+    fn handle_enter_with_message_capacity(&mut self, message_fits: bool) -> InputBarAction {
+        if !message_fits && self.has_message_to_send() {
+            return InputBarAction::QueueFull;
+        }
+        self.handle_enter()
+    }
+
     fn handle_enter(&mut self) -> InputBarAction {
         let msg = self.take_input();
         if !msg.is_empty() {
@@ -1995,26 +2017,34 @@ impl InputBarState {
                         }
                     }
                 }
-                SlashCommand::Detach(idx) => {
+                SlashCommand::Detach(argument) => {
                     let atts = &self.pending_attachments;
                     if atts.is_empty() {
                         InputBarAction::StatusMessage(crate::i18n::t(
                             "zc-input-no-pending-attachments",
                         ))
                     } else {
-                        let i = idx.unwrap_or(atts.len() - 1);
-                        if i < atts.len() {
-                            let name = atts[i].filename.clone();
-                            self.remove_attachment(i);
-                            InputBarAction::StatusMessage(crate::i18n::t_args(
-                                "zc-input-detached",
-                                &[("name", &name)],
-                            ))
-                        } else {
-                            InputBarAction::StatusMessage(crate::i18n::t_args(
+                        let index = match argument {
+                            Some(raw) => raw
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|&i| i < atts.len())
+                                .ok_or(raw),
+                            None => Ok(atts.len() - 1),
+                        };
+                        match index {
+                            Ok(i) => {
+                                let name = atts[i].filename.clone();
+                                self.remove_attachment(i);
+                                InputBarAction::StatusMessage(crate::i18n::t_args(
+                                    "zc-input-detached",
+                                    &[("name", &name)],
+                                ))
+                            }
+                            Err(raw) => InputBarAction::StatusMessage(crate::i18n::t_args(
                                 "zc-input-invalid-index",
-                                &[("index", &i.to_string())],
-                            ))
+                                &[("index", &raw.escape_debug().to_string())],
+                            )),
                         }
                     }
                 }
@@ -2067,7 +2097,10 @@ impl InputBarState {
         self.handle_enter()
     }
 
-    fn handle_inject(&mut self) -> InputBarAction {
+    fn handle_inject(&mut self, message_fits: bool) -> InputBarAction {
+        if !message_fits && self.has_message_to_send() {
+            return InputBarAction::QueueFull;
+        }
         let msg = self.take_input();
         if !msg.is_empty() {
             if matches!(self.command_registry.parse(&msg), SlashCommand::NotACommand) {
@@ -2095,13 +2128,15 @@ impl InputBarState {
         match clipboard::read_clipboard_image() {
             Some((bytes, mime)) => {
                 let ext = mime.rsplit('/').next().unwrap_or("png");
-                let tmp_path = clipboard::clipboard_temp_path(ext);
-                if let Err(e) = std::fs::write(&tmp_path, &bytes) {
-                    return InputBarAction::StatusMessage(crate::i18n::t_args(
-                        "zc-input-clipboard-error",
-                        &[("error", &e.to_string())],
-                    ));
-                }
+                let tmp_path = match clipboard::write_clipboard_temp_file(ext, &bytes) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        return InputBarAction::StatusMessage(crate::i18n::t_args(
+                            "zc-input-clipboard-error",
+                            &[("error", &e.to_string())],
+                        ));
+                    }
+                };
                 match PendingAttachment::from_path(tmp_path.to_str().unwrap_or("")) {
                     Ok(mut att) => {
                         att.source = crate::attachment::AttachmentSource::Clipboard;
@@ -2911,7 +2946,7 @@ mod tests {
         let mut bar = input_bar_with_shared_commands();
         bar.insert_text("/mod");
         assert!(matches!(
-            bar.accept_completion_on_submit(),
+            bar.accept_completion_on_submit(true),
             InputBarAction::Consumed
         ));
         assert_eq!(bar.input(), "/model ");
@@ -2923,11 +2958,59 @@ mod tests {
         bar.load_for_edit("/hel".into(), Vec::new());
         bar.update_autocomplete();
         assert!(matches!(
-            bar.accept_completion_on_submit(),
+            bar.accept_completion_on_submit(true),
             InputBarAction::OpenHelp
         ));
         bar.undo();
         assert!(bar.input().is_empty());
+    }
+
+    #[test]
+    fn failed_copy_and_cut_preserve_selected_draft_and_consume_keys() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        for key in ['c', 'x'] {
+            let mut bar = input_bar_with_shared_commands();
+            bar.load_for_edit("selected draft".into(), Vec::new());
+            bar.selection = Some((0, bar.input.len()));
+            bar.selection_anchor = Some(0);
+            let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer rejected copy");
+            let expected = clipboard::copy_failure_notice(&error);
+            let action = clipboard::with_copy_result(Err(error), || {
+                bar.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL))
+            });
+            assert!(
+                matches!(action, InputBarAction::StatusMessage(message) if message == expected)
+            );
+            assert_eq!(bar.input(), "selected draft");
+            assert_eq!(bar.selection, Some((0, bar.input.len())));
+            assert_eq!(bar.selection_anchor, Some(0));
+        }
+    }
+
+    #[test]
+    fn terminal_requested_cut_reports_delivery_and_remains_undoable() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let mut bar = input_bar_with_shared_commands();
+        bar.load_for_edit("selected draft".into(), Vec::new());
+        bar.selection = Some((0, bar.input.len()));
+        bar.selection_anchor = Some(0);
+        let outcome = clipboard::CopyOutcome::TerminalRequested;
+        let action = clipboard::with_copy_result(Ok(outcome), || {
+            bar.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+        });
+        assert!(
+            matches!(action, InputBarAction::StatusMessage(message) if message == outcome.notice())
+        );
+        assert!(bar.input().is_empty());
+        bar.undo();
+        assert_eq!(bar.input(), "selected draft");
+        assert_eq!(bar.selection, Some((0, bar.input.len())));
     }
 
     #[test]
@@ -3627,6 +3710,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_detach_index_keeps_attachments_and_clipboard_temp() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("clipboard.png");
+        std::fs::write(&path, b"clipboard").expect("write clipboard temp");
+        let mut bar = input_bar_with_shared_commands();
+        bar.add_attachment(test_attachment("file.png"));
+        bar.clipboard_temps.push(path.clone());
+        bar.add_attachment(PendingAttachment {
+            path: path.clone(),
+            source: crate::attachment::AttachmentSource::Clipboard,
+            ..test_attachment("clipboard.png")
+        });
+
+        for index in ["1x", "-1", "18446744073709551616", "2"] {
+            bar.insert_text(&format!("/detach {index}"));
+            assert!(matches!(
+                bar.handle_enter(),
+                InputBarAction::StatusMessage(status)
+                    if status == crate::i18n::t_args("zc-input-invalid-index", &[("index", index)])
+            ));
+            assert_eq!(bar.pending_attachments().len(), 2);
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
     fn slash_attachments_opens_indexed_manager() {
         let mut bar = input_bar_with_shared_commands();
         bar.add_attachment(test_attachment("one.png"));
@@ -3830,7 +3939,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_slash_command("/detach 2"),
-            SlashCommand::Detach(Some(2))
+            SlashCommand::Detach(Some("2"))
         ));
         assert!(matches!(
             parse_slash_command("/attachments"),
@@ -4094,13 +4203,62 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_command_returns_open_action() {
+    fn enter_submits_complete_names_instead_of_longer_completions() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
         let mut bar = input_bar_with_shared_commands();
-        bar.insert_text("/model");
-        assert!(matches!(
-            bar.handle_enter(),
-            InputBarAction::OpenModelPicker
-        ));
+        bar.set_model_catalog(
+            "openai.default".into(),
+            vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+        );
+        bar.set_provider_catalog(vec!["local".into(), "local.proxy".into()]);
+
+        for command in [
+            "/model",
+            "/model gpt-4o",
+            "/model-provider local",
+            "/attach",
+        ] {
+            for c in command.chars() {
+                assert!(matches!(
+                    bar.handle_key(KeyEvent::from(KeyCode::Char(c))),
+                    InputBarAction::Consumed
+                ));
+            }
+            let action = bar.handle_key(KeyEvent::from(KeyCode::Enter));
+            match command {
+                "/model" => assert!(matches!(action, InputBarAction::OpenModelPicker)),
+                "/model gpt-4o" => {
+                    assert!(matches!(action, InputBarAction::SetModel(value) if value == "gpt-4o"));
+                }
+                "/model-provider local" => {
+                    assert!(
+                        matches!(action, InputBarAction::SetModelProvider(value) if value == "local")
+                    );
+                }
+                "/attach" => assert!(bar.has_file_explorer()),
+                _ => unreachable!(),
+            }
+            assert_eq!(bar.input(), "", "{command} should submit in one keystroke");
+        }
+
+        let mut bar = input_bar_with_shared_commands();
+        bar.set_model_catalog(
+            "openai.default".into(),
+            vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+        );
+        for selection in [KeyCode::Tab, KeyCode::Down] {
+            bar.insert_text("/model gpt-4o");
+            assert!(bar.autocomplete_active);
+            assert_eq!(bar.autocomplete_index, None);
+            bar.handle_key(KeyEvent::from(selection));
+            assert!(matches!(
+                bar.handle_key(KeyEvent::from(KeyCode::Enter)),
+                InputBarAction::SetModel(value) if value == "gpt-4o-mini"
+            ));
+        }
     }
 
     #[test]

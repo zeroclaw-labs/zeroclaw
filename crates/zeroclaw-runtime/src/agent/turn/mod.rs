@@ -5,6 +5,7 @@ pub(crate) mod call_prep;
 pub(crate) mod context;
 pub(crate) mod context_recovery;
 pub(crate) mod delivery_defaults;
+pub(crate) mod elicitation;
 pub(crate) mod events;
 pub(crate) mod execution;
 pub(crate) mod history_append;
@@ -18,7 +19,7 @@ pub(crate) mod post_exec;
 pub(crate) mod progress;
 pub(crate) mod protocol_detect;
 pub(crate) mod provider_call;
-pub(crate) mod redact;
+pub(crate) use zeroclaw_infra::redact;
 pub(crate) mod repetition;
 pub(crate) mod results_collect;
 pub(crate) mod steering;
@@ -45,6 +46,8 @@ pub use execution::{
 pub(crate) use history_window::preflight_history_maintenance;
 pub use knobs::{LoopKnobs, MaxIterationBehavior};
 pub(crate) use max_iter::finish_after_max_iterations;
+#[cfg(test)]
+pub(crate) use outcome::MalformedToolProtocolExhausted;
 pub use outcome::{
     ContextWindowExceeded, append_safeguard_fallback_notice, context_window_exceeded_from_error,
     is_semantic_empty_terminal_completion, semantic_empty_terminal_completion_message,
@@ -102,6 +105,7 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
 use zeroclaw_api::ingress::{IngressContext, IngressDecision};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 
 /// The injector's exact raw-history position, carried through prefix trims.
@@ -936,6 +940,46 @@ pub struct ToolLoop<'a> {
     pub capability_binding: Option<&'a crate::composition::BoundCapabilities>,
 }
 
+/// Which tool rows the next request leaves out: those of turns older than
+/// the newest `keep_prior_turns + 1` (`keep_tool_context_turns`). Every path
+/// that estimates or builds a request from the working history applies it, so
+/// it counts and sends what the ordinary request build does.
+#[derive(Clone, Copy)]
+pub(crate) struct ToolContextRetention<'a> {
+    pub(crate) keep_prior_turns: usize,
+    pub(crate) known_tools: &'a std::collections::HashSet<String>,
+}
+
+#[cfg(test)]
+impl ToolContextRetention<'static> {
+    /// Keep every turn's tool rows, so a projection counts the working history
+    /// as it did before the collapse existed.
+    pub(crate) fn keep_all() -> Self {
+        static NO_TOOLS: std::sync::LazyLock<std::collections::HashSet<String>> =
+            std::sync::LazyLock::new(std::collections::HashSet::new);
+        Self {
+            keep_prior_turns: usize::MAX,
+            known_tools: &NO_TOOLS,
+        }
+    }
+}
+
+impl ToolContextRetention<'_> {
+    /// `history` as the next request sends it.
+    pub(crate) fn request_view(
+        &self,
+        history: &[ChatMessage],
+        crumb_present: bool,
+    ) -> crate::agent::history_trim::CollapsedToolContext {
+        crate::agent::history_trim::collapse_tool_context_older_than(
+            history,
+            self.keep_prior_turns,
+            crumb_present,
+            self.known_tools,
+        )
+    }
+}
+
 /// Project the token population of the NEXT provider request that would be
 /// built from `history`: prepare the messages through the multimodal boundary,
 /// add the next iteration's native tool-schema population, and scale by the
@@ -946,9 +990,9 @@ pub struct ToolLoop<'a> {
 /// The transient per-request growth such a hook adds is accounted by the
 /// caller through a measured reserve instead of a second execution.
 #[allow(clippy::too_many_arguments)]
-async fn projected_provider_facing_tokens(
+async fn projected_provider_facing_tokens<'policy>(
     history: &[ChatMessage],
-    multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     image_cache: Option<&mut zeroclaw_providers::multimodal::LocalImageCache>,
     tool_schema_tokens: usize,
@@ -1190,7 +1234,7 @@ fn surface_oversized_dispatch_if_needed(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn enforce_reported_budget(
+async fn enforce_reported_budget<'policy>(
     injected_memory_preamble: &mut Option<MemoryPreamble>,
     history: &mut Vec<ChatMessage>,
     reported_input_tokens: usize,
@@ -1217,7 +1261,7 @@ async fn enforce_reported_budget(
     // large base64 provider payload, so selection and the recount must describe
     // the same provider-facing population actually sent next — not the raw
     // transcript the marker-only estimate sees.
-    multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     mut image_cache: Option<&mut zeroclaw_providers::multimodal::LocalImageCache>,
     // The native-tool signal the NEXT iteration resolves to. The real iteration
@@ -1243,6 +1287,9 @@ async fn enforce_reported_budget(
     // as synthetic for the whole runtime lifetime. Set to true when this pass
     // inserts a fresh crumb so the owner stays authoritative.
     crumb_present: &mut bool,
+    // The next request leaves out older turns' tool rows. Every projection
+    // below counts that collapsed view, not the full working history.
+    tool_context: ToolContextRetention<'_>,
 ) {
     if context_token_budget == 0 {
         return;
@@ -1278,7 +1325,9 @@ async fn enforce_reported_budget(
     let calibrated_hook_reserve = (hook_reserve_tokens as f64 * ratio).round() as usize;
     let decision_budget = context_token_budget.saturating_sub(calibrated_hook_reserve);
     let projected_pre_trim = projected_provider_facing_tokens(
-        &taken_for_before,
+        &tool_context
+            .request_view(&taken_for_before, taken_had_crumb)
+            .messages,
         multimodal_config,
         degrade_strip_images,
         image_cache.as_deref_mut(),
@@ -1286,14 +1335,35 @@ async fn enforce_reported_budget(
         ratio,
     )
     .await;
-    let mut result = crate::agent::history_trim::trim_to_reported_budget_with_crumb(
-        taken,
-        context_token_budget,
-        reported_input_tokens,
-        reported_population_estimated,
-        tool_schema_tokens,
-        taken_had_crumb,
-    );
+    // The raw selection counts every row of the working history against the
+    // calibrated budget. When the next request leaves older tool rows out, that
+    // count charges for rows it never sends and can drop whole turns whose
+    // collapsed form fits, so the projection loop below, which counts the
+    // collapsed view, is the only one to select drops.
+    let collapse_hides_rows = tool_context
+        .request_view(&taken, taken_had_crumb)
+        .dropped_messages
+        > 0;
+    let mut result = if collapse_hides_rows {
+        crate::agent::history_trim::TrimResult {
+            history: taken,
+            dropped_messages: 0,
+            dropped_turns: 0,
+            kept_turns: taken_turns,
+            tokens_before: reported_input_tokens,
+            tokens_after: reported_input_tokens,
+            trimmed: false,
+        }
+    } else {
+        crate::agent::history_trim::trim_to_reported_budget_with_crumb(
+            taken,
+            context_token_budget,
+            reported_input_tokens,
+            reported_population_estimated,
+            tool_schema_tokens,
+            taken_had_crumb,
+        )
+    };
     let mut trimmed = result.history;
     let mut trimmed_any = result.trimmed;
     // Align the projected population with the request the NEXT iteration will
@@ -1330,7 +1400,9 @@ async fn enforce_reported_budget(
     // varies between iterations converge at the next enforcement pass.
     loop {
         tokens_after = projected_provider_facing_tokens(
-            &trimmed,
+            &tool_context
+                .request_view(&trimmed, taken_had_crumb)
+                .messages,
             multimodal_config,
             degrade_strip_images,
             image_cache.as_deref_mut(),
@@ -1358,7 +1430,7 @@ async fn enforce_reported_budget(
         *crumb_present = true;
         loop {
             tokens_after = projected_provider_facing_tokens(
-                &trimmed,
+                &tool_context.request_view(&trimmed, true).messages,
                 multimodal_config,
                 degrade_strip_images,
                 image_cache.as_deref_mut(),
@@ -1394,7 +1466,7 @@ async fn enforce_reported_budget(
         // back on top. A protected newest turn may remain above the soft target;
         // only the next actual dispatch can decide whether model capacity fits.
         result.tokens_after = projected_provider_facing_tokens(
-            &trimmed,
+            &tool_context.request_view(&trimmed, true).messages,
             multimodal_config,
             degrade_strip_images,
             image_cache,
@@ -1794,7 +1866,7 @@ async fn run_tool_call_loop_impl<'a>(
             // Phase 2: divert the turn into a managed SOP run instead of the loop.
             // Not reachable under the default policy; proceed-as-loop for now.
             IngressDecision::Gate { .. } => {
-                // TODO(PR C): hand this turn to the SOP run the gate names.
+                // The named SOP run does not receive the turn yet.
             }
             // Not reachable under the default policy; refuse the turn when it is.
             IngressDecision::Drop { ref reason } => {
@@ -1804,6 +1876,50 @@ async fn run_tool_call_loop_impl<'a>(
                 ));
             }
         }
+    }
+
+    // Pre-turn tool-elicitation hint. The DECISION was made at the
+    // dispatch edge, once per logical turn, against the immutable inbound
+    // text (`elicitation::prescan_inbound_for_elicitation`) — the engine
+    // only consumes it, and never scans provider-visible history: the
+    // channel turn preamble and memory enrichment both contain text that
+    // real tool triggers match. A recorded no-match is equally binding, so
+    // a model-switch retry cannot rescan enriched history into a new hit.
+    // On a hit, the one-line hint rides the latest user message's content —
+    // the same idiom as memory context, since a separate system message
+    // gets hoisted to context start by provider-side normalization.
+    // Ephemeral by construction: the user turn is persisted before this
+    // Vec is built. Telemetry records tool names only, never message text.
+    let mut hinted_tool: Option<String> = None;
+    let mut hint_call_recorded = false;
+    if ingress.origin == zeroclaw_api::ingress::TurnOrigin::Channel
+        && config
+            .zip(agent_alias)
+            .is_some_and(|(cfg, alias)| cfg.effective_tool_elicitation(alias))
+        && let Some(state) = elicitation::state_for(turn_id)
+        && let Some(tool_name) = state.decision
+    {
+        hint_call_recorded = state.call_recorded;
+        if !state.injected
+            && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
+        {
+            let existing = &turn_state.history[last_user_idx].content;
+            turn_state.history[last_user_idx].content =
+                format!("{existing}\n\n{}", elicitation::hint_message(&tool_name));
+            elicitation::mark_injected(turn_id);
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Agent)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "tool": tool_name,
+                        "trace_id": turn_id,
+                    })),
+                "hint_injected"
+            );
+        }
+        hinted_tool = Some(tool_name);
     }
 
     if let Some(turn_memory) = &memory {
@@ -2018,8 +2134,8 @@ async fn run_tool_call_loop_impl<'a>(
                     // Phase 2: divert this injection into the SOP run rather than
                     // history. Not reachable under the default policy.
                     IngressDecision::Gate { .. } => {
-                        // TODO(PR C): route this steering message into the gated
-                        // SOP run instead of appending it to history.
+                        // No SOP run receives the message yet; it is appended to
+                        // history as for `Loop`.
                     }
                     // Not reachable under the default policy; drop the injection
                     // (do not append it) when it is.
@@ -2089,6 +2205,10 @@ async fn run_tool_call_loop_impl<'a>(
                         pending_reported_usage,
                         observer,
                         turn_vision_source,
+                        ToolContextRetention {
+                            keep_prior_turns: keep_tool_context_turns,
+                            known_tools: &known_tool_names,
+                        },
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -2193,7 +2313,7 @@ async fn run_tool_call_loop_impl<'a>(
         let (prepared_messages, prepared_source_rows) =
             vision_route::prepare_messages_with_source_rows(
                 &collapsed.messages,
-                multimodal_config,
+                ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_mut().map(|state| &mut *state.cache),
             )
@@ -3138,7 +3258,7 @@ async fn run_tool_call_loop_impl<'a>(
             }
             let msg = ChatMessage::assistant(fallback.to_string());
             turn_state.push_dual(msg);
-            return Ok(accumulated_display_text);
+            return Err(outcome::MalformedToolProtocolExhausted.into());
         }
 
         // Earlier physical leaves are rejected routing/retry work. The final
@@ -3285,12 +3405,16 @@ async fn run_tool_call_loop_impl<'a>(
                     observer,
                     agent_alias,
                     turn_id,
-                    multimodal_config,
+                    ImagePreparationPolicy::for_turn(multimodal_config, config),
                     degrade_strip_images,
                     image_cache.as_mut().map(|state| &mut *state.cache),
                     use_native_tools,
                     0,
                     &mut turn_state.crumb_present,
+                    ToolContextRetention {
+                        keep_prior_turns: keep_tool_context_turns,
+                        known_tools: &known_tool_names,
+                    },
                 ))
                 .await;
             }
@@ -3350,12 +3474,20 @@ async fn run_tool_call_loop_impl<'a>(
                 .await;
         }
 
+        // A cancel that lands while a call waits for approval ends preparation
+        // before anything ran. Preparation has already abandoned its hook
+        // contexts and hands back the results it had settled (for example an
+        // operator denial), so the round continues below as an interrupted
+        // batch: settled calls keep their result, every other call gets the
+        // interrupted result, and the round is still recorded, keeping each
+        // tool call paired with a result.
+        let mut cancelled_in_preparation = false;
         let PreparedToolCalls {
             mut ordered_results,
             mut executable_indices,
             mut executable_calls,
             mut stream_calls,
-        } = prepare_tool_calls(
+        } = match prepare_tool_calls(
             &ctx,
             tools_registry,
             activated_tools,
@@ -3366,7 +3498,20 @@ async fn run_tool_call_loop_impl<'a>(
             iteration,
             knobs.dedup_enabled,
         )
-        .await?;
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(aborted) if is_tool_loop_cancelled(&aborted.error) => {
+                cancelled_in_preparation = true;
+                PreparedToolCalls {
+                    ordered_results: aborted.ordered_results,
+                    executable_indices: Vec::new(),
+                    executable_calls: Vec::new(),
+                    stream_calls: Vec::new(),
+                }
+            }
+            Err(aborted) => return Err(aborted.error),
+        };
 
         // Hooks and approvals have resolved the effective call. Admit one
         // recovery dispatch for the warned identity; record the remaining
@@ -3491,9 +3636,13 @@ async fn run_tool_call_loop_impl<'a>(
             knobs.provider_attempt_allowlist.clone(),
             execution,
         );
-        let execution_result = match shared_budget.clone() {
-            Some(budget) => ExecutionTreeBudget::scope(budget, Box::pin(execution)).await,
-            None => execution.await,
+        let execution_result = if cancelled_in_preparation {
+            Ok(Vec::new())
+        } else {
+            match shared_budget.clone() {
+                Some(budget) => ExecutionTreeBudget::scope(budget, Box::pin(execution)).await,
+                None => execution.await,
+            }
         };
         let executed_slots = match execution_result {
             Ok(slots) => slots,
@@ -3516,7 +3665,8 @@ async fn run_tool_call_loop_impl<'a>(
             }
         };
 
-        let cancelled_mid_batch = executed_slots.iter().any(Option::is_none);
+        let cancelled_mid_batch =
+            cancelled_in_preparation || executed_slots.iter().any(Option::is_none);
 
         let mut executed_completed_indices: Vec<usize> = Vec::new();
         let mut executed_completed_calls = Vec::new();
@@ -3535,6 +3685,25 @@ async fn run_tool_call_loop_impl<'a>(
                 executed_completed_stream_calls.push(stream_call);
                 executed_completed_outcomes.push(outcome);
             }
+        }
+
+        // Third elicitation telemetry event: the hinted tool was
+        // actually called this turn. Invocation-only — it correlates the
+        // hint with the call and deliberately claims nothing about the
+        // tool's own result (that is `tool_call_result`'s job), so the
+        // outcome stays Unknown even for a successful execution. Emitted at
+        // most once per turn; tool names only, never message text.
+        if let Some(hinted) = &hinted_tool
+            && !hint_call_recorded
+            && executed_completed_calls.iter().any(|c| c.name == *hinted)
+        {
+            hint_call_recorded = true;
+            elicitation::record_hint_call(turn_id);
+            ::zeroclaw_log::record!(
+                INFO,
+                elicitation::hinted_call_event(hinted, iteration + 1, turn_id),
+                "tool_called_after_hint"
+            );
         }
 
         let repetition_disposition = if let Some(guard) =
@@ -3807,6 +3976,10 @@ async fn run_tool_call_loop_impl<'a>(
         pending_reported_usage,
         observer,
         turn_vision_source,
+        ToolContextRetention {
+            keep_prior_turns: keep_tool_context_turns,
+            known_tools: &known_tool_names,
+        },
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -4165,7 +4338,11 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
             forwarded_environment: None,
             sop_engine: Some(sop_engine),
             sop_audit,
-            live_config,
+            live_config: live_config.or_else(|| {
+                execution_admission
+                    .as_ref()
+                    .map(|admission| admission.capability().config_handle())
+            }),
             execution_capability: execution_admission
                 .as_ref()
                 .map(AgentExecutionAdmission::capability),
@@ -4218,10 +4395,25 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
     let mcp_prompt_section = assembled.combined_mcp_prompt_section();
     let crate::tools::scoped::ScopedAssembled {
         registry,
+        ask_user_handle,
+        channel_room_handle,
+        reaction_handle,
+        poll_handle,
+        escalate_handle,
         activated_handle,
         mcp_tool_names,
         ..
     } = assembled;
+    // Match a fresh turn for the step agent, never the parent's channel scope.
+    crate::agent::loop_::seed_channel_handles(
+        config,
+        alias,
+        &ask_user_handle,
+        &channel_room_handle,
+        &reaction_handle,
+        &poll_handle,
+        &escalate_handle,
+    );
     // Stays sealed into `OwnedAgentExecution.tools_registry` (a `ScopedToolRegistry`).
     let tools_registry = registry;
 
@@ -5484,6 +5676,7 @@ mod reported_budget_tests {
             next_use_native_tools,
             hook_reserve_tokens,
             crumb_present,
+            super::ToolContextRetention::keep_all(),
         )
         .await;
     }
@@ -5522,6 +5715,132 @@ mod reported_budget_tests {
         ]
     }
 
+    /// Turns with large tool output and a short prompt and answer.
+    fn tool_heavy_history(turns: usize) -> Vec<ChatMessage> {
+        let output = "x".repeat(4_000);
+        let mut history = vec![ChatMessage::system("s")];
+        for n in 1..=turns {
+            history.push(ChatMessage::user(format!("request {n}")));
+            history.push(ChatMessage::assistant(format!(
+                r#"{{"tool_calls":[{{"id":"call_{n}","name":"shell","arguments":"{{}}"}}]}}"#
+            )));
+            history.push(ChatMessage::tool(format!(
+                r#"{{"tool_call_id":"call_{n}","content":"{output}"}}"#
+            )));
+            history.push(ChatMessage::assistant(format!("answer {n}")));
+        }
+        history
+    }
+
+    #[tokio::test]
+    async fn reported_budget_counts_the_collapsed_request_not_hidden_tool_output() {
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let retention = super::ToolContextRetention {
+            keep_prior_turns: 1,
+            known_tools: &known,
+        };
+        let history = tool_heavy_history(6);
+        // The provider reported the request it was sent: the collapsed view.
+        let sent = crate::agent::history::estimate_history_tokens(
+            &retention.request_view(&history, false).messages,
+        );
+        let full = crate::agent::history::estimate_history_tokens(&history);
+        let budget = sent * 3 / 2;
+        assert!(full > budget, "the full history must exceed the budget");
+
+        let observer = TrimObserver::default();
+        let mut kept = history.clone();
+        super::enforce_reported_budget(
+            &mut None,
+            &mut kept,
+            sent,
+            sent,
+            0,
+            budget,
+            None,
+            &observer,
+            None,
+            "turn-collapsed",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut false,
+            retention,
+        )
+        .await;
+        assert_eq!(
+            kept.len(),
+            history.len(),
+            "the collapsed request fits, so no turn is dropped"
+        );
+
+        // Counting the full history instead drops whole turns that fit.
+        let mut counted_in_full = history.clone();
+        super::enforce_reported_budget(
+            &mut None,
+            &mut counted_in_full,
+            sent,
+            sent,
+            0,
+            budget,
+            None,
+            &observer,
+            None,
+            "turn-full",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut false,
+            super::ToolContextRetention::keep_all(),
+        )
+        .await;
+        assert!(counted_in_full.len() < history.len());
+    }
+
+    #[tokio::test]
+    async fn reported_budget_still_trims_when_the_collapsed_request_is_over() {
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let retention = super::ToolContextRetention {
+            keep_prior_turns: 1,
+            known_tools: &known,
+        };
+        let history = tool_heavy_history(6);
+        let sent = crate::agent::history::estimate_history_tokens(
+            &retention.request_view(&history, false).messages,
+        );
+        let mut trimmed = history.clone();
+        let mut crumb_present = false;
+        super::enforce_reported_budget(
+            &mut None,
+            &mut trimmed,
+            sent,
+            sent,
+            0,
+            sent / 2,
+            None,
+            &TrimObserver::default(),
+            None,
+            "turn-over",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut crumb_present,
+            retention,
+        )
+        .await;
+        assert!(
+            trimmed.len() < history.len(),
+            "an over-budget request still trims"
+        );
+        assert!(crumb_present, "a real trim leaves the breadcrumb");
+    }
+
     #[tokio::test]
     async fn reported_budget_observer_identifies_the_effective_turn() {
         let mut history = big_history();
@@ -5544,6 +5863,7 @@ mod reported_budget_tests {
             false,
             0,
             &mut false,
+            super::ToolContextRetention::keep_all(),
         )
         .await;
         let events = observer.0.lock().expect("trim events lock");
@@ -5838,7 +6158,12 @@ mod reported_budget_tests {
                 .await
                 .expect("preparation must succeed for the regression");
         let prepared_estimated = crate::agent::history::estimate_history_tokens(&prepared.messages);
-        let raw_estimated = crate::agent::history::estimate_history_tokens(&history);
+        // Preparation also notes on the text-only follow-ups that no new image
+        // is attached, so compare against the prepared messages with only the
+        // image turn left raw: that isolates the per-image pricing.
+        let mut raw_image_turn = prepared.messages.clone();
+        raw_image_turn[1] = history[1].clone();
+        let raw_estimated = crate::agent::history::estimate_history_tokens(&raw_image_turn);
         assert_eq!(
             prepared_estimated, raw_estimated,
             "per-image pricing must stay identical between the raw marker and its prepared payload"
@@ -7344,6 +7669,226 @@ mod sop_step_reassembly_tests {
 
     fn tool_names(tools: &[Box<dyn crate::tools::Tool>]) -> Vec<String> {
         tools.iter().map(|t| t.name().to_string()).collect()
+    }
+
+    #[test]
+    fn cross_agent_channel_delivery_uses_step_authority() {
+        // The registered factory is process-global and write-once. Run this
+        // fixture alone rather than racing other channel-factory unit tests.
+        const CHILD: &str = "ZEROCLAW_SOP_CHANNEL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let receipt = tmp.path().join("passed");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent::turn::sop_step_reassembly_tests::cross_agent_channel_delivery_uses_step_authority",
+                    "--nocapture",
+                ])
+                .env(CHILD, &receipt)
+                .output()
+                .expect("isolated channel test starts");
+            assert!(
+                output.status.success(),
+                "isolated channel test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // An accidentally stale --exact filter must not pass with zero tests.
+            assert_eq!(
+                std::fs::read(receipt).expect("child ran the fixture"),
+                b"ok"
+            );
+            return;
+        }
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(check_cross_agent_channel_delivery());
+        std::fs::write(std::env::var_os(CHILD).unwrap(), b"ok").unwrap();
+    }
+
+    async fn check_cross_agent_channel_delivery() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+        use zeroclaw_config::multi_agent::{
+            AgentAlias, AgentMemoryConfig, MemoryBackendKind, PeerGroupConfig, PeerUsername,
+        };
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, ModelProviderConfig, OllamaModelProviderConfig,
+            RiskProfileConfig,
+        };
+
+        struct StubChannel(Arc<AtomicUsize>);
+        impl zeroclaw_api::attribution::Attributable for StubChannel {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Channel(
+                    zeroclaw_api::attribution::ChannelKind::Webhook,
+                )
+            }
+            fn alias(&self) -> &str {
+                "fixture"
+            }
+        }
+        #[async_trait::async_trait]
+        impl Channel for StubChannel {
+            fn name(&self) -> &str {
+                "webhook"
+            }
+            async fn send(&self, message: &SendMessage) -> Result<()> {
+                assert_eq!(message.content, "fixture body");
+                assert_eq!(message.recipient, "fixture-recipient");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn listen(&self, _: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let sends = Arc::new(AtomicUsize::new(0));
+        let channel: Arc<dyn Channel> = Arc::new(StubChannel(sends.clone()));
+        crate::agent::loop_::register_channel_map_fn(Box::new(move |config, alias| {
+            assert!(matches!(alias, "permitted" | "unauthorized" | "no-channel"));
+            if config.agents[alias].channels.is_empty() {
+                Default::default()
+            } else {
+                [("webhook.fixture".into(), channel.clone())].into()
+            }
+        }));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let results = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_results = results.clone();
+        // Exercise the real driver with an empty execution cache, including
+        // provider construction and cross-agent assembly. Each step gets one
+        // immediate send call, followed by a final response after its result.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let result = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["role"] == "tool");
+                let message = if let Some(result) = result {
+                    captured_results
+                        .lock()
+                        .unwrap()
+                        .push(result["content"].as_str().unwrap().to_string());
+                    serde_json::json!({"role":"assistant", "content":"done"})
+                } else {
+                    serde_json::json!({"role":"assistant", "content":"", "tool_calls":[{
+                        "id":"fixture-send", "type":"function",
+                        "function":{"name":"send_via", "arguments":serde_json::json!({
+                            "target":"webhook.fixture", "body":"fixture body"
+                        }).to_string()}
+                    }]})
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id":"fixture-response", "model":"fixture",
+                    "choices":[{"index":0, "message":message, "finish_reason":"stop"}]
+                }))
+            })
+            .expect(6)
+            .mount(&server)
+            .await;
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.tools.optional = vec!["send_via".into()];
+        config.risk_profiles.insert(
+            "fixture".into(),
+            RiskProfileConfig {
+                allowed_tools: vec!["send_via".into()],
+                auto_approve: vec!["send_via".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.providers.models.ollama.insert(
+            "fixture".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("fixture".into()),
+                    uri: Some(server.uri()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        for alias in ["permitted", "unauthorized", "no-channel"] {
+            config.agents.insert(
+                alias.into(),
+                AliasedAgentConfig {
+                    enabled: true,
+                    model_provider: "ollama.fixture".into(),
+                    risk_profile: "fixture".into(),
+                    channels: if alias == "no-channel" {
+                        vec![]
+                    } else {
+                        vec!["webhook.fixture".into()]
+                    },
+                    memory: AgentMemoryConfig {
+                        backend: MemoryBackendKind::Markdown,
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        config.peer_groups.insert(
+            "fixture".into(),
+            PeerGroupConfig {
+                channel: "webhook.fixture".into(),
+                agents: vec![AgentAlias::new("permitted"), AgentAlias::new("no-channel")],
+                external_peers: vec![PeerUsername::new("fixture-recipient")],
+                ..Default::default()
+            },
+        );
+        for (alias, expected_result) in [
+            ("permitted", "immediate"),
+            ("unauthorized", "not within any peer group"),
+            ("no-channel", "not found"),
+        ] {
+            let (engine, run_id, action) = start_single_cross_agent_step(alias);
+            let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
+            drive_step(
+                engine.clone(),
+                action,
+                &TextProvider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut vec![],
+                None,
+                None,
+                None,
+                Some("outer"),
+                Some(SopStepReassembly {
+                    config: &config,
+                    capabilities: None,
+                    live_config: None,
+                    memory_owner: None,
+                }),
+                None,
+                &mut std::collections::HashMap::new(),
+            )
+            .await;
+            let step_result = step1_result(&engine, &run_id);
+            assert_eq!(
+                step_result.status,
+                crate::sop::types::SopStepStatus::Completed,
+                "{step_result:?}"
+            );
+            assert_eq!(sends.load(Ordering::SeqCst), 1, "step {alias}");
+            let result = results
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("driver executed send_via");
+            assert!(result.contains(expected_result), "step {alias}: {result}");
+        }
     }
 
     /// Real-scope tie: re-assembling a step's named agent yields THAT agent's

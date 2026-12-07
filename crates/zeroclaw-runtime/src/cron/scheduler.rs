@@ -447,7 +447,11 @@ async fn run_manual_job_inner(
         );
     }
 
-    if let Some(tx) = event_tx {
+    // A quiet `NO_REPLY` result is withheld from live subscribers, as on
+    // channel delivery; run history above still records it.
+    if let Some(tx) = event_tx
+        && announce_delivery_decision(&outcome.output).should_deliver()
+    {
         let _ = tx.send(serde_json::json!({
             "type": "cron_result",
             "job_id": job.id,
@@ -834,12 +838,24 @@ async fn execute_job_now_with_runtime(
 
 fn cron_agent_run_policy(base: &SecurityPolicy, job: &CronJob) -> SecurityPolicy {
     let mut policy = base.clone();
-    if !matches!(job.job_type, JobType::Agent) || job.allowed_tools.is_some() {
+    if !matches!(job.job_type, JobType::Agent) {
         return policy;
     }
 
+    // By default, exclude scheduler mutation tools so unattended cron runs
+    // cannot recursively schedule/modify/trigger jobs. When a job supplies an
+    // explicit `allowed_tools` allowlist, only scheduler mutation tools that
+    // are explicitly requested AND permitted by the owning agent's base policy
+    // are opted back in; any unrequested scheduler mutation tools remain
+    // excluded, and base-policy exclusions are never weakened.
+    let explicit_allowed = job.allowed_tools.as_deref();
     let excluded = policy.excluded_tools.get_or_insert_with(Vec::new);
     for tool in CRON_AGENT_DEFAULT_EXCLUDED_TOOLS {
+        let explicitly_requested =
+            explicit_allowed.is_some_and(|list| list.iter().any(|name| name == tool));
+        if explicitly_requested && base.is_tool_allowed(tool) {
+            continue;
+        }
         if !excluded.iter().any(|existing| existing == tool) {
             excluded.push((*tool).to_string());
         }
@@ -1050,8 +1066,10 @@ async fn process_due_jobs(
                 "Scheduler job '' failed: "
             );
         }
-        // Broadcast cron result to dashboard/SSE clients.
-        if let Some(tx) = event_tx {
+        // Broadcast cron result to dashboard/SSE clients unless quiet `NO_REPLY`.
+        if let Some(tx) = event_tx
+            && announce_delivery_decision(&output).should_deliver()
+        {
             let _ = tx.send(serde_json::json!({
                 "type": "cron_result",
                 "job_id": job_id,
@@ -1659,13 +1677,17 @@ async fn run_job_command_with_runtime_and_timeout(
     // Jobs created via the validated helpers were already checked at creation
     // time, but we re-validate at execution time to catch policy changes and
     // manually-edited job stores.
-    if let Err(error) =
-        crate::cron::validate_shell_command_with_security(runtime, security, &job.command, approved)
-    {
-        return (false, error.to_string());
-    }
+    let shell = match crate::cron::validate_shell_command_for_run(
+        runtime,
+        security,
+        &job.command,
+        approved,
+    ) {
+        Ok(shell) => shell,
+        Err(error) => return (false, error.to_string()),
+    };
 
-    if let Some(path) = security.forbidden_path_argument(&job.command) {
+    if let Some(path) = security.forbidden_path_argument_in(&job.command, shell) {
         return (
             false,
             format!("blocked by security policy: forbidden path argument: {path}"),
@@ -1692,6 +1714,9 @@ async fn run_job_command_with_runtime_and_timeout(
         Ok(command) => command,
         Err(error) => return (false, format!("shell setup error: {error}")),
     };
+    if let Err(reason) = security.confirm_built_shell(shell, command.as_std().get_program()) {
+        return (false, format!("blocked by security policy: {reason}"));
+    }
 
     command
         .stdin(Stdio::null())
@@ -2020,6 +2045,79 @@ mod tests {
         );
     }
 
+    /// The run-time recheck reads a job in the grammar of the shell the
+    /// runtime will run it with, and refuses it when the runtime built
+    /// another shell instead, before anything is spawned.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cron_recheck_runs_a_bash_read_only_in_bash() {
+        use crate::tools::shell::shell_grammar_test_support::{
+            BASH_ONLY_HEREDOC, MispredictingRuntime, RAN_OUTSIDE_BASH, host_bash,
+            host_shell_other_than_bash, wildcard_policy,
+        };
+        let (Some(bash), Some(other)) = (host_bash(), host_shell_other_than_bash()) else {
+            eprintln!("skipping: needs bash and another POSIX shell");
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = wildcard_policy(&config.data_dir);
+        let job = test_job(BASH_ONLY_HEREDOC);
+
+        let runtime = MispredictingRuntime::new(bash.clone(), bash.clone());
+        let (success, output) =
+            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+        assert!(success, "{output}");
+        assert!(output.contains("heredoc body"), "{output}");
+        assert!(!output.contains(RAN_OUTSIDE_BASH), "{output}");
+
+        let runtime = MispredictingRuntime::new(bash, other);
+        let (success, output) =
+            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+        assert!(!success, "{output}");
+        assert!(output.contains("checked as a bash command"), "{output}");
+        assert!(!output.contains(RAN_OUTSIDE_BASH), "{output}");
+        assert_eq!(runtime.builds(), 1);
+    }
+
+    /// A job is written in the grammar every POSIX shell shares, even where
+    /// the scheduler would run it in bash: the shell that runs it is decided
+    /// when it runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cron_jobs_are_written_in_the_portable_grammar() {
+        use crate::tools::shell::shell_grammar_test_support::{
+            BASH_ONLY_HEREDOC, MispredictingRuntime, host_bash, wildcard_policy,
+        };
+        let Some(bash) = host_bash() else {
+            eprintln!("skipping: no bash on this host");
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = wildcard_policy(&config.data_dir);
+        let runtime = MispredictingRuntime::new(bash.clone(), bash);
+        assert!(
+            crate::cron::validate_shell_command_with_security(
+                &runtime,
+                &security,
+                BASH_ONLY_HEREDOC,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            crate::cron::validate_shell_command_for_run(
+                &runtime,
+                &security,
+                BASH_ONLY_HEREDOC,
+                false
+            )
+            .is_ok()
+        );
+        assert_eq!(runtime.builds(), 0);
+    }
+
     fn unique_component(prefix: &str) -> String {
         format!("{prefix}-{}", uuid::Uuid::new_v4())
     }
@@ -2142,6 +2240,32 @@ mod tests {
             policy.is_tool_allowed("cron_add"),
             "explicit cron job allowed_tools should remain the override for intentional scheduler automation"
         );
+        assert!(
+            !policy.is_tool_allowed("schedule"),
+            "unrequested scheduler mutation tools must stay excluded even when allowed_tools is set"
+        );
+    }
+
+    #[test]
+    fn cron_agent_run_policy_keeps_scheduler_tools_excluded_when_unrequested_or_base_denied() {
+        let security = SecurityPolicy {
+            excluded_tools: Some(vec!["cron_add".into()]),
+            ..SecurityPolicy::default()
+        };
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.allowed_tools = Some(vec!["file_read".into(), "cron_add".into()]);
+
+        let policy = cron_agent_run_policy(&security, &job);
+        assert!(
+            !policy.is_tool_allowed("cron_add"),
+            "base-policy excluded scheduler tool must not be re-enabled by job allowed_tools"
+        );
+        assert!(
+            !policy.is_tool_allowed("cron_run"),
+            "unrequested scheduler mutation tool must remain excluded"
+        );
+        assert!(policy.is_tool_allowed("file_read"));
     }
 
     #[test]
@@ -2321,6 +2445,46 @@ mod tests {
                 .as_str()
                 .unwrap_or("")
                 .contains("rpc-manual-ok")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_manual_job_records_but_does_not_broadcast_a_quiet_result() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["echo".into()];
+        let mut job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("manual-quiet".into()),
+            Schedule::Cron {
+                expr: "*/5 * * * *".into(),
+                tz: None,
+            },
+            "echo NO_REPLY",
+            None,
+            true,
+        )
+        .expect("test job should be persisted");
+        job.shell_output_format = CronShellOutputFormat::Raw;
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let event_tx = Some(tx);
+
+        run_manual_job(&config, &job, CronDeliveryContext::RpcManual, &event_tx).await;
+
+        let runs = cron::list_runs(&config, &job.id, 10).expect("run history should list");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].output.as_deref(), Some("NO_REPLY"));
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "a quiet result must not be broadcast"
         );
     }
 
@@ -3029,6 +3193,63 @@ mod tests {
         assert!(
             !agents.is_empty() && agents.iter().all(|alias| alias == TEST_AGENT),
             "the job's memory comes from the memory source: {agents:?}"
+        );
+    }
+
+    /// Pins current behaviour for the turn-path convergence, which will
+    /// change it deliberately: a cron agent job enters the turn
+    /// loop stamped `TurnOrigin::Cron` with its job as the internal principal.
+    /// The other entry points' stamps are pinned in
+    /// `agent::turn_characterization`.
+    #[tokio::test]
+    async fn characterize_cron_agent_job_turn_origin() {
+        use crate::composition::test_support::{
+            NoTools, RecordingMemory, RecordingProviders, recording_capabilities,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        if let Some(entry) = config.providers.models.openrouter.get_mut(TEST_AGENT) {
+            entry.base.model = Some("test-model".into());
+        }
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.prompt = Some("Say hello".into());
+        job.name = Some("char-job".into());
+        let security = test_security(&config);
+        let capabilities = recording_capabilities(
+            Arc::new(RecordingProviders::default()),
+            Arc::new(RecordingMemory::default()),
+            Arc::new(NoTools),
+        );
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let (success, output) = crate::security::ingress::with_test_policy_probe(
+            Arc::clone(&seen),
+            None,
+            Box::pin(run_agent_job_with_capabilities(
+                &config,
+                &capabilities,
+                &security,
+                TEST_AGENT,
+                &job,
+            )),
+        )
+        .await;
+
+        assert!(success, "job failed: {output}");
+        let ingress: Vec<_> = seen
+            .lock()
+            .iter()
+            .map(|observation| observation.ingress.clone())
+            .collect();
+        assert_eq!(
+            ingress,
+            [Some(zeroclaw_api::ingress::IngressContext::cron_job(
+                "test-job",
+                Some("char-job".into()),
+            ))],
+            "ingress seen by the loop for a cron agent job"
         );
     }
 
@@ -4465,6 +4686,43 @@ mod tests {
         assert_eq!(event["success"], true);
         assert!(event["output"].as_str().unwrap().contains("broadcast-ok"));
         assert!(event["timestamp"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn broadcast_withholds_quiet_no_reply_results() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        let mut quiet = test_job("echo NO_REPLY");
+        quiet.id = "quiet".into();
+        let mut failed = test_job("echo 'NO_REPLY[FAIL]: database check timed out'");
+        failed.id = "failed".into();
+        for job in [&mut quiet, &mut failed] {
+            job.shell_output_format = CronShellOutputFormat::Raw;
+            config
+                .agents
+                .get_mut(TEST_AGENT)
+                .unwrap()
+                .cron_jobs
+                .push(job.id.clone());
+        }
+        let component = unique_component("broadcast-quiet");
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<serde_json::Value>(16);
+        let event_tx: EventBroadcast = Some(tx);
+
+        process_due_jobs(&config, vec![quiet, failed], &component, &event_tx, None).await;
+
+        let event = rx.try_recv().expect("the FAIL result should be broadcast");
+        assert_eq!(event["job_id"], "failed");
+        assert_eq!(event["output"], "NO_REPLY[FAIL]: database check timed out");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "the quiet result must not be broadcast"
+        );
     }
 
     #[tokio::test]

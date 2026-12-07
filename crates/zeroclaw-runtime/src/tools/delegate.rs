@@ -301,6 +301,11 @@ struct OwnedParentTools {
     tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
     origins: crate::tools::NativeMemoryOrigins,
     memory_policies: Option<Arc<BoundedMemoryPolicyChain>>,
+    /// Sticky isolation choice from an ACP / `exclude_memory` ancestor.
+    /// Once set, nested bounded hops keep withholding `MEMORY.md` even when
+    /// their inherited tool list is empty (e.g. middle agent allows only
+    /// `delegate`, so filtering drops every parent tool).
+    exclude_memory: bool,
 }
 
 /// Actual participating policy owners, root caller first. Independent
@@ -418,6 +423,7 @@ impl Default for OwnedParentTools {
             tools: Arc::new(RwLock::new(Vec::new())),
             origins: Default::default(),
             memory_policies: None,
+            exclude_memory: false,
         }
     }
 }
@@ -436,7 +442,7 @@ pub struct DelegateTool {
     /// `max_delegation_depth`. Each constructed sub-delegate tool carries the
     /// owner's effective ceiling tightened (min) with the next target's own
     /// profile cap, so a parent's cap binds its entire subtree and a chain
-    /// can only tighten. `None` resolves per use in `effective_max_depth`.
+    /// can only tighten. `None` resolves per use in `effective_max_depth_from_config`.
     max_delegation_depth: Option<u32>,
     /// Whether this instance may manage background delegate tasks
     /// (`check_result`, `list_results`, `cancel_task`, `await_sessions`).
@@ -759,15 +765,27 @@ impl DelegateTool {
     /// treat its memory tools as unknown and keep using their stores rather
     /// than opening the target's memory. Registries built by the runtime use
     /// `with_owned_parent_tools`, which carries the provenance.
+    fn registry_signals_memory_exclusion(tools: &RwLock<Vec<Arc<dyn Tool>>>) -> bool {
+        let tools = tools.read();
+        if tools.is_empty() {
+            return false;
+        }
+        !zeroclaw_tools::MEMORY_TOOL_NAMES
+            .iter()
+            .any(|name| tools.iter().any(|tool| tool.name() == *name))
+    }
+
     #[cfg(test)]
     pub(crate) fn with_parent_tools(
         mut self,
         parent_tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
     ) -> Self {
+        let exclude_memory = Self::registry_signals_memory_exclusion(&parent_tools);
         self.parent_tools = OwnedParentTools {
             tools: parent_tools,
             origins: Default::default(),
             memory_policies: None,
+            exclude_memory,
         };
         self
     }
@@ -777,10 +795,12 @@ impl DelegateTool {
         tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
         origins: crate::tools::NativeMemoryOrigins,
     ) -> Self {
+        let exclude_memory = Self::registry_signals_memory_exclusion(&tools);
         self.parent_tools = OwnedParentTools {
             tools,
             origins,
             memory_policies: None,
+            exclude_memory,
         };
         self
     }
@@ -1687,6 +1707,9 @@ impl DelegateTool {
             tools,
             origins: self.parent_tools.origins.clone(),
             memory_policies: Some(self.memory_policies_for_target(target)),
+            // Sticky: a memory-excluded ancestor stays excluded across hops
+            // even when this hop's inherited list is empty.
+            exclude_memory: self.parent_excludes_memory(),
         }
     }
 
@@ -2207,6 +2230,7 @@ impl DelegateTool {
                 resolved.max_tool_result_chars = max_tool_result_chars;
             }
             resolved.strict_tool_parsing = profile.strict_tool_parsing;
+            resolved.tool_call_dedup_exempt = profile.tool_call_dedup_exempt.clone();
         }
 
         resolved
@@ -2250,6 +2274,7 @@ impl DelegateTool {
                 resolved.max_tool_result_chars = max_tool_result_chars;
             }
             resolved.strict_tool_parsing = profile.strict_tool_parsing;
+            resolved.tool_call_dedup_exempt = profile.tool_call_dedup_exempt.clone();
         }
         resolved
     }
@@ -2281,11 +2306,7 @@ impl DelegateTool {
         };
         let profile = config.risk_profiles.get(risk_profile)?;
         Some(SecurityPolicy {
-            allowed_tools: if profile.allowed_tools.is_empty() {
-                None
-            } else {
-                Some(profile.allowed_tools.clone())
-            },
+            allowed_tools: profile.effective_allowed_tools(),
             excluded_tools: if profile.excluded_tools.is_empty() {
                 None
             } else {
@@ -2833,7 +2854,8 @@ impl Tool for DelegateTool {
     fn description(&self) -> &str {
         "Delegate a subtask to a specialized agent. Use when: a task benefits from a different model \
          (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single \
-         prompt by default; with agentic=true it can iterate with a filtered tool-call loop. \
+         prompt by default; a target whose runtime profile is agentic can iterate with a filtered \
+         tool-call loop. \
          Supports background execution (returns a task_id immediately), batched background waits \
          (await_sessions), and parallel execution (runs multiple agents concurrently). Bounded \
          sub-agents receive the delegate tool only when their risk profile's delegation_policy \
@@ -2950,6 +2972,16 @@ impl Tool for DelegateTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        // The schema is closed. Refuse an undeclared key before action
+        // dispatch or admission of the requested target, so a caller learns
+        // that an option it sent was not applied.
+        if let Some(refusal) = crate::tools::undeclared_arguments::refuse_undeclared_arguments(
+            &self.parameters_schema(),
+            &args,
+        ) {
+            return Ok(refusal);
+        }
+
         let action_value = args
             .get("action")
             .and_then(|v| v.as_str())
@@ -3389,12 +3421,15 @@ impl DelegateTool {
             }
         };
 
-        // Build the message
-        let full_prompt = if context.is_empty() {
+        // Build the message. The sub-agent starts a fresh transcript, so the
+        // timestamp line is its only source for the time of day.
+        let task = if context.is_empty() {
             prompt.to_string()
         } else {
             format!("[Context]\n{context}\n\n[Task]\n{prompt}")
         };
+        let full_prompt =
+            crate::agent::prompt::timestamp_user_message(&chrono::Local::now(), &task);
 
         // Agentic mode: run full tool-call loop with allowlisted tools.
         if agentic {
@@ -3435,6 +3470,7 @@ impl DelegateTool {
             false,
             None,
             None,
+            self.inject_memory_for_target_mode(target_mode),
         );
         let system_prompt_ref = enriched_system_prompt.as_deref();
 
@@ -4984,6 +5020,28 @@ impl DelegateTool {
         self.cancellation_token.cancel();
     }
 
+    /// True when the caller's assembled registry has already stripped memory
+    /// tools (ACP / `exclude_memory: true` sessions), or a bounded ancestor
+    /// already recorded that isolation choice. Empty parent registries from
+    /// legacy test constructors are not treated as exclusion on their own.
+    fn parent_excludes_memory(&self) -> bool {
+        if self.parent_tools.exclude_memory {
+            return true;
+        }
+        Self::registry_signals_memory_exclusion(&self.parent_tools.tools)
+    }
+
+    /// Independent delegates own the target's full personality (including
+    /// `MEMORY.md`). Bounded children inherit the caller's isolation choice:
+    /// a memory-excluded parent must not disclose curated memory through the
+    /// child's provider-visible prompt.
+    fn inject_memory_for_target_mode(&self, mode: DelegateExecutionMode) -> bool {
+        match mode {
+            DelegateExecutionMode::Independent => true,
+            DelegateExecutionMode::Bounded => !self.parent_excludes_memory(),
+        }
+    }
+
     fn compose_independent_system_prompt(
         base: Option<String>,
         mut deferred_section: String,
@@ -5033,6 +5091,7 @@ impl DelegateTool {
             sends_native_tool_specs,
             skills_override,
             approval_policy,
+            true,
         )
     }
 
@@ -5049,6 +5108,7 @@ impl DelegateTool {
         sends_native_tool_specs: bool,
         skills_override: Option<&[crate::skills::Skill]>,
         approval_policy: Option<&ApprovalManager>,
+        inject_memory: bool,
     ) -> Option<String> {
         let mut resolved_agent_config = agent_config.clone();
         resolved_agent_config.resolved =
@@ -5120,7 +5180,7 @@ impl DelegateTool {
             sends_native_tool_specs: sends_native_tool_specs && !prompt_tools.is_empty(),
             security_summary: None,
             autonomy_level,
-            inject_memory: true,
+            inject_memory,
             shell_profile,
         };
 
@@ -5141,23 +5201,16 @@ impl DelegateTool {
             .map(|config| config.agent_workspace_dir(agent_alias))
             .or_else(|| self.agent_workspace(agent_alias));
         if let Some(target_workspace) = target_workspace {
-            let identity_files = [
-                "AGENTS.md",
-                "SOUL.md",
-                "IDENTITY.md",
-                "USER.md",
-                "BOOTSTRAP.md",
-            ];
-            for filename in identity_files {
-                let path = target_workspace.join(filename);
-                if let Ok(contents) = std::fs::read_to_string(&path) {
-                    let trimmed = contents.trim();
-                    if !trimmed.is_empty() {
-                        enriched.push_str(trimmed);
-                        enriched.push_str("\n\n");
-                    }
-                }
-            }
+            // Match the direct-agent prompt path: same PERSONALITY_FILES set,
+            // order, and per-file MAX_FILE_CHARS truncation — or the shared
+            // memory-filtered list when the originating session excludes memory.
+            let profile = if inject_memory {
+                crate::agent::personality::load_personality(&target_workspace)
+            } else {
+                let files = crate::agent::personality::personality_files_without_memory();
+                crate::agent::personality::load_personality_files(&target_workspace, &files)
+            };
+            enriched.push_str(&profile.render());
         }
 
         let trimmed = enriched.trim().to_string();
@@ -5668,6 +5721,7 @@ impl DelegateTool {
             // Independent targets run under their own manager: state that
             // exact policy in the prompt. Bounded delegates have none here.
             approval_manager.as_ref(),
+            self.inject_memory_for_target_mode(target_mode),
         );
         // Independent delegates surface the target's deferred MCP tools the way a fresh
         // target turn does. See `compose_independent_system_prompt`: it applies the turn
@@ -5787,8 +5841,8 @@ impl DelegateTool {
                     },
                     ResolvedRuntimeKnobs {
                         max_tool_iterations: loop_runtime.max_tool_iterations,
-                        excluded_tools: &[],
-                        dedup_exempt_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                        excluded_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                        dedup_exempt_tools: &loop_runtime.tool_call_dedup_exempt,
                         pacing: &pacing,
                         strict_tool_parsing: loop_runtime.strict_tool_parsing,
                         parallel_tools: loop_runtime.parallel_tools,
@@ -11470,6 +11524,53 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn resolve_tool_policy_from_config_honors_deny_all_tools_and_legacy_sentinel() {
+        let mut deny_flag_cfg = Config::default();
+        deny_flag_cfg.risk_profiles.insert(
+            "deny_flag".to_string(),
+            RiskProfileConfig {
+                deny_all_tools: true,
+                allowed_tools: vec![],
+                ..Default::default()
+            },
+        );
+        deny_flag_cfg.risk_profiles.insert(
+            "legacy_none".to_string(),
+            RiskProfileConfig {
+                allowed_tools: vec!["__none__".to_string()],
+                ..Default::default()
+            },
+        );
+        let tool = DelegateTool::new(HashMap::new(), None, test_security());
+
+        let flag_policy = tool
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "deny_flag")
+            .expect("deny_flag policy resolves from live config");
+        assert_eq!(flag_policy.allowed_tools, Some(Vec::new()));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &flag_policy,
+            "echo_tool"
+        ));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &flag_policy,
+            "server__tool"
+        ));
+
+        let sentinel_policy = tool
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "legacy_none")
+            .expect("legacy_none policy resolves from live config");
+        assert_eq!(sentinel_policy.allowed_tools, Some(Vec::new()));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &sentinel_policy,
+            "echo_tool"
+        ));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &sentinel_policy,
+            "server__tool"
+        ));
+    }
+
     #[tokio::test]
     async fn agentic_mode_padded_allowed_tool_name_remains_exact_and_runs_without_match() {
         // Tool identifiers are exact names, not forgiving user input. Padding an
@@ -11567,6 +11668,138 @@ mod tests {
         assert!(result.success);
         assert!(result.output.contains("(openrouter/model-test, agentic)"));
         assert!(result.output.contains("tool count matched: 1"));
+    }
+
+    /// Returns the same `echo_tool` call twice in one response, then a final
+    /// answer once tool results arrive, recording every tool message it sees.
+    struct DuplicateEchoCallsModelProvider {
+        tool_messages: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for DuplicateEchoCallsModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("unused".to_string())
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            let tool_messages: Vec<String> = request
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool")
+                .map(|message| message.content.clone())
+                .collect();
+            if !tool_messages.is_empty() {
+                self.tool_messages.lock().unwrap().extend(tool_messages);
+                return Ok(ChatResponse {
+                    text: Some("done".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            let call = |id: &str| ToolCall {
+                id: id.to_string(),
+                name: "echo_tool".to_string(),
+                arguments: r#"{"value":"same"}"#.to_string(),
+                extra_content: None,
+            };
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: vec![call("call_echo_1"), call("call_echo_2")],
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for DuplicateEchoCallsModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "DuplicateEchoCallsModelProvider"
+        }
+    }
+
+    async fn agentic_duplicate_echo_tool_messages(dedup_exempt: Vec<String>) -> Vec<String> {
+        let mut profiles = agentic_runtime_profiles(10);
+        profiles
+            .get_mut("agentic_test")
+            .expect("agentic_runtime_profiles defines agentic_test")
+            .tool_call_dedup_exempt = dedup_exempt;
+        let tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_runtime_profiles(profiles)
+            .with_risk_profiles(agentic_risk_profiles_with_approved_echo())
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+        let model_provider = DuplicateEchoCallsModelProvider {
+            tool_messages: std::sync::Mutex::new(Vec::new()),
+        };
+        let result = tool
+            .execute_agentic(
+                "agentic",
+                &agentic_agent_config(),
+                "openrouter",
+                "model-test",
+                &model_provider,
+                "run",
+                Some(0.2),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "delegated run failed: {:?}", result.error);
+        model_provider.tool_messages.into_inner().unwrap()
+    }
+
+    /// A delegated agentic run honours the target runtime profile's
+    /// `tool_call_dedup_exempt`: two identical calls to an exempt tool both run.
+    #[tokio::test]
+    async fn execute_agentic_applies_target_tool_call_dedup_exempt() {
+        let messages = agentic_duplicate_echo_tool_messages(vec!["echo_tool".to_string()]).await;
+        assert_eq!(
+            messages.iter().filter(|m| m.contains("echo:same")).count(),
+            2,
+            "both identical calls to an exempt tool must run, got: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.contains("Skipped duplicate tool call")),
+            "an exempt tool must not be deduplicated, got: {messages:?}"
+        );
+    }
+
+    /// Without an exemption, the second identical call is skipped as before.
+    #[tokio::test]
+    async fn execute_agentic_dedups_identical_calls_without_exemption() {
+        let messages = agentic_duplicate_echo_tool_messages(Vec::new()).await;
+        assert_eq!(
+            messages.iter().filter(|m| m.contains("echo:same")).count(),
+            1,
+            "only the first identical call runs, got: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("Skipped duplicate tool call 'echo_tool'")),
+            "the repeat must be reported as a skipped duplicate, got: {messages:?}"
+        );
     }
 
     /// The bounded agentic child turn gates image markers with the PARENT's
@@ -13349,6 +13582,248 @@ target = "memory_recall"
             "{bg_result:?}"
         );
         assert!(bg_result.error.is_none(), "{bg_result:?}");
+    }
+
+    #[tokio::test]
+    async fn independent_delegate_prompt_includes_tools_md_from_personality_files() {
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = TempDir::new().unwrap();
+        let target_ws = tmp.path().join("target-workspace");
+        std::fs::create_dir_all(&target_ws).unwrap();
+        std::fs::write(target_ws.join("SOUL.md"), "soul-marker").unwrap();
+        std::fs::write(target_ws.join("TOOLS.md"), "tools-marker-unique").unwrap();
+        std::fs::write(target_ws.join("HEARTBEAT.md"), "heartbeat-marker").unwrap();
+        std::fs::write(target_ws.join("MEMORY.md"), "memory-marker").unwrap();
+
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.agents.insert(
+            "target".to_string(),
+            AliasedAgentConfig {
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(target_ws.clone()),
+                    ..Default::default()
+                },
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let config = Arc::new(config);
+        let tool = DelegateTool::new(config.agents.clone(), None, test_security())
+            .with_root_config(Arc::clone(&config));
+        let agent_config = config.agents.get("target").cloned().unwrap();
+
+        let prompt = tool
+            .build_enriched_system_prompt(
+                "target",
+                &agent_config,
+                "model-test",
+                &[],
+                tmp.path(),
+                true,
+                None,
+                None,
+            )
+            .expect("prompt should render");
+
+        assert!(
+            prompt.contains("tools-marker-unique"),
+            "delegate prompt must include TOOLS.md from PERSONALITY_FILES; got: {prompt}"
+        );
+        assert!(
+            prompt.contains("heartbeat-marker"),
+            "delegate prompt must include HEARTBEAT.md; got: {prompt}"
+        );
+        assert!(
+            prompt.contains("memory-marker"),
+            "delegate prompt must include MEMORY.md; got: {prompt}"
+        );
+        assert!(
+            prompt.contains("soul-marker"),
+            "delegate prompt must still include SOUL.md; got: {prompt}"
+        );
+        let soul_pos = prompt.find("soul-marker").expect("soul");
+        let tools_pos = prompt.find("tools-marker-unique").expect("tools");
+        assert!(
+            soul_pos < tools_pos,
+            "PERSONALITY_FILES order puts SOUL.md before TOOLS.md; got: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_delegate_prompt_omits_memory_md_when_parent_excludes_memory() {
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        // Dummy non-memory tool so the parent registry is non-empty after
+        // memory-tool stripping — the production exclude_memory assembly path
+        // leaves other tools in place on the shared parent_tools handle.
+        let tmp = TempDir::new().unwrap();
+        let target_ws = tmp.path().join("target-workspace");
+        std::fs::create_dir_all(&target_ws).unwrap();
+        std::fs::write(target_ws.join("TOOLS.md"), "tools-marker-unique").unwrap();
+        std::fs::write(target_ws.join("MEMORY.md"), "memory-marker-secret").unwrap();
+        std::fs::write(target_ws.join("SOUL.md"), "soul-marker").unwrap();
+
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.agents.insert(
+            "target".to_string(),
+            AliasedAgentConfig {
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(target_ws.clone()),
+                    ..Default::default()
+                },
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let config = Arc::new(config);
+
+        // Parent registry after exclude_memory assembly: non-empty, no memory tools.
+        let parent_tools = Arc::new(RwLock::new(vec![Arc::new(EchoTool) as Arc<dyn Tool>]));
+        let tool = DelegateTool::new(config.agents.clone(), None, test_security())
+            .with_root_config(Arc::clone(&config))
+            .with_parent_tools(Arc::clone(&parent_tools));
+        let agent_config = config.agents.get("target").cloned().unwrap();
+
+        assert!(
+            tool.parent_excludes_memory(),
+            "non-empty parent registry without memory tools must signal exclusion"
+        );
+        assert!(
+            !tool.inject_memory_for_target_mode(DelegateExecutionMode::Bounded),
+            "bounded child must inherit parent memory exclusion"
+        );
+        assert!(
+            tool.inject_memory_for_target_mode(DelegateExecutionMode::Independent),
+            "independent child keeps target-owned MEMORY.md"
+        );
+
+        let prompt = tool
+            .build_enriched_system_prompt_from_config(
+                Some(config.as_ref()),
+                "target",
+                &agent_config,
+                "model-test",
+                &[],
+                None,
+                tmp.path(),
+                true,
+                None,
+                None,
+                tool.inject_memory_for_target_mode(DelegateExecutionMode::Bounded),
+            )
+            .expect("prompt should render");
+
+        assert!(
+            prompt.contains("tools-marker-unique"),
+            "TOOLS.md must remain when memory is excluded; got: {prompt}"
+        );
+        assert!(
+            prompt.contains("soul-marker"),
+            "non-memory personality files must remain; got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("memory-marker-secret"),
+            "MEMORY.md must be absent on a bounded child of a memory-excluded parent; got: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_second_hop_keeps_memory_exclusion_when_middle_only_allows_delegate() {
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        // Greptile P1: middle agent allows only `delegate`, so filtering drops
+        // every inherited parent tool and leaves an empty production registry
+        // on the nested DelegateTool. Exclusion must stay sticky.
+        let tmp = TempDir::new().unwrap();
+        let grandchild_ws = tmp.path().join("grandchild-workspace");
+        std::fs::create_dir_all(&grandchild_ws).unwrap();
+        std::fs::write(grandchild_ws.join("TOOLS.md"), "tools-marker-unique").unwrap();
+        std::fs::write(grandchild_ws.join("MEMORY.md"), "memory-marker-secret").unwrap();
+        std::fs::write(grandchild_ws.join("SOUL.md"), "soul-marker").unwrap();
+
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.agents.insert(
+            "grandchild".to_string(),
+            AliasedAgentConfig {
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(grandchild_ws.clone()),
+                    ..Default::default()
+                },
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let config = Arc::new(config);
+
+        let root_tools = Arc::new(RwLock::new(vec![Arc::new(EchoTool) as Arc<dyn Tool>]));
+        let root = DelegateTool::new(config.agents.clone(), None, test_security())
+            .with_root_config(Arc::clone(&config))
+            .with_parent_tools(Arc::clone(&root_tools));
+        assert!(
+            root.parent_excludes_memory(),
+            "root exclude_memory session must signal exclusion"
+        );
+
+        // Simulate the nested DelegateTool parent_tools after a middle hop that
+        // only kept `delegate` (filtered inherited list is empty).
+        let empty_middle_registry = Arc::new(RwLock::new(Vec::<Arc<dyn Tool>>::new()));
+        let nested = DelegateTool::new(config.agents.clone(), None, test_security())
+            .with_root_config(Arc::clone(&config));
+        let nested = {
+            let mut nested = nested;
+            nested.parent_tools =
+                root.bounded_parent_tools(Arc::clone(&empty_middle_registry), &nested.security);
+            nested
+        };
+
+        assert!(
+            empty_middle_registry.read().is_empty(),
+            "fixture must use an empty inherited registry"
+        );
+        assert!(
+            nested.parent_excludes_memory(),
+            "sticky exclude_memory must survive an empty middle registry"
+        );
+        assert!(
+            !nested.inject_memory_for_target_mode(DelegateExecutionMode::Bounded),
+            "second bounded hop must still withhold MEMORY.md"
+        );
+
+        let agent_config = config.agents.get("grandchild").cloned().unwrap();
+        let prompt = nested
+            .build_enriched_system_prompt_from_config(
+                Some(config.as_ref()),
+                "grandchild",
+                &agent_config,
+                "model-test",
+                &[],
+                None,
+                tmp.path(),
+                true,
+                None,
+                None,
+                nested.inject_memory_for_target_mode(DelegateExecutionMode::Bounded),
+            )
+            .expect("prompt should render");
+
+        assert!(
+            prompt.contains("tools-marker-unique") && prompt.contains("soul-marker"),
+            "non-memory personality must remain; got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("memory-marker-secret"),
+            "MEMORY.md must stay withheld on the second bounded hop; got: {prompt}"
+        );
     }
 
     #[tokio::test]
@@ -16267,6 +16742,82 @@ target = "memory_recall"
 
         assert!(!result.success);
         assert!(result.error.unwrap().contains("Unknown action"));
+    }
+
+    #[tokio::test]
+    async fn undeclared_argument_rejected_before_target_lookup() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        let args = json!({
+            "agent": "nonexistent",
+            "prompt": "test",
+            "model": "requested-model-id"
+        });
+        // The wording follows the active locale, so compare with what the
+        // entry check itself returns for this call.
+        let expected = crate::tools::undeclared_arguments::refuse_undeclared_arguments(
+            &tool.parameters_schema(),
+            &args,
+        )
+        .expect("the undeclared `model` argument is refused")
+        .error
+        .unwrap();
+
+        let result = tool.execute(args).await.unwrap();
+
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        // The whole error is the refusal: target lookup never ran, so
+        // `nonexistent` was not resolved.
+        assert_eq!(error, expected);
+        // The key's value is not echoed.
+        assert!(!error.contains("requested-model-id"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn undeclared_argument_rejected_for_management_and_parallel_calls() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        for args in [
+            json!({"action": "list_results", "model": "x"}),
+            json!({"parallel": ["researcher"], "prompt": "test", "effort": "high"}),
+        ] {
+            let expected = crate::tools::undeclared_arguments::refuse_undeclared_arguments(
+                &tool.parameters_schema(),
+                &args,
+            )
+            .expect("the undeclared argument is refused")
+            .error
+            .unwrap();
+            let result = tool.execute(args.clone()).await.unwrap();
+            assert!(!result.success, "{args}");
+            assert_eq!(result.error.unwrap(), expected, "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_advertised_argument_passes_the_entry_check() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        let schema = tool.parameters_schema();
+        let advertised: serde_json::Map<String, serde_json::Value> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|key| (key.clone(), json!(null)))
+            .collect();
+        assert!(!advertised.is_empty());
+
+        assert!(
+            crate::tools::undeclared_arguments::refuse_undeclared_arguments(
+                &schema,
+                &serde_json::Value::Object(advertised)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn description_names_no_argument_the_schema_does_not_declare() {
+        let tool = DelegateTool::new(sample_agents(), None, test_security());
+        assert!(!tool.description().contains("agentic=true"));
     }
 
     #[tokio::test]
@@ -22139,6 +22690,83 @@ command = "rm independent-delegate-marker"
             0,
             "strict mixed validation must precede fallback dispatch"
         );
+    }
+
+    #[tokio::test]
+    async fn delegated_task_reaches_the_model_stamped_with_the_current_time() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let with_context = (
+            json!({
+                "agent": "target",
+                "prompt": "What time is it?",
+                "context": "The caller is in a meeting."
+            }),
+            "[Context]\nThe caller is in a meeting.\n\n[Task]\nWhat time is it?",
+        );
+        let cases = [
+            (
+                false,
+                json!({"agent": "target", "prompt": "What time is it?"}),
+                "What time is it?",
+            ),
+            (
+                true,
+                json!({"agent": "target", "prompt": "What time is it?"}),
+                "What time is it?",
+            ),
+            (true, with_context.0, with_context.1),
+            (
+                true,
+                json!({"parallel": ["target"], "prompt": "What time is it?"}),
+                "What time is it?",
+            ),
+        ];
+        for (agentic, args, expected_task) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"message": {"content": "done"}}]
+                })))
+                .mount(&server)
+                .await;
+            let (config, _fixture_dir) =
+                fallback_delegate_config(server.uri(), server.uri(), agentic);
+            let tool = fallback_delegate_tool(config, None);
+
+            let before = chrono::Local::now().timestamp();
+            let result = tool.execute(args).await.expect("delegate call completes");
+            let after = chrono::Local::now().timestamp();
+            assert!(result.success, "agentic={agentic}: {result:?}");
+
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1, "agentic={agentic}: one model request");
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            let user_messages: Vec<&str> = body["messages"]
+                .as_array()
+                .expect("chat request carries messages")
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .filter_map(|message| message["content"].as_str())
+                .collect();
+            assert_eq!(user_messages.len(), 1, "agentic={agentic}: {body}");
+
+            let (stamp_line, task) = user_messages[0]
+                .split_once("\n\n")
+                .expect("timestamp line precedes the task");
+            assert_eq!(task, expected_task, "agentic={agentic}");
+            let stamp = stamp_line
+                .strip_prefix("[CURRENT DATE & TIME: ")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .unwrap_or_else(|| panic!("agentic={agentic}: unlabeled stamp {stamp_line:?}"));
+            let stamped = chrono::DateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S %:z")
+                .unwrap_or_else(|error| panic!("agentic={agentic}: {stamp:?}: {error}"));
+            assert!(
+                (before..=after).contains(&stamped.timestamp()),
+                "agentic={agentic}: {stamp} is not the time of the call"
+            );
+        }
     }
 
     #[tokio::test]
