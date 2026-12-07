@@ -979,11 +979,13 @@ fn maybe_rotate_for_entry_count(state: &Arc<WorkerState>) -> Result<bool> {
 
 fn rotate_active(state: &Arc<WorkerState>, when: DateTime<Utc>) -> Result<()> {
     // The sequence is only seeded from disk when the policy owns archives, so a
-    // rotation under any other policy would stamp a meaningless number.
-    debug_assert!(
-        state.policy.storage.reads_archives(),
-        "rotate_active reached under a policy that does not own archives"
-    );
+    // rotation under any other policy would stamp a meaningless number and add
+    // an archive to a series that nothing reads. Refuse before touching the
+    // log: a debug assertion is compiled out of release builds, where the
+    // rotation would go ahead.
+    if !state.policy.storage.reads_archives() {
+        anyhow::bail!("rotate_active reached under a policy that does not own archives");
+    }
     let path = &state.policy.path;
     // Claim the next number before renaming so the archive name records where
     // this segment falls in the series.
@@ -1459,7 +1461,7 @@ mod tests {
         fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".tmp."))
+            .filter(|name| name.starts_with("runtime-trace.tmp."))
             .collect()
     }
 
@@ -2242,6 +2244,54 @@ mod tests {
 
         assert!(!old.exists(), "archive older than the age cap is pruned");
         assert!(recent.exists(), "recent archive is kept");
+    }
+
+    #[test]
+    fn a_rotation_under_a_policy_that_owns_no_archives_is_refused_and_leaves_the_log() {
+        // Nothing reaches `rotate_active` under these policies today. If a later
+        // change did, it would stamp a number that was never seeded from disk, so
+        // it must refuse before it claims a number or touches the log, in release
+        // builds as well as debug ones.
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        for storage in [
+            StoragePolicy::Rolling,
+            StoragePolicy::Full,
+            StoragePolicy::None,
+        ] {
+            let mut policy = detached_enabled_policy(tmp.path());
+            policy.storage = storage;
+            fs::create_dir_all(policy.path.parent().unwrap()).unwrap();
+            fs::write(&policy.path, "{\"n\":1}\n").unwrap();
+            let state = Arc::new(WorkerState {
+                policy,
+                worker_dead: Arc::new(AtomicBool::new(false)),
+                line_count: AtomicU64::new(0),
+                next_archive_seq: AtomicU64::new(1),
+            });
+
+            let err = rotate_active(&state, Utc::now())
+                .expect_err("a rotation under a policy without archives must be refused");
+
+            assert!(
+                err.to_string().contains("does not own archives"),
+                "{storage:?}: {err:#}"
+            );
+            assert_eq!(
+                fs::read_to_string(&state.policy.path).unwrap(),
+                "{\"n\":1}\n",
+                "{storage:?}: the log must be untouched"
+            );
+            assert_eq!(
+                state.next_archive_seq.load(Ordering::Relaxed),
+                1,
+                "{storage:?}: no number may be claimed"
+            );
+            assert!(
+                list_archives(&state.policy.path).unwrap().is_empty(),
+                "{storage:?}: no archive may be created"
+            );
+        }
     }
 
     #[test]

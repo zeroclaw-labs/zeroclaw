@@ -8,8 +8,12 @@ export interface AgentSummary {
   riskProfile: string;
   runtimeProfile: string;
   /** Memory backend kind from `[agents.<alias>.memory].backend`. Empty
-   * string when unset (the agent inherits the default — sqlite). */
+   * string when unset (the agent inherits the install-wide backend). */
   memoryBackend: string;
+  /** Install-wide `[memory].backend` dotted reference, used when this agent
+   * has no per-agent override. Empty when the lookup failed, so callers show
+   * the value as unknown instead of guessing `sqlite`. */
+  defaultMemoryBackend: string;
   skillBundles: string[];
   knowledgeBundles: string[];
   mcpBundles: string[];
@@ -28,6 +32,120 @@ export interface AgentSummary {
 export interface AgentPickerSummary {
   alias: string;
   enabled: boolean;
+}
+
+export type MemoryBackendSelectorState =
+  | 'override'
+  | 'unknown'
+  | 'inert'
+  | 'inherit';
+
+export type MemoryBackendDisplay =
+  | {
+      state: 'override';
+      selector: string;
+      owns: true;
+      effective: string;
+      label: string;
+    }
+  | {
+      state: 'inert';
+      selector: string;
+      owns: false;
+      effective: string;
+      label: string;
+    }
+  | {
+      state: 'inherit';
+      selector: string | null;
+      owns: false;
+      effective: string;
+      label: string;
+    }
+  | {
+      state: 'unknown';
+      selector: string | null;
+      owns: false;
+      effective: null;
+      label: string;
+    };
+
+const MEMORY_BACKEND_KINDS = new Set([
+  'sqlite',
+  'postgres',
+  'qdrant',
+  'lucid',
+  'markdown',
+  'none',
+]);
+
+// Backends that are selectable per agent but leave the install-wide
+// `[memory].backend` in place. `sqlite` is omitted: it is also the default,
+// so an explicit sqlite selector cannot be told apart from an unset one.
+const INERT_MEMORY_BACKEND_KINDS = new Set(['postgres', 'qdrant', 'lucid']);
+
+/** The backend kind of a dotted `[memory].backend` reference, or null when
+ * the reference is empty (the lookup failed). Mirrors the daemon, which
+ * resolves an unrecognised install-wide kind to `markdown`. */
+function installWideKind(reference: string): string | null {
+  const kind = reference.split('.')[0]?.trim().toLowerCase();
+  if (!kind) return null;
+  return MEMORY_BACKEND_KINDS.has(kind) ? kind : 'markdown';
+}
+
+/**
+ * Resolve the memory backend the dashboard should show for an agent.
+ *
+ * Mirrors `configured_memory_backend` in `zeroclaw-memory`: only `markdown`
+ * and `none` override the install-wide `[memory].backend`. An empty
+ * install-wide value means the lookup failed, not that the daemon has no
+ * backend, so the label only says the agent inherits.
+ *
+ * The selector state is inferred from the value: config serialization
+ * materializes the default `sqlite`, so `populated` cannot tell an explicit
+ * `sqlite` from an unset one. Any other non-override selector is inert.
+ */
+export function memoryBackendDisplay(
+  perAgentBackend: string,
+  installWideBackend: string,
+  inheritedMarker: string,
+): MemoryBackendDisplay {
+  const selector = perAgentBackend.trim().toLowerCase();
+  if (selector === 'markdown' || selector === 'none') {
+    return {
+      state: 'override',
+      selector,
+      owns: true,
+      effective: selector,
+      label: selector,
+    };
+  }
+  const kind = installWideKind(installWideBackend);
+  if (!kind) {
+    return {
+      state: 'unknown',
+      selector: selector || null,
+      owns: false,
+      effective: null,
+      label: inheritedMarker,
+    };
+  }
+  if (INERT_MEMORY_BACKEND_KINDS.has(selector)) {
+    return {
+      state: 'inert',
+      selector,
+      owns: false,
+      effective: kind,
+      label: `${kind} (${inheritedMarker})`,
+    };
+  }
+  return {
+    state: 'inherit',
+    selector: selector || null,
+    owns: false,
+    effective: kind,
+    label: `${kind} (${inheritedMarker})`,
+  };
 }
 
 function entryValue(entry: { populated?: boolean; value?: unknown }): unknown {
@@ -64,12 +182,29 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
   const { keys } = await getMapKeys('agents');
   if (keys.length === 0) return [];
 
-  // Fetch sessions + cost + memories in parallel with per-agent prop
-  // lookups. Falls back to empty/null if any endpoint errors so a partial
-  // outage doesn't blank the agents page.
+  // Keep the dashboard month aligned with UTC cost reporting in the gateway.
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  const monthStart = new Date(Date.UTC(year, month, 1));
+  const nextMonthStart = new Date(Date.UTC(year, month + 1, 1));
+
+  // Fetch sessions, cost, and memories in parallel with configuration lookups.
+  // A partial outage should not blank the agents page.
   const sessionsPromise = getSessions().catch(() => []);
-  const costPromise = getCost().catch(() => null);
+  const costPromise = getCost(monthStart, nextMonthStart).catch(() => null);
+  const costConfigPromise = listProps('cost').then(({ entries }) => entries).catch(() => []);
   const memoriesPromise = getMemory().catch(() => []);
+  const defaultMemoryBackendPromise = listProps('memory')
+    .then(({ entries }) => {
+      const entry = entries.find((e) => e.path === 'memory.backend');
+      const raw = entryValue(entry ?? { populated: false });
+      // A missing entry means the config default (`sqlite`). A failed lookup
+      // returns empty below, so the drawer does not report a backend it
+      // could not confirm.
+      return typeof raw === 'string' && raw.trim() ? raw : 'sqlite';
+    })
+    .catch(() => '');
 
   // Reverse-build agent → peer_groups in parallel with the per-agent walks.
   // listProps('peer_groups.<alias>.agents') is the field that names members.
@@ -110,6 +245,7 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
         riskProfile: stringField('risk_profile'),
         runtimeProfile: stringField('runtime_profile'),
         memoryBackend: stringField('memory.backend'),
+        defaultMemoryBackend: '',
         skillBundles: entryAsStringArray(lookup('skill_bundles')),
         knowledgeBundles: entryAsStringArray(lookup('knowledge_bundles')),
         mcpBundles: entryAsStringArray(lookup('mcp_bundles')),
@@ -123,12 +259,18 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
     }),
   );
 
-  const [sessions, cost, peerGroups, memories] = await Promise.all([
-    sessionsPromise,
-    costPromise,
-    peerGroupsPromise,
-    memoriesPromise,
-  ]);
+  const [sessions, cost, costConfig, peerGroups, memories, defaultMemoryBackend] =
+    await Promise.all([
+      sessionsPromise,
+      costPromise,
+      costConfigPromise,
+      peerGroupsPromise,
+      memoriesPromise,
+      defaultMemoryBackendPromise,
+    ]);
+  const costEnabled = costConfig.find((entry) => entry.path === 'cost.enabled')?.value;
+  const trackPerAgent = costConfig.find((entry) => entry.path === 'cost.track_per_agent')?.value;
+  const tracksAgentCost = costEnabled === 'true' && trackPerAgent === 'true';
   const memoriesByAgent = memories.reduce<Record<string, number>>((acc, m) => {
     if (m.agent_alias) {
       acc[m.agent_alias] = (acc[m.agent_alias] ?? 0) + 1;
@@ -143,10 +285,13 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
       return s.last_activity > acc ? s.last_activity : acc;
     }, null);
 
-    const agentCost = cost?.by_agent?.[summary.alias];
-    summary.monthCostUsd = agentCost ? agentCost.cost_usd : null;
+    if (cost && costEnabled !== 'false' && trackPerAgent !== 'false') {
+      const agentCost = cost.by_agent?.[summary.alias];
+      summary.monthCostUsd = agentCost?.cost_usd ?? (tracksAgentCost ? 0 : null);
+    }
     summary.peerGroups = peerGroups[summary.alias] ?? [];
     summary.memoryCount = memoriesByAgent[summary.alias] ?? 0;
+    summary.defaultMemoryBackend = defaultMemoryBackend;
   }
 
   return summaries;

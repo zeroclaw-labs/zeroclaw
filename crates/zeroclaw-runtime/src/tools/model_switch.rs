@@ -26,7 +26,7 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Vec<String>>>,
 {
     match live_result {
-        Err(error) if crate::quickstart::model_listing_is_unsupported(&error) => {
+        Err(error) if zeroclaw_providers::catalog::model_listing_is_unsupported(&error) => {
             family_catalog().await
         }
         result => result,
@@ -316,8 +316,20 @@ impl ModelSwitchTool {
         let family = provider_ref
             .split_once('.')
             .map_or(provider_ref, |(family, _)| family);
-        let provider =
-            zeroclaw_providers::create_model_provider_from_ref(&self.config, provider_ref)?;
+        let config_for_build = Arc::clone(&self.config);
+        let provider_ref_for_build = provider_ref.to_string();
+        let provider = tokio::task::spawn_blocking(move || {
+            zeroclaw_providers::create_model_provider_from_ref(
+                &config_for_build,
+                &provider_ref_for_build,
+            )
+        })
+        .await
+        .map_err(|join_error| {
+            anyhow::Error::msg(format!(
+                "model provider construction task failed: {join_error}"
+            ))
+        })??;
         let live_result = zeroclaw_providers::ProviderDispatch::from_ref(&*provider)
             .list_models()
             .await;

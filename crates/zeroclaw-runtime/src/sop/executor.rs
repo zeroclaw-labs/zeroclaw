@@ -13,9 +13,9 @@ use super::types::{
     SopExecutionWitness, SopRun, SopRunAction, SopStep, SopStepResult, StepToolCall,
 };
 
-use crate::agent::history::truncate_tool_result;
-use crate::agent::turn::redact::{scrub_credentials, scrub_credentials_value};
 use crate::live_config_authority::AgentExecutionCapability;
+use zeroclaw_infra::redact::{scrub_credentials, scrub_credentials_value};
+use zeroclaw_infra::truncate::truncate_tool_result;
 
 const MAX_STEP_TOOL_CALLS: usize = 256;
 const MAX_STEP_TOOL_OUTPUT_CHARS: usize = 4096;
@@ -214,13 +214,14 @@ pub(crate) fn fail_exhausted_step_budget(engine: &Arc<Mutex<SopEngine>>, run_id:
         guard.fail_headless_step_budget(run_id)
     };
     match terminal {
-        Ok(_) => ::zeroclaw_log::record!(
+        Ok(SopRunAction::Failed { .. }) => ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                 .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                 .with_attrs(::serde_json::json!({"run_id": run_id})),
             "SOP driver: step budget exhausted; run failed"
         ),
+        Ok(_) => {}
         Err(e) => ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)

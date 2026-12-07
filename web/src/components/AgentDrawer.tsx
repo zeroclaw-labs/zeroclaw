@@ -24,7 +24,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { LucideProps } from 'lucide-react';
-import type { AgentSummary } from '@/lib/agents';
+import { memoryBackendDisplay, type AgentSummary } from '@/lib/agents';
 import { Badge } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { formatRelative, formatUsd } from '@/lib/format';
@@ -115,6 +115,25 @@ export default function AgentDrawer({
   const mcpCount = agent.mcpBundles.length;
   const cronCount = agent.cronJobs.length;
   const peerCount = agent.peerGroups.length;
+  const memoryBackend = memoryBackendDisplay(
+    agent.memoryBackend,
+    agent.defaultMemoryBackend,
+    t('agent.memory_backend_inherited'),
+  );
+  const memoryBackendTitle: string = (() => {
+    switch (memoryBackend.state) {
+      case 'override':
+        return `${t('agent.memory_backend_title_prefix')} ${memoryBackend.effective}`;
+      case 'inert':
+        return t('agent.memory_backend_inert_title')
+          .replace('{selector}', memoryBackend.selector)
+          .replace('{backend}', memoryBackend.effective);
+      case 'unknown':
+        return t('agent.memory_backend_unknown_title');
+      case 'inherit':
+        return `${t('agent.memory_backend_default_title')} ${memoryBackend.effective}`;
+    }
+  })();
 
   return (
     <div
@@ -236,14 +255,10 @@ export default function AgentDrawer({
               kind="memory-backend"
               id=""
               className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
-              title={
-                agent.memoryBackend
-                  ? `${t('agent.memory_backend_title_prefix')} ${agent.memoryBackend}`
-                  : t('agent.memory_backend_default_title')
-              }
+              title={memoryBackendTitle}
             >
               <Database className="h-3 w-3 flex-shrink-0" />
-              {agent.memoryBackend || t('agent.memory_backend_default')}
+              {memoryBackend.label}
             </EntityLink>
             {agent.runtimeProfile && (
               <>

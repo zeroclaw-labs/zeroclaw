@@ -2,7 +2,10 @@
 //! Ed25519 `Hello`/`Challenge`/`Register` handshake over the outer TLS + WS, the
 //! open/allowlist policy (keyed on pubkey fingerprint, deny wins), and the
 //! node-id<->pubkey binding that stops a different key hijacking a live node-id.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the harness runs relay and client tasks with no daemon attribution span to carry"
+)]
 
 use std::collections::HashSet;
 use std::sync::Arc;
