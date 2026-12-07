@@ -22750,7 +22750,7 @@ pub(crate) mod tests {
         };
         let enabled = zeroclaw_config::schema::LeakDetectionConfig {
             enabled: true,
-            sensitivity: 0.0,
+            sensitivity: 1.0,
             high_entropy_tokens: true,
         };
         let clean =

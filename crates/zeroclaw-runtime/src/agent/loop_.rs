@@ -20208,12 +20208,18 @@ This is an example, not an invocation."#;
                 ..Default::default()
             },
         );
-        config.skills.skill_creation.enabled = true;
-        config.skills.skill_creation.reflection_enabled = true;
-        config.skills.skill_improvement.enabled = true;
+        // Each success script supplies a reply for exactly one continuation,
+        // regardless of which tool-call carrier the runtime recognizes.
+        config.skills.skill_creation.enabled = !matches!(case, SingleShotSkillCase::ReviewSuccess);
+        config.skills.skill_creation.reflection_enabled = config.skills.skill_creation.enabled;
+        config.skills.skill_improvement.enabled =
+            !matches!(case, SingleShotSkillCase::ReflectionSuccess);
         config.skills.skill_improvement.nudge_interval_iterations = 1;
         config.skills.skill_improvement.max_review_iterations = 2;
-        let artifact_dir = config.data_dir.join("skills").join("inspect-fixture-files");
+        let artifact_dir = config
+            .agent_workspace_dir("main")
+            .join("skills")
+            .join("inspect-fixture-files");
         let runtime_dir = config.data_dir.clone();
         let authority =
             crate::live_config_authority::LiveConfigAuthority::for_tests(config.clone());
