@@ -65,6 +65,7 @@ impl Drop for ChildGroupGuard {
 fn configure_task_ssh_environment(
     cmd: &mut tokio::process::Command,
     sandbox: &dyn Sandbox,
+    runtime_name: &str,
     task: Option<zeroclaw_tools::task_ssh::SshTask>,
 ) {
     for name in [
@@ -75,6 +76,7 @@ fn configure_task_ssh_environment(
         cmd.env_remove(name);
     }
     if sandbox.name() == "none"
+        && runtime_name == "native"
         && let Some(task) = task
         && !task.state_dir.is_empty()
     {
@@ -472,6 +474,7 @@ impl Tool for ShellTool {
         configure_task_ssh_environment(
             &mut cmd,
             self.sandbox.as_ref(),
+            self.runtime.name(),
             zeroclaw_tools::task_ssh::current(),
         );
 
@@ -2740,6 +2743,7 @@ mod tests {
         configure_task_ssh_environment(
             &mut command,
             &BrokerIsolationSandbox,
+            "native",
             Some(zeroclaw_tools::task_ssh::SshTask {
                 id: "test-task".into(),
                 state_dir: "/tmp/test-broker".into(),
@@ -2766,6 +2770,7 @@ mod tests {
         configure_task_ssh_environment(
             &mut command,
             &crate::security::NoopSandbox,
+            "native",
             Some(zeroclaw_tools::task_ssh::SshTask {
                 id: "test-task".into(),
                 state_dir: "/tmp/test-broker".into(),
@@ -2779,6 +2784,30 @@ mod tests {
         assert!(text.contains("ZEROCLAW_SSH_STATE_DIR=/tmp/test-broker"));
         assert!(!text.contains("untrusted-overlay"));
         assert!(!text.contains("stale-task"));
+    }
+
+    #[test]
+    fn container_runtime_cannot_receive_task_broker_variables() {
+        let mut command = tokio::process::Command::new("synthetic-not-executed");
+        command.env("ZEROCLAW_SSH_TASK", "untrusted-overlay");
+        configure_task_ssh_environment(
+            &mut command,
+            &crate::security::NoopSandbox,
+            "docker",
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "test-task".into(),
+                state_dir: "/tmp/test-broker".into(),
+                #[cfg(feature = "portable-ssh")]
+                portable: None,
+            }),
+        );
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .filter(|(name, _)| name.to_string_lossy().starts_with("ZEROCLAW_SSH_"))
+                .all(|(_, value)| value.is_none())
+        );
     }
 
     // ── Sandbox integration tests ────────────────────────

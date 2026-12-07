@@ -38,6 +38,10 @@ def parse_args(args):
         if flag not in ('-o', '-p', '-l') or not args:
             raise ValueError(translate('Unsupported SSH option; use configured host aliases'))
         value = args.pop(0)
+        if flag == '-p' and (not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 65535):
+            raise ValueError(translate('A valid SSH port is required'))
+        if flag == '-l' and not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}', value):
+            raise ValueError(translate('A valid SSH username is required'))
         if flag == '-o' and value.split('=', 1)[0].lower() not in SAFE_OPTIONS:
             raise ValueError(translate('SSH identity, trust and transport options cannot be overridden'))
         options.extend((flag, value))
@@ -206,21 +210,24 @@ class Pool:
                     except ProcessLookupError:
                         pass
 
-                signal_group(signal.SIGTERM)
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
-                # The master can exit before its ProxyCommand or ProxyJump.
-                signal_group(signal.SIGKILL)
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    # A stuck supervisor must not prevent cleanup of other
-                    # task-owned transports. Leave it eligible for a retry.
-                    logging.getLogger(__name__).warning('ssh_task_supervisor_exit_timeout')
-                else:
+                # A reaped supervisor no longer reserves its process-group id.
+                # The supervisor kills its own whole group before exiting.
+                if process.poll() is not None:
                     entry['group_stopped'] = True
+                else:
+                    signal_group(signal.SIGTERM)
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        signal_group(signal.SIGKILL)
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            logging.getLogger(__name__).warning('ssh_task_supervisor_exit_timeout')
+                        else:
+                            entry['group_stopped'] = True
+                    else:
+                        entry['group_stopped'] = True
             entry['log'].close()
             pathlib.Path(entry['path']).unlink(missing_ok=True)
 
