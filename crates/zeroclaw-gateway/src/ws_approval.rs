@@ -24,6 +24,62 @@ pub fn new_pending_approvals() -> PendingApprovals {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
+/// Largest serialized size of arguments shown in full to an approver.
+pub(crate) const DISPLAY_ARGUMENTS_MAX_BYTES: usize = 16 * 1024;
+
+/// Whether `value` serializes to at most `max` bytes. Serialization stops at
+/// the first write past the limit, so a huge payload is never built in full.
+fn serializes_within(value: &serde_json::Value, max: usize) -> bool {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or_else(|| std::io::Error::other("over the display budget"))?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(max), value).is_ok()
+}
+
+/// The call's arguments for the approval prompt: every value under a
+/// secret-looking key, at any depth, becomes `"[redacted]"`. Returns `None`
+/// when the arguments, before or after redaction, serialize to more than
+/// [`DISPLAY_ARGUMENTS_MAX_BYTES`]; the client then shows the summary. The
+/// first check runs before anything is copied, so a large `file_write`
+/// payload is neither cloned nor serialized in full.
+fn display_arguments(args: &serde_json::Value) -> Option<serde_json::Value> {
+    fn redact(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| {
+                        let v = if zeroclaw_runtime::approval::looks_like_secret_key(k) {
+                            serde_json::Value::String("[redacted]".to_string())
+                        } else {
+                            redact(v)
+                        };
+                        (k.clone(), v)
+                    })
+                    .collect(),
+            ),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(redact).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    if !serializes_within(args, DISPLAY_ARGUMENTS_MAX_BYTES) {
+        return None;
+    }
+    let redacted = redact(args);
+    serializes_within(&redacted, DISPLAY_ARGUMENTS_MAX_BYTES).then_some(redacted)
+}
+
 /// `Channel` implementation that emits approval frames over a connection's
 /// existing `event_tx` and parks on a oneshot until the matching response
 /// arrives or `timeout` elapses.
@@ -130,6 +186,10 @@ impl Channel for WsApprovalChannel {
             request_id: request_id.clone(),
             tool_name: request.tool_name.clone(),
             arguments_summary: request.arguments_summary.clone(),
+            // The approver sees every value before answering. A `tool_call`
+            // frame with the args follows only if the call is approved and
+            // runs; a denied or timed-out call never sends one.
+            arguments: request.raw_arguments.as_ref().and_then(display_arguments),
             timeout_secs: self.timeout.as_secs(),
         };
         if self.event_tx.send(event).await.is_err() {
@@ -172,6 +232,37 @@ impl Channel for WsApprovalChannel {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn display_arguments_redacts_secret_keys_at_any_depth_and_keeps_the_rest() {
+        let args = serde_json::json!({
+            "steps": ["one", "two", "three"],
+            "token": "t",
+            "headers": {"Authorization": "Bearer x", "accept": "json"},
+            "list": [{"client_secret": "s", "name": "n"}],
+        });
+        let shown = display_arguments(&args).expect("small arguments are shown");
+        assert_eq!(shown["steps"], serde_json::json!(["one", "two", "three"]));
+        assert_eq!(shown["token"], "[redacted]");
+        assert_eq!(shown["headers"]["Authorization"], "[redacted]");
+        assert_eq!(shown["headers"]["accept"], "json");
+        assert_eq!(shown["list"][0]["client_secret"], "[redacted]");
+        assert_eq!(shown["list"][0]["name"], "n");
+    }
+
+    #[test]
+    fn display_arguments_refuses_oversized_arguments() {
+        let args = serde_json::json!({"content": "z".repeat(DISPLAY_ARGUMENTS_MAX_BYTES)});
+        assert!(display_arguments(&args).is_none());
+    }
+
+    #[test]
+    fn serializes_within_counts_the_serialized_bytes() {
+        let value = serde_json::json!({"a": "bc"});
+        let exact = serde_json::to_vec(&value).expect("serializes").len();
+        assert!(serializes_within(&value, exact));
+        assert!(!serializes_within(&value, exact - 1));
+    }
 
     #[test]
     fn ws_approval_channel_declines_free_form_ask() {
@@ -251,6 +342,69 @@ mod tests {
             "must not tell the agent the user dismissed it"
         );
         assert!(rx.try_recv().is_err(), "nothing may reach the client");
+    }
+
+    /// The approver sees every value of the call before answering, with
+    /// secret-looking keys redacted at any depth.
+    #[tokio::test]
+    async fn approval_event_carries_redacted_arguments() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let pending = new_pending_approvals();
+        let channel = WsApprovalChannel::new(tx, Arc::clone(&pending), Duration::from_millis(50));
+        let steps: Vec<String> = (1..=4)
+            .map(|i| format!("step {i}: {}", "x".repeat(90)))
+            .collect();
+        let request = ChannelApprovalRequest {
+            tool_name: "outbound__site_change".to_string(),
+            arguments_summary: "steps: [\"step 1…".to_string(),
+            raw_arguments: Some(serde_json::json!({
+                "steps": steps,
+                "auth": {"api_key": "sk-live"},
+                "nested": [{"password": "p"}],
+            })),
+            position: None,
+        };
+
+        let _ = channel
+            .request_approval_attributed("operator", &request)
+            .await;
+        let Some(TurnEvent::ApprovalRequest { arguments, .. }) = rx.recv().await else {
+            panic!("an approval request must reach the client");
+        };
+        let arguments = arguments.expect("arguments within the cap are attached");
+        assert_eq!(arguments["steps"], serde_json::json!(steps));
+        assert_eq!(arguments["auth"], "[redacted]");
+        assert_eq!(arguments["nested"][0]["password"], "[redacted]");
+    }
+
+    #[tokio::test]
+    async fn oversized_arguments_fall_back_to_the_summary() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let channel =
+            WsApprovalChannel::new(tx, new_pending_approvals(), Duration::from_millis(50));
+        let request = ChannelApprovalRequest {
+            tool_name: "file_write".to_string(),
+            arguments_summary: "path: a.txt".to_string(),
+            raw_arguments: Some(serde_json::json!({
+                "path": "a.txt",
+                "content": "y".repeat(DISPLAY_ARGUMENTS_MAX_BYTES),
+            })),
+            position: None,
+        };
+
+        let _ = channel
+            .request_approval_attributed("operator", &request)
+            .await;
+        let Some(TurnEvent::ApprovalRequest {
+            arguments,
+            arguments_summary,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("an approval request must reach the client");
+        };
+        assert!(arguments.is_none());
+        assert_eq!(arguments_summary, "path: a.txt");
     }
 
     fn approval_request() -> ChannelApprovalRequest {
