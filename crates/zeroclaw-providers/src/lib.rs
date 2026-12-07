@@ -38,6 +38,9 @@ pub mod safeguard_notice;
 pub(crate) mod stream_guard;
 pub mod telnyx;
 pub mod traits;
+pub mod transcription;
+pub mod tts;
+pub mod turn_accounting;
 pub mod vision_override;
 
 pub use anthropic::AnthropicRefusalError;
