@@ -105,13 +105,14 @@ downloaded, so keep poppler-utils up to date on hosts where this is on.
 
 ## Captioned media
 
-When a reply contains both text and a media marker, the first `[IMAGE:...]`,
-`[VIDEO:...]`, or `[DOCUMENT:...]` marker carries the text as its caption, so
-the recipient sees one message instead of a picture and a separate text
-bubble. Any further media in the same reply is sent without a caption.
+When an outbound message contains both text and a media marker, the first
+`[IMAGE:...]`, `[VIDEO:...]`, or `[DOCUMENT:...]` marker carries the text as
+its caption, so the recipient sees one message instead of a picture and a
+separate text bubble. Any further media in the same message is sent without a
+caption.
 
 `[AUDIO:...]`, `[VOICE:...]`, and `[LOCATION:...]` messages have no caption
-field, so text next to them stays in its own message. A reply whose text is
+field, so text next to them stays in its own message. A message whose text is
 longer than the 1024-character caption limit also keeps the two-message form:
 WhatsApp rejects an over-limit caption rather than truncating it.
 

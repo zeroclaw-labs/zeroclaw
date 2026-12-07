@@ -4009,12 +4009,12 @@ impl Channel for WhatsAppWebChannel {
             // Fall through to send text normally (voice chat gets BOTH)
         }
 
-        // A text+media reply lands as one captioned message: the first
+        // A text+media outbound message lands as one captioned message: the first
         // caption-capable marker takes the text, and the follow-up text send
         // below is skipped only once that marker was delivered. A failed send
         // therefore still falls back to the text message. The limit is checked
         // again after conversion, which can add formatting characters to a
-        // reply already near the cap.
+        // message already near the cap.
         let caption = caption_marker(&markers, &text_content)
             .map(|(index, caption)| (index, markdown_to_whatsapp(caption)))
             .filter(|(_, caption)| {

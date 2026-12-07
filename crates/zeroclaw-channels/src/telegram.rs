@@ -2192,13 +2192,13 @@ fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) 
     (cleaned.trim().to_string(), attachments)
 }
 
-/// The caption this reply's text can ride as, or `None` when it keeps its own
-/// message.
+/// The caption an outbound message's text can ride as, or `None` when the
+/// text keeps its own message.
 ///
 /// A caption is only useful when at least one attachment can carry it and the
-/// text fits the Bot API's caption limit; otherwise the reply keeps the
+/// text fits the Bot API's caption limit; otherwise the message keeps the
 /// pre-existing text-then-media shape.
-fn reply_caption<'a>(attachments: &[TelegramAttachment], text: &'a str) -> Option<&'a str> {
+fn outbound_caption<'a>(attachments: &[TelegramAttachment], text: &'a str) -> Option<&'a str> {
     let caption = crate::util::media_caption(text)?;
     attachments
         .iter()
@@ -4538,7 +4538,7 @@ impl TelegramChannel {
         // peer receives only the voice note. A `suppress_voice = true` (text
         // routed) peer still gets its media, matching ordinary text delivery.
         if !voice_only {
-            if let Some(caption) = reply_caption(&attachments, &remainder) {
+            if let Some(caption) = outbound_caption(&attachments, &remainder) {
                 self.send_captioned_attachments(
                     &chat_id,
                     thread_id.as_deref(),
@@ -8245,7 +8245,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// carries it. If the caption never lands — a caption-capable send fails,
     /// or an earlier attachment fails first — the text is posted on its own
     /// before the error is returned, so a failed upload cannot swallow the
-    /// reply.
+    /// message.
     async fn send_captioned_attachments(
         &self,
         chat_id: &str,
@@ -9931,10 +9931,10 @@ impl Channel for TelegramChannel {
                     .await;
             }
 
-            // A text+media reply lands as one captioned message: the text
+            // A text+media outbound message lands as one captioned message: the text
             // rides on the first caption-capable attachment instead of going
             // out as its own message first.
-            if let Some(caption) = reply_caption(&attachments, &text_without_markers) {
+            if let Some(caption) = outbound_caption(&attachments, &text_without_markers) {
                 self.send_captioned_attachments(
                     &chat_id,
                     thread_id.as_deref(),
@@ -10195,10 +10195,10 @@ impl Channel for TelegramChannel {
         let (text_without_markers, attachments) = parse_attachment_markers(&content);
 
         if !attachments.is_empty() {
-            // A text+media reply lands as one captioned message: the text
+            // A text+media outbound message lands as one captioned message: the text
             // rides on the first caption-capable attachment instead of going
             // out as its own message first.
-            if let Some(caption) = reply_caption(&attachments, &text_without_markers) {
+            if let Some(caption) = outbound_caption(&attachments, &text_without_markers) {
                 self.send_captioned_attachments(chat_id, thread_id, &attachments, caption)
                     .await?;
                 return Ok(());
@@ -21023,7 +21023,7 @@ mod tests {
     }
 
     #[test]
-    fn reply_caption_rides_on_caption_capable_media_only() {
+    fn outbound_caption_rides_on_caption_capable_media_only() {
         for kind in [
             TelegramAttachmentKind::Image,
             TelegramAttachmentKind::Document,
@@ -21031,36 +21031,36 @@ mod tests {
         ] {
             let attachments = [caption_test_attachment(kind, "media.bin")];
             assert_eq!(
-                reply_caption(&attachments, "First line\nSecond line"),
+                outbound_caption(&attachments, "First line\nSecond line"),
                 Some("First line\nSecond line"),
-                "{kind:?} carries the reply text as a caption"
+                "{kind:?} carries the message text as a caption"
             );
         }
 
         for kind in [TelegramAttachmentKind::Audio, TelegramAttachmentKind::Voice] {
             let attachments = [caption_test_attachment(kind, "media.bin")];
             assert_eq!(
-                reply_caption(&attachments, "First line"),
+                outbound_caption(&attachments, "First line"),
                 None,
-                "{kind:?} keeps the reply text in its own message"
+                "{kind:?} keeps the message text in its own message"
             );
         }
 
-        assert_eq!(reply_caption(&[], "First line"), None);
+        assert_eq!(outbound_caption(&[], "First line"), None);
     }
 
     #[test]
-    fn reply_caption_uses_the_first_caption_capable_attachment() {
+    fn outbound_caption_uses_the_first_caption_capable_attachment() {
         let attachments = [
             caption_test_attachment(TelegramAttachmentKind::Voice, "voice.ogg"),
             caption_test_attachment(TelegramAttachmentKind::Image, "photo.png"),
         ];
 
-        assert_eq!(reply_caption(&attachments, "caption"), Some("caption"));
+        assert_eq!(outbound_caption(&attachments, "caption"), Some("caption"));
     }
 
     #[test]
-    fn reply_caption_trims_layout_and_respects_the_limit() {
+    fn outbound_caption_trims_layout_and_respects_the_limit() {
         let attachments = [caption_test_attachment(
             TelegramAttachmentKind::Image,
             "photo.png",
@@ -21068,16 +21068,16 @@ mod tests {
         let limit = crate::util::MAX_MEDIA_CAPTION_CHARS;
 
         assert_eq!(
-            reply_caption(&attachments, "\n\ncaption\n\n"),
+            outbound_caption(&attachments, "\n\ncaption\n\n"),
             Some("caption")
         );
-        assert_eq!(reply_caption(&attachments, "   "), None);
-        assert!(reply_caption(&attachments, &"x".repeat(limit)).is_some());
-        assert_eq!(reply_caption(&attachments, &"x".repeat(limit + 1)), None);
+        assert_eq!(outbound_caption(&attachments, "   "), None);
+        assert!(outbound_caption(&attachments, &"x".repeat(limit)).is_some());
+        assert_eq!(outbound_caption(&attachments, &"x".repeat(limit + 1)), None);
     }
 
     #[tokio::test]
-    async fn send_folds_reply_text_into_the_media_caption() {
+    async fn send_folds_text_into_the_media_caption() {
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
