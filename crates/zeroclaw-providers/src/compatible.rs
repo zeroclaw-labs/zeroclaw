@@ -43,7 +43,6 @@ fn exact_request_replay_active() -> bool {
 /// A model_provider that speaks the OpenAI-compatible chat completions API.
 /// Used by: Venice, Vercel AI Gateway, Cloudflare AI Gateway, Moonshot,
 /// Synthetic, `OpenCode` Zen, `OpenCode` Go, `Z.AI`, `GLM`, `MiniMax`, Bedrock, Qianfan, Groq, Mistral, `xAI`, etc.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 pub struct OpenAiCompatibleModelProvider {
     /// `[providers.models.<alias>]` key this provider was constructed
@@ -221,7 +220,7 @@ fn zhipu_jwt_bearer(credential: &str) -> Result<String, String> {
         return Err("Zhipu API key must contain non-empty id and secret components".to_string());
     }
 
-    #[allow(clippy::cast_possible_truncation)] // millis won't exceed u64 until year 584 million
+    // millis won't exceed u64 until year 584 million
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -1105,8 +1104,12 @@ impl OpenAiCompatibleModelProvider {
         let has_user_agent = self.user_agent.is_some();
         let has_extra_headers = !self.extra_headers.is_empty();
         let has_tls_cert = self.tls_ca_cert_pem.is_some();
+        let targets_opencode = crate::opencode_session::is_opencode_target(&endpoint);
+        let read_timeout_secs = super::stream_idle_timeout(self.timeout_secs)
+            .duration()
+            .as_secs();
 
-        if has_user_agent || has_extra_headers || has_tls_cert {
+        if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
             let mut headers = HeaderMap::new();
             if let Some(ua) = self.user_agent.as_deref()
                 && let Ok(value) = HeaderValue::from_str(ua)
@@ -1136,10 +1139,12 @@ impl OpenAiCompatibleModelProvider {
                 }
             }
 
-            let builder = Client::builder()
+            let mut builder = Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration())
-                .default_headers(headers);
+                .read_timeout(std::time::Duration::from_secs(read_timeout_secs));
+            if !headers.is_empty() {
+                builder = builder.default_headers(headers);
+            }
             let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
             let builder = self.add_tls_cert_to_builder(builder);
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
@@ -1160,24 +1165,11 @@ impl OpenAiCompatibleModelProvider {
             });
         }
 
-        let builder = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
-        let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
-        let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
-            builder,
+        zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
             "model_provider.compatible",
-        );
-        builder.build().unwrap_or_else(|error| {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"error": super::format_error_chain(&error)})),
-                "Failed to build proxied streaming client: "
-            );
-            Client::new()
-        })
+            read_timeout_secs,
+            10,
+        )
     }
 
     fn models_url(&self) -> String {
@@ -10967,6 +10959,74 @@ mod tests {
         let other = opencode_provider("https://api.openai.com/v1");
         assert!(!has_policy(other.http_client()));
         assert!(!has_policy(other.streaming_http_client()));
+    }
+
+    #[tokio::test]
+    async fn compatible_streaming_http_client_reuses_pooled_keepalive_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = std::sync::Arc::clone(&accepted);
+
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("compat.pool")
+            .display_name("CompatPool")
+            .base_url(&format!("http://{addr}/v1"))
+            .credential(Some("sk-test"))
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let url = format!("http://{addr}/v1/chat/completions");
+
+        // Retry across a few short trials so parallel `#[tokio::test]` runtimes
+        // evicting the process-global cache entry cannot cause flakiness under
+        // plain `cargo test`; a per-call client can never complete 3 requests
+        // on <= 1 accepted TCP connection.
+        let mut reused_single_conn = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .streaming_http_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                reused_single_conn = true;
+                break;
+            }
+        }
+        server.abort();
+        assert!(
+            reused_single_conn,
+            "consecutive compatible streaming_http_client() calls must reuse a pooled TCP connection"
+        );
     }
 
     #[test]

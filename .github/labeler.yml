@@ -253,7 +253,7 @@
 "health":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/health/**"
+          - "crates/zeroclaw-infra/src/health.rs"
 
 "heartbeat":
   - changed-files:
@@ -414,11 +414,6 @@
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-providers/src/gemini.rs"
-
-"provider:glm":
-  - changed-files:
-      - any-glob-to-any-file:
-          - "crates/zeroclaw-providers/src/glm.rs"
 
 "provider:kilocli":
   - changed-files:

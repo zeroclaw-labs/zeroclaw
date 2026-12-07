@@ -91,7 +91,10 @@ pub fn should_drop_self_loop(sender: &str, self_handle: Option<&str>) -> bool {
 
 #[must_use]
 fn normalize_peer(name: &str) -> String {
-    name.trim_start_matches('@').to_ascii_lowercase()
+    // Surrounding whitespace is not part of a handle: the inbound deny helpers
+    // (`peer_is_wildcard` / `peer_deny_names`) trim before comparing, so the
+    // outbound resolver has to trim too or a padded `ignore` entry stops denying.
+    name.trim().trim_start_matches('@').to_ascii_lowercase()
 }
 
 /// Keys whose grants and denies apply when looking up `channel_type`.
@@ -320,6 +323,38 @@ mod tests {
                 "allow_first={allow_first}: wildcard ignore must deny every peer"
             );
         }
+    }
+
+    /// `ignore` entries keep denying when the operator pads them with whitespace.
+    #[test]
+    fn resolve_peer_set_trims_surrounding_whitespace_in_ignore_entries() {
+        for allow_first in [true, false] {
+            let config =
+                config_with_allow_and_deny("discord.main", "discord.main", &[" * "], allow_first);
+            let resolved = resolve_peer_set(&config, "assistant");
+            assert!(
+                !resolved.is_known_peer("discord.main", "alice"),
+                "allow_first={allow_first}: a padded wildcard ignore must deny every peer"
+            );
+        }
+
+        let config = config_with_allow_and_deny("discord.main", "discord.main", &[" alice "], true);
+        let resolved = resolve_peer_set(&config, "assistant");
+        assert!(!resolved.is_known_peer("discord.main", "alice"));
+        assert!(!resolved.is_known_peer("discord.main", "@Alice"));
+    }
+
+    /// Grants and lookups ignore surrounding whitespace the same way denies do.
+    #[test]
+    fn resolve_peer_set_trims_surrounding_whitespace_in_grants_and_lookups() {
+        let mut config = Config::default();
+        config.peer_groups.insert(
+            "ops".to_string(),
+            group("discord.main", &["assistant"], &[" alice "], &[]),
+        );
+        let resolved = resolve_peer_set(&config, "assistant");
+        assert!(resolved.is_known_peer("discord.main", "alice"));
+        assert!(resolved.is_known_peer("discord.main", " alice "));
     }
 
     #[test]
