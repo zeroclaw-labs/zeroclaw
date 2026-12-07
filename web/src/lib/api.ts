@@ -1546,6 +1546,19 @@ export function getCatalogModels(provider: string, alias?: string): Promise<Mode
 
 // ── Config sections + picker (mirrors the TUI flow) ─────────────────
 
+export function previewCatalogModels(
+  provider: string,
+  alias: string,
+  uri: string,
+  signal: AbortSignal,
+): Promise<ModelsResponse> {
+  return apiFetch<ModelsResponse>("/api/config/catalog/models", {
+    method: "POST",
+    body: JSON.stringify({ model_provider: provider, alias: alias || undefined, uri }),
+    signal,
+  });
+}
+
 export interface SectionInfo {
   /** Stable section key — matches `Section::as_path_prefix` in zeroclaw-runtime. */
   key: string;
@@ -1832,6 +1845,7 @@ export interface QuickstartFieldsRequest {
 
 export interface QuickstartFieldsResult {
   fields: QuickstartFieldDescriptor[];
+  supports_catalog_uri?: boolean;
 }
 
 export function quickstartFields(

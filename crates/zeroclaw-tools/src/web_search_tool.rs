@@ -235,6 +235,8 @@ pub struct WebSearchTool {
     serply_api_key_override: Option<Option<String>>,
     /// SearXNG instance base URL (e.g. `"https://searx.example.com"`).
     searxng_instance_url: Option<String>,
+    /// `[web_search] searxng_tls_ca_cert_path`: extra PEM CA roots for the SearXNG instance.
+    searxng_tls_ca_cert_path: Option<String>,
     max_results: usize,
     timeout_secs: u64,
     /// Path to `config.toml` for lazy re-read of keys at execution time.
@@ -272,6 +274,7 @@ impl WebSearchTool {
             anysearch_api_key_override: None,
             serply_api_key_override: None,
             searxng_instance_url: None,
+            searxng_tls_ca_cert_path: None,
             max_results: max_results.clamp(1, 10),
             timeout_secs: timeout_secs.max(1),
             config_path: PathBuf::new(),
@@ -315,6 +318,13 @@ impl WebSearchTool {
             .then(|| config.web_search.firecrawl_api_key.clone())
     }
 
+    /// Trust an extra PEM CA bundle for the SearXNG instance (`[web_search]
+    /// searxng_tls_ca_cert_path`). `None` keeps the built-in roots only.
+    pub fn with_searxng_tls_ca_cert_path(mut self, path: Option<String>) -> Self {
+        self.searxng_tls_ca_cert_path = path.filter(|p| !p.trim().is_empty());
+        self
+    }
+
     /// Carry the Keenable env override into the tool. The runtime factory
     /// passes `Self::keenable_api_key_override(config)`; without this call
     /// the tool resolves the key from `config.toml` on every request.
@@ -343,6 +353,7 @@ impl WebSearchTool {
             anysearch_api_key_override: None,
             serply_api_key_override: None,
             searxng_instance_url,
+            searxng_tls_ca_cert_path: None,
             max_results: max_results.clamp(1, 10),
             timeout_secs: timeout_secs.max(1),
             config_path,
@@ -2145,6 +2156,10 @@ impl WebSearchTool {
             .user_agent("ZeroClaw/1.0");
         let builder =
             zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search");
+        let builder = match self.searxng_tls_ca_cert_path.as_deref() {
+            Some(ca_path) => searxng_builder_with_ca(builder, base_url, ca_path)?,
+            None => builder,
+        };
         let client = builder.build()?;
 
         let response = client
@@ -2773,6 +2788,96 @@ impl Tool for WebSearchTool {
             error: None,
         })
     }
+}
+
+/// Upper bound for a SearXNG CA bundle, as for MCP server CAs.
+const MAX_SEARXNG_TLS_CA_BYTES: usize = 1024 * 1024;
+
+/// Add the `[web_search] searxng_tls_ca_cert_path` roots to a SearXNG client builder.
+///
+/// The CA is additive (built-in roots stay, chain and hostname checks stay on). A private CA
+/// only makes sense over TLS, so the instance URL must be `https://`, and a redirect to
+/// plaintext is refused rather than silently leaving TLS.
+fn searxng_builder_with_ca(
+    builder: reqwest::ClientBuilder,
+    base_url: &str,
+    ca_path: &str,
+) -> anyhow::Result<reqwest::ClientBuilder> {
+    let scheme_ok = reqwest::Url::parse(base_url)
+        .map(|url| url.scheme() == "https")
+        .unwrap_or(false);
+    if !scheme_ok {
+        anyhow::bail!(
+            "web_search: searxng_tls_ca_cert_path requires an https:// searxng_instance_url; refusing plaintext"
+        );
+    }
+    if !Path::new(ca_path).is_absolute() {
+        anyhow::bail!("web_search: searxng_tls_ca_cert_path must be absolute: `{ca_path}`");
+    }
+    let pem = read_searxng_ca_pem(ca_path)?;
+    let certificates = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+        anyhow::Error::msg(format!(
+            "web_search: invalid PEM CA bundle at `{ca_path}`: {e}"
+        ))
+    })?;
+    if certificates.is_empty() {
+        anyhow::bail!("web_search: CA bundle `{ca_path}` contained no certificates");
+    }
+    let mut builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error(std::io::Error::other("web_search: too many redirects"))
+        } else if attempt.url().scheme() == "https" {
+            attempt.follow()
+        } else {
+            attempt.error(std::io::Error::other(
+                "web_search: searxng_tls_ca_cert_path forbids redirecting to plaintext",
+            ))
+        }
+    }));
+    for certificate in certificates {
+        builder = builder.add_root_certificate(certificate);
+    }
+    Ok(builder)
+}
+
+/// Read the CA bundle through one handle: `O_NONBLOCK` so a FIFO swapped in at the path cannot
+/// park the thread, the file type checked on that handle, and the size capped while reading.
+fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| {
+        anyhow::Error::msg(format!(
+            "web_search: cannot read CA bundle at `{path}`: {e}"
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        anyhow::Error::msg(format!(
+            "web_search: cannot inspect CA bundle at `{path}`: {e}"
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("web_search: CA bundle path must name a regular file: `{path}`");
+    }
+    let mut pem = Vec::new();
+    file.take(MAX_SEARXNG_TLS_CA_BYTES as u64 + 1)
+        .read_to_end(&mut pem)
+        .map_err(|e| {
+            anyhow::Error::msg(format!(
+                "web_search: cannot read CA bundle at `{path}`: {e}"
+            ))
+        })?;
+    if pem.len() > MAX_SEARXNG_TLS_CA_BYTES {
+        anyhow::bail!(
+            "web_search: CA bundle at `{path}` exceeds the {MAX_SEARXNG_TLS_CA_BYTES}-byte limit"
+        );
+    }
+    Ok(pem)
 }
 
 #[cfg(test)]
@@ -3558,6 +3663,7 @@ mod tests {
             anysearch_api_key_override: None,
             serply_api_key_override: None,
             searxng_instance_url: Some("https://searx.example.com".to_string()),
+            searxng_tls_ca_cert_path: None,
             max_results: 5,
             timeout_secs: 15,
             config_path: PathBuf::new(),
@@ -7580,5 +7686,104 @@ mod tests {
         assert!(err.to_string().contains("http=307"), "{err}");
         // `expect(0)` on the target fails the test on drop if the POST was
         // replayed there.
+    }
+
+    // ── [web_search] searxng_tls_ca_cert_path ──────────────────
+
+    fn searxng_test_ca_file() -> tempfile::NamedTempFile {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["ZeroClaw SearXNG test CA".into()]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), cert.pem()).unwrap();
+        file
+    }
+
+    #[test]
+    fn searxng_ca_builds_client_for_https_instance() {
+        let ca = searxng_test_ca_file();
+        let builder = searxng_builder_with_ca(
+            reqwest::Client::builder(),
+            "https://192.0.2.10:8888",
+            ca.path().to_str().unwrap(),
+        )
+        .expect("a valid CA and an https URL must build");
+        assert!(builder.build().is_ok());
+    }
+
+    #[test]
+    fn searxng_ca_refuses_plaintext_instance() {
+        let ca = searxng_test_ca_file();
+        let err = searxng_builder_with_ca(
+            reqwest::Client::builder(),
+            "http://searx.internal",
+            ca.path().to_str().unwrap(),
+        )
+        .expect_err("plaintext instance with a CA must be refused");
+        assert!(err.to_string().contains("requires an https://"));
+    }
+
+    #[test]
+    fn searxng_ca_refuses_relative_path() {
+        let err = searxng_builder_with_ca(
+            reqwest::Client::builder(),
+            "https://searx.internal",
+            "certs/ca.pem",
+        )
+        .expect_err("relative CA path must be refused");
+        assert!(err.to_string().contains("must be absolute"));
+    }
+
+    #[test]
+    fn searxng_ca_refuses_empty_and_invalid_bundles() {
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        assert!(
+            searxng_builder_with_ca(
+                reqwest::Client::builder(),
+                "https://searx.internal",
+                empty.path().to_str().unwrap()
+            )
+            .is_err()
+        );
+        let junk = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(junk.path(), "not a certificate").unwrap();
+        assert!(
+            searxng_builder_with_ca(
+                reqwest::Client::builder(),
+                "https://searx.internal",
+                junk.path().to_str().unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn searxng_ca_refuses_directory_and_oversized_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_searxng_ca_pem(dir.path().to_str().unwrap())
+            .expect_err("a directory is not a CA bundle");
+        assert!(
+            err.to_string().contains("regular file") || err.to_string().contains("cannot read")
+        );
+        let big = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(big.path(), vec![b'A'; MAX_SEARXNG_TLS_CA_BYTES + 1]).unwrap();
+        let err = read_searxng_ca_pem(big.path().to_str().unwrap())
+            .expect_err("oversized bundle must be refused");
+        assert!(err.to_string().contains("limit"));
+    }
+
+    #[test]
+    fn with_searxng_tls_ca_cert_path_ignores_blank() {
+        let tool = WebSearchTool::new("searxng".into(), None, None, 5, 15)
+            .with_searxng_tls_ca_cert_path(Some("   ".into()));
+        assert!(tool.searxng_tls_ca_cert_path.is_none());
+        let tool = WebSearchTool::new("searxng".into(), None, None, 5, 15)
+            .with_searxng_tls_ca_cert_path(Some("/etc/ssl/private-ca.pem".into()));
+        assert_eq!(
+            tool.searxng_tls_ca_cert_path.as_deref(),
+            Some("/etc/ssl/private-ca.pem")
+        );
     }
 }

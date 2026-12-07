@@ -1139,6 +1139,17 @@ impl Memory for NativeMemoryBinding {
         actual.health_check().await
     }
 
+    async fn supersede_for_agent(
+        &self,
+        superseded_ids: &[String],
+        replacement: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<()> {
+        self.begin_operation()
+            .supersede_for_agent(superseded_ids, replacement, agent_id)
+            .await
+    }
+
     async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
         let actual = self.begin_operation();
         actual.supersede(superseded_ids, new_id).await
@@ -2744,6 +2755,7 @@ fn all_tools_with_runtime_on_thread(
                 root_config.secrets.encrypt,
             )
             .with_serply_api_key_override(serply_api_key_override(root_config))
+            .with_searxng_tls_ca_cert_path(root_config.web_search.searxng_tls_ca_cert_path.clone())
             // The loader applies `ZEROCLAW_web_search__keenable_api_key` in
             // memory only. Without handing it over, the tool would reread
             // `config.toml` and miss an env-only key, or send a stored key
@@ -3357,13 +3369,25 @@ fn all_tools_with_runtime_on_thread(
     // Unified forge operations tool, routes through the git channel via the
     // same late-bound channel map as the reaction tool. Resource/action grid
     // plus a raw catch-all over the channel's single forge_request transport.
-    register_tool!(
-        "git_forge",
-        Arc::new(GitForgeTool::new(
-            security.clone(),
-            Arc::clone(&reaction_handle)
-        ))
-    );
+    //
+    // A forge tool with no enabled git channel can only fail: registering it
+    // would advertise a callable tool whose every invocation errors, and under
+    // supervised autonomy the operator would be asked to approve a guaranteed
+    // failure.
+    if root_config
+        .channels
+        .git
+        .values()
+        .any(|channel| channel.enabled)
+    {
+        register_tool!(
+            "git_forge",
+            Arc::new(GitForgeTool::new(
+                security.clone(),
+                Arc::clone(&reaction_handle)
+            ))
+        );
+    }
 
     // Channel room-management tool — opt-in; owns its own late-bound channel map.
     let channel_room_tool_handle: PerToolChannelHandle = Arc::new(RwLock::new(HashMap::new()));
@@ -5907,6 +5931,76 @@ permissions = ["http_client"]
     }
 
     #[test]
+    fn git_forge_registers_only_when_a_git_channel_is_enabled() {
+        fn tool_names(git_enabled: bool) -> Vec<String> {
+            let tmp = TempDir::new().unwrap();
+            let security = Arc::new(SecurityPolicy::default());
+            let mem_cfg = MemoryConfig {
+                backend: "markdown".into(),
+                ..MemoryConfig::default()
+            };
+            let mem: Arc<dyn Memory> =
+                Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            let browser = BrowserConfig {
+                enabled: false,
+                allowed_domains: vec![],
+                session_name: None,
+                ..BrowserConfig::default()
+            };
+            let http = zeroclaw_config::schema::HttpRequestConfig::default();
+            // `root_config` is the snapshot tool registration reads; the
+            // channel gate must see the same one the runtime does.
+            let mut cfg = test_config(&tmp);
+            if git_enabled {
+                cfg.channels.git.insert(
+                    "work".into(),
+                    zeroclaw_config::schema::GitConfig {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            all_tools_with_runtime(
+                Arc::new(Config::default()),
+                &security,
+                &zeroclaw_config::schema::RiskProfileConfig::default(),
+                "test-agent",
+                Arc::new(NativeRuntime::new()),
+                mem,
+                None,
+                None,
+                &browser,
+                &http,
+                &zeroclaw_config::schema::WebFetchConfig::default(),
+                tmp.path(),
+                &HashMap::new(),
+                None,
+                &cfg,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("tool registry builds")
+            .tools
+            .into_iter()
+            .map(|tool| tool.name().to_string())
+            .collect()
+        }
+
+        assert!(
+            !tool_names(false).iter().any(|name| name == "git_forge"),
+            "a forge tool with no enabled git channel must not be advertised"
+        );
+        assert!(
+            tool_names(true).iter().any(|name| name == "git_forge"),
+            "an enabled git channel keeps the forge tool registered"
+        );
+    }
+
+    #[test]
     fn send_via_triggers_survive_production_registry_boxing() {
         // Regression: every arc in the registry is re-boxed as an
         // `ArcDelegatingTool`, which must forward `invocation_triggers()` —
@@ -5928,7 +6022,14 @@ permissions = ["http_client"]
             ..BrowserConfig::default()
         };
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
-        let cfg = test_config(&tmp);
+        let mut cfg = test_config(&tmp);
+        cfg.channels.email.insert(
+            "test".into(),
+            zeroclaw_config::scattered_types::EmailConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
 
         let tools = all_tools_with_runtime(
             Arc::new(Config::default()),
@@ -5959,7 +6060,7 @@ permissions = ["http_client"]
         let send_via = tools
             .iter()
             .find(|t| t.name() == "send_via")
-            .expect("send_via is always registered");
+            .expect("send_via is registered when an enabled channel exists");
         let triggers = send_via.invocation_triggers();
         assert!(
             triggers.iter().any(|t| t == "send this to"),
@@ -8413,6 +8514,15 @@ permissions = ["http_client"]
                 ..Default::default()
             },
         );
+        // Channel-routed tools are gated on an enabled channel that can
+        // service them, so the maximal config enables the git forge.
+        cfg.channels.git.insert(
+            "inventory".into(),
+            zeroclaw_config::schema::GitConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
         // `llm_task` needs a provider for the calling agent, and the agent's MCP
         // bundle grants the server that the stub registry below stands in for.
         cfg.providers
@@ -9089,6 +9199,19 @@ mod native_memory_binding_tests {
             true
         }
 
+        async fn supersede_for_agent(
+            &self,
+            ids: &[String],
+            replacement: &str,
+            agent_id: &str,
+        ) -> anyhow::Result<()> {
+            assert_eq!(ids, &["old"]);
+            assert_eq!(replacement, "new");
+            assert_eq!(agent_id, "owner");
+            self.calls.lock().push("supersede_for_agent");
+            Ok(())
+        }
+
         async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
             assert_eq!(superseded_ids[0], "sentinel");
             assert_eq!(new_id, "sentinel");
@@ -9439,6 +9562,10 @@ mod native_memory_binding_tests {
         assert_eq!(binding.count().await.unwrap(), 7);
         assert!(binding.health_check().await);
         binding
+            .supersede_for_agent(&["old".to_owned()], "new", "owner")
+            .await
+            .unwrap();
+        binding
             .supersede(&["sentinel".to_owned()], "sentinel")
             .await
             .unwrap();
@@ -9575,6 +9702,7 @@ mod native_memory_binding_tests {
                 "count_agent",
                 "count",
                 "health_check",
+                "supersede_for_agent",
                 "supersede",
                 "store_procedural",
                 "count_in_scope",
