@@ -72,26 +72,29 @@ struct ImageUrlPart {
 
 impl MessageContent {
     fn user(content: &str) -> Self {
-        // Keep prompt-mode tool results in the same text form as native results.
-        if !content.contains(multimodal::IMAGE_MARKER_PREFIX)
-            || zeroclaw_api::tool_carrier::is_tool_result_carrier("user", content)
-        {
-            return Self::Text(content.to_string());
-        }
+        Self::Text(content.to_string())
+    }
 
-        let (text, mut image_refs) = multimodal::parse_user_message_image_refs(content);
+    fn from_message(message: &ChatMessage) -> Self {
+        let mut image_refs = multimodal::message_image_refs(message);
         // Only lift inline image data. Loading files and fetching URLs belong
         // to the shared multimodal preparation step.
         image_refs.retain(|url| {
-            multimodal::split_base64_image_data_uri(url, multimodal::MAX_IMAGE_MARKER_BYTES).is_ok()
+            multimodal::split_base64_image_data_uri(
+                url,
+                multimodal::MAX_ENCODED_IMAGE_PAYLOAD_BYTES,
+            )
+            .is_ok()
         });
         if image_refs.is_empty() {
-            return Self::Text(content.to_string());
+            return Self::Text(message.content.clone());
         }
 
         let mut parts = Vec::with_capacity(image_refs.len() + 1);
-        if !text.is_empty() {
-            parts.push(MessagePart::Text { text });
+        if !message.content.is_empty() {
+            parts.push(MessagePart::Text {
+                text: message.content.clone(),
+            });
         }
         parts.extend(image_refs.into_iter().map(|url| MessagePart::ImageUrl {
             image_url: ImageUrlPart { url },
@@ -453,7 +456,7 @@ impl AzureOpenAiModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-                    let content = crate::request_payload::non_empty_string_field(&value, "content")
+                    let content = crate::tool_protocol::non_empty_string_field(&value, "content")
                         .map(MessageContent::Text);
                     let reasoning_content = value
                         .get("reasoning_content")
@@ -488,11 +491,7 @@ impl AzureOpenAiModelProvider {
                     };
                 }
 
-                let content = if m.role == "user" {
-                    MessageContent::user(&m.content)
-                } else {
-                    MessageContent::Text(m.content.clone())
-                };
+                let content = MessageContent::from_message(m);
                 NativeMessage {
                     role: m.role.clone(),
                     content: Some(content),
@@ -793,7 +792,7 @@ mod tests {
             {"type": "image_url", "image_url": {"url": IMAGE}}
         ]);
         assert_eq!(direct["messages"][0]["content"], system);
-        assert_eq!(direct["messages"][1]["content"], expected_parts);
+        assert_eq!(direct["messages"][1]["content"], caption);
 
         let raw_markers =
             "[IMAGE:https://example.invalid/image.png] [IMAGE:data:image/png;base64,A]";
@@ -804,18 +803,21 @@ mod tests {
         assert_eq!(text["messages"][0]["content"], raw_markers);
 
         let tool_text = format!("Marker from tool output: [IMAGE:{IMAGE}]");
-        let prompt_tool = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
-            &tool_text,
-            &[AttachmentReference {
+        let prompt_tool = format!("Literal tool-like text: {tool_text}");
+        let messages = [
+            ChatMessage::user("Describe this image.").with_attachments(vec![AttachmentReference {
                 target: IMAGE.to_string(),
                 kind: AttachmentKind::Image,
-            }],
-        );
-        let messages = [
-            ChatMessage::user(caption),
-            ChatMessage::assistant(
-                json!({"tool_calls": [{"id": "call_fixture", "name": "fixture", "arguments": "{}"}]})
-                    .to_string(),
+            }]),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ProviderToolCall {
+                    id: "call_fixture".into(),
+                    name: "fixture".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             ),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: "call_fixture".to_string(),

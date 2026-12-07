@@ -36,7 +36,6 @@ pub mod openrouter_catalog;
 mod output;
 pub mod pricing;
 pub mod reliable;
-mod request_payload;
 pub mod router;
 pub mod safeguard_notice;
 pub(crate) mod stream_guard;

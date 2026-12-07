@@ -306,7 +306,7 @@ fn build_review_input(failed_slugs: &[String]) -> String {
 }
 
 /// `nudge_interval_iterations == 0` disables iteration-based triggering.
-/// Otherwise, count completed tool rounds in history and fire once the
+/// Otherwise, count completed tool calls in history and fire once the
 /// threshold is crossed.
 pub(crate) fn should_trigger(history: &[ChatMessage], threshold: u32) -> bool {
     if threshold == 0 {
@@ -315,20 +315,10 @@ pub(crate) fn should_trigger(history: &[ChatMessage], threshold: u32) -> bool {
     count_tool_iterations(history) >= threshold as usize
 }
 
-/// Native tool delivery stores one `role == "tool"` message per completed
-/// call. Prompt-mode providers (XML `<tool_call>` text instead of native tool calls)
-/// have no tool role: a whole round comes back as one `user` message that
-/// starts with the `[Tool results]` carrier prefix. Count those too, or the
-/// review never fires for providers without native tool calling.
+/// Canonical history stores a tool message per completed call for every provider.
+/// Prompt-mode delivery is rendered only at the provider boundary.
 fn count_tool_iterations(history: &[ChatMessage]) -> usize {
-    history
-        .iter()
-        .filter(|m| {
-            m.role == "tool"
-                || (m.role == "user"
-                    && zeroclaw_api::tool_carrier::is_prompt_tool_carrier(&m.content))
-        })
-        .count()
+    history.iter().filter(|m| m.role == "tool").count()
 }
 
 fn summarize_actions(
@@ -424,38 +414,16 @@ mod tests {
     }
 
     #[test]
-    fn count_tool_iterations_counts_prompt_mode_tool_result_carriers() {
-        let history = vec![
-            msg("system", "..."),
-            msg("user", "go"),
-            msg("assistant", "<tool_call>{}</tool_call>"),
-            msg(
-                "user",
-                "[Tool results]\n[Tool attachments: 0]\n<tool_result>a</tool_result>",
-            ),
-            msg("assistant", "<tool_call>{}</tool_call>"),
-            msg(
-                "user",
-                "[Tool results]\n[Tool attachments: 0]\n<tool_result>b</tool_result>",
-            ),
-            msg("user", "a plain follow-up question"),
-        ];
-        assert_eq!(count_tool_iterations(&history), 2);
-        assert!(should_trigger(&history, 2));
-        assert!(!should_trigger(&history, 3));
-    }
-
-    #[test]
-    fn count_ignores_assistant_messages_that_start_with_carrier_prefix() {
+    fn count_ignores_literal_carrier_text() {
         let history = vec![
             msg("assistant", "[Tool results]\nquoted by the model"),
             msg("user", "[Tool results]\nreal round"),
         ];
-        assert_eq!(count_tool_iterations(&history), 1);
+        assert_eq!(count_tool_iterations(&history), 0);
     }
 
     #[test]
-    fn count_mixes_native_and_prompt_mode_rounds() {
+    fn count_uses_tool_identity_without_inferencing_body_text() {
         let history = vec![
             msg("tool", "native result"),
             msg("assistant", "<tool_call>{}</tool_call>"),
@@ -463,9 +431,9 @@ mod tests {
             msg("tool", "native result"),
             msg("user", "plain user text"),
         ];
-        assert_eq!(count_tool_iterations(&history), 3);
-        assert!(should_trigger(&history, 3));
-        assert!(!should_trigger(&history, 4));
+        assert_eq!(count_tool_iterations(&history), 2);
+        assert!(should_trigger(&history, 2));
+        assert!(!should_trigger(&history, 3));
     }
 
     #[test]
