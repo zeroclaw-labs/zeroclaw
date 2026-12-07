@@ -156,6 +156,33 @@ pub(crate) fn add_trim_to_done(display: &ContextDisplay, done: &mut serde_json::
     }
 }
 
+/// The `approval_request` frame. `arguments` is present only when the
+/// approval channel attached redacted arguments; clients that predate it
+/// read `arguments_summary` as before. Clients must render `arguments` as
+/// text, never as markup: the values can hold untrusted content the model
+/// copied in.
+fn approval_request_frame(
+    request_id: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    arguments: Option<serde_json::Value>,
+    timeout_secs: u64,
+    allow_always: bool,
+) -> serde_json::Value {
+    let mut frame = serde_json::json!({
+        "type": "approval_request",
+        "request_id": request_id,
+        "tool": tool_name,
+        "arguments_summary": arguments_summary,
+        "timeout_secs": timeout_secs,
+        "allow_always": allow_always,
+    });
+    if let (Some(arguments), Some(map)) = (arguments, frame.as_object_mut()) {
+        map.insert("arguments".to_string(), arguments);
+    }
+    frame
+}
+
 fn gateway_steering_input(content: String) -> SteeringInput {
     SteeringInput::new(content).with_ingress(IngressContext {
         message_id: None,
@@ -1505,25 +1532,24 @@ async fn handle_socket(
 
             approval_event = approval_event_rx.recv() => {
                 let Some(event) = approval_event else { break };
-                // Forward the runtime-produced summary without inspecting or
-                // reconstructing it from the raw argument object.
+                // Forward the runtime-produced summary and redacted arguments
+                // as built by the approval channel; nothing is reconstructed
+                // here from the raw argument object.
                 let frame = match event {
                     zeroclaw_api::agent::TurnEvent::ApprovalRequest {
                         request_id,
                         tool_name,
                         arguments_summary,
+                        arguments,
                         timeout_secs,
-                    } => serde_json::json!({
-                        "type": "approval_request",
-                        "request_id": request_id,
-                        "tool": tool_name,
-                        "arguments_summary": arguments_summary,
-                        "timeout_secs": timeout_secs,
-                        "allow_always": crate::ws_approval::allow_always(
-                            &pending_approvals,
-                            &request_id,
-                        ),
-                    }),
+                    } => approval_request_frame(
+                        &request_id,
+                        &tool_name,
+                        &arguments_summary,
+                        arguments,
+                        timeout_secs,
+                        crate::ws_approval::allow_always(&pending_approvals, &request_id),
+                    ),
                     other => {
                         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"kind": format!("{:?}", other)})), "non-ApprovalRequest event leaked into approval channel");
                         continue;
@@ -2519,6 +2545,7 @@ async fn process_chat_message(
                                     request_id,
                                     tool_name,
                                     arguments_summary,
+                                    arguments,
                                     timeout_secs,
                                 } = event {
                                     if client_gone {
@@ -2528,17 +2555,14 @@ async fn process_chat_message(
                                         drop(pending_approvals.lock().remove(&request_id));
                                         continue;
                                     }
-                                    let frame = serde_json::json!({
-                                        "type": "approval_request",
-                                        "request_id": request_id,
-                                        "tool": tool_name,
-                                        "arguments_summary": arguments_summary,
-                                        "timeout_secs": timeout_secs,
-                                        "allow_always": crate::ws_approval::allow_always(
-                                            pending_approvals,
-                                            &request_id,
-                                        ),
-                                    });
+                                    let frame = approval_request_frame(
+                                        &request_id,
+                                        &tool_name,
+                                        &arguments_summary,
+                                        arguments,
+                                        timeout_secs,
+                                        crate::ws_approval::allow_always(pending_approvals, &request_id),
+                                    );
                                     send_to_viewer!(Message::Text(frame.to_string().into()));
                                 }
                             }
@@ -2577,23 +2601,21 @@ async fn process_chat_message(
                                         request_id,
                                         tool_name,
                                         arguments_summary,
+                                        arguments,
                                         timeout_secs,
                                     } => {
                                         if client_gone {
                                             drop(pending_approvals.lock().remove(&request_id));
                                             continue;
                                         }
-                                        serde_json::json!({
-                                            "type": "approval_request",
-                                            "request_id": request_id,
-                                            "tool": tool_name,
-                                            "arguments_summary": arguments_summary,
-                                            "timeout_secs": timeout_secs,
-                                            "allow_always": crate::ws_approval::allow_always(
-                                                pending_approvals,
-                                                &request_id,
-                                            ),
-                                        })
+                                        approval_request_frame(
+                                            &request_id,
+                                            &tool_name,
+                                            &arguments_summary,
+                                            arguments,
+                                            timeout_secs,
+                                            crate::ws_approval::allow_always(pending_approvals, &request_id),
+                                        )
                                     }
                                     TurnEvent::HistoryTrimmed {
                                         dropped_messages,
@@ -3152,6 +3174,28 @@ mod tests {
         .await;
         assert!(!result.success);
         assert!(backend.list_session_prompts("gw-owner").unwrap().is_empty());
+    }
+
+    #[test]
+    fn approval_request_frame_adds_arguments_only_when_present() {
+        let with = approval_request_frame(
+            "r1",
+            "outbound__site_change",
+            "steps: …",
+            Some(serde_json::json!({"steps": ["a", "b"]})),
+            30,
+            true,
+        );
+        assert_eq!(with["type"], "approval_request");
+        assert_eq!(with["arguments_summary"], "steps: …");
+        assert_eq!(with["allow_always"], true);
+        assert_eq!(with["arguments"]["steps"], serde_json::json!(["a", "b"]));
+
+        let without = approval_request_frame("r2", "file_write", "path: a", None, 30, false);
+        assert!(without.get("arguments").is_none());
+        assert_eq!(without["tool"], "file_write");
+        assert_eq!(without["timeout_secs"], 30);
+        assert_eq!(without["allow_always"], false);
     }
 
     #[test]
@@ -4913,6 +4957,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let approval = next_frame_of(&mut client, "approval_request").await;
         assert_eq!(approval["tool"], "session_prompt_set");
         assert_eq!(approval["allow_always"], false);
+        assert!(approval.get("arguments").is_none());
         assert!(approval.to_string().contains(APPROVED));
         send_raw(
             &mut client,
