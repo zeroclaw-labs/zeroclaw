@@ -497,8 +497,14 @@ impl LeakDetector {
         patterns: &mut Vec<String>,
         redactions: &mut Vec<Redaction>,
     ) {
-        // Entropy threshold scales with sensitivity: at 0.7 this is ~4.37.
-        let entropy_threshold = 3.5 + self.sensitivity * 1.25;
+        // Higher sensitivity lowers the entropy threshold (more aggressive detection),
+        // keeping the default sensitivity (0.7) at ~4.375 bits/char so slugged paths
+        // remain clean while 1.0 tightens to 4.0 and 0.0 relaxes to 5.25:
+        //   - sensitivity = 1.0 -> 4.000 bits/char
+        //   - sensitivity = 0.7 -> 4.375 bits/char
+        //   - sensitivity = 0.3 -> 4.875 bits/char
+        //   - sensitivity = 0.0 -> 5.250 bits/char
+        let entropy_threshold = 5.25 - self.sensitivity * 1.25;
 
         static URL_PATTERN: OnceLock<Regex> = OnceLock::new();
         let url_re = URL_PATTERN
@@ -1030,7 +1036,7 @@ MIIEowIBAAKCAQEA0ZPr5JeyVDonXsKhfq...
     #[test]
     fn low_sensitivity_raises_entropy_threshold() {
         let detector = LeakDetector::with_sensitivity(0.3);
-        // At low sensitivity the entropy threshold is higher (3.5 + 0.3*1.25 = 3.875).
+        // At low sensitivity (0.3) the entropy threshold is higher (5.25 - 0.3*1.25 = 4.875).
         // A repetitive mixed token has low entropy and should not be flagged.
         let content = "token found: ab12ab12ab12ab12ab12ab12ab12ab12";
         let result = detector.scan(content);
