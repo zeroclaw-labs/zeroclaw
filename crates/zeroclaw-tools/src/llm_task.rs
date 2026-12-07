@@ -622,6 +622,7 @@ mod tests {
     // and is never contended from within the same task.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    #[serial_test::serial(qwen_oauth_endpoint)]
     async fn llm_task_oauth_refresh_token_construction_is_async_safe() {
         use std::collections::HashMap;
         use wiremock::matchers::{method, path};
@@ -761,6 +762,7 @@ mod tests {
     // and is never contended from within the same task.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    #[serial_test::serial(qwen_oauth_endpoint)]
     async fn llm_task_oauth_refresh_token_failure_surfaced_normally() {
         use std::collections::HashMap;
         use wiremock::matchers::{method, path};
