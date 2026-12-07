@@ -7964,7 +7964,6 @@ mod tests {
                     .push(tool_message.content.clone());
                 return Ok(ChatResponse {
                     text: Some("done".to_string()),
-                    output_blocks: Vec::new(),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
