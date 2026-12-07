@@ -313,6 +313,8 @@ pub enum GoalPauseReason {
     PendingToolApproval,
     /// A tool-output loop stopped after its paired work was checkpointed.
     IdenticalToolOutput,
+    /// The host's parent-turn deadline stopped admission and its work settled cleanly.
+    TurnTimeout,
     /// The daemon stopped before the goal could finish and restart recovery
     /// chose not to auto-continue it.
     #[serde(rename = "daemon_restarted", alias = "daemon_restart")]
@@ -772,6 +774,7 @@ mod tests {
             GoalPauseReason::ContextWindow,
             GoalPauseReason::PendingToolApproval,
             GoalPauseReason::IdenticalToolOutput,
+            GoalPauseReason::TurnTimeout,
             GoalPauseReason::DaemonRestart,
         ];
         for reason in reasons {
@@ -787,6 +790,7 @@ mod tests {
                 GoalPauseReason::ContextWindow => "context_window",
                 GoalPauseReason::PendingToolApproval => "pending_tool_approval",
                 GoalPauseReason::IdenticalToolOutput => "identical_tool_output",
+                GoalPauseReason::TurnTimeout => "turn_timeout",
                 GoalPauseReason::DaemonRestart => "daemon_restarted",
             };
             let serialized = serde_json::to_string(&reason).unwrap();

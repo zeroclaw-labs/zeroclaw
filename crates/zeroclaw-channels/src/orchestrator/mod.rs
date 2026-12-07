@@ -12328,6 +12328,7 @@ fn render_goal_projection(projection: &zeroclaw_goal::GoalStatusProjection) -> S
                 GoalPauseReason::ContextWindow => "goal-mode-pause-reason-context-window",
                 GoalPauseReason::PendingToolApproval => "goal-mode-pause-reason-tool-approval",
                 GoalPauseReason::IdenticalToolOutput => "goal-mode-pause-reason-tool-repetition",
+                GoalPauseReason::TurnTimeout => "goal-mode-pause-reason-turn-timeout",
             })
         })
         .unwrap_or_else(|| channel_runtime_cli_string("goal-mode-none"));

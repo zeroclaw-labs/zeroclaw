@@ -242,10 +242,14 @@ pub(crate) async fn finish_after_max_iterations(
         deadline: step_deadline,
         cancellation_token,
         foreground_token: None,
+        foreground_deadline: None,
+        foreground_root: false,
     }
     .with_foreground(foreground.as_ref());
     let summary_timeout_stop = || {
-        let detail = if step_deadline.is_some() && control.deadline == step_deadline {
+        let detail = if step_deadline.is_some()
+            && (control.foreground_root || control.effective_deadline() == step_deadline)
+        {
             format!("Final summary LLM call timed out after {step_secs}s (step_timeout_secs)")
         } else {
             "Final summary LLM call timed out at the Goal foreground deadline".to_owned()

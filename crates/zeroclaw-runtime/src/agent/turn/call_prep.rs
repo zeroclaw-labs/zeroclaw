@@ -628,6 +628,7 @@ mod tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: Some(on_delta),
             event_tx: None,
             hooks: None,

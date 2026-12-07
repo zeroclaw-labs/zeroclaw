@@ -355,7 +355,7 @@ pub(super) async fn call_provider_with_live_reply(
                             original_request,
                             active_dispatch_model,
                             ctx.temperature,
-                            ctx.cancellation_token,
+                            ctx.dispatch_cancellation_token(),
                             ctx.on_delta,
                             ctx.event_tx,
                             ctx.strict_tool_parsing,
@@ -555,7 +555,7 @@ pub(super) async fn call_provider_with_live_reply(
                                 let recovery_result = if recover_images {
                                     zeroclaw_providers::compatible::scope_exact_request_replay(
                                         async {
-                                            if let Some(token) = ctx.cancellation_token {
+                                            if let Some(token) = ctx.dispatch_cancellation_token() {
                                                 tokio::select! {
                                                     biased;
                                                     () = token.cancelled() => Err(ToolLoopCancelled.into()),
@@ -567,7 +567,7 @@ pub(super) async fn call_provider_with_live_reply(
                                         },
                                     )
                                     .await
-                                } else if let Some(token) = ctx.cancellation_token {
+                                } else if let Some(token) = ctx.dispatch_cancellation_token() {
                                     tokio::select! {
                                         biased;
                                         () = token.cancelled() => Err(ToolLoopCancelled.into()),
@@ -675,7 +675,7 @@ pub(super) async fn call_provider_with_live_reply(
         let result = match ctx.pacing.step_timeout_secs {
             Some(step_secs) if step_secs > 0 => {
                 let step_timeout = Duration::from_secs(step_secs);
-                if let Some(token) = ctx.cancellation_token {
+                if let Some(token) = ctx.dispatch_cancellation_token() {
                     tokio::select! {
                         biased;
                         result = tokio::time::timeout(step_timeout, chat_future) => {
@@ -694,7 +694,7 @@ pub(super) async fn call_provider_with_live_reply(
                 }
             }
             _ => {
-                if let Some(token) = ctx.cancellation_token {
+                if let Some(token) = ctx.dispatch_cancellation_token() {
                     tokio::select! {
                         biased;
                         result = chat_future => result,
@@ -826,6 +826,7 @@ mod payload_capture_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta,
             event_tx: None,
             hooks: None,
@@ -1436,6 +1437,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -2396,6 +2398,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: Some(&token),
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: Some(&event_tx),
             hooks: None,
@@ -2512,6 +2515,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -2575,6 +2579,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: Some(&event_tx),
             hooks: None,
@@ -2719,6 +2724,7 @@ mod streaming_fallback_tests {
                 channel_name: "test",
                 channel_reply_target: None,
                 cancellation_token: None,
+                dispatch_drains_goal_root_stop: false,
                 on_delta: None,
                 event_tx: None,
                 hooks: None,
@@ -2939,6 +2945,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -3052,6 +3059,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -3131,6 +3139,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: Some(&cancellation),
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -3211,6 +3220,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -4002,6 +4012,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -4116,6 +4127,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -4383,6 +4395,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,
@@ -4468,6 +4481,7 @@ mod streaming_fallback_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: None,
             hooks: None,

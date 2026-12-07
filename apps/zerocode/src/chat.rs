@@ -162,6 +162,7 @@ fn goal_projection_message(projection: &crate::wire::GoalStatusProjection) -> St
             "context_window" => crate::i18n::t("zc-goal-pause-reason-context-window"),
             "pending_tool_approval" => crate::i18n::t("zc-goal-pause-reason-tool-approval"),
             "identical_tool_output" => crate::i18n::t("zc-goal-pause-reason-tool-repetition"),
+            "turn_timeout" => crate::i18n::t("zc-goal-pause-reason-turn-timeout"),
             _ => crate::i18n::t("zc-goal-value-unknown"),
         })
         .unwrap_or_else(|| crate::i18n::t("zc-goal-value-none"));
@@ -3397,6 +3398,7 @@ impl Chat {
                     Some("context_window") => "zc-goal-paused-context-window",
                     Some("pending_tool_approval") => "zc-goal-paused-tool-approval",
                     Some("identical_tool_output") => "zc-goal-paused-tool-repetition",
+                    Some("turn_timeout") => "zc-goal-paused-turn-timeout",
                     _ => "zc-goal-paused-blocked",
                 };
                 state
@@ -28812,9 +28814,11 @@ mod tests {
             "zc-goal-pause-reason-context-window",
             "zc-goal-pause-reason-tool-approval",
             "zc-goal-pause-reason-tool-repetition",
+            "zc-goal-pause-reason-turn-timeout",
             "zc-goal-paused-context-window",
             "zc-goal-paused-tool-approval",
             "zc-goal-paused-tool-repetition",
+            "zc-goal-paused-turn-timeout",
             "zc-goal-value-unknown",
         ] {
             let value = crate::i18n::t(key);
@@ -29800,6 +29804,7 @@ mod tests {
             ("context_window", "zc-goal-paused-context-window"),
             ("pending_tool_approval", "zc-goal-paused-tool-approval"),
             ("identical_tool_output", "zc-goal-paused-tool-repetition"),
+            ("turn_timeout", "zc-goal-paused-turn-timeout"),
         ] {
             let error = "turn failed: fixture local stop";
             chat.rpc.push_notification_for_test(

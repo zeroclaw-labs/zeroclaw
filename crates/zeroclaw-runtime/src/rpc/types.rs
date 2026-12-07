@@ -125,6 +125,7 @@ pub(crate) fn goal_pause_reason_wire(
         GoalPauseReason::ContextWindow => GoalPauseReasonWire::ContextWindow,
         GoalPauseReason::PendingToolApproval => GoalPauseReasonWire::PendingToolApproval,
         GoalPauseReason::IdenticalToolOutput => GoalPauseReasonWire::IdenticalToolOutput,
+        GoalPauseReason::TurnTimeout => GoalPauseReasonWire::TurnTimeout,
     }
 }
 

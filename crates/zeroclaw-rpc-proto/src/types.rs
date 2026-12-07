@@ -443,6 +443,7 @@ rpc_type! {
         ContextWindow,
         PendingToolApproval,
         IdenticalToolOutput,
+        TurnTimeout,
         #[serde(rename = "daemon_restarted", alias = "daemon_restart")]
         DaemonRestart,
     }

@@ -103,8 +103,9 @@ never justify cancelling the underlying admitted operation to manufacture
 settlement. Ordinary client EOF is neither an external stop nor disposal.
 
 A locally oversized provider request, a repeated tool call still awaiting
-approval, or a repeated tool-output safeguard can stop a parent turn without
-terminating its Goal. Matrix and ZeroCode checkpoint completed paired tool
+approval, a repeated tool-output safeguard, or the Matrix parent-turn time
+limit can stop a parent turn without terminating its Goal. The Goal hosts
+checkpoint completed paired tool
 rounds in the original session before committing the pause. The Goal keeps its
 usage and requires an explicit authorized resume. An incomplete checkpoint,
 unsettled accounting, or an unpaired tool batch does not permit this pause.
@@ -303,13 +304,20 @@ still follow the normal failure paths.
   unpaired-tool-results failure when the interrupted calls have no recorded
   results. The loop-detection note retains its ordinary effect after the final
   Goal delimiter within that parent turn; it is not carried into the next turn.
-- A Matrix Goal parent turn uses the ordinary channel message timeout
-  (`channels.message_timeout_secs`, scaled as for ordinary turns) for each
-  parent-turn attempt. A model switch starts a fresh attempt timer. On expiry,
-  the ordinary timeout message appears once, followed by the existing
-  `parent_operation_failed` failure, or `goal_tool_pairing_incomplete` when
-  an executing tool was interrupted. ZeroCode Goal parent turns have no wall
-  clock limit, like ordinary ZeroCode turns.
+- A Matrix Goal parent turn uses the ordinary scaled channel message timeout
+  (`channels.message_timeout_secs`). Model switches keep the same deadline.
+  On expiry, no new work is admitted and any running ordinary tool is
+  interrupted and paired with an interruption result. Dispatched parent model
+  requests, including their retries and fallback, drain so their usage can
+  settle. Non-streaming calls still honor their provider and step timeouts;
+  streams retain their provider timeouts (typically idle timeouts), without a
+  separate step timeout. A final answer received during
+  that drain is used normally. Otherwise, a clean stop shows the ordinary
+  timeout once and pauses as `turn_timeout` after saving paired work and
+  confirming complete accounting. An authorized `/goal resume` is required.
+  Independent provider, step or child failures and incomplete settlement still
+  fail closed. ZeroCode Goal parent turns have no wall-clock limit, like
+  ordinary ZeroCode turns.
 - Goal parent turns use their surface's ordinary tool exclusions and configured
   execution-tree iteration limit. Each parent turn receives a fresh budget;
   the verifier has no execution-tree budget. Matrix derives ingress

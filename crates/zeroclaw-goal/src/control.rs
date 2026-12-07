@@ -534,9 +534,9 @@ pub struct GoalParentTurnResult {
     working_history: Vec<ChatMessage>,
 }
 
-/// A local stop produced at an Agent boundary that did not abandon a live
-/// model request or an unpaired tool batch. The enclosing Goal must still
-/// persist the checkpoint and settle accounting before it can pause.
+/// A local stop produced at an Agent boundary without abandoning an admitted
+/// model request. The enclosing Goal must still validate tool pairing, persist
+/// the checkpoint and settle accounting before it can pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalLocalStopKind {
     /// The next provider request did not fit before dispatch.
@@ -545,6 +545,9 @@ pub enum GoalLocalStopKind {
     PendingToolApproval,
     /// The existing identical-output safeguard stopped a completed tool round.
     IdenticalToolOutput,
+    /// The host's parent deadline closed admission; dispatched requests drained
+    /// and any interrupted ordinary tool was paired with its interruption result.
+    TurnTimeout,
 }
 
 impl GoalLocalStopKind {
@@ -554,6 +557,7 @@ impl GoalLocalStopKind {
             Self::ContextWindow => GoalPauseReason::ContextWindow,
             Self::PendingToolApproval => GoalPauseReason::PendingToolApproval,
             Self::IdenticalToolOutput => GoalPauseReason::IdenticalToolOutput,
+            Self::TurnTimeout => GoalPauseReason::TurnTimeout,
         }
     }
 }

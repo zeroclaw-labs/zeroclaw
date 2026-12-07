@@ -474,6 +474,11 @@ async fn execute_one_tool_with_provenance(
     };
     let possible_child = participating && tool.may_invoke_agent_child(&call_arguments);
     let execute = async {
+        // Event delivery above can suspend: recheck at the actual invocation,
+        // including for child-capable tools that must not be dropped once started.
+        if crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed() {
+            return Err(ToolExecutionCancelled.into());
+        }
         let call = tool.execute_with_context(call_arguments.clone(), &context);
         if possible_child {
             context.scope_only(call).await
@@ -817,7 +822,9 @@ pub(crate) async fn execute_tools_sequential(
     let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(tool_calls.len());
 
     for call in tool_calls {
-        if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
+        if cancellation_token.is_some_and(CancellationToken::is_cancelled)
+            || crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed()
+        {
             break;
         }
         // Re-derive the active SOP step's tool scope against the CURRENT

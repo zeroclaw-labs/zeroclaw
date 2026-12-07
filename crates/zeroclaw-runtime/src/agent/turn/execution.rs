@@ -82,9 +82,14 @@ fn extend_rejected_summaries(out: &mut Vec<SettledAttemptSummary>, attempts: &[A
 /// preparation and its provider call. No new timeout budget is introduced.
 #[derive(Clone, Copy)]
 pub(super) struct ModelQueryControl<'a> {
+    /// The caller's bound applies before and after dispatch.
     pub deadline: Option<Instant>,
+    /// External cancellation from the caller, not the Goal lifetime.
     pub cancellation_token: Option<&'a CancellationToken>,
+    /// Foreground lifetime inherited from the Goal host or child.
     pub foreground_token: Option<&'a CancellationToken>,
+    pub foreground_deadline: Option<Instant>,
+    pub foreground_root: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,26 +115,43 @@ impl<'a> ModelQueryControl<'a> {
         foreground: Option<&'a crate::goal_accounting::GoalForegroundContext>,
     ) -> Self {
         if let Some(foreground) = foreground {
-            if let Some(deadline) = foreground.deadline() {
-                self.deadline = Some(self.deadline.map_or(deadline, |local| local.min(deadline)));
-            }
             self.foreground_token = Some(foreground.token());
+            self.foreground_deadline = foreground.deadline();
+            self.foreground_root = foreground.depth() == 0;
         }
         self
     }
 
+    pub(super) fn effective_deadline(self) -> Option<Instant> {
+        match (self.deadline, self.foreground_deadline) {
+            (Some(caller), Some(foreground)) => Some(caller.min(foreground)),
+            (caller, foreground) => caller.or(foreground),
+        }
+    }
+
+    fn foreground_expiry(self) -> ModelQueryInterruption {
+        if self.foreground_root {
+            ModelQueryInterruption::Cancelled
+        } else {
+            ModelQueryInterruption::TimedOut
+        }
+    }
+
     fn current(self) -> Option<ModelQueryInterruption> {
+        let now = Instant::now();
         if [self.cancellation_token, self.foreground_token]
             .into_iter()
             .flatten()
             .any(CancellationToken::is_cancelled)
         {
             Some(ModelQueryInterruption::Cancelled)
-        } else if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        } else if self.deadline.is_some_and(|deadline| now >= deadline) {
             Some(ModelQueryInterruption::TimedOut)
+        } else if self
+            .foreground_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            Some(self.foreground_expiry())
         } else {
             None
         }
@@ -153,7 +175,18 @@ impl<'a> ModelQueryControl<'a> {
             () = cancelled(self.cancellation_token) => ModelQueryInterruption::Cancelled,
             () = cancelled(self.foreground_token) => ModelQueryInterruption::Cancelled,
             () = expired(self.deadline) => ModelQueryInterruption::TimedOut,
+            () = expired(self.foreground_deadline) => self.foreground_expiry(),
         }
+    }
+
+    async fn dispatched_interruption(mut self) -> ModelQueryInterruption {
+        // A Goal parent deadline closes admission; it must not drop a
+        // dispatched query before its final usage can be accounted for.
+        if self.foreground_root {
+            self.foreground_token = None;
+            self.foreground_deadline = None;
+        }
+        self.interrupted().await
     }
 }
 
@@ -170,6 +203,8 @@ impl ResolvedModelAccess<'_> {
                 deadline: None,
                 cancellation_token: None,
                 foreground_token: None,
+                foreground_deadline: None,
+                foreground_root: false,
             },
         )
         .await
@@ -280,7 +315,7 @@ impl ResolvedModelAccess<'_> {
             tokio::pin!(provider_future);
             tokio::select! {
                 biased;
-                interruption = control.interrupted() => {
+                interruption = control.dispatched_interruption() => {
                     drop(dispatch_start.take());
                     Err(interruption)
                 },
@@ -644,6 +679,108 @@ mod run_model_query_tests {
         }
     }
 
+    struct CancelAtDispatchProvider(tokio_util::sync::CancellationToken);
+
+    impl Attributable for CancelAtDispatchProvider {
+        fn role(&self) -> Role {
+            UsageProvider.role()
+        }
+
+        fn alias(&self) -> &str {
+            "deadline-at-dispatch"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for CancelAtDispatchProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture uses structured chat")
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.0.cancel();
+            tokio::task::yield_now().await;
+            UsageProvider.chat(request, model, temperature).await
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_root_deadline_refuses_before_dispatch_but_settles_after_dispatch() {
+        use crate::goal_accounting::GoalForegroundContext;
+        use zeroclaw_goal::accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalOperationAccountingFactory,
+        };
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+
+        for before_dispatch in [true, false] {
+            let directory = tempfile::TempDir::new().unwrap();
+            let handle = crate::control_plane::ControlPlaneHandle::open(directory.path()).unwrap();
+            let (store, factory, tracker, scope, _directory) =
+                crate::goal_accounting::tests::fixture_with_store(
+                    handle.session_dispositions().unwrap(),
+                    directory,
+                )
+                .await;
+            let token = tokio_util::sync::CancellationToken::new();
+            let deadline = before_dispatch.then(tokio::time::Instant::now);
+            let root =
+                GoalForegroundContext::new_root(scope.clone(), handle, token.clone(), deadline);
+            let provider = CancelAtDispatchProvider(token.clone());
+            let access = ResolvedModelAccess {
+                model_provider: &provider,
+                provider_name: "custom",
+                model: "model",
+                dispatch_model: "model",
+                temperature: None,
+            };
+            let messages = [ChatMessage::user("test deadline")];
+            let mut summaries = Vec::new();
+            let result = GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(factory.for_scope(scope.clone())),
+                    root.scope(access.run_model_query(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        &mut summaries,
+                    )),
+                )
+                .await;
+            if before_dispatch {
+                assert!(matches!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<super::ModelQueryInterruption>(),
+                    Some(super::ModelQueryInterruption::Cancelled)
+                ));
+                assert!(!token.is_cancelled(), "the provider was never called");
+            } else {
+                assert_eq!(result.unwrap().text.as_deref(), Some("ok"));
+                assert!(token.is_cancelled());
+            }
+            assert_eq!(summaries.len(), usize::from(!before_dispatch));
+            let totals = tracker.get_summary_for_task(scope.task_id()).unwrap();
+            assert_eq!(totals.request_count, usize::from(!before_dispatch));
+            assert_eq!(totals.total_tokens, if before_dispatch { 0 } else { 120 });
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+            assert!(goal.pending_call_id.is_none());
+        }
+    }
+
     struct OneShotFenceProvider {
         store: Arc<crate::control_plane::SqliteTaskStore>,
         scope: zeroclaw_goal::GoalExecutionScope,
@@ -746,6 +883,8 @@ mod run_model_query_tests {
                             deadline: None,
                             cancellation_token: None,
                             foreground_token: None,
+                            foreground_deadline: None,
+                            foreground_root: false,
                         },
                     )
                     .await

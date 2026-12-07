@@ -2446,12 +2446,13 @@ async fn run_tool_call_loop_body<'a>(
         sop_reassembly,
         capability_binding,
     } = p;
-    // Single-shot child callers omit an explicit token. Their admitted Goal
-    // owner supplies the lifetime; ordinary callers keep their exact input.
-    let cancellation_token = cancellation_token.or_else(|| {
-        crate::goal_accounting::GoalForegroundContext::current()
-            .map(|context| context.token().clone())
-    });
+    // Goal hosts can supply the lifetime via the foreground scope. Keep it for
+    // admission and tools; only a substituted root token allows dispatch to drain.
+    let foreground = crate::goal_accounting::GoalForegroundContext::current();
+    let dispatch_drains_goal_root_stop =
+        cancellation_token.is_none() && foreground.as_ref().is_some_and(|ctx| ctx.depth() == 0);
+    let cancellation_token =
+        cancellation_token.or_else(|| foreground.as_ref().map(|ctx| ctx.token().clone()));
     // A turn built from bound capabilities resolves its vision route through
     // that binding's provider source, with its principal.
     let turn_vision_source = capability_binding.map(|binding| {
@@ -2711,6 +2712,7 @@ async fn run_tool_call_loop_body<'a>(
         channel_name,
         channel_reply_target,
         cancellation_token: cancellation_token.as_ref(),
+        dispatch_drains_goal_root_stop,
         on_delta: on_delta.as_ref(),
         event_tx: event_tx.as_ref(),
         hooks,
@@ -2841,6 +2843,7 @@ async fn run_tool_call_loop_body<'a>(
         if cancellation_token
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
+            || crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed()
         {
             return Err(ToolLoopCancelled.into());
         }
@@ -2866,7 +2869,7 @@ async fn run_tool_call_loop_body<'a>(
                         dispatch_model,
                         temperature,
                         pacing,
-                        cancellation_token.as_ref(),
+                        base_ctx.dispatch_cancellation_token(),
                         max_iter::CompletionLimit::ExecutionTree,
                         accumulated_display_text,
                         turn_id,
@@ -4211,7 +4214,7 @@ async fn run_tool_call_loop_body<'a>(
                         events::stream_text_posthoc_chunks(
                             tx,
                             &display_text,
-                            cancellation_token.as_ref(),
+                            ctx.dispatch_cancellation_token(),
                         )
                         .await?;
                     }
@@ -4532,11 +4535,14 @@ async fn run_tool_call_loop_body<'a>(
         // there is real work to dispatch, but before any tool can begin an
         // external effect. Ordinary tool batches receive `None` and retain
         // their current parallel execution behavior.
-        let pending_goal_tool_batch = match zeroclaw_goal::tool_pairing::admit_goal_tool_batch(
-            executable_calls.len(),
-        )
-        .await
-        {
+        let deadline_before_dispatch =
+            crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed();
+        let batch_admission = if deadline_before_dispatch {
+            Ok(None)
+        } else {
+            zeroclaw_goal::tool_pairing::admit_goal_tool_batch(executable_calls.len()).await
+        };
+        let pending_goal_tool_batch = match batch_admission {
             Ok(batch) => batch,
             Err(error) => {
                 // Admission refused the batch before any tool started, so
@@ -4612,6 +4618,10 @@ async fn run_tool_call_loop_body<'a>(
         );
         let execution_result = if cancelled_in_preparation {
             Ok(Vec::new())
+        } else if deadline_before_dispatch {
+            // Preserve the prepared slots for ordinary interrupted-result
+            // pairing even though the deadline prevented batch admission.
+            Ok((0..executable_calls.len()).map(|_| None).collect())
         } else {
             match shared_budget.clone() {
                 Some(budget) => ExecutionTreeBudget::scope(budget, Box::pin(execution)).await,
@@ -4955,7 +4965,24 @@ async fn run_tool_call_loop_body<'a>(
                 },
             );
         }
-        if cancelled_mid_batch {
+        let root_deadline_elapsed =
+            crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed();
+        if root_deadline_elapsed {
+            let pending = std::collections::VecDeque::from(
+                crate::sop::executor::drain_live_actions(&live_sop_queue),
+            );
+            if !pending.is_empty() {
+                // Queued SOP work cannot run past the root deadline, and its
+                // cleanup is not recoverable from the paired tool rows alone.
+                zeroclaw_goal::control::invalidate_goal_parent_checkpoint();
+                return Err(stop_goal_live_sop_actions(
+                    None,
+                    &pending,
+                    ToolLoopCancelled.into(),
+                ));
+            }
+        }
+        if cancelled_mid_batch || root_deadline_elapsed {
             return Err(ToolLoopCancelled.into());
         }
 
@@ -5074,7 +5101,7 @@ async fn run_tool_call_loop_body<'a>(
         dispatch_model,
         temperature,
         pacing,
-        cancellation_token.as_ref(),
+        base_ctx.dispatch_cancellation_token(),
         max_iter::CompletionLimit::LocalIterations(max_iterations),
         accumulated_display_text,
         turn_id,
@@ -8351,6 +8378,7 @@ mod active_route_context_tests {
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
+            dispatch_drains_goal_root_stop: false,
             on_delta: None,
             event_tx: Some(&event_tx),
             hooks: None,

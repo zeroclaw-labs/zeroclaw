@@ -1443,6 +1443,7 @@ impl GoalTaskRegistry for SqliteTaskStore {
             GoalPauseReason::ContextWindow
                 | GoalPauseReason::PendingToolApproval
                 | GoalPauseReason::IdenticalToolOutput
+                | GoalPauseReason::TurnTimeout
         );
         let reason = pause_reason_to_db(pause.reason)?;
         let blockers = blockers_to_db(&pause.blockers)?;
@@ -2589,6 +2590,76 @@ mod tests {
                 .unwrap(),
             GoalTransitionResult::Applied
         );
+    }
+
+    #[tokio::test]
+    async fn turn_timeout_pause_requires_a_clean_accounting_and_tool_boundary() {
+        let store = SqliteTaskStore::new_in_memory().unwrap();
+        let (id, session, epoch) = ("goal-deadline", "rpc_deadline", 1);
+        create_policy_goal(&store, id, session).await;
+        let pause = || {
+            store.pause_session_goal(
+                id,
+                session,
+                epoch,
+                GoalPauseState {
+                    reason: GoalPauseReason::TurnTimeout,
+                    description: None,
+                    blockers: Vec::new(),
+                },
+            )
+        };
+
+        assert_eq!(
+            store
+                .admit_pending_operation(id, session, epoch, "request")
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        assert_eq!(pause().await.unwrap(), GoalTransitionResult::Stale);
+        assert_eq!(
+            store
+                .settle_pending_operation(
+                    id,
+                    session,
+                    epoch,
+                    "request",
+                    GoalAccountingState::Missing
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied,
+        );
+        assert_eq!(pause().await.unwrap(), GoalTransitionResult::Stale);
+        {
+            // Isolate the tool predicate on a clean fixture without pretending
+            // that an actual missing-usage operation can be retried.
+            let conn = store.conn.lock();
+            conn.execute(
+                "UPDATE goal_tasks SET accounting_state = 'complete' WHERE task_id = ?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .admit_pending_tool_batch(id, session, epoch, "batch")
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        assert_eq!(pause().await.unwrap(), GoalTransitionResult::Stale);
+        assert_eq!(
+            store
+                .settle_pending_tool_batch(id, session, epoch, "batch")
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        assert_eq!(pause().await.unwrap(), GoalTransitionResult::Applied);
+        let goal = store.get_goal_task(id).await.unwrap().unwrap();
+        assert_eq!(goal.pause_reason, Some(GoalPauseReason::TurnTimeout));
     }
 
     #[tokio::test]

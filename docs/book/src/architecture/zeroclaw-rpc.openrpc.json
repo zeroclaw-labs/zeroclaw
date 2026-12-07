@@ -1540,6 +1540,7 @@
           "context_window",
           "pending_tool_approval",
           "identical_tool_output",
+          "turn_timeout",
           "daemon_restarted"
         ],
         "type": "string"

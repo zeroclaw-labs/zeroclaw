@@ -75,6 +75,19 @@ impl GoalForegroundContext {
         GOAL_FOREGROUND_CONTEXT.try_with(Clone::clone).ok()
     }
 
+    /// Root admission must observe the clock even before the host timer
+    /// propagates cancellation. Child and caller deadlines keep their owners.
+    pub(crate) fn root_deadline_elapsed() -> bool {
+        GOAL_FOREGROUND_CONTEXT
+            .try_with(|context| {
+                context.depth == 0
+                    && context
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+            })
+            .unwrap_or(false)
+    }
+
     /// Reject partial Goal scope rather than allowing an unaccounted child.
     pub fn current_for_child() -> Result<Option<Self>> {
         let context = Self::current();
@@ -140,7 +153,8 @@ impl GoalForegroundContext {
     pub fn token(&self) -> &CancellationToken {
         &self.token
     }
-    /// Optional absolute admission and work deadline; cleanup may finish later.
+    /// Optional absolute deadline. A root closes admission and interrupts tools,
+    /// but dispatched parent provider work drains; a child also bounds its work.
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }

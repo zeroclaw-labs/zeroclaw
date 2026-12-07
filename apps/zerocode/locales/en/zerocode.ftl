@@ -221,9 +221,11 @@ zc-goal-pause-reason-daemon-restarted = daemon restarted
 zc-goal-pause-reason-context-window = context window exhausted
 zc-goal-pause-reason-tool-approval = tool approval pending
 zc-goal-pause-reason-tool-repetition = repeated tool output
+zc-goal-pause-reason-turn-timeout = turn time limit reached
 zc-goal-paused-context-window = ⏸️ Goal paused: shorten the context or choose a model with a larger window, then run /goal resume.
 zc-goal-paused-tool-approval = ⏸️ Goal paused: review the approval outcome before running /goal resume.
 zc-goal-paused-tool-repetition = ⏸️ Goal paused: a tool kept returning the same result. Review the loop before running /goal resume.
+zc-goal-paused-turn-timeout = ⏸️ Goal paused: the agent turn reached its time limit. Completed work was saved; run /goal resume to continue.
 zc-goal-value-unknown = unknown
 # Goal Mode V1 terminal failure reasons.
 zc-goal-failure-agent-operation = ❌ The Goal's agent operation failed; its original error is shown separately.

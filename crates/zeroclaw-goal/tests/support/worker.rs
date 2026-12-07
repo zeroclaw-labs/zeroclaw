@@ -2445,6 +2445,7 @@ async fn clean_local_parent_stops_pause_only_after_checkpoint_and_never_verify()
         GoalLocalStopKind::ContextWindow,
         GoalLocalStopKind::PendingToolApproval,
         GoalLocalStopKind::IdenticalToolOutput,
+        GoalLocalStopKind::TurnTimeout,
     ] {
         for fail_checkpoint in [false, true] {
             let (driver, ingress, registry, supervisor) = running_worker().await;
@@ -2496,6 +2497,15 @@ async fn clean_local_parent_stops_pause_only_after_checkpoint_and_never_verify()
 
 #[tokio::test]
 async fn settled_parent_error_preserves_operator_pause() {
+    assert_settled_parent_stop_preserves_operator_pause(false).await;
+}
+
+#[tokio::test]
+async fn settled_parent_deadline_preserves_operator_pause() {
+    assert_settled_parent_stop_preserves_operator_pause(true).await;
+}
+
+async fn assert_settled_parent_stop_preserves_operator_pause(deadline: bool) {
     let (driver, ingress, registry, supervisor) = running_worker().await;
     let task = registry.0.lock().unwrap().task.as_ref().unwrap().clone();
     let scope = GoalExecutionScope::new(
@@ -2504,7 +2514,12 @@ async fn settled_parent_error_preserves_operator_pause() {
         task.execution_epoch,
     )
     .unwrap();
-    driver.script.fail_parent.store(true, Ordering::SeqCst);
+    if deadline {
+        *driver.script.local_parent_stop.lock().unwrap() =
+            Some(zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout);
+    } else {
+        driver.script.fail_parent.store(true, Ordering::SeqCst);
+    }
     let mut pause = supervisor
         .submit(
             &settings(&goal_config_with(Some(1000), None, "openai.default", true)),
@@ -2519,11 +2534,18 @@ async fn settled_parent_error_preserves_operator_pause() {
         GoalResponse::TransitionPending(_)
     ));
     driver.script.release.add_permits(1);
-    let error = tokio::time::timeout(Duration::from_secs(1), supervisor.drain(&scope))
+    let outcome = tokio::time::timeout(Duration::from_secs(1), supervisor.drain(&scope))
         .await
-        .unwrap()
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("fixture parent failed after its lifecycle fence"));
+        .unwrap();
+    if deadline {
+        assert_eq!(
+            outcome.unwrap(),
+            zeroclaw_goal::GoalExecutionOutcome::Fenced
+        );
+    } else {
+        let error = outcome.unwrap_err();
+        assert!(format!("{error:#}").contains("fixture parent failed after its lifecycle fence"));
+    }
     let late = supervisor
         .launch_after_response(
             &source(&LiveConfig::new(goal_config_with(

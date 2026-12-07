@@ -837,6 +837,12 @@ fn matrix_goal_observed_timeout(error: &anyhow::Error) -> bool {
         .is_some_and(|stop| stop.code == zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout)
 }
 
+fn matrix_goal_deadline_closed_admission(error: &anyhow::Error) -> bool {
+    // A wrapped cancellation may carry failed settlement, pairing, or child
+    // work. Only the bare stop from the drained loop can become a local pause.
+    error.chain().count() == 1 && error.is::<zeroclaw_runtime::agent::loop_::ToolLoopCancelled>()
+}
+
 fn matrix_goal_safe_outbound_text(
     context: &ChannelRuntimeContext,
     message: &ChannelMessage,
@@ -1845,25 +1851,65 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                         let mut tool_loop: std::pin::Pin<
                             Box<dyn std::future::Future<Output = Result<String>> + Send + '_>,
                         > = Box::pin(scope_thread_id(thread_scope_id, tool_loop));
-                        // The deadline stops work, not the owner's settlement or
-                        // row cleanup. Route switches retain this absolute bound.
-                        tokio::select! {
+                        // Close admission and interrupt tools, but drain dispatched
+                        // providers and settlement. Switches keep the absolute bound.
+                        let (result, timed_out) = tokio::select! {
                             biased;
                             () = tokio::time::sleep_until(parent_deadline) => {
                                 parent_token.cancel();
-                                let drained = tool_loop.await;
-                                let timeout = zeroclaw_api::turn_stop::TurnStop::close_out(
-                                    zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout,
-                                    format!("LLM response timed out after {}s (base={}s, max_tool_iterations={})",
-                                        timeout_budget_secs, self.context.message_timeout_secs,
-                                        self.context.max_tool_iterations),
-                                );
-                                Err(match drained {
-                                    Ok(_) => anyhow::Error::new(timeout),
-                                    Err(error) => error.context(timeout),
-                                })
+                                (tool_loop.await, true)
                             }
-                            result = &mut tool_loop => Ok(result),
+                            result = &mut tool_loop => {
+                                // Admission checks the clock directly and can refuse
+                                // work before the timer has woken this select.
+                                let timed_out = tokio::time::Instant::now() >= parent_deadline
+                                    && result.as_ref().is_err_and(matrix_goal_deadline_closed_admission);
+                                (result, timed_out)
+                            }
+                        };
+                        if timed_out {
+                            let timeout = zeroclaw_api::turn_stop::TurnStop::close_out(
+                                zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout,
+                                format!(
+                                    "LLM response timed out after {}s (base={}s, max_tool_iterations={})",
+                                    timeout_budget_secs,
+                                    self.context.message_timeout_secs,
+                                    self.context.max_tool_iterations
+                                ),
+                            );
+                            match result {
+                                Ok(candidate) => {
+                                    ::zeroclaw_log::record!(
+                                        INFO,
+                                        ::zeroclaw_log::Event::new(
+                                            module_path!(),
+                                            ::zeroclaw_log::Action::Note,
+                                        )
+                                        .with_duration(
+                                            u64::try_from(started_at.elapsed().as_millis())
+                                                .unwrap_or(u64::MAX)
+                                        )
+                                        .with_attrs(
+                                            serde_json::json!({
+                                                "model_provider": route.model_provider,
+                                                "model": route.model,
+                                            })
+                                        ),
+                                        "matrix_goal_parent_completed_after_deadline"
+                                    );
+                                    Ok(Ok(candidate))
+                                }
+                                Err(error) if matrix_goal_deadline_closed_admission(&error) => {
+                                    Err(zeroclaw_goal::control::GoalLocalStop::new(
+                                        zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout,
+                                        error.context(timeout),
+                                    )
+                                    .into())
+                                }
+                                Err(error) => Err(error.context(timeout)),
+                            }
+                        } else {
+                            Ok(result)
                         }
                     };
                     if let Ok(Err(error)) = &result
@@ -2243,6 +2289,9 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 }
                 zeroclaw_goal::control::GoalLocalStopKind::IdenticalToolOutput => {
                     "goal-mode-paused-tool-repetition"
+                }
+                zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout => {
+                    "goal-mode-paused-turn-timeout"
                 }
             },
             GoalExecutionNotice::Failed(reason) => matrix_goal_failure_key(*reason),
@@ -11344,6 +11393,91 @@ mod tests {
         }
     }
 
+    type TimeoutFixtureToken = Arc<Mutex<Option<tokio_util::sync::CancellationToken>>>;
+
+    struct ExpireBeforeTimeoutFixtureAdmission(TimeoutFixtureToken);
+
+    async fn expire_fixture_deadline_inline() -> tokio_util::sync::CancellationToken {
+        let foreground = zeroclaw_runtime::goal_accounting::GoalForegroundContext::current()
+            .expect("fixture runs inside the Goal parent turn");
+        let deadline = foreground.deadline().unwrap();
+        let now = tokio::time::Instant::now();
+        assert!(now < deadline);
+        let mut advance = std::pin::pin!(tokio::time::advance(
+            deadline - now + std::time::Duration::from_micros(100)
+        ));
+        // Move the clock, but do not yield back to the host's timer.
+        std::future::poll_fn(|cx| {
+            let _ = std::future::Future::poll(advance.as_mut(), cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(tokio::time::Instant::now() >= deadline);
+        assert!(!foreground.token().is_cancelled());
+        foreground.token().clone()
+    }
+
+    #[async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for ExpireBeforeTimeoutFixtureAdmission {
+        fn name(&self) -> &str {
+            "expire-before-timeout-fixture-admission"
+        }
+
+        async fn before_llm_call(
+            &self,
+            _: &mut Vec<ChatMessage>,
+            _: &mut String,
+        ) -> zeroclaw_runtime::hooks::HookResult<()> {
+            let token = expire_fixture_deadline_inline().await;
+            *self.0.lock().unwrap() = Some(token);
+            zeroclaw_runtime::hooks::HookResult::Continue(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matrix_goal_timeout_admission_can_expire_before_host_timer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let channel = Arc::new(MatrixGoalErrorRecordingChannel::default());
+        let provider = Arc::new(GoalPolicyProvider {
+            requests: Mutex::new(Vec::new()),
+            tool_rounds: 0,
+            calls_per_round: 0,
+        });
+        let mut context = matrix_policy_context(
+            backend,
+            channel,
+            provider.clone(),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let ctx = Arc::get_mut(&mut context).unwrap();
+        ctx.message_timeout_secs = 1;
+        ctx.pacing.message_timeout_scale_max = Some(1);
+        let token = Arc::new(Mutex::new(None));
+        let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+        hooks.register(Box::new(ExpireBeforeTimeoutFixtureAdmission(token.clone())));
+        ctx.hooks = Some(Arc::new(hooks));
+
+        let (_control_plane_dir, result, _) = run_matrix_policy_goal(context).await;
+        let Err(error) = result else {
+            panic!("expired admission should stop the parent turn");
+        };
+        assert!(
+            !token.lock().unwrap().as_ref().unwrap().is_cancelled(),
+            "the host timer must not have won the select"
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+        assert_eq!(
+            error
+                .downcast_ref::<zeroclaw_goal::control::GoalLocalStop>()
+                .unwrap()
+                .kind,
+            zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout,
+        );
+    }
+
     #[tokio::test]
     async fn matrix_goal_timeout_between_operations_matches_ordinary_rendering() {
         for goal in [false, true] {
@@ -11380,9 +11514,17 @@ mod tests {
                     Err(error) => error,
                     Ok(_) => panic!("Goal must use the ordinary timeout"),
                 };
+                assert_eq!(
+                    error
+                        .downcast_ref::<zeroclaw_goal::control::GoalLocalStop>()
+                        .unwrap()
+                        .kind,
+                    zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout,
+                );
+                let error = zeroclaw_goal::control::GoalLocalStop::native_error(&error);
                 let stop = error
                     .downcast_ref::<zeroclaw_api::turn_stop::TurnStop>()
-                    .or_else(|| zeroclaw_api::turn_stop::turn_stop(&error))
+                    .or_else(|| zeroclaw_api::turn_stop::turn_stop(error))
                     .expect("Goal deadline must preserve its native stop");
                 assert_eq!(
                     stop.code,
@@ -11549,9 +11691,17 @@ mod tests {
                         Err(error) => error,
                         Ok(_) => panic!("post-switch attempt must time out"),
                     };
+                    assert_eq!(
+                        error
+                            .downcast_ref::<zeroclaw_goal::control::GoalLocalStop>()
+                            .unwrap()
+                            .kind,
+                        zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout,
+                    );
+                    let error = zeroclaw_goal::control::GoalLocalStop::native_error(&error);
                     let stop = error
                         .downcast_ref::<zeroclaw_api::turn_stop::TurnStop>()
-                        .or_else(|| zeroclaw_api::turn_stop::turn_stop(&error))
+                        .or_else(|| zeroclaw_api::turn_stop::turn_stop(error))
                         .expect("post-switch deadline must preserve its native stop");
                     assert_eq!(
                         stop.code,
@@ -11654,6 +11804,9 @@ mod tests {
     struct GoalTimeoutStreamProvider {
         chats: std::sync::atomic::AtomicUsize,
         streams: std::sync::atomic::AtomicUsize,
+        streaming: bool,
+        report_usage: bool,
+        requests_tool: bool,
     }
 
     impl zeroclaw_api::attribution::Attributable for GoalTimeoutStreamProvider {
@@ -11675,10 +11828,10 @@ mod tests {
             true
         }
         fn supports_streaming(&self) -> bool {
-            true
+            self.streaming
         }
         fn supports_streaming_tool_events(&self) -> bool {
-            true
+            self.streaming
         }
 
         async fn chat_with_system(
@@ -11698,14 +11851,26 @@ mod tests {
             _: Option<f64>,
         ) -> Result<zeroclaw_providers::ChatResponse> {
             self.chats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
             Ok(zeroclaw_providers::ChatResponse {
-                text: Some("timeout fixture candidate".into()),
-                tool_calls: Vec::new(),
-                usage: Some(zeroclaw_api::model_provider::TokenUsage {
-                    input_tokens: Some(10),
-                    output_tokens: Some(2),
-                    ..Default::default()
-                }),
+                text: (!self.requests_tool).then(|| "timeout fixture candidate".into()),
+                tool_calls: if self.requests_tool {
+                    vec![zeroclaw_providers::ToolCall {
+                        id: "late-tool".into(),
+                        name: "echo".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                usage: self
+                    .report_usage
+                    .then_some(zeroclaw_api::model_provider::TokenUsage {
+                        input_tokens: Some(10),
+                        output_tokens: Some(2),
+                        ..Default::default()
+                    }),
                 reasoning_content: None,
             })
         }
@@ -11724,35 +11889,84 @@ mod tests {
             use zeroclaw_api::model_provider::{StreamChunk, StreamEvent, TokenUsage};
             self.streams
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let usage = self
+                .report_usage
+                .then_some(Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                })));
             futures_util::stream::once(async {
                 tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
                 Ok(StreamEvent::TextDelta(StreamChunk::delta(
                     "timeout fixture candidate",
                 )))
             })
-            .chain(futures_util::stream::iter([
-                Ok(StreamEvent::Usage(TokenUsage {
-                    input_tokens: Some(10),
-                    output_tokens: Some(2),
-                    ..Default::default()
-                })),
-                Ok(StreamEvent::Final),
-            ]))
+            .chain(futures_util::stream::iter(usage))
+            .chain(futures_util::stream::iter([Ok(StreamEvent::Final)]))
             .boxed()
         }
     }
 
     #[tokio::test]
-    async fn matrix_goal_timeout_between_operations_retains_the_existing_terminal_reason() {
-        assert_matrix_timeout_terminal(false).await;
+    async fn matrix_goal_timeout_between_operations_pauses_without_spend() {
+        assert_matrix_timeout_settlement(None, true, false).await;
     }
 
     #[tokio::test]
-    async fn matrix_goal_timeout_admitted_stream_drains_with_typed_unknown_reason() {
-        assert_matrix_timeout_terminal(true).await;
+    async fn matrix_goal_timeout_admitted_stream_drains_before_verifier() {
+        assert_matrix_timeout_settlement(Some(true), true, false).await;
     }
 
-    async fn assert_matrix_timeout_terminal(streaming: bool) {
+    #[tokio::test]
+    async fn matrix_goal_timeout_admitted_native_reply_drains_with_draft() {
+        assert_matrix_timeout_settlement(Some(false), true, false).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_timeout_drain_does_not_hide_missing_usage() {
+        assert_matrix_timeout_settlement(Some(true), false, false).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_timeout_drain_does_not_dispatch_late_tool_calls() {
+        assert_matrix_timeout_settlement(Some(false), true, true).await;
+    }
+
+    async fn configure_matrix_timeout_verifier(
+        config: &mut Config,
+        data_dir: &std::path::Path,
+    ) -> wiremock::MockServer {
+        let verifier = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "{\"decision\":\"complete\",\"reason\":\"done\",\"blockers\":[]}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+            })))
+            .mount(&verifier).await;
+        config.data_dir = data_dir.to_path_buf();
+        config.reliability.provider_retries = 0;
+        config.goal.verifier.model_provider = "openai.deadline-fixture".into();
+        config.goal.verifier.model = Some("deadline-verifier".into());
+        let slot = config
+            .providers
+            .models
+            .ensure("openai", "deadline-fixture")
+            .unwrap();
+        slot.api_key = Some("fixture-key".into());
+        slot.uri = Some(verifier.uri());
+        slot.kind = Some("openai-compatible".into());
+        slot.wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        slot.model = Some("deadline-verifier".into());
+        slot.live_pricing = false;
+        verifier
+    }
+
+    async fn assert_matrix_timeout_settlement(
+        streaming: Option<bool>,
+        report_usage: bool,
+        requests_tool: bool,
+    ) {
         use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
         use zeroclaw_goal::GoalAccountingState;
         use zeroclaw_runtime::control_plane::{ControlPlaneHandle, TaskStatus};
@@ -11764,7 +11978,7 @@ mod tests {
             zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
         );
         let channel = Arc::new(GoalRoutingChannel {
-            drafts: streaming,
+            drafts: streaming.is_some(),
             fail_sends: false,
             sent: tokio::sync::Mutex::new(Vec::new()),
             cancelled: tokio::sync::Mutex::new(Vec::new()),
@@ -11772,6 +11986,9 @@ mod tests {
         let provider = Arc::new(GoalTimeoutStreamProvider {
             chats: std::sync::atomic::AtomicUsize::new(0),
             streams: std::sync::atomic::AtomicUsize::new(0),
+            streaming: streaming.unwrap_or(false),
+            report_usage,
+            requests_tool,
         });
         let mut context = super::super::test_channel_ctx_with_backend_channel_and_provider(
             backend.clone(),
@@ -11780,16 +11997,46 @@ mod tests {
             0,
         );
         let ctx = Arc::get_mut(&mut context).unwrap();
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if requests_tool {
+            ctx.tools_registry = Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                    Box::new(GoalTimeoutExecutingTool {
+                        calls: tool_calls.clone(),
+                        inline_timeout: None,
+                    }),
+                ]),
+            );
+        }
         ctx.message_timeout_secs = 1;
         ctx.pacing.message_timeout_scale_max = Some(1);
-        if !streaming {
+        if streaming.is_none() {
             let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
             hooks.register(Box::new(DelayBeforeTimeoutFixtureCall(
                 std::time::Duration::from_millis(1250),
             )));
             ctx.hooks = Some(Arc::new(hooks));
         }
-        let key = "matrix_goal_timeout_terminal_fixture";
+        let mut config = fixture_goal_config(ctx);
+        if requests_tool {
+            let risk = zeroclaw_config::schema::RiskProfileConfig {
+                auto_approve: vec!["echo".into()],
+                ..Default::default()
+            };
+            config
+                .risk_profiles
+                .insert("deadline-fixture".into(), risk.clone());
+            let agent = config.agents.get_mut("test").unwrap();
+            agent.risk_profile = "deadline-fixture".into();
+            ctx.agent_cfg = Arc::new(agent.clone());
+            ctx.approval_manager =
+                Arc::new(zeroclaw_runtime::approval::ApprovalManager::for_non_interactive(&risk));
+        }
+        let verifier = configure_matrix_timeout_verifier(&mut config, tmp.path()).await;
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        ctx.prompt_config = Arc::new(config.clone());
+        ctx.live_config = live.handle();
+        let key = "matrix_goal_deadline_fixture";
         super::super::foreground::install_goal_test_control_plane(
             &context.persist_locks,
             key,
@@ -11824,8 +12071,6 @@ mod tests {
             },
         )
         .unwrap();
-        let config = fixture_goal_config(&context);
-        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
         let settings =
             GoalHostSettings::from_config(&config, 1, control_plane.boot_id.clone()).unwrap();
         let settings_source =
@@ -11874,129 +12119,123 @@ mod tests {
             .launch_after_response(&settings_source, &mut submission)
             .await
             .unwrap();
-        let error =
+        let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(5), supervisor.drain(&scope))
                 .await
-                .unwrap()
-                .unwrap_err();
-        let timeout_text =
-            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout");
-        let private_chain = format!("{error:#}");
-        let diagnostic = if streaming {
-            private_chain.as_str()
-        } else {
-            private_chain
-                .strip_prefix("Goal parent operation failed: ")
-                .expect("Complete timeout keeps the ordinary parent-operation context")
-        };
-        assert!(
-            diagnostic.contains("LLM response timed out after 1s (base=1s, max_tool_iterations=5)")
-        );
-        if streaming {
-            assert!(diagnostic.contains("Goal accounting is outcome-unknown"));
-            assert!(!diagnostic.starts_with("Goal parent operation failed: "));
-        }
-        let expected_timeout = format!("{timeout_text}\n{diagnostic}");
-        assert_eq!(provider.chats.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(
-            provider.streams.load(std::sync::atomic::Ordering::SeqCst),
-            usize::from(streaming)
-        );
+                .unwrap();
         let task = store.current_goal_for_session(key).await.unwrap().unwrap();
-        assert_eq!(task.status, TaskStatus::Failed);
         assert_eq!(task.id, scope.task_id());
-        assert_eq!(
-            store
-                .terminal_reason_for_session_goal(&task.id, key)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(if streaming {
-                "accounting_outcome_unknown"
-            } else {
-                "parent_operation_failed"
-            })
-        );
         let goal = store.get_goal_task(&task.id).await.unwrap().unwrap();
-        assert_eq!(
-            goal.accounting_state,
-            if streaming {
-                GoalAccountingState::OutcomeUnknown
-            } else {
-                GoalAccountingState::Complete
-            }
-        );
         assert!(goal.pending_call_id.is_none());
         assert!(goal.pending_call_epoch.is_none());
-        if !streaming {
-            let ledger = match std::fs::read_to_string(tmp.path().join("state/costs.jsonl")) {
-                Ok(ledger) => ledger,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(error) => panic!("timeout fixture ledger must remain readable: {error}"),
-            };
-            let records: Vec<zeroclaw_config::cost::CostRecord> = ledger
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            assert_eq!(
-                records
-                    .iter()
-                    .filter(|row| row.task_id.as_deref() == Some(task.id.as_str()))
-                    .count(),
-                0
-            );
-            assert!(
-                records.is_empty(),
-                "no physical or ordinary duplicate cost row"
-            );
-            let reopened = CostTracker::new(Default::default(), tmp.path()).unwrap();
-            for reader in [tracker.as_ref(), &reopened] {
-                assert_eq!(
-                    reader
-                        .get_strict_usage_totals_for_task_with_pricing(&task.id)
-                        .unwrap(),
-                    (0, 0.0, true),
-                );
-                let summary = reader.get_summary_for_task(&task.id).unwrap();
-                assert_eq!(summary.request_count, 0);
-                assert_eq!(summary.total_tokens, 0);
-            }
-        }
-        let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
-        assert!(rows.iter().all(|row| row.role != "assistant"));
-        let failure_text = zeroclaw_runtime::i18n::get_required_cli_string(
-            matrix_goal_failure_key(if streaming {
-                GoalFailureReason::OperationOutcomeUnknown
-            } else {
-                GoalFailureReason::AgentOperationFailed
-            }),
+        assert!(goal.pending_tool_batch_id.is_none());
+        assert!(goal.pending_tool_epoch.is_none());
+        assert_eq!(
+            provider.chats.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(streaming == Some(false)),
         );
+        assert_eq!(
+            provider.streams.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(streaming == Some(true)),
+        );
+
+        let verifier_calls = verifier
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count();
+        let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
         let sent = channel.sent.lock().await;
         let messages: Vec<_> = sent.iter().map(|row| row.content.as_str()).collect();
-        assert_eq!(
-            messages
+        let timeout_text =
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout");
+        let pause_text =
+            zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused-turn-timeout");
+        if streaming.is_none() || requests_tool {
+            assert_eq!(
+                outcome.unwrap(),
+                zeroclaw_goal::GoalExecutionOutcome::PausedForLocalStop
+            );
+            assert_eq!(task.status, TaskStatus::Paused);
+            assert_eq!(
+                goal.pause_reason,
+                Some(zeroclaw_goal::GoalPauseReason::TurnTimeout)
+            );
+            assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+            assert_eq!(verifier_calls, 0);
+            let summary = tracker.get_summary_for_task(&task.id).unwrap();
+            if requests_tool {
+                let interrupted = zeroclaw_runtime::i18n::get_required_cli_string(
+                    "turn-tool-interrupted-before-result",
+                );
+                assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+                assert!(
+                    rows.iter()
+                        .any(|row| row.role == "tool" && row.content.contains(&interrupted))
+                );
+                assert_eq!(summary.request_count, 1);
+                assert_eq!(summary.total_tokens, 12);
+            } else {
+                assert!(rows.iter().all(|row| row.role != "assistant"));
+                assert_eq!(summary.request_count, 0);
+            }
+            let timeout_index = messages
                 .iter()
-                .filter(|text| **text == expected_timeout)
-                .count(),
-            1
-        );
-        assert_eq!(
-            messages
+                .position(|text| text.starts_with(&timeout_text))
+                .unwrap();
+            let pause_index = messages
                 .iter()
-                .filter(|text| **text == failure_text)
-                .count(),
-            1
-        );
-        assert!(
-            messages
-                .iter()
-                .position(|text| *text == expected_timeout)
-                .unwrap()
-                < messages
+                .position(|text| *text == pause_text)
+                .unwrap();
+            assert!(timeout_index < pause_index);
+            assert_eq!(
+                messages
                     .iter()
-                    .position(|text| *text == failure_text)
-                    .unwrap()
-        );
+                    .filter(|text| text.starts_with(&timeout_text))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                messages.iter().filter(|text| **text == pause_text).count(),
+                1
+            );
+        } else if report_usage {
+            assert_eq!(
+                outcome.unwrap(),
+                zeroclaw_goal::GoalExecutionOutcome::Completed
+            );
+            assert_eq!(task.status, TaskStatus::Completed);
+            assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+            assert_eq!(verifier_calls, 1);
+            assert_eq!(
+                rows.iter()
+                    .filter(
+                        |row| row.role == "assistant" && row.content == "timeout fixture candidate"
+                    )
+                    .count(),
+                1
+            );
+            let summary = tracker.get_summary_for_task(&task.id).unwrap();
+            assert_eq!(
+                summary.request_count, 2,
+                "one parent and one verifier, no duplicate settlement"
+            );
+            assert_eq!(summary.total_tokens, 24);
+            assert!(
+                messages
+                    .iter()
+                    .all(|text| !text.starts_with(&timeout_text) && *text != pause_text)
+            );
+        } else {
+            assert!(outcome.is_err());
+            assert_eq!(task.status, TaskStatus::Failed);
+            assert_ne!(goal.accounting_state, GoalAccountingState::Complete);
+            assert_eq!(verifier_calls, 0);
+            assert!(rows.iter().all(|row| row.role != "assistant"));
+            assert!(messages.iter().all(|text| *text != pause_text));
+        }
     }
 
     struct MatrixPipelineDeadlineProvider {
@@ -15460,7 +15699,54 @@ mod tests {
         );
     }
 
-    struct GoalTimeoutExecutingTool(Arc<std::sync::atomic::AtomicUsize>);
+    struct GoalTimeoutToolBatchProvider(GoalPolicyProvider);
+
+    impl zeroclaw_api::attribution::Attributable for GoalTimeoutToolBatchProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            self.0.role()
+        }
+
+        fn alias(&self) -> &str {
+            self.0.alias()
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for GoalTimeoutToolBatchProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        async fn chat_with_system(
+            &self,
+            system: Option<&str>,
+            message: &str,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> Result<String> {
+            self.0
+                .chat_with_system(system, message, model, temperature)
+                .await
+        }
+
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> Result<zeroclaw_providers::ChatResponse> {
+            let mut response = self.0.chat(request, model, temperature).await?;
+            for (index, call) in response.tool_calls.iter_mut().enumerate() {
+                call.arguments = serde_json::json!({"slot": index}).to_string();
+            }
+            Ok(response)
+        }
+    }
+
+    struct GoalTimeoutExecutingTool {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        inline_timeout: Option<TimeoutFixtureToken>,
+    }
 
     impl zeroclaw_api::attribution::Attributable for GoalTimeoutExecutingTool {
         fn role(&self) -> zeroclaw_api::attribution::Role {
@@ -15473,6 +15759,10 @@ mod tests {
 
     #[async_trait]
     impl zeroclaw_runtime::tools::Tool for GoalTimeoutExecutingTool {
+        fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
+            args["slot"] == 2
+        }
+
         fn name(&self) -> &str {
             "echo"
         }
@@ -15484,10 +15774,16 @@ mod tests {
         }
         async fn execute(
             &self,
-            _: serde_json::Value,
+            args: serde_json::Value,
         ) -> Result<zeroclaw_runtime::tools::ToolResult> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(slot) = &self.inline_timeout {
+                assert_eq!(args["slot"], 0, "the expired tail must not execute");
+                let token = expire_fixture_deadline_inline().await;
+                *slot.lock().unwrap() = Some(token);
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+            }
             Ok(zeroclaw_runtime::tools::ToolResult {
                 success: true,
                 output: "delayed tool result".into(),
@@ -15497,7 +15793,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn matrix_goal_timeout_drains_tool_batch_before_failing() {
+    async fn matrix_goal_timeout_checkpoints_interrupted_tool_batch_before_pause() {
+        assert_matrix_goal_timeout_checkpoints_tool_batch(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matrix_goal_timeout_between_tools_before_timer_checkpoints_the_tail() {
+        assert_matrix_goal_timeout_checkpoints_tool_batch(true).await;
+    }
+
+    async fn assert_matrix_goal_timeout_checkpoints_tool_batch(expire_inline: bool) {
         use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
         use zeroclaw_goal::GoalAccountingState;
         use zeroclaw_runtime::control_plane::{ControlPlaneHandle, TaskStatus};
@@ -15509,11 +15814,12 @@ mod tests {
             zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
         );
         let channel = Arc::new(MatrixGoalErrorRecordingChannel::default());
-        let provider = Arc::new(GoalPolicyProvider {
+        let provider = Arc::new(GoalTimeoutToolBatchProvider(GoalPolicyProvider {
             requests: Mutex::new(Vec::new()),
             tool_rounds: 1,
-            calls_per_round: 1,
-        });
+            calls_per_round: if expire_inline { 3 } else { 1 },
+        }));
+        let timer_token = expire_inline.then(|| Arc::new(Mutex::new(None)));
         let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut context = matrix_policy_context(
             backend.clone(),
@@ -15526,9 +15832,17 @@ mod tests {
         ctx.pacing.message_timeout_scale_max = Some(1);
         ctx.tools_registry = Arc::new(
             zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
-                GoalTimeoutExecutingTool(tool_calls.clone()),
+                GoalTimeoutExecutingTool {
+                    calls: tool_calls.clone(),
+                    inline_timeout: timer_token.clone(),
+                },
             )]),
         );
+        let mut config = fixture_goal_config(ctx);
+        let verifier = configure_matrix_timeout_verifier(&mut config, tmp.path()).await;
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        ctx.prompt_config = Arc::new(config.clone());
+        ctx.live_config = live.handle();
         let key = "matrix_goal_timeout_tool_fixture";
         super::super::foreground::install_goal_test_control_plane(
             &context.persist_locks,
@@ -15564,8 +15878,6 @@ mod tests {
             },
         )
         .unwrap();
-        let config = fixture_goal_config(&context);
-        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
         let settings =
             GoalHostSettings::from_config(&config, 1, control_plane.boot_id.clone()).unwrap();
         let settings_source =
@@ -15595,7 +15907,7 @@ mod tests {
         let mut submission = supervisor
             .submit(
                 &settings,
-                ingress,
+                ingress.clone(),
                 driver,
                 GoalCommand::Start {
                     paused: false,
@@ -15614,37 +15926,66 @@ mod tests {
             .launch_after_response(&settings_source, &mut submission)
             .await
             .unwrap();
-        let error =
+        let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(5), supervisor.drain(&scope))
                 .await
                 .unwrap()
-                .unwrap_err();
+                .unwrap();
+        assert_eq!(
+            outcome,
+            zeroclaw_goal::control::GoalExecutionOutcome::PausedForLocalStop
+        );
         let timeout_text =
             zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout");
-        assert!(format!("{error:#}").contains("LLM response timed out after 1s"));
-        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert_eq!(provider.0.requests.lock().unwrap().len(), 1);
         assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        if let Some(token) = timer_token {
+            assert!(!token.lock().unwrap().as_ref().unwrap().is_cancelled());
+        }
         let task = store.current_goal_for_session(key).await.unwrap().unwrap();
-        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.status, TaskStatus::Paused);
         assert_eq!(
             store
                 .terminal_reason_for_session_goal(&task.id, key)
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("parent_operation_failed")
+            None
         );
         let goal = store.get_goal_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(
+            goal.pause_reason,
+            Some(zeroclaw_goal::GoalPauseReason::TurnTimeout)
+        );
         assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
         assert!(goal.pending_tool_batch_id.is_none());
         assert!(goal.pending_tool_epoch.is_none());
         assert!(goal.pending_call_id.is_none());
         assert!(goal.pending_call_epoch.is_none());
         let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
-        assert!(rows.iter().all(|row| row.role != "assistant"));
-        let failure_text = zeroclaw_runtime::i18n::get_required_cli_string(
-            matrix_goal_failure_key(GoalFailureReason::AgentOperationFailed),
-        );
+        let interrupted =
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-tool-interrupted-before-result");
+        let tool_results: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.content.contains(&interrupted).then_some(index))
+            .collect();
+        assert_eq!(tool_results.len(), if expire_inline { 2 } else { 1 });
+        let first_tool_result = tool_results[0];
+        let last_tool_result = *tool_results.last().unwrap();
+        let assistant_row = if expire_inline {
+            assert!(
+                rows[first_tool_result - 1]
+                    .content
+                    .contains("delayed tool result")
+            );
+            first_tool_result - 2
+        } else {
+            first_tool_result - 1
+        };
+        assert_eq!(rows[assistant_row].role, "assistant");
+        let pause_text =
+            zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused-turn-timeout");
         let messages = channel.messages.lock().await;
         assert_eq!(
             messages
@@ -15655,10 +15996,7 @@ mod tests {
             1
         );
         assert_eq!(
-            messages
-                .iter()
-                .filter(|text| **text == failure_text)
-                .count(),
+            messages.iter().filter(|text| **text == pause_text).count(),
             1
         );
         assert!(
@@ -15669,9 +16007,93 @@ mod tests {
                 .unwrap()
                 < messages
                     .iter()
-                    .position(|text| *text == failure_text)
+                    .position(|text| *text == pause_text)
                     .unwrap()
         );
+        drop(messages);
+        drop(submission);
+        if expire_inline {
+            // The independent verifier uses a real loopback connection.
+            tokio::time::resume();
+        }
+
+        let resume_driver = Arc::new(
+            MatrixGoalSessionDriver::new(
+                context.clone(),
+                key.into(),
+                "user".into(),
+                "matrix:test:room".into(),
+                ChannelMessage::new("resume-event", "user", "room", "/goal resume", "matrix", 2),
+                goal_command_lock(&context.persist_locks, key)
+                    .lock_owned()
+                    .await,
+            )
+            .unwrap(),
+        );
+        let mut resume = supervisor
+            .submit(
+                &settings,
+                ingress,
+                resume_driver,
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap();
+        let GoalResponse::Resumed(projection) = resume.response() else {
+            panic!("deadline pause must permit explicit resume");
+        };
+        assert_eq!(projection.task_id, task.id);
+        let resumed_scope =
+            GoalExecutionScope::new(&task.id, key, projection.execution_epoch).unwrap();
+        supervisor
+            .launch_after_response(&settings_source, &mut resume)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                supervisor.drain(&resumed_scope),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            zeroclaw_goal::GoalExecutionOutcome::Completed,
+        );
+
+        let verifier_calls = verifier
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count();
+        assert_eq!(
+            verifier_calls, 1,
+            "verification only follows the resumed candidate"
+        );
+        let requests = provider.0.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "only the explicitly resumed parent may run"
+        );
+        let resumed_history = &requests[1];
+        let original_checkpoint = &rows[assistant_row..=last_tool_result];
+        assert_eq!(
+            resumed_history
+                .windows(original_checkpoint.len())
+                .filter(|pair| {
+                    pair.iter()
+                        .zip(original_checkpoint)
+                        .all(|(actual, expected)| {
+                            actual.role == expected.role && actual.content == expected.content
+                        })
+                })
+                .count(),
+            1,
+            "resume must carry the paired interrupted tool work once",
+        );
+        assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
