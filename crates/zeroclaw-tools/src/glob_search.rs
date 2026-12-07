@@ -572,10 +572,10 @@ mod tests {
 
         assert!(result.success, "{:?}", result.error);
         let expected = allowed_canon.join("allowed.txt");
-        assert!(
-            result.output.contains(&*expected.to_string_lossy()),
-            "match behind a workspace symlink into an allowed root must be listed with its absolute path; got: {}",
-            result.output
+        assert_eq!(
+            result.output.as_str(),
+            format!("{}\n\nTotal: 1 files", expected.display()),
+            "match behind a workspace symlink into an allowed root must be listed once, with its absolute path"
         );
 
         let tool = GlobSearchTool::new(policy_with(Vec::new()));
@@ -584,10 +584,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            !result.output.contains("allowed.txt"),
-            "without the allowed root the symlink target must not be listed; got: {}",
-            result.output
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            result.output.as_str(),
+            "No files matching pattern 'link/*.txt' found in workspace.",
+            "without the allowed root the symlink target must be filtered out by policy"
         );
     }
 
