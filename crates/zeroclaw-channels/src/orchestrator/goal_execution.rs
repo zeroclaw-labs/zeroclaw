@@ -1147,17 +1147,24 @@ impl MatrixGoalExecutionLease {
             &self.message.reply_target,
         );
         let (fallback, safeguard) = self.pending_fallback.take().unwrap_or_default();
-        let model_notice = self
-            .context
-            .live_config
-            .read()
-            .channels
-            .model_fallback_notice;
+        let (model_notice, provider_footer) = {
+            let config = self.context.live_config.read();
+            (
+                config.channels.model_fallback_notice,
+                config.channels.provider_fallback_footer,
+            )
+        };
         let delivered_response = super::append_provider_fallback_footer(
             delivered.clone(),
             fallback.as_ref(),
             safeguard.as_ref(),
             model_notice,
+            provider_footer,
+        );
+        let separate_fallback_notice = super::separate_provider_fallback_notice(
+            fallback.as_ref(),
+            safeguard.as_ref(),
+            provider_footer,
         );
         let delivered_response = matrix_goal_safe_outbound_text(
             self.context.as_ref(),
@@ -1327,6 +1334,30 @@ impl MatrixGoalExecutionLease {
                     &delivered_response,
                 )
                 .await;
+        }
+        // Match ordinary channel delivery: send the notice only after the
+        // reply, on the same route, without voice or durable history.
+        if let Some(notice) = separate_fallback_notice
+            .map(|notice| {
+                matrix_goal_safe_outbound_text(self.context.as_ref(), &self.message, &notice)
+            })
+            .filter(|notice| !notice.trim().is_empty())
+            && let Some(routed_channel) = routed_channel.as_ref()
+            && let Err(error) = routed_channel
+                .send(
+                    &SendMessage::new(notice, &recipient)
+                        .in_thread(self.message.thread_ts.clone())
+                        .suppress_voice(),
+                )
+                .await
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(serde_json::json!({"error": zeroclaw_providers::sanitize_api_error(&RuntimeGoalDiagnosticTextGuard.guard_diagnostic_text(&error.to_string()))})),
+                "failed to send the Matrix Goal provider fallback notice"
+            );
         }
         if let Some(block) = receipts_block.as_deref()
             && let Some(routed_channel) = routed_channel.as_ref()
@@ -1794,7 +1825,9 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                     min_relevance_score: self.context.min_relevance_score,
                     ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &self.context.prompt_config.memory,
-                        zeroclaw_runtime::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                        self.context
+                            .prompt_config
+                            .effective_memory_recall_limit(&self.context.agent_alias),
                     )
                 },
             }),
@@ -3590,7 +3623,7 @@ mod tests {
                     );
                     let mut config = self.live.snapshot();
                     config.security.leak_detection.enabled = true;
-                    config.security.leak_detection.sensitivity = 0.0;
+                    config.security.leak_detection.sensitivity = 1.0;
                     config.security.leak_detection.high_entropy_tokens = true;
                     self.live
                         .publish(self.live.next_revision().unwrap(), config)
@@ -3955,7 +3988,8 @@ mod tests {
             );
             let mut enabled = live.snapshot();
             enabled.security.leak_detection.enabled = true;
-            enabled.security.leak_detection.sensitivity = 0.0;
+            // Upstream sensitivity now increases detection as it rises.
+            enabled.security.leak_detection.sensitivity = 1.0;
             enabled.security.leak_detection.high_entropy_tokens = true;
             assert!(matches!(
                 LeakDetector::with_config(&enabled.security.leak_detection).scan(TOKEN),
@@ -3968,7 +4002,7 @@ mod tests {
                 LeakResult::Clean
             ));
             let mut less_sensitive = enabled.security.leak_detection.clone();
-            less_sensitive.sensitivity = 0.9;
+            less_sensitive.sensitivity = 0.0;
             assert!(matches!(
                 LeakDetector::with_config(&less_sensitive).scan(TOKEN),
                 LeakResult::Clean
@@ -4021,10 +4055,10 @@ mod tests {
             use zeroclaw_config::schema::{StreamToolArgumentBase, StreamToolArgumentEntry};
             const TOKEN: &str = "aB3xK9mW2pQ7vL4naB3xK9mW2pQ7vL4n";
             for (enabled, entropy, sensitivity) in [
-                (false, true, 0.0),
-                (true, false, 0.0),
-                (true, true, 0.9),
+                (false, true, 1.0),
+                (true, false, 1.0),
                 (true, true, 0.0),
+                (true, true, 1.0),
             ] {
                 let mut fixture = Fixture::new(MatrixStreamMode::SingleMessage).await;
                 fixture.config.stream_tool_arguments = vec![StreamToolArgumentEntry::Defaults {
@@ -4100,7 +4134,7 @@ mod tests {
                     !progress.is_empty(),
                     "actual SDK progress is required: {sends:?}"
                 );
-                if enabled && entropy && sensitivity == 0.0 {
+                if enabled && entropy && sensitivity == 1.0 {
                     assert!(progress.iter().all(|value| !value.contains(TOKEN)));
                     assert!(
                         progress
@@ -5160,7 +5194,7 @@ mod tests {
                 "missing Fluent key: {key}"
             );
         }
-        let english = include_str!("../../../zeroclaw-runtime/locales/en/cli.ftl");
+        let english = include_str!("../../../zeroclaw-i18n/locales/en/cli.ftl");
         let expected: std::collections::BTreeSet<_> = english
             .lines()
             .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
@@ -6647,7 +6681,10 @@ mod tests {
         }
     }
 
-    async fn assert_matrix_goal_recall_is_turn_local(recover_first_request: bool) {
+    async fn assert_matrix_goal_recall_is_turn_local(
+        recover_first_request: bool,
+        profile_limit: Option<(usize, usize)>,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(GoalMemoryRecordingProvider {
             requests: Mutex::new(Vec::new()),
@@ -6659,7 +6696,17 @@ mod tests {
             provider.clone(),
             0,
         );
-        Arc::get_mut(&mut context).unwrap().memory = Arc::new(super::super::tests::RecallMemory);
+        let ctx = Arc::get_mut(&mut context).unwrap();
+        if let Some((configured, _)) = profile_limit {
+            Arc::make_mut(&mut ctx.prompt_config)
+                .runtime_profiles
+                .get_mut("test")
+                .unwrap()
+                .memory_recall_limit = Some(configured);
+        }
+        ctx.memory = Arc::new(super::super::tests::RecallMemory {
+            expected_limit: profile_limit.map(|(_, expected)| expected),
+        });
         let session_key = GoalSessionKey::matrix("matrix_goal_memory_fixture").unwrap();
         let history_key = session_key.durable_id();
         install_matrix_test_control_plane(&context, tmp.path(), &history_key);
@@ -8058,7 +8105,13 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_recall_does_not_accumulate_across_continuations() {
-        assert_matrix_goal_recall_is_turn_local(false).await;
+        assert_matrix_goal_recall_is_turn_local(false, None).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_recall_honors_the_agent_profile_limit() {
+        assert_matrix_goal_recall_is_turn_local(false, Some((3, 3))).await;
+        assert_matrix_goal_recall_is_turn_local(false, Some((0, usize::MAX))).await;
     }
 
     /// Prompt-guided results add a user row without starting another recall.
@@ -8155,7 +8208,7 @@ mod tests {
                 0,
             );
             let ctx = Arc::get_mut(&mut context).unwrap();
-            ctx.memory = Arc::new(super::super::tests::RecallMemory);
+            ctx.memory = Arc::new(super::super::tests::RecallMemory::default());
             ctx.tools_registry = Arc::new(
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
                     Box::new(GoalPolicyCountingTool(calls.clone())),
@@ -8328,7 +8381,7 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_recall_strip_follows_recovery_trim_remapping() {
-        assert_matrix_goal_recall_is_turn_local(true).await;
+        assert_matrix_goal_recall_is_turn_local(true, None).await;
     }
 
     #[tokio::test]
@@ -8344,7 +8397,8 @@ mod tests {
             provider.clone(),
             0,
         );
-        Arc::get_mut(&mut context).unwrap().memory = Arc::new(super::super::tests::RecallMemory);
+        Arc::get_mut(&mut context).unwrap().memory =
+            Arc::new(super::super::tests::RecallMemory::default());
         let session_key = GoalSessionKey::matrix("matrix_goal_marker_fixture").unwrap();
         let history_key = session_key.durable_id();
         install_matrix_test_control_plane(&context, tmp.path(), &history_key);
@@ -8512,8 +8566,15 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_fallback_footer_matches_ordinary_delivery_but_not_durable_candidate() {
+        use zeroclaw_config::schema::ProviderFallbackFooter::{Inline, Separate};
+
         let mut replies = Vec::new();
-        for goal in [false, true] {
+        for (goal, mode) in [
+            (false, Inline),
+            (true, Inline),
+            (false, Separate),
+            (true, Separate),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let backend = Arc::new(
                 zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
@@ -8539,12 +8600,16 @@ mod tests {
                 0,
                 1,
             );
-            let context = super::super::test_channel_ctx_with_backend_channel_and_provider(
+            let mut context = super::super::test_channel_ctx_with_backend_channel_and_provider(
                 backend.clone(),
                 channel.clone(),
                 Arc::new(reliable),
                 0,
             );
+            let mut config = context.live_config.snapshot();
+            config.channels.provider_fallback_footer = mode;
+            let live = zeroclaw_config::live::LiveConfig::new(config);
+            Arc::get_mut(&mut context).unwrap().live_config = live.handle();
             if goal {
                 let (_control_plane_dir, result, mut lease) = run_matrix_policy_goal(context).await;
                 let result = result.unwrap();
@@ -8581,17 +8646,32 @@ mod tests {
                 .await;
             }
             let messages = channel.messages.lock().await;
-            let reply = messages
+            let reply_index = messages
                 .iter()
-                .find(|text| text.starts_with("policy candidate"))
+                .position(|text| text.starts_with("policy candidate"))
                 .expect("both paths must deliver their candidate");
-            replies.push(reply.clone());
+            let reply = &messages[reply_index];
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|text| text.contains("fallback-fixture"))
+                    .count(),
+                1,
+                "the fallback notice must be rendered exactly once"
+            );
+            let separate = if mode == Separate {
+                assert_eq!(reply, "policy candidate");
+                let notice = &messages[reply_index + 1];
+                assert!(notice.contains("fallback-fixture"));
+                Some(notice.clone())
+            } else {
+                assert!(reply.contains("fallback-fixture"));
+                None
+            };
+            replies.push((reply.clone(), separate));
         }
-        assert!(
-            replies[0].contains("fallback-fixture"),
-            "ordinary fallback control"
-        );
         assert_eq!(replies[1], replies[0]);
+        assert_eq!(replies[3], replies[2]);
     }
 
     #[tokio::test]
@@ -8650,6 +8730,7 @@ mod tests {
                 Some(&fallback),
                 None,
                 mode,
+                zeroclaw_config::schema::ProviderFallbackFooter::Inline,
             );
             let messages = channel.messages.lock().await;
             let delivered = messages
@@ -10519,7 +10600,7 @@ mod tests {
             config.reliability.provider_retries = 0;
             ctx.provider_runtime_options.native_tools = Some(native);
             if recall {
-                ctx.memory = Arc::new(super::super::tests::RecallMemory);
+                ctx.memory = Arc::new(super::super::tests::RecallMemory::default());
             }
             let target = config.providers.models.ensure("custom", "target").unwrap();
             target.uri = Some(server.uri());

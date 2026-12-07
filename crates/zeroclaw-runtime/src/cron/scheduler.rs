@@ -3196,6 +3196,63 @@ mod tests {
         );
     }
 
+    /// Pins current behaviour for the turn-path convergence, which will
+    /// change it deliberately: a cron agent job enters the turn
+    /// loop stamped `TurnOrigin::Cron` with its job as the internal principal.
+    /// The other entry points' stamps are pinned in
+    /// `agent::turn_characterization`.
+    #[tokio::test]
+    async fn characterize_cron_agent_job_turn_origin() {
+        use crate::composition::test_support::{
+            NoTools, RecordingMemory, RecordingProviders, recording_capabilities,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        if let Some(entry) = config.providers.models.openrouter.get_mut(TEST_AGENT) {
+            entry.base.model = Some("test-model".into());
+        }
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.prompt = Some("Say hello".into());
+        job.name = Some("char-job".into());
+        let security = test_security(&config);
+        let capabilities = recording_capabilities(
+            Arc::new(RecordingProviders::default()),
+            Arc::new(RecordingMemory::default()),
+            Arc::new(NoTools),
+        );
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let (success, output) = crate::security::ingress::with_test_policy_probe(
+            Arc::clone(&seen),
+            None,
+            Box::pin(run_agent_job_with_capabilities(
+                &config,
+                &capabilities,
+                &security,
+                TEST_AGENT,
+                &job,
+            )),
+        )
+        .await;
+
+        assert!(success, "job failed: {output}");
+        let ingress: Vec<_> = seen
+            .lock()
+            .iter()
+            .map(|observation| observation.ingress.clone())
+            .collect();
+        assert_eq!(
+            ingress,
+            [Some(zeroclaw_api::ingress::IngressContext::cron_job(
+                "test-job",
+                Some("char-job".into()),
+            ))],
+            "ingress seen by the loop for a cron agent job"
+        );
+    }
+
     #[tokio::test]
     async fn run_agent_job_blocks_readonly_mode() {
         let tmp = TempDir::new().unwrap();
