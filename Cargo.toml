@@ -1,5 +1,52 @@
 [workspace]
-members = [".", "crates/zeroclaw-api", "crates/zeroclaw-buildinfo", "crates/zeroclaw-rpc-proto", "crates/zeroclaw-rpc-client", "crates/zeroclaw-infra", "crates/zeroclaw-config", "crates/zeroclaw-dist", "crates/zeroclaw-log", "crates/zeroclaw-log/tests/fixtures/attribution-macro-support", "crates/zeroclaw-log/tests/fixtures/attribution-macro-consumer", "crates/zeroclaw-tls", "crates/zeroclaw-relay-proto", "apps/zerorelay", "crates/zeroclaw-spawn", "crates/zeroclaw-commands", "crates/zeroclaw-providers", "crates/zeroclaw-memory", "crates/zeroclaw-channels", "crates/zeroclaw-tools", "crates/zeroclaw-sop-graph", "crates/zeroclaw-runtime", "crates/zeroclaw-eval", "apps/zerocode", "crates/zeroclaw-plugins", "crates/zeroclaw-plugins/tests/fixtures/channel-fixture", "crates/zeroclaw-plugins/tests/fixtures/channel-egress-fixture", "crates/zeroclaw-plugins/tests/fixtures/channel-websocket-fixture", "crates/zeroclaw-plugins/tests/fixtures/egress-fixture", "crates/zeroclaw-plugins/tests/fixtures/memory-fixture", "crates/zeroclaw-plugins/tests/fixtures/tool-fixture", "crates/zeroclaw-plugins/tests/fixtures/tool-timeout-fixture", "crates/zeroclaw-plugins/tests/fixtures/tool-sequential-fixture", "crates/zeroclaw-plugins/tests/fixtures/tool-secret-fixture", "crates/zeroclaw-plugins/tests/fixtures/tool-socket-fixture", "crates/zeroclaw-plugins/tests/fixtures/tool-websocket-fixture", "crates/zeroclaw-gateway", "crates/zeroclaw-hardware", "crates/zeroclaw-tool-call-parser", "crates/zeroclaw-macros", "apps/tauri", "tools/fill-translations", "xtask", "tests/fixtures/runtime-composition-consumer"]
+members = [
+  ".",
+  "crates/zeroclaw-api",
+  "crates/zeroclaw-buildinfo",
+  "crates/zeroclaw-rpc-proto",
+  "crates/zeroclaw-rpc-client",
+  "crates/zeroclaw-infra",
+  "crates/zeroclaw-i18n",
+  "crates/zeroclaw-config",
+  "crates/zeroclaw-dist",
+  "crates/zeroclaw-log",
+  "crates/zeroclaw-log/tests/fixtures/attribution-macro-support",
+  "crates/zeroclaw-log/tests/fixtures/attribution-macro-consumer",
+  "crates/zeroclaw-tls",
+  "crates/zeroclaw-relay-proto",
+  "apps/zerorelay",
+  "crates/zeroclaw-spawn",
+  "crates/zeroclaw-commands",
+  "crates/zeroclaw-providers",
+  "crates/zeroclaw-memory",
+  "crates/zeroclaw-channels",
+  "crates/zeroclaw-tools",
+  "crates/zeroclaw-sop-graph",
+  "crates/zeroclaw-runtime",
+  "crates/zeroclaw-eval",
+  "apps/zerocode",
+  "crates/zeroclaw-plugins",
+  "crates/zeroclaw-plugins/tests/fixtures/channel-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/channel-egress-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/channel-websocket-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/egress-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/memory-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/tool-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/tool-timeout-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/tool-sequential-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/tool-secret-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/tool-socket-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/tool-dispatch-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/tool-websocket-fixture",
+  "crates/zeroclaw-gateway",
+  "crates/zeroclaw-hardware",
+  "crates/zeroclaw-tool-call-parser",
+  "crates/zeroclaw-macros",
+  "apps/tauri",
+  "tools/fill-translations",
+  "xtask",
+  "tests/fixtures/runtime-composition-consumer",
+]
 exclude = ["vendor/crossterm-0.29.0"]
 resolver = "2"
 
@@ -12,9 +59,11 @@ homepage = "https://www.zeroclaw.com"
 rust-version = "1.96.0"
 
 [workspace.dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.0" }
 zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.0" }
 zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.0" }
+zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.0" }
 zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.0", default-features = false }
 zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.0" }
 zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.0" }
@@ -92,6 +141,7 @@ zeroclaw-buildinfo.workspace = true
 zeroclaw-api.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-i18n = { workspace = true, optional = true }
 zeroclaw-config = { workspace = true, features = ["clap"] }
 zeroclaw-log.workspace = true
 zeroclaw-providers.workspace = true
@@ -126,7 +176,7 @@ serde_json = { version = "1.0", default-features = false, features = ["std"] }
 directories = "6.0"
 toml = "1.0"
 
-# Version precedence for the `plugin update` notice about an older version
+# Version precedence for binary and plugin updates
 semver = { version = "1.0", optional = true }
 
 # JSON Schema generation for config export
@@ -231,6 +281,8 @@ non_row_features = [
     "landlock",
     "metrics",
     "embedded-web",
+    # Deprecated no-op kept for build-command compatibility; never a row.
+    "tool-gemini-cli",
 ]
 # Features intentionally added to the lean Cargo defaults for standard
 # distribution artifacts. This list is the complete positive policy beyond
@@ -301,6 +353,7 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
+    "dep:zeroclaw-i18n",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
@@ -309,6 +362,7 @@ agent-runtime = [
     "dep:rustls",
     "dep:base64",
     "dep:ring",
+    "dep:semver",
 ]
 
 # Lean channel bundle included in `default`. These channels cover local/editor
@@ -324,9 +378,9 @@ channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
     "channel-slack", "channel-signal",
-    "channel-mattermost", "channel-irc", "channel-imessage",
+    "channel-mattermost", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
-    "channel-twitch", "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
+    "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
     "channel-linq", "channel-nextcloud",
     "channel-mochat", "channel-wecom", "channel-wecom-ws", "channel-clawdtalk",
     "channel-whatsapp-cloud", "channel-voice-call",
@@ -352,7 +406,6 @@ tools-coding-cli = [
     "tool-claude-code",
     "tool-claude-code-runner",
     "tool-codex-cli",
-    "tool-gemini-cli",
     "tool-opencode-cli",
 ]
 
@@ -367,7 +420,11 @@ tool-project-intel = ["zeroclaw-runtime/tool-project-intel"]
 tool-claude-code = ["zeroclaw-runtime/tool-claude-code"]
 tool-claude-code-runner = ["zeroclaw-runtime/tool-claude-code-runner", "zeroclaw-gateway?/tool-claude-code-runner"]
 tool-codex-cli = ["zeroclaw-runtime/tool-codex-cli"]
-tool-gemini-cli = ["zeroclaw-runtime/tool-gemini-cli"]
+# Deprecated: the `gemini_cli` tool was removed because Google retired Gemini
+# CLI for consumer accounts. The feature is kept, empty, so existing build
+# commands still work; build.rs warns when it is enabled. Remove it after one
+# release.
+tool-gemini-cli = []
 tool-opencode-cli = ["zeroclaw-runtime/tool-opencode-cli"]
 
 # Major subsystems — each forwards to exactly ONE crate
@@ -388,8 +445,6 @@ channel-discord = ["zeroclaw-channels/channel-discord"]
 channel-slack = ["zeroclaw-channels/channel-slack"]
 channel-signal = ["zeroclaw-channels/channel-signal"]
 channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
-channel-irc = ["zeroclaw-channels/channel-irc"]
-channel-twitch = ["zeroclaw-channels/channel-twitch"]
 channel-imessage = ["zeroclaw-channels/channel-imessage"]
 channel-dingtalk = ["zeroclaw-channels/channel-dingtalk"]
 channel-qq = ["zeroclaw-channels/channel-qq"]
@@ -438,7 +493,7 @@ sandbox-landlock = ["zeroclaw-runtime/sandbox-landlock"]
 sandbox-bubblewrap = ["zeroclaw-runtime/sandbox-bubblewrap"]
 browser-native = ["tools-external", "zeroclaw-tools/browser-native"]
 plugins-wasm = [
-    "dep:zeroclaw-plugins",
+    "dep:zeroclaw-plugins", "dep:zeroclaw-tools",
     "dep:semver",
     "zeroclaw-runtime/plugins-wasm",
     "zeroclaw-gateway?/plugins-wasm",
@@ -574,7 +629,7 @@ name = "live"
 path = "tests/test_live.rs"
 
 # Architecture invariant gates. Fail-on-detect for patterns that
-# violate the workspace's ABSOLUTE RULE (AGENTS.md §1) — duplicate
+# violate the AGENTS.md "Single Source Of Truth" rule — duplicate
 # state across the codebase. Run with `cargo test --test architecture`
 # during development; the workspace `cargo test` already includes it.
 [[test]]

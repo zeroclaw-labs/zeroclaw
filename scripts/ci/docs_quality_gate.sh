@@ -183,7 +183,7 @@ if [ -z "$BASE_SHA" ]; then
 fi
 
 CHANGED_LINES_JSON_FILE="$(mktemp)"
-python3 - "$BASE_SHA" "${EXISTING_FILES[@]}" >"$CHANGED_LINES_JSON_FILE" <<'PY'
+if ! python3 - "$BASE_SHA" "${EXISTING_FILES[@]}" >"$CHANGED_LINES_JSON_FILE" <<'PY'
 import json
 import re
 import subprocess
@@ -198,10 +198,11 @@ hunk = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 for path in files:
     proc = subprocess.run(
         ["git", "diff", "--unified=0", base, "HEAD", "--", path],
-        check=False,
-        capture_output=True,
+        stdout=subprocess.PIPE,
         text=True,
     )
+    if proc.returncode:
+        sys.exit(f"Unable to read changed lines for {path}: git diff exited {proc.returncode}")
     ranges = []
     for line in proc.stdout.splitlines():
         m = hunk.match(line)
@@ -215,6 +216,10 @@ for path in files:
 
 print(json.dumps(changed))
 PY
+then
+    rm -f "$LINT_OUTPUT_FILE" "$CHANGED_LINES_JSON_FILE"
+    exit 1
+fi
 
 FILTERED_OUTPUT_FILE="$(mktemp)"
 set +e
@@ -229,7 +234,7 @@ changed_file = sys.argv[2]
 with open(changed_file, "r", encoding="utf-8") as f:
     changed = json.load(f)
 
-line_re = re.compile(r"^(.+?):(\d+)\s+error\s+(MD\d+(?:/[^\s]+)?)\s+(.*)$")
+line_re = re.compile(r"^(.+?):(\d+)(:\d+)?\s+error\s+(MD\d+(?:/[^\s]+)?)\s+(.*)$")
 
 blocking = []
 baseline = []
@@ -243,12 +248,12 @@ with open(lint_file, "r", encoding="utf-8") as f:
             other_lines.append(line)
             continue
 
-        path, line_no_s, rule, msg = m.groups()
+        path, line_no_s, column, rule, msg = m.groups()
         line_no = int(line_no_s)
         ranges = changed.get(path, [])
 
         is_changed_line = any(start <= line_no <= end for start, end in ranges)
-        entry = f"{path}:{line_no} {rule} {msg}"
+        entry = f"{path}:{line_no}{column or ''} {rule} {msg}"
         if is_changed_line:
             blocking.append(entry)
         else:

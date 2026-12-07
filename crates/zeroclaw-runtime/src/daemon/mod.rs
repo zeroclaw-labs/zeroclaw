@@ -2010,7 +2010,7 @@ static HEARTBEAT_MCP_REGISTRY_TEST_HOOK: std::sync::Mutex<Option<HeartbeatMcpReg
 /// registry hook. The hook itself is process-global, so a
 /// test that installs the hook, runs assertions, and then resets
 /// cannot safely interleave with another test doing the same: a
-/// concurrent `reset_heartbeat_mcp_registry_test_hook` would clear
+/// concurrent hook reset (the guard's `Drop`) would clear
 /// the hook before the first test observes it, and a concurrent
 /// `set_heartbeat_mcp_registry_test_hook` from another test would
 /// swap in a hook whose counter Arc belongs to the other test. To
@@ -4475,6 +4475,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4485,6 +4486,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
         assert!(has_supervised_channels(&config));
@@ -4782,6 +4785,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4792,6 +4796,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
 
@@ -4815,6 +4821,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4825,6 +4832,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.
@@ -4871,6 +4880,7 @@ mod tests {
                 draft_update_interval_ms: 1000,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 ack_reactions: None,
                 proxy_url: None,
@@ -4882,6 +4892,8 @@ mod tests {
                 debounce_ms: None,
                 per_user_session: true,
                 passive_group_context: false,
+
+                rich_messages: false,
             },
         );
         config.peer_groups.insert(
@@ -6913,6 +6925,7 @@ mod tests {
             pinned_resources: vec![],
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         });
         let agent_alias = "ops".to_string();
         config.mcp_bundles.insert(

@@ -706,9 +706,10 @@ Turning it on needs:
 
 - `gateway.require_pairing = true`. With pairing off every dashboard
   route is open to whoever reaches the gateway, so the config is refused.
-  The official Docker image writes `require_pairing = false` into its
-  default config; set it to `true` there, or with
-  `ZEROCLAW_gateway__require_pairing=true`.
+  On a new Docker volume, the initial value comes from the image. On an
+  existing volume or with a mounted config, check the saved value. If
+  pairing is disabled, set `gateway.require_pairing = true` there or set
+  `ZEROCLAW_gateway__require_pairing=true` in the container environment.
 - HTTPS (`[gateway.tls]`, a reverse proxy with
   `trust_forwarded_headers`, or a relay-served dashboard with
   `[relay.dashboard]`, which is relay-terminated: see
@@ -817,6 +818,10 @@ What a signed-in account can do follows its permission profile:
   - A closed conversation's transcript is kept, but the dashboard can't
     open it. Use zerocode when an account needs history that outlasts its
     chat.
+
+Completing sign-in in one dashboard tab tells the other open dashboard
+tabs to check their session. A tab showing the sign-in screen then opens
+the dashboard. Ordinary reloads keep other tabs quiet.
 
 Sign-out ends the session in this ZeroClaw and drops its cookie, also
 when the session had already ended; it does not sign the user out of the
@@ -1087,9 +1092,10 @@ opens inside an allowed root instead.
 
 ### Keycloak access-token client attribution
 
-JWKS verification accepts a signed `azp` as the OAuth client identifier when a
-typed access token has no `client_id` and the configured client declaration or
-`actor_claim` establishes a human actor. The issuer, signature, token purpose,
+With the default claim names, JWKS verification accepts a signed `azp` as the
+OAuth client identifier when a typed access token has no `client_id` and the
+configured client declaration or `actor_claim` establishes a human actor.
+The issuer, signature, token purpose,
 audience, lifetime and actor-classification checks still apply. An `azp`-only
 token cannot authenticate a service, including one classified by `actor_claim`;
 service actors still require `client_id`. A blank `client_id`, contradictory

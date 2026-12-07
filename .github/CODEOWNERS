@@ -52,31 +52,25 @@
 /src/main.rs              @tidux @Audacity88
 /src/lib.rs               @tidux @Audacity88
 /src/bin/**               @tidux @Audacity88
-/src/approval/**          @tidux @Audacity88
 /src/auth/**              @tidux @Audacity88
 /src/commands/**          @tidux @Audacity88
 /src/cron/**              @tidux @Audacity88
 /src/daemon/**            @tidux @Audacity88
 /src/doctor/**            @tidux @Audacity88
-/src/health/**            @tidux @Audacity88
 /src/hooks/**             @tidux @Audacity88
-/src/nodes/**             @tidux @Audacity88
 /src/observability/**     @tidux @Audacity88
 /src/peripherals/**       @tidux @Audacity88
-/src/platform/**          @tidux @Audacity88
 /src/rag/**               @tidux @Audacity88
 /src/routines/**          @tidux @Audacity88
 /src/service/**           @tidux @Audacity88
 /src/sop/**               @tidux @Audacity88
 /src/trust/**             @tidux @Audacity88
 /src/tunnel/**            @tidux @Audacity88
-/src/verifiable_intent/** @tidux @Audacity88
 /src/config/**            @Audacity88 @tidux
 /src/cost/**              @Audacity88
 /src/cli_input.rs         @Audacity88
 /src/identity.rs          @Audacity88
 /src/migration.rs         @Audacity88
-/src/schema_markdown.rs   @Audacity88
 
 # ---------------------------------------------------------------------------
 # Tests, benches, fuzzing, and examples (shared maintainer triage)
@@ -94,7 +88,6 @@
 /.editorconfig             @JordanTheJet @Audacity88
 /.env.example              @JordanTheJet @Audacity88
 /.envrc                    @JordanTheJet @Audacity88
-/.gemini/**                @JordanTheJet @Audacity88
 /.gitattributes            @JordanTheJet @Audacity88
 /.githooks/**              @JordanTheJet @Audacity88
 /.gitignore                @JordanTheJet @Audacity88
@@ -118,7 +111,6 @@
 # ---------------------------------------------------------------------------
 /crates/zeroclaw-plugins/**                @JordanTheJet @Audacity88
 /crates/zeroclaw-runtime/src/skills/**     @JordanTheJet @Audacity88
-/plugins/**                                @JordanTheJet @Audacity88
 /src/plugins/**                            @JordanTheJet @Audacity88
 /src/skills/**                             @JordanTheJet @Audacity88
 /.claude/skills/**                         @JordanTheJet @Audacity88
@@ -133,13 +125,13 @@
 # ---------------------------------------------------------------------------
 /locales.toml                       @tidux
 /src/i18n.rs                        @tidux
-/crates/zeroclaw-runtime/locales/** @tidux
+/crates/zeroclaw-i18n/locales/** @tidux
 /tools/fill-translations/**         @tidux
 /TRANSLATIONS.md                    @tidux
 
 # Explicit i18n files Audacity flagged on PR #6537. Would otherwise resolve
 # to their broader area without the i18n specialist on them.
-/crates/zeroclaw-runtime/src/i18n.rs @Audacity88 @tidux
+/crates/zeroclaw-i18n/src/lib.rs @Audacity88 @tidux
 /web/src/lib/i18n.ts                 @JordanTheJet @IftekharUddin
 
 # ---------------------------------------------------------------------------
