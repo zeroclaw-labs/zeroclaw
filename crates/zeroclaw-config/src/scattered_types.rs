@@ -348,13 +348,16 @@ fn default_tool_result_retrim_chars() -> usize {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.context_compression"]
 pub struct ContextCompressionConfig {
-    /// The runtime context compressor was removed; no runtime execution path
-    /// consumes this flag, so setting it to `true` currently has no effect.
-    /// Defaults to `false` to match actual runtime behavior;
-    /// `Config::collect_warnings` reads an explicit `true` only to report
-    /// `context_compression_unsupported`.
+    /// Turn-end summary compaction: once a turn's input reaches
+    /// `threshold_ratio` of the context budget, older whole turns are replaced
+    /// by one model-written summary instead of being dropped. Applies to agent
+    /// sessions and the interactive CLI; channel conversations still trim
+    /// without summarizing. Uses the agent's own model. A failed summary
+    /// leaves history to the regular budget trim. Default: `false`.
     #[serde(default = "default_cc_enabled")]
     pub enabled: bool,
+    /// Fraction of the context budget (`(0, 1]`) at which summary compaction
+    /// fires. Falls back to the model window when the budget is `0`.
     #[serde(default = "default_threshold_ratio")]
     pub threshold_ratio: f64,
     #[serde(default = "default_protect_first_n")]
@@ -363,10 +366,14 @@ pub struct ContextCompressionConfig {
     pub protect_last_n: usize,
     #[serde(default = "default_cc_max_passes")]
     pub max_passes: u32,
+    /// Upper bound on the summary text kept in history.
     #[serde(default = "default_summary_max_chars")]
     pub summary_max_chars: usize,
+    /// Upper bound on the transcript sent to the summarizer; the oldest text
+    /// is cut first.
     #[serde(default = "default_source_max_chars")]
     pub source_max_chars: usize,
+    /// Deadline for the summarizer call; `0` disables it.
     #[serde(default = "default_cc_timeout_secs")]
     pub timeout_secs: u64,
     /// Summarizer provider as a `<type>.<alias>` reference into `providers.models`.
@@ -374,6 +381,7 @@ pub struct ContextCompressionConfig {
     pub summary_provider: crate::providers::ModelProviderRef,
     #[serde(default = "default_identifier_policy")]
     pub identifier_policy: String,
+    /// Per-tool-result cap inside the summarizer transcript.
     #[serde(default = "default_tool_result_retrim_chars")]
     pub tool_result_retrim_chars: usize,
     #[serde(default)]
@@ -1096,11 +1104,7 @@ mod tests {
         assert_eq!(ThinkingLevel::Max.default_budget_tokens(), Some(50_000));
     }
 
-    // The runtime context compressor was removed; nothing reads
-    // `context_compression` at runtime anymore, so the default must be
-    // `false` (a `true` default would mislead users into thinking the
-    // knob does something). See `context_compression_unsupported` in
-    // `schema.rs` for the companion validation warning.
+    // Summary compaction spends extra model calls, so it stays opt-in.
     #[test]
     fn context_compression_config_defaults_to_disabled() {
         assert!(!ContextCompressionConfig::default().enabled);
