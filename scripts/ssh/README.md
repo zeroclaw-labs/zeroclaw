@@ -218,3 +218,6 @@ native runtime, never to Docker or another container runtime.
 Host aliases outside that credential's granted destinations are refused, even if
 they previously worked through the daemon agent. Leave it unset to select a
 credential explicitly per call.
+
+Tool-registry initialization logs a localized warning when this helper is
+configured alongside an OS sandbox, before the first refused tool launch.
