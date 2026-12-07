@@ -25912,13 +25912,12 @@ mod tests {
         let sessions: Vec<SessionEntry> = (0..24)
             .map(|i| SessionEntry {
                 session_id: format!("saved-{i:02}"),
-                session_key: format!("saved-{i:02}"),
                 created_at: "2026-07-07T00:00:00Z".into(),
                 last_activity: "2026-07-07T00:00:00Z".into(),
                 message_count: 1,
                 agent_alias: Some("test".into()),
                 channel_id: None,
-                name: None,
+                title: None,
             })
             .collect();
         let mut active = state();
