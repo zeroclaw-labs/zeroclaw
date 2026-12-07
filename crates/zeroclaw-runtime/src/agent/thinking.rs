@@ -15,6 +15,10 @@ pub struct ThinkingParams {
     /// Native extended thinking parameters, populated when the config enables
     /// native thinking and the level has a `budget_tokens` value.
     pub native_thinking: Option<zeroclaw_config::scattered_types::NativeThinkingParams>,
+    /// Per-turn `reasoning_effort` for OpenAI-style providers, scoped as
+    /// `zeroclaw_api::REASONING_EFFORT_OVERRIDE`; see
+    /// [`ThinkingConfig::reasoning_effort_for`].
+    pub reasoning_effort: Option<&'static str>,
 }
 
 pub fn parse_thinking_directive(message: &str) -> Option<(ThinkingLevel, String)> {
@@ -55,6 +59,7 @@ pub fn apply_thinking_level(level: ThinkingLevel) -> ThinkingParams {
                     .into(),
             ),
             native_thinking: None,
+            reasoning_effort: None,
         },
         ThinkingLevel::Minimal => ThinkingParams {
             temperature_adjustment: -0.1,
@@ -65,18 +70,21 @@ pub fn apply_thinking_level(level: ThinkingLevel) -> ThinkingParams {
                     .into(),
             ),
             native_thinking: None,
+            reasoning_effort: None,
         },
         ThinkingLevel::Low => ThinkingParams {
             temperature_adjustment: -0.05,
             max_tokens_adjustment: 0,
             system_prompt_prefix: Some("Keep reasoning light. Explain only when helpful.".into()),
             native_thinking: None,
+            reasoning_effort: None,
         },
         ThinkingLevel::Medium => ThinkingParams {
             temperature_adjustment: 0.0,
             max_tokens_adjustment: 0,
             system_prompt_prefix: None,
             native_thinking: None,
+            reasoning_effort: None,
         },
         ThinkingLevel::High => ThinkingParams {
             temperature_adjustment: 0.05,
@@ -87,6 +95,7 @@ pub fn apply_thinking_level(level: ThinkingLevel) -> ThinkingParams {
                     .into(),
             ),
             native_thinking: None,
+            reasoning_effort: None,
         },
         ThinkingLevel::Max => ThinkingParams {
             temperature_adjustment: 0.1,
@@ -98,6 +107,7 @@ pub fn apply_thinking_level(level: ThinkingLevel) -> ThinkingParams {
                     .into(),
             ),
             native_thinking: None,
+            reasoning_effort: None,
         },
     }
 }
@@ -110,6 +120,7 @@ pub fn apply_thinking_level_with_config(
 ) -> ThinkingParams {
     use zeroclaw_config::scattered_types::{MAX_BUDGET_TOKENS, MIN_BUDGET_TOKENS};
     let mut params = apply_thinking_level(level);
+    params.reasoning_effort = config.reasoning_effort_for(level);
     if config.native_thinking
         && let Some(budget) = config.budget_tokens_for(level)
     {
@@ -134,6 +145,20 @@ pub fn apply_thinking_level_with_config(
         });
     }
     params
+}
+
+impl ThinkingParams {
+    /// Run `future` with these native thinking parameters and per-turn
+    /// reasoning effort scoped for the providers it calls.
+    pub fn scope<F: std::future::Future>(
+        &self,
+        future: F,
+    ) -> impl std::future::Future<Output = F::Output> + use<F> {
+        zeroclaw_api::NATIVE_THINKING_OVERRIDE.scope(
+            self.native_thinking,
+            zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(self.reasoning_effort, future),
+        )
+    }
 }
 
 pub fn resolve_thinking_level(
@@ -615,6 +640,52 @@ display = "updates"
             read_back.is_none(),
             "NATIVE_THINKING_OVERRIDE outside a scope must read None, got: {read_back:?}"
         );
+    }
+
+    #[test]
+    fn reasoning_effort_follows_levels_that_differ_from_the_default() {
+        let config = ThinkingConfig {
+            default_level: ThinkingLevel::Medium,
+            native_thinking: true,
+            ..ThinkingConfig::default()
+        };
+        let effort = |level| apply_thinking_level_with_config(level, &config).reasoning_effort;
+        assert_eq!(effort(ThinkingLevel::Medium), None);
+        assert_eq!(effort(ThinkingLevel::Low), Some("low"));
+        assert_eq!(effort(ThinkingLevel::Max), Some("xhigh"));
+
+        let prompt_only = ThinkingConfig {
+            native_thinking: false,
+            ..config
+        };
+        assert_eq!(
+            apply_thinking_level_with_config(ThinkingLevel::High, &prompt_only).reasoning_effort,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_params_scope_exposes_native_thinking_and_reasoning_effort() {
+        let config = ThinkingConfig {
+            native_thinking: true,
+            ..ThinkingConfig::default()
+        };
+        let params = apply_thinking_level_with_config(ThinkingLevel::High, &config);
+        let (native, effort) = params
+            .scope(async {
+                (
+                    zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                        .try_with(Clone::clone)
+                        .ok()
+                        .flatten(),
+                    zeroclaw_api::reasoning_effort_override(),
+                )
+            })
+            .await;
+        assert_eq!(native, params.native_thinking);
+        assert!(native.is_some());
+        assert_eq!(effort, Some("high"));
+        assert_eq!(zeroclaw_api::reasoning_effort_override(), None);
     }
 
     #[test]

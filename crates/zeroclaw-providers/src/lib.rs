@@ -1143,6 +1143,53 @@ pub(crate) fn rejects_tools_with_reasoning_effort(status: reqwest::StatusCode, b
     })
 }
 
+/// Lowercased model id without any `vendor/` routing prefix.
+fn bare_model_id(model: &str) -> String {
+    model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase()
+}
+
+/// OpenAI reasoning models (o1/o3/o4, GPT-5.x) accept `reasoning_effort`;
+/// the `gpt-5*-chat-latest` router models do not.
+pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
+    let id = bare_model_id(model);
+    let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
+    id == "o1"
+        || id.starts_with("o1-")
+        || id == "o3"
+        || id.starts_with("o3-")
+        || id == "o4"
+        || id.starts_with("o4-")
+        || (id.starts_with("gpt-5") && !is_gpt5_chat_latest)
+}
+
+/// Fit the per-turn reasoning effort (`minimal` through `xhigh`) to `model`.
+/// Only GPT-5 base models keep `minimal` and only GPT-5.2+ or `*-codex-max`
+/// keep `xhigh`; every other model gets the `low`/`medium`/`high` all
+/// reasoning models accept.
+pub(crate) fn turn_reasoning_effort_for_model(model: &str, effort: &'static str) -> &'static str {
+    let id = bare_model_id(model);
+    match effort {
+        "minimal" if !((id == "gpt-5" || id.starts_with("gpt-5-")) && !id.contains("codex")) => {
+            "low"
+        }
+        "xhigh" if !(id.contains("codex-max") || gpt5_minor_version(&id) >= Some(2)) => "high",
+        _ => effort,
+    }
+}
+
+/// `N` of a `gpt-5.N…` id.
+fn gpt5_minor_version(id: &str) -> Option<u32> {
+    let rest = id.strip_prefix("gpt-5.")?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
 /// Format an error including its full source chain and sanitize the result.
 pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut formatted = String::new();
@@ -2469,6 +2516,57 @@ pub mod test_util {
 mod tests {
     use super::test_util::{EnvGuard, env_lock};
     use super::*;
+
+    #[test]
+    fn openai_reasoning_models_are_recognised() {
+        for model in ["o1", "o3-mini", "openai/o4-mini", "gpt-5", "gpt-5.1-codex"] {
+            assert!(is_openai_reasoning_model(model), "{model}");
+        }
+        for model in [
+            "gpt-4o",
+            "gpt-5-chat-latest",
+            "gpt-5.1-chat-latest",
+            "llama-3",
+        ] {
+            assert!(!is_openai_reasoning_model(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn turn_reasoning_effort_is_fitted_to_the_model() {
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5", "minimal"),
+            "minimal"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5-mini", "minimal"),
+            "minimal"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5-codex", "minimal"),
+            "low"
+        );
+        assert_eq!(turn_reasoning_effort_for_model("gpt-5.1", "minimal"), "low");
+        assert_eq!(turn_reasoning_effort_for_model("o3", "minimal"), "low");
+
+        assert_eq!(turn_reasoning_effort_for_model("gpt-5.2", "xhigh"), "xhigh");
+        assert_eq!(
+            turn_reasoning_effort_for_model("openai/gpt-5.10", "xhigh"),
+            "xhigh"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-max", "xhigh"),
+            "xhigh"
+        );
+        assert_eq!(turn_reasoning_effort_for_model("gpt-5.1", "xhigh"), "high");
+        assert_eq!(turn_reasoning_effort_for_model("gpt-5", "xhigh"), "high");
+        assert_eq!(turn_reasoning_effort_for_model("o4-mini", "xhigh"), "high");
+
+        assert_eq!(
+            turn_reasoning_effort_for_model("o4-mini", "medium"),
+            "medium"
+        );
+    }
 
     #[test]
     fn runtime_recommendations_distinguish_local_backends_from_cli_shims() {

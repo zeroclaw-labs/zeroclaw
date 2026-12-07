@@ -373,6 +373,45 @@ The setting requires an Anthropic account enrolled in the
 request. Set `display = "off"` (or remove the field) to return to the
 previous wire behavior.
 
+## Per-turn reasoning effort (OpenAI-style providers)
+
+`runtime.reasoning_effort` fixes one effort for every request. With
+`native_thinking = true`, a turn whose thinking level differs from
+`default_level` also sends a matching effort to the `openai` Responses,
+Azure OpenAI, OpenAI-compatible, and Codex subscription providers. A turn
+gets a different level from an inline `/think:<level>` directive, a
+`/thinking <level>` session override, or a delegate agent's own thinking
+config.
+
+| Thinking level   | Reasoning effort |
+|------------------|------------------|
+| `off`, `minimal` | `minimal`        |
+| `low`            | `low`            |
+| `medium`         | `medium`         |
+| `high`           | `high`           |
+| `max`            | `xhigh`          |
+
+```toml
+[runtime]
+reasoning_effort = "medium"
+
+[runtime_profiles.default.thinking]
+default_level = "medium"
+native_thinking = true
+```
+
+With this profile, `/think:max` sends `xhigh` for that turn, and turns at
+`medium` send the configured `runtime.reasoning_effort` unchanged. Requests
+from configs without `native_thinking` are unchanged.
+
+The effort is fitted to the model: only GPT-5 base models keep `minimal`
+(others get `low`), and only GPT-5.2 and later or `*-codex-max` models keep
+`xhigh` (others get `high`). The Codex provider applies its own per-model
+clamp instead. A per-turn effort is only sent to OpenAI reasoning models
+(o-series and GPT-5, except `gpt-5*-chat-latest`); other models keep the
+configured effort, and OpenAI-compatible providers with
+`reasoning_effort_passthrough` forward it to any model.
+
 ## Prompt cache passthrough (chat-completions gateways)
 
 `cache_passthrough = true` on a chat-completions provider alias opts its

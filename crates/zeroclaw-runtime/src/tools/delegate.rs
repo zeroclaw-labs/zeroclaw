@@ -5898,11 +5898,7 @@ impl DelegateTool {
         let execution =
             ExecutionTreeBudget::scope_optional(execution_tree_budget, Box::pin(execution));
         let result = match thinking_params {
-            Some(params) => {
-                zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                    .scope(params.native_thinking, execution)
-                    .await
-            }
+            Some(params) => params.scope(execution).await,
             None => execution.await,
         };
 
