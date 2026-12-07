@@ -13,6 +13,16 @@ pub(super) struct TaskSshSandbox {
 
 impl TaskSshSandbox {
     pub(super) fn new(sandbox: Arc<dyn Sandbox>) -> Self {
+        if host_broker_configured() && sandbox.name() != "none" {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_category(::zeroclaw_log::EventCategory::Tool)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(serde_json::json!({"sandbox": sandbox.name()})),
+                crate::i18n::get_required_cli_string("tool-shell-ssh-broker-sandbox-unsupported")
+            );
+        }
         Self {
             sandbox,
             broker_configured: host_broker_configured,
