@@ -42,9 +42,6 @@ pub mod safeguard_notice;
 pub(crate) mod stream_guard;
 pub mod telnyx;
 pub mod traits;
-pub mod transcription;
-pub mod tts;
-pub mod turn_accounting;
 pub mod vision_override;
 
 pub use anthropic::AnthropicRefusalError;
@@ -98,7 +95,6 @@ pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&trait
             })
         })
 }
-mod request_payload;
 mod tool_protocol;
 
 #[cfg(test)]
