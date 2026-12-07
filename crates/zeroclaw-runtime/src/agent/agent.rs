@@ -630,7 +630,7 @@ pub struct Agent {
     /// Cross-channel HITL: resolved from the active risk profile's
     /// `approval_route`. When set, the per-turn approval bridge asks the named
     /// approver channel (bounded + fail-closed) instead of the originating
-    /// fan-out. `None` ⇒ today's behavior. See EPIC B.
+    /// fan-out. `None` ⇒ today's behavior.
     approval_route: Option<zeroclaw_config::autonomy::ApprovalRoute>,
     /// Activated MCP tools for deferred loading mode.
     /// When MCP deferred loading is enabled, tools are activated via `tool_search`
@@ -9142,7 +9142,7 @@ mod tests {
             crate::i18n::get_english_cli_string_with_args("turn-model-fallback-notice", &args);
         let french = crate::i18n::get_disk_override_cli_string_for_test(
             "fr",
-            include_str!("../../locales/fr/cli.ftl"),
+            include_str!("../../../zeroclaw-i18n/locales/fr/cli.ftl"),
             "turn-model-fallback-notice",
             &args,
         );

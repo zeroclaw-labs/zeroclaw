@@ -46,7 +46,7 @@ pub struct EmailChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     pub alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     seen_messages: Arc<Mutex<HashSet<String>>>,
     /// Messages received since start, kept so a reply can quote the one it

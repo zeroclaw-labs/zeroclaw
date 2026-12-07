@@ -1288,7 +1288,7 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
     // TTS provider api_key presence. Unlike the model_provider check above,
     // a missing key on `openai`, `elevenlabs`, or `google` is not "may rely
     // on env vars or model_provider defaults" — `OpenAiTtsProvider::new` and
-    // its siblings (`crates/zeroclaw-channels/src/tts.rs`) bail on a
+    // its siblings (`crates/zeroclaw-providers/src/tts.rs`) bail on a
     // missing/blank `api_key` before the entry is ever registered, so the
     // provider silently drops out of `[providers.tts.*]` entirely.
     // `edge` and `piper` have no key gate and are never checked here.
@@ -1320,7 +1320,7 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
     // Transcription provider api_key presence — same shape as the TTS check
     // above. `groq`, `openai`, `deepgram`, `assemblyai`, and `google` all
     // gate registration on `api_key` in
-    // `crates/zeroclaw-channels/src/transcription.rs`. `local_whisper` has
+    // `crates/zeroclaw-providers/src/transcription.rs`. `local_whisper` has
     // no api_key concept (its optional `bearer_token` is a different field)
     // and is never checked here.
     {
@@ -3795,7 +3795,7 @@ mod tests {
     fn diagnose_flags_web_dist_dir_with_tilde() {
         // Asserts the localized Fluent message resolves and inlines the path +
         // the tilde reason — the diagnostic now goes through Fluent per
-        // AGENTS.mdRound 3).
+        // AGENTS.md "User-Facing Text".
         let mut config = Config::default();
         config.gateway.web_dist_dir = Some("~/web-dist".to_string());
 

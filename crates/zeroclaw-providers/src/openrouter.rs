@@ -283,7 +283,9 @@ impl OpenRouterBuilder {
             extra_body: self.extra_body,
             tool_result_image_policy: self.tool_result_image_policy,
             #[cfg(test)]
-            test_base_url: self.test_base_url,
+            test_base_url: self
+                .test_base_url
+                .or_else(|| tests::FACTORY_URL.try_with(Clone::clone).ok()),
         }
     }
 }
@@ -1317,6 +1319,10 @@ impl ::zeroclaw_api::attribution::Attributable for OpenRouterModelProvider {
 
 #[cfg(test)]
 mod tests {
+    // Scope the loopback endpoint to one synchronous factory call. Other
+    // tests and production builds keep the fixed OpenRouter endpoint.
+    tokio::task_local! { pub(super) static FACTORY_URL: String; }
+
     use super::*;
     use crate::traits::{ChatMessage, ModelProvider};
 
@@ -1828,6 +1834,27 @@ data: [DONE]
             assert_eq!(
                 native_body, body,
                 "history and native chat must agree on the wire"
+            );
+            use crate::factory::FamilyProviderFactory;
+            let options = crate::ModelProviderRuntimeOptions {
+                tool_result_image_policy: policy,
+                ..Default::default()
+            };
+            let config = zeroclaw_config::schema::OpenRouterModelProviderConfig::default();
+            let configured = FACTORY_URL.sync_scope(base.clone(), || {
+                config.create_provider("test", Some("test-key"), None, &options)
+            })?;
+            let tools = [
+                json!({"type": "function", "function": {"name": "preview", "parameters": {"type": "object"}}}),
+            ];
+            let result = configured
+                .chat_with_tools(&history, &tools, "test/model", Some(0.0))
+                .await?;
+            let sent: Value = serde_json::from_str(result.text.as_deref().expect("echo"))?;
+            assert_eq!(sent["tools"][0]["function"]["name"], "preview");
+            assert_eq!(
+                sent["messages"], body["messages"],
+                "factory and chat_with_tools must preserve the configured image policy"
             );
             assert_eq!(body["model"], "test/model");
             assert_eq!(body["max_tokens"], 64);
