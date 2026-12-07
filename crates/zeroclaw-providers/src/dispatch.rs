@@ -397,7 +397,10 @@ impl AccountedChatScope {
     /// Start an ordinary accounting scope without legacy String capture.
     /// `Default` is intentionally not implemented; callers select the
     /// appropriate scope explicitly.
-    #[allow(clippy::new_without_default)]
+    #[expect(
+        clippy::new_without_default,
+        reason = "the accounting mode must be selected explicitly"
+    )]
     #[must_use]
     pub fn new() -> Self {
         Self {
