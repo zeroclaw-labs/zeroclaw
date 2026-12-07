@@ -126,12 +126,20 @@ component has adopted the change.
 
 The daemon owns the long-lived subsystem graph: gateway, channel listeners,
 scheduler, MQTT listener, session wiring, memory backend, provider factories,
-and cost wiring. `POST /admin/reload` signals the daemon loop, which acquires
-the current generation's config writer before loading `config.toml`. After
-policy preparation it closes generation write admission under the same writer,
-releases serialization, and drains the retiring generation. The exact loaded
-candidate is carried into replacement, without a second disk read. The PID
-stays the same, but listeners briefly rebind. Failed required Goal, connection,
+and cost wiring. Before signalling the daemon loop, `POST /admin/reload`
+strictly validates the on-disk config, including per-agent settings. A
+rejected preflight returns HTTP 400 without stopping listeners, clearing the
+pending-reload flag, or rewriting the file. Fix the reported setting and
+retry. If the preflight outlasts `gateway.request_timeout_secs`, the gateway
+returns HTTP 408 without scheduling a reload. This preflight does not change
+cold-start recovery or other reload triggers.
+
+After the signal, the daemon loop acquires the current generation's config
+writer before loading `config.toml` for the cutover. After policy preparation
+it closes generation write admission under the same writer, releases
+serialization, and drains the retiring generation. Replacement uses that
+exact loaded candidate, without a post-drain disk read. The PID stays the
+same, but listeners briefly rebind. Failed required Goal, connection,
 channel or lifecycle drain prevents replacement. If an otherwise successful
 reload times out draining accepted local, WSS or in-process RPC work, it
 shuts down without starting a replacement generation in that process.
