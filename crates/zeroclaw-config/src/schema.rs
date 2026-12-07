@@ -7619,6 +7619,9 @@ pub struct SkillImprovementConfig {
     pub cooldown_secs: u64,
     /// Spawn a review fork once at least this many tool-call iterations have
     /// accumulated in the current run. `0` disables iteration-based triggering.
+    /// Native tool calling counts one iteration per call, while prompt-mode
+    /// (text tool calls) counts one per tool round, so a round of parallel
+    /// calls counts once and reaches the threshold later in prompt mode.
     /// Default: `10`.
     #[serde(default = "default_nudge_interval_iterations")]
     pub nudge_interval_iterations: u32,
@@ -9852,6 +9855,11 @@ pub struct WebSearchConfig {
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
+    /// Absolute path to a PEM CA bundle trusted for the SearXNG instance, in addition to the built-in
+    /// roots (e.g. a self-hosted instance behind a private CA). Requires an `https://` instance URL;
+    /// redirects to plaintext are refused. Chain and hostname verification stay on.
+    #[serde(default)]
+    pub searxng_tls_ca_cert_path: Option<String>,
     /// Maximum results per search (1-10)
     #[serde(default = "default_web_search_max_results")]
     pub max_results: usize,
@@ -9886,6 +9894,7 @@ impl Default for WebSearchConfig {
             keenable_api_key: None,
             firecrawl_api_key: None,
             searxng_instance_url: None,
+            searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
             timeout_secs: default_web_search_timeout_secs(),
         }
@@ -11809,7 +11818,13 @@ impl ProxyConfig {
             ("all_proxy", self.all_proxy.as_deref()),
         ] {
             if let Some(url) = normalize_proxy_url_option(value) {
-                validate_proxy_url(field, &url)?;
+                validate_proxy_url(field, &url).with_context(|| {
+                    crate::api_error::ConfigApiError::new(
+                        crate::api_error::ConfigApiCode::InvalidFormat,
+                        "invalid proxy URL",
+                    )
+                    .with_path(format!("proxy.{field}"))
+                })?;
             }
         }
 
@@ -12213,14 +12228,15 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
 }
 
 fn validate_proxy_url(field: &str, url: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(url)
-        .with_context(|| format!("Invalid {field} URL: '{url}' is not a valid URL"))?;
+    // Validation diagnostics may be returned to a reload caller. A proxy
+    // URL can contain credentials; identify the setting, not its contents.
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("Invalid proxy.{field} URL"))?;
 
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" | "socks" => {}
-        scheme => {
+        _ => {
             anyhow::bail!(
-                "Invalid {field} URL scheme '{scheme}'. Allowed: http, https, socks5, socks5h, socks"
+                "Invalid proxy.{field} URL scheme. Allowed: http, https, socks5, socks5h, socks"
             );
         }
     }
@@ -13802,22 +13818,6 @@ pub fn validate_memory_semantics(
         inert.push((
             "memory.fts_early_return_score",
             "the staged retrieval pipeline is not wired into the recall path yet",
-        ));
-    }
-
-    // The proposed rerank stage was never landed, so these knobs remain inert.
-    // `DefaultMemoryStrategy::new` logs the same fact at agent start; this
-    // config-time copy reaches `config validate` and dashboard callers too.
-    if memory.rerank_enabled {
-        inert.push((
-            "memory.rerank_enabled",
-            "the rerank stage is not yet implemented",
-        ));
-    }
-    if memory.rerank_threshold != default_rerank_threshold() {
-        inert.push((
-            "memory.rerank_threshold",
-            "the rerank stage is not yet implemented",
         ));
     }
 
@@ -17088,6 +17088,22 @@ pub enum ModelFallbackNotice {
     Detailed,
 }
 
+/// Where the provider fallback notice goes when a reply was served by a different
+/// provider than the one requested.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFallbackFooter {
+    /// Append the notice to the reply itself (default).
+    #[default]
+    Inline,
+    /// Deliver the reply bare, then the notice as its own message right after it, so the
+    /// reply can be forwarded or copied without the notice.
+    Separate,
+}
+
 /// Top-level channel configurations (`[channels]` section).
 ///
 /// each channel type is a keyed table of named instances (aliases).
@@ -17280,6 +17296,14 @@ pub struct ChannelsConfig {
     /// channel audience. Cross-family and safeguard notices are unchanged.
     #[serde(default)]
     pub model_fallback_notice: ModelFallbackNotice,
+    /// Where the notice goes when a channel reply was served by a different provider than
+    /// the one requested: `inline` (default: appended to the reply) or `separate` (the reply
+    /// is delivered bare and the notice follows as its own message). The notice is always
+    /// sent. Channel delivery only: agent turns (gateway, cron, TUI) are unchanged.
+    /// Read from live config at outbound delivery. Safeguard notices and
+    /// `model_fallback_notice` are separate settings and are not affected.
+    #[serde(default)]
+    pub provider_fallback_footer: ProviderFallbackFooter,
     /// Persist channel conversation history to JSONL files so sessions survive
     /// daemon restarts. Files are stored in `{workspace}/sessions/`. Default: `true`.
     #[serde(default = "default_true")]
@@ -17739,6 +17763,7 @@ impl Default for ChannelsConfig {
             ack_reactions: true,
             show_tool_calls: false,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -25826,7 +25851,7 @@ impl Config {
             if backend_kind != "sqlite" {
                 validation_bail!(
                     InvalidFormat,
-                    flag_path,
+                    flag_path => "memory.backend",
                     "{flag_path} = true requires memory.backend = \"sqlite\" (typed memory storage is SQLite-only), but memory.backend = {:?}",
                     self.memory.backend
                 );
@@ -25836,7 +25861,7 @@ impl Config {
                     let agent_backend = agent.memory.backend;
                     validation_bail!(
                         InvalidFormat,
-                        format!("agents.{alias}.memory.backend"),
+                        format!("agents.{alias}.memory.backend") => flag_path,
                         "{flag_path} = true requires every agent on the sqlite memory backend (typed memory storage is SQLite-only), but agents.{alias}.memory.backend = {agent_backend:?}",
                     );
                 }
@@ -26032,7 +26057,9 @@ impl Config {
             // allowlist is contradictory — reject it instead of silently
             // preferring one side.
             if profile.deny_all_tools && !profile.allowed_tools.is_empty() {
-                anyhow::bail!(
+                validation_bail!(
+                    InvalidFormat,
+                    format!("risk_profiles.{profile_alias}.deny_all_tools"),
                     "risk_profiles.{profile_alias}.deny_all_tools cannot be combined with a non-empty allowed_tools list: deny_all_tools denies every tool, while allowed_tools = [] alone means unrestricted"
                 );
             }
@@ -36620,6 +36647,7 @@ auto_save = true
                 ack_reactions: true,
                 show_tool_calls: true,
                 model_fallback_notice: ModelFallbackNotice::default(),
+                provider_fallback_footer: ProviderFallbackFooter::default(),
                 session_persistence: true,
                 session_backend: default_session_backend(),
                 session_ttl_hours: 0,
@@ -39159,6 +39187,7 @@ access_token = "tok"
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -39179,6 +39208,55 @@ access_token = "tok"
         let c = ChannelsConfig::default();
         assert!(c.imessage.is_empty());
         assert!(c.matrix.is_empty());
+    }
+
+    #[test]
+    async fn provider_fallback_footer_defaults_inline_and_round_trips() {
+        let parsed: Config = toml::from_str("[channels]").unwrap();
+        assert_eq!(
+            parsed.channels.provider_fallback_footer,
+            ProviderFallbackFooter::Inline
+        );
+        assert_eq!(
+            ChannelsConfig::default().provider_fallback_footer,
+            ProviderFallbackFooter::Inline
+        );
+
+        let mut config = Config::default();
+        for (value, mode) in [
+            ("inline", ProviderFallbackFooter::Inline),
+            ("separate", ProviderFallbackFooter::Separate),
+        ] {
+            config
+                .set_prop("channels.provider_fallback_footer", value)
+                .unwrap();
+            assert_eq!(config.channels.provider_fallback_footer, mode);
+            assert_eq!(
+                config
+                    .get_prop("channels.provider_fallback_footer")
+                    .unwrap(),
+                value
+            );
+
+            let serialized = toml::to_string(&config.channels).unwrap();
+            assert!(serialized.contains(&format!("provider_fallback_footer = \"{value}\"")));
+            let round_trip: ChannelsConfig = toml::from_str(&serialized).unwrap();
+            assert_eq!(round_trip.provider_fallback_footer, mode);
+        }
+
+        // Anything else is refused and leaves the last good value.
+        for bad in ["maybe", "off", "false"] {
+            assert!(
+                config
+                    .set_prop("channels.provider_fallback_footer", bad)
+                    .is_err()
+            );
+        }
+        assert!(toml::from_str::<ChannelsConfig>("provider_fallback_footer = false").is_err());
+        assert_eq!(
+            config.channels.provider_fallback_footer,
+            ProviderFallbackFooter::Separate
+        );
     }
 
     #[test]
@@ -39778,6 +39856,7 @@ allowed_numbers = ["+1", "+2"]
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -56473,6 +56552,12 @@ group_policy = "all"
         config.memory.retrieval_stages = vec!["fts".into()];
 
         assert_eq!(inert_knob_paths(&config), vec!["memory.retrieval_stages"]);
+        let warnings = warnings_with_code(&config, INERT_MEMORY_KNOB_WARNING);
+        assert!(
+            warnings[0].message.contains("currently has no effect"),
+            "warning should state the knob has no effect: {}",
+            warnings[0].message
+        );
     }
 
     #[test]
@@ -56487,37 +56572,30 @@ group_policy = "all"
     }
 
     #[test]
-    async fn validate_memory_semantics_warns_for_rerank_enabled() {
+    async fn validate_memory_semantics_silent_for_rerank_enabled() {
         let mut config = Config::default();
         config.memory.rerank_enabled = true;
 
-        let warnings = warnings_with_code(&config, INERT_MEMORY_KNOB_WARNING);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].path, "memory.rerank_enabled");
-        assert!(
-            warnings[0].message.contains("currently has no effect"),
-            "warning should state the knob has no effect: {}",
-            warnings[0].message
-        );
+        assert!(inert_knob_paths(&config).is_empty());
     }
 
     #[test]
-    async fn validate_memory_semantics_warns_for_non_default_rerank_threshold() {
+    async fn validate_memory_semantics_silent_for_non_default_rerank_threshold() {
         let mut config = Config::default();
         config.memory.rerank_threshold = 10;
 
-        assert_eq!(inert_knob_paths(&config), vec!["memory.rerank_threshold"]);
+        assert!(inert_knob_paths(&config).is_empty());
     }
 
     #[test]
     async fn validate_memory_semantics_reports_each_set_knob() {
         let mut config = Config::default();
-        config.memory.rerank_enabled = true;
-        config.memory.rerank_threshold = 10;
+        config.memory.retrieval_stages = vec!["fts".into()];
+        config.memory.fts_early_return_score = 0.5;
 
         assert_eq!(
             inert_knob_paths(&config),
-            vec!["memory.rerank_enabled", "memory.rerank_threshold"]
+            vec!["memory.retrieval_stages", "memory.fts_early_return_score"]
         );
     }
 
