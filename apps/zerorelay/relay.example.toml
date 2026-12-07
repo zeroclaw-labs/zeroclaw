@@ -68,7 +68,7 @@ max_registered_nodes = 1024
 # relay runs no expiry timer, so a registration lasts as long as the daemon's
 # WebSocket stays up. This is a re-registration hint, not an enforced deadline.
 lease_ttl_secs = 300
-# Abuse caps (A6). Per-source-IP connection-handshake rate: a burst allowance
+# Abuse caps. Per-source-IP connection-handshake rate: a burst allowance
 # plus a steady refill per second; excess connections from one IP are dropped
 # before the TLS handshake.
 accept_burst_per_ip = 30

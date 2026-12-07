@@ -1,4 +1,4 @@
-//! Fuzz the outer client-cert CN reader (A12): `client_cert_node_id` runs an
+//! Fuzz the outer client-cert CN reader: `client_cert_node_id` runs an
 //! x509-parser over an attacker-supplied certificate DER (the outer-mTLS variant).
 //! It must never panic and must return `None` for any unparseable input. The
 //! fingerprint helper is exercised alongside it (pure hashing, must never panic).

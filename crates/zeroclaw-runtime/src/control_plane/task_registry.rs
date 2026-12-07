@@ -1,4 +1,4 @@
-//! The durable task/run registry contract — EPIC A's stable seam.
+//! The durable task/run registry contract — the control plane's stable seam.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,6 @@ pub enum TaskKind {
     Goal,
     /// Peer inbox task.
     PeerInbox,
-    // EPIC E: RemoteTurn
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,7 +182,7 @@ pub struct TerminalSettlementIntent {
 }
 
 /// THE stable seam. One trait, backed once by SQLite. The ACP session store and the
-/// delegate/subagent/peer producers all converge here (CROSS-CUTTING epic-A D1).
+/// delegate/subagent/peer producers all converge here.
 #[async_trait::async_trait]
 pub trait TaskRegistry: Send + Sync {
     /// Register a new unit of work. Idempotent on `rec.id`.
@@ -315,7 +314,7 @@ mod tests {
 
     #[test]
     fn legacy_status_values_still_parse() {
-        // Backward-compat: pre-EPIC-A on-disk values must deserialize unchanged.
+        // Backward-compat: legacy on-disk values must deserialize unchanged.
         for (json, want) in [
             ("\"running\"", TaskStatus::Running),
             ("\"paused\"", TaskStatus::Paused),
@@ -355,7 +354,7 @@ mod tests {
     #[test]
     fn record_loads_without_new_fields() {
         // An old payload carrying only the original columns must deserialize, with
-        // the EPIC-A/B/C/D fields defaulting.
+        // the newer fields defaulting.
         let legacy = r#"{
             "id": "11111111-1111-1111-1111-111111111111",
             "kind": "delegate",
@@ -369,6 +368,6 @@ mod tests {
         assert!(!rec.delivered);
         assert!(rec.parent_id.is_none());
         assert!(rec.originator_route.is_none());
-        assert!(rec.principal_id.is_none()); // EPIC-D attribution not yet stamped; absent
+        assert!(rec.principal_id.is_none()); // attribution not yet stamped; absent
     }
 }

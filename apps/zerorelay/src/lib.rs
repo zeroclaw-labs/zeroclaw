@@ -29,7 +29,10 @@
 //! `zerorelay` is a standalone networking app (not daemon-path code), so bare
 //! `tokio::spawn` is the right primitive here; the `zeroclaw_spawn::spawn!` rule
 //! is for in-daemon tasks. Mirrors the `apps/zerocode` exemption.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "zerorelay is a standalone app; its tasks have no daemon attribution span for spawn!"
+)]
 
 mod dashboard;
 mod enroll_proxy;
@@ -65,7 +68,7 @@ use zeroclaw_relay_proto::{
 
 /// How far a client may drive its send window negative before the relay treats it
 /// as ignoring flow control and tears the conn down. One full window of slack
-/// absorbs acks still in flight; beyond that the client is flooding (A6).
+/// absorbs acks still in flight; beyond that the client is flooding.
 const RELAY_OVERRUN_TOLERANCE: u64 = INITIAL_WINDOW as u64;
 
 /// How long a freshly connected client waits to be paired with the daemon before
@@ -266,12 +269,12 @@ pub struct RelayConfig {
     pub max_conns_per_node: usize,
     /// Drop a client connection after this much inactivity.
     pub idle_timeout: Duration,
-    /// Per-source-IP connection-handshake rate cap (A6): burst allowance and
+    /// Per-source-IP connection-handshake rate cap: burst allowance and
     /// steady refill per second. Excess connections from one IP are dropped
     /// before the WebSocket handshake.
     pub accept_burst_per_ip: u32,
     pub accept_rate_per_ip: f64,
-    /// Per-node-id client-connect rate cap (A6): burst + refill per second. Excess
+    /// Per-node-id client-connect rate cap: burst + refill per second. Excess
     /// `Connect`s to one node-id get `rate_limited`.
     pub connect_burst_per_node: u32,
     pub connect_rate_per_node: f64,
@@ -511,7 +514,7 @@ struct DaemonHandle {
     conns: Arc<Mutex<ConnRoutes>>,
     /// Per-node usage counters (status surface).
     metrics: Arc<NodeMetrics>,
-    /// Per-node client-connect rate limiter (A6).
+    /// Per-node client-connect rate limiter.
     connect_bucket: Arc<Mutex<TokenBucket>>,
     /// Fires when this link is superseded by a newer registration of the same
     /// node-id, so the old link's reader/writer tasks and conn map are reclaimed
@@ -552,7 +555,7 @@ struct Inner {
     lease_ttl: Duration,
     max_conns_per_node: usize,
     idle_timeout: Duration,
-    /// Per-source-IP connection-handshake rate limiter state + parameters (A6).
+    /// Per-source-IP connection-handshake rate limiter state + parameters.
     ip_buckets: std::sync::Mutex<HashMap<IpAddr, TokenBucket>>,
     accept_burst_per_ip: u32,
     accept_rate_per_ip: f64,
@@ -713,7 +716,7 @@ impl RelayServer {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            // Per-source-IP handshake rate cap (A6): drop a flooding IP before
+            // Per-source-IP handshake rate cap: drop a flooding IP before
             // spending a TLS handshake on it.
             if !self.inner.admit_ip(peer.ip()) {
                 drop(sock);
@@ -1634,7 +1637,7 @@ where
         return Ok(());
     };
 
-    // Per-node client-connect rate cap (A6): a flood of Connects to one node-id
+    // Per-node client-connect rate cap: a flood of Connects to one node-id
     // is rejected before any conn state is allocated.
     if !connect_bucket.lock().await.try_take() {
         metrics.connects_rejected.fetch_add(1, Ordering::Relaxed);
@@ -1768,7 +1771,7 @@ where
     // grants/replenishes it (forwarded ConnEvent::Window/Ack) and each client
     // DATA frame debits it. A client that drives it far past zero is ignoring
     // flow control and flooding the shared link, so the relay tears the conn
-    // down (A6). The relay never originates credit; it only forwards + watches.
+    // down. The relay never originates credit; it only forwards + watches.
     let mut c2d_window = ConnWindow::new(INITIAL_WINDOW);
     loop {
         let deadline = tokio::time::Instant::now() + idle;
@@ -3005,7 +3008,6 @@ mod refusal_bound_tests {
     /// One client that completes the upgrade, names a node that does not exist,
     /// and never reads the refusal. Returns its end of the link (held open so
     /// the link stays up, never polled) and the relay task.
-    #[allow(clippy::type_complexity)]
     async fn park_a_refusal(
         server: &RelayServer,
         node_id: &str,
@@ -3535,7 +3537,7 @@ mod enroll_route_reclaim_tests {
                 to_daemon,
                 conns: conns.clone(),
                 metrics: Arc::new(NodeMetrics::default()),
-                // Generous so the per-node connect budget (A6) never refuses a
+                // Generous so the per-node connect budget never refuses a
                 // leg in this test; reclamation, not rate-limiting, is the point.
                 connect_bucket: Arc::new(Mutex::new(TokenBucket::new(4096, 4096.0))),
                 supersede: Arc::new(tokio::sync::Notify::new()),
