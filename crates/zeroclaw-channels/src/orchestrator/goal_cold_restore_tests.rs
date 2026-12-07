@@ -404,7 +404,11 @@ impl Respond for ColdModelResponses {
     }
 }
 
-fn assert_read_only_restore(observation: &RestoreObservation, expected: &[ChatMessage]) {
+fn assert_read_only_restore(
+    observation: &RestoreObservation,
+    expected: &[ChatMessage],
+    request_only_tail: Option<&str>,
+) {
     assert_eq!(observation.durable, serde_json::to_value(expected).unwrap());
     assert_eq!(observation.provenance, Some(false));
     assert!(!observation.cached_history);
@@ -418,7 +422,12 @@ fn assert_read_only_restore(observation: &RestoreObservation, expected: &[ChatMe
     assert_eq!(rows[0]["role"], "system");
     assert_eq!(rows[1]["role"], "user");
     assert!(rows[1]["content"].as_str().unwrap().ends_with(OBJECTIVE));
-    let restored: Vec<_> = rows[2..]
+    let prefix_end = 2 + expected.len();
+    assert_eq!(
+        rows.len(),
+        prefix_end + usize::from(request_only_tail.is_some())
+    );
+    let restored: Vec<_> = rows[2..prefix_end]
         .iter()
         .map(|row| {
             (
@@ -427,22 +436,18 @@ fn assert_read_only_restore(observation: &RestoreObservation, expected: &[ChatMe
             )
         })
         .collect();
-    let mut expected: Vec<_> = expected
+    let expected: Vec<_> = expected
         .iter()
         .map(|row| (row.role.as_str(), row.content.as_str()))
         .collect();
-    if expected
-        .last()
-        .is_some_and(|(role, _)| *role == "assistant")
-    {
-        // Keep the full saved prefix exact. The model request alone ends
-        // with the transient objective after an assistant-ending history.
-        expected.push(("user", OBJECTIVE));
-    }
     assert_eq!(
         restored, expected,
         "the complete cold prefix must reach the model unchanged"
     );
+    if let Some(objective) = request_only_tail {
+        assert_eq!(rows[prefix_end]["role"], "user");
+        assert_eq!(rows[prefix_end]["content"], objective);
+    }
 }
 
 fn assert_capped_restore(observation: &RestoreObservation, durable: &[ChatMessage], cap: usize) {
@@ -891,7 +896,7 @@ async fn cold_scenario_inner(
             expected = expected[expected.len() - super::super::MAX_CHANNEL_HISTORY..].to_vec();
         }
     } else {
-        assert_read_only_restore(&responses.observations.lock().unwrap()[0], &expected);
+        assert_read_only_restore(&responses.observations.lock().unwrap()[0], &expected, None);
     }
     expected.push(ChatMessage::assistant(ORPHAN_CLOSURE));
     expected.push(ChatMessage::assistant(if plain_resume || fail_answer {
@@ -1043,7 +1048,11 @@ async fn cold_scenario_inner(
             "goal-mode-completed",
         )
         .await;
-        assert_read_only_restore(&responses.observations.lock().unwrap()[1], &expected);
+        assert_read_only_restore(
+            &responses.observations.lock().unwrap()[1],
+            &expected,
+            Some(OBJECTIVE),
+        );
         expected.push(ChatMessage::assistant(COMPLETION));
     }
     assert_eq!(

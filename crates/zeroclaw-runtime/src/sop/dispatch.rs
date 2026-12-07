@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use super::audit::SopAuditLogger;
 use super::engine::{SopEngine, now_iso8601};
+use super::external_content::{ScreenVerdict, SopContentSafetyExt};
 use super::types::{
     SopAdmission, SopEvent, SopExecutionMode, SopRun, SopRunAction, SopRunStatus, SopTriggerSource,
 };
-use crate::security::{ContentSafety, ScanOutcome, ScreenVerdict};
+use crate::security::{ContentSafety, ScanOutcome};
 
 /// Public request bound for semantic work-item identifiers. Git message IDs are
 /// short; the cap prevents an API caller from retaining unbounded key material.
@@ -1690,7 +1691,9 @@ impl SopCronCache {
             for trigger in &sop.triggers {
                 if let super::types::SopTrigger::Cron { expression } = trigger {
                     // Normalize 5-field crontab to 6-field (prepend seconds)
-                    let normalized = match crate::cron::normalize_expression(expression) {
+                    let normalized = match zeroclaw_infra::cron_expr::normalize_expression(
+                        expression,
+                    ) {
                         Ok(n) => n,
                         Err(e) => {
                             ::zeroclaw_log::record!(

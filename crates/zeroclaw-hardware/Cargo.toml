@@ -16,18 +16,10 @@ zeroclaw-tools.workspace = true
 
 anyhow = "1.0"
 async-trait = "0.1"
-cap-std = "4"
-cap-fs-ext = "4"
-directories = "6.0"
 portable-atomic = "1"
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync", "process", "fs", "io-util"] }
 tempfile = "3.26"
-uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-same-file = "1"
-dialoguer = { version = "0.12", features = ["fuzzy-select"], optional = true }
-console = { version = "0.16", optional = true }
 
 # Optional hardware deps
 nusb = { version = "0.2", default-features = false, optional = true }
@@ -38,7 +30,7 @@ rppal = { version = "0.22", optional = true }
 
 [features]
 default = []
-hardware = ["dep:nusb", "dep:tokio-serial", "dep:dialoguer", "dep:console"]
+hardware = ["dep:nusb", "dep:tokio-serial"]
 peripheral-rpi = ["rppal"]
 probe = ["dep:probe-rs", "zeroclaw-tools/probe"]
 # Extends the serial peripheral allow-list with `/tmp/zc-sim-*` for hardware-free
@@ -58,3 +50,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [[example]]
 name = "esp32_sim"
 required-features = ["hardware", "dev-sim"]
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

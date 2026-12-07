@@ -67,12 +67,12 @@ impl<'a> ValidationPass<'a> {
 
 macro_rules! retainable_bail {
     // A retained check must name its other inputs so their edits are not unrelated.
-    ($pass:expr, $code:ident, $path:expr, related = $related:expr, $($msg:tt)*) => {{
+    ($pass:expr, $code:ident, $path:expr $(=> $diagnostic_related:expr)?, related = $related:expr, $($msg:tt)*) => {{
         let err = $crate::api_error::ConfigApiError::new(
             $crate::api_error::ConfigApiCode::$code,
             format!($($msg)*),
         )
-        .with_path($path);
+        .with_path($path)$(.with_related_setting($diagnostic_related))?;
         $pass.helper(::std::result::Result::Err(::anyhow::Error::from(err)), $related)?;
     }};
     ($pass:expr, $code:ident, $path:expr, $($msg:tt)*) => {{
