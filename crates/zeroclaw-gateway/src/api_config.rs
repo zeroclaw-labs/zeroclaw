@@ -1397,63 +1397,6 @@ fn scoped_credential_kind(auth: &zeroclaw_config::schema::ScopedHttpAuth) -> &'s
     }
 }
 
-fn permission_revision(record: &zeroclaw_config::schema::ScopedHttpCredential) -> String {
-    use sha2::{Digest, Sha256};
-    use zeroclaw_config::schema::ScopedHttpAuth;
-
-    let destinations = match &record.auth {
-        ScopedHttpAuth::SshKey { destinations, .. } => Some(destinations),
-        _ => None,
-    };
-    let public_state = serde_json::json!([
-        scoped_credential_kind(&record.auth),
-        record.source,
-        record.origin,
-        record.http_allowed,
-        record.http_grants(),
-        record.browser_grants().collect::<Vec<_>>(),
-        record.remote_files_grants,
-        destinations,
-    ]);
-    format!("{:x}", Sha256::digest(public_state.to_string().as_bytes()))
-}
-
-#[cfg(test)]
-#[test]
-fn permission_revision_changes_after_browser_grant_revocation() {
-    let mut record: zeroclaw_config::schema::ScopedHttpCredential =
-        serde_json::from_value(serde_json::json!({
-            "origin": "https://example.com",
-            "browser_origin": "https://example.com",
-            "browser_origins": ["https://example.org"],
-            "auth": { "kind": "totp", "seed": "fixture" }
-        }))
-        .unwrap();
-    let initial = permission_revision(&record);
-    assert_eq!(initial, permission_revision(&record));
-    record.browser_origins.clear();
-    assert_ne!(initial, permission_revision(&record));
-}
-
-#[cfg(test)]
-#[test]
-fn permission_revision_changes_after_remote_files_grant_revocation() {
-    let mut record: zeroclaw_config::schema::ScopedHttpCredential =
-        serde_json::from_value(serde_json::json!({
-            "origin": "https://files.test",
-            "remote_files_grants": [{
-                "resource": "REPORTS",
-                "root": "https://files.test/dav/",
-                "rights": {"operations": ["list_directory"]}
-            }],
-            "auth": {"kind": "user_password", "username": "fixture", "password": "demo"}
-        }))
-        .unwrap();
-    let prior = permission_revision(&record);
-    record.remote_files_grants.clear();
-    assert_ne!(prior, permission_revision(&record));
-}
-
 struct ScopedCredentialAudit {
     actor: Option<String>,
     name: String,
@@ -1540,11 +1483,12 @@ pub async fn list_http_credentials(
                 rows.push((
                     name,
                     serde_json::json!({
-                        "name": name, "permission_revision": permission_revision(&record), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_allowed": http_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>(), "remote_files_grants": record.remote_files_grants, "remote_files_resources": remote_files_resources
+                        "name": name, "permission_revision": format!("{:?}", guard.published_revision()), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_allowed": http_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>(), "remote_files_grants": record.remote_files_grants, "remote_files_resources": remote_files_resources
                     }),
                 ));
             }
             rows.sort_by_key(|(name, _)| *name);
+            unavailable.sort();
             Json(serde_json::json!({
                 "encryption_enabled": config.secrets.encrypt,
                 "credentials": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
@@ -1599,11 +1543,6 @@ pub async fn mutate_http_credential(
             let credentials = &mut config.http_request.scoped_credentials;
             let present = credentials.contains_key(&mutation.name);
             if let Some(permissions) = mutation.permissions {
-                if permissions.expected_revision.as_deref()
-                    != Some(format!("{:?}", guard.published_revision()).as_str())
-                {
-                    return StatusCode::CONFLICT.into_response();
-                }
                 if mutation.credential.is_some()
                     || !matches!(mutation.operation, CredentialOperation::Replace)
                 {
@@ -1621,10 +1560,11 @@ pub async fn mutate_http_credential(
                 let Ok(mut record) = decoded.and_then(|value| {
                     serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
                 }) else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                 };
-                let current_revision = permission_revision(&record);
-                if permissions.expected_revision.as_deref() != Some(current_revision.as_str()) {
+                if permissions.expected_revision.as_deref()
+                    != Some(format!("{:?}", guard.published_revision()).as_str())
+                {
                     return StatusCode::CONFLICT.into_response();
                 }
                 let grant = serde_json::json!({
