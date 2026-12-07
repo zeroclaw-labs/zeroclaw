@@ -1505,7 +1505,6 @@ impl SessionBackend for SqliteSessionBackend {
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
 
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
@@ -1834,7 +1833,6 @@ impl SessionBackend for SqliteSessionBackend {
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
 
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
                 Ok(SessionMetadata {
                     key,
                     name,
@@ -1929,7 +1927,6 @@ impl SessionBackend for SqliteSessionBackend {
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
@@ -1952,7 +1949,6 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn list_stuck_sessions(&self, threshold_secs: u64) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
-        #[allow(clippy::cast_possible_wrap)]
         let cutoff = (Utc::now() - chrono::Duration::seconds(threshold_secs as i64)).to_rfc3339();
         let mut stmt = match conn.prepare(
             "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
@@ -1981,7 +1977,6 @@ impl SessionBackend for SqliteSessionBackend {
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
@@ -2008,7 +2003,6 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         let conn = self.conn.lock();
-        #[allow(clippy::cast_possible_wrap)]
         let limit = query.limit.unwrap_or(50) as i64;
 
         // FTS5 search
@@ -2059,7 +2053,6 @@ impl SessionBackend for SqliteSessionBackend {
                             last_activity: DateTime::parse_from_rfc3339(&activity_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
-                            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
                             message_count: count as usize,
                             agent_alias,
                             channel_id,

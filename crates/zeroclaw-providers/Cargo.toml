@@ -65,3 +65,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 [features]
 default = []
 test-helpers = []
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

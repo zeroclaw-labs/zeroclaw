@@ -17465,6 +17465,7 @@ pub(super) fn notification_for_turn_event_with_occurrence(
             request_id,
             tool_name,
             arguments_summary,
+            arguments: _,
             timeout_secs,
         } => SessionUpdateEvent::ApprovalRequest {
             session_id: session_id.to_string(),
@@ -50140,6 +50141,7 @@ mod tests {
             request_id: "ar_1".into(),
             tool_name: "bash".into(),
             arguments_summary: "rm -rf /".into(),
+            arguments: Some(serde_json::json!({"command": "rm -rf /"})),
             timeout_secs: 30,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -50148,6 +50150,10 @@ mod tests {
         assert_eq!(v["params"]["request_id"], "ar_1");
         assert_eq!(v["params"]["tool_name"], "bash");
         assert_eq!(v["params"]["timeout_secs"], 30);
+        assert!(
+            v["params"].get("arguments").is_none(),
+            "the RPC notification carries only the summary"
+        );
     }
 
     #[test]
