@@ -583,7 +583,7 @@ pub(crate) struct Chat {
     pick_agent_double_click: crate::mouse::DoubleClickTracker,
     /// Double-click tracker for the session picker: a second click on the same row
     /// resumes that saved session, matching the keyboard Enter.
-    session_list_double_click: crate::mouse::DoubleClickTracker,
+    session_list_double_click: crate::mouse::DoubleClickTracker<String>,
     /// Double-click tracker for normal-mode transcript word selection.
     transcript_double_click: crate::mouse::DoubleClickTracker,
     /// One-shot app-level Help request, set by the `/help` slash command and
@@ -1061,18 +1061,17 @@ impl Chat {
         entries
     }
 
-    /// On transport loss, remove active-turn clipboard temporaries without
-    /// touching the composer or queued messages, so the cached pane stays
-    /// live across a reconnect. Surfaces any bounded cleanup failures on the
-    /// still-active pane.
+    /// On transport loss, release dispatched clipboard temporaries in every
+    /// tracked session while preserving draft and queued attachments.
     pub(crate) fn cleanup_active_turn_on_disconnect(&mut self) {
-        if let ChatPhase::Active(state) = &mut self.phase {
-            let report = state.cleanup_active_turn_attachments();
-            if let Some(notice) = report.notice() {
+        if let Some(notice) = self.cleanup_active_turn_temporaries().notice() {
+            if let ChatPhase::Active(state) = &mut self.phase {
                 // The current pane may be replaced after a successful
                 // reconnect, so retain the sanitized message for handoff.
                 self.reconnect_cleanup_notice = Some(notice.clone());
                 state.set_info_notice(notice);
+            } else {
+                eprintln!("zerocode: {notice}");
             }
         }
     }
@@ -1081,12 +1080,18 @@ impl Chat {
     /// This deliberately leaves composer and queued attachments untouched:
     /// those inputs are not active turns and may be user-selected files.
     pub(crate) fn cleanup_active_turn_on_shutdown(&mut self) {
+        let _ = self.cleanup_active_turn_temporaries();
+    }
+
+    fn cleanup_active_turn_temporaries(&mut self) -> CleanupReport {
+        let mut report = CleanupReport::default();
         if let ChatPhase::Active(state) = &mut self.phase {
-            let _ = state.cleanup_active_turn_attachments();
+            report.merge(state.cleanup_active_turn_attachments());
         }
         for state in &mut self.background {
-            let _ = state.cleanup_active_turn_attachments();
+            report.merge(state.cleanup_active_turn_attachments());
         }
+        report
     }
 
     /// Finalize the old pane only after every replacement pane has built.
@@ -4689,8 +4694,14 @@ impl Chat {
         // Enter (slash commands + submit), text input, cursor, backspace.
         // It does NOT handle approval, selection, session management, etc.
         if state.composer_owns_text_input() && !chat_action_bypasses_text_input {
-            let action = state.input_bar.handle_key(key);
+            let action = state
+                .input_bar
+                .handle_key_with_message_capacity(key, !state.message_queue.is_full());
             match action {
+                InputBarAction::QueueFull => {
+                    self.after_enqueue(Err(queue_full_notice()));
+                    return false;
+                }
                 InputBarAction::Submit { text, attachments } => {
                     state.clear_info_notice();
                     state.resume_queue();
@@ -4927,7 +4938,6 @@ impl Chat {
                 self.add_session_requested = true;
             }
             Some(ChatTabAction::SwitchSession) => {
-                // A listing failure shows an empty picker, as before.
                 Self::open_pane_session_picker(&self.rpc, self.pane_kind, state).await;
             }
             Some(ChatTabAction::ToggleThoughts)
@@ -5076,31 +5086,31 @@ impl Chat {
         rpc: &RpcClient,
         pane_kind: PaneKind,
     ) -> Result<Vec<SessionEntry>, String> {
-        if pane_kind == PaneKind::Acp {
-            rpc.acp_session_list()
-                .await
-                .map(|list| list.sessions)
-                .map_err(|e| e.to_string())
+        let sessions = if pane_kind == PaneKind::Acp {
+            rpc.acp_session_list().await.map(|list| list.sessions)
         } else {
-            rpc.session_list(None)
-                .await
-                .map(|list| {
-                    list.sessions
-                        .into_iter()
-                        .filter(|s| s.channel_id.is_none())
-                        .collect()
-                })
-                .map_err(|e| e.to_string())
-        }
+            rpc.session_list(None).await.map(|list| {
+                list.sessions
+                    .into_iter()
+                    .filter(|s| s.channel_id.is_none())
+                    .collect()
+            })
+        };
+        sessions.map_err(|error| {
+            crate::i18n::t_args(
+                "zc-chat-load-session-list-error",
+                &[("error", &error.to_string())],
+            )
+        })
     }
 
     /// Open the session picker over this pane's saved sessions (Ctrl+S and
-    /// bare `/load-session`). A listing failure shows an empty picker.
+    /// bare `/load-session`).
     async fn open_pane_session_picker(rpc: &RpcClient, pane_kind: PaneKind, state: &mut ChatState) {
-        let sessions = Self::list_pane_sessions(rpc, pane_kind)
-            .await
-            .unwrap_or_default();
-        state.open_session_list(sessions);
+        match Self::list_pane_sessions(rpc, pane_kind).await {
+            Ok(sessions) => state.open_session_list(sessions),
+            Err(error) => state.set_info_notice(error),
+        }
     }
 
     /// `/load-session <query>`: resolve `query` against this pane's store and
@@ -5117,10 +5127,7 @@ impl Chat {
         let sessions = match listed {
             Ok(sessions) => sessions,
             Err(error) => {
-                state.set_info_notice(crate::i18n::t_args(
-                    "zc-chat-load-session-list-error",
-                    &[("error", &error)],
-                ));
+                state.set_info_notice(error);
                 return;
             }
         };
@@ -5594,11 +5601,14 @@ impl Chat {
                             sessions.len(),
                         ) {
                             list_state.select(Some(idx));
-                            if self
-                                .session_list_double_click
-                                .click(mouse.column, mouse.row)
+                            if let Some(session) = sessions.get(idx)
+                                && self.session_list_double_click.click_target(
+                                    mouse.column,
+                                    mouse.row,
+                                    session.session_id.clone(),
+                                )
                             {
-                                confirm_session = sessions.get(idx).cloned();
+                                confirm_session = Some(session.clone());
                             }
                         }
                     }
@@ -5723,8 +5733,14 @@ impl Chat {
                                 count,
                             ) {
                                 list_state.select(Some(idx));
-                                if self.session_list_double_click.click(col, row) {
-                                    confirm_session = sessions.get(idx).cloned();
+                                if let Some(session) = sessions.get(idx)
+                                    && self.session_list_double_click.click_target(
+                                        col,
+                                        row,
+                                        session.session_id.clone(),
+                                    )
+                                {
+                                    confirm_session = Some(session.clone());
                                 }
                             }
                         }
@@ -6936,6 +6952,13 @@ fn resume_queue_chord_label() -> String {
             (action == ChatTabAction::PauseResumeQueue).then(|| chord.display())
         })
         .unwrap_or_default()
+}
+
+fn queue_full_notice() -> String {
+    crate::i18n::t_args(
+        "zc-queue-full",
+        &[("cap", &MessageQueue::CAPACITY.to_string())],
+    )
 }
 
 fn paused_queue_hint(reason: Option<QueuePauseReason>) -> String {
@@ -12744,10 +12767,7 @@ impl ChatState {
             self.surface_cleanup_report(cleanup_report);
             match error {
                 AdmissionError::Empty => crate::i18n::t("zc-queue-empty"),
-                AdmissionError::Full => crate::i18n::t_args(
-                    "zc-queue-full",
-                    &[("cap", &MessageQueue::CAPACITY.to_string())],
-                ),
+                AdmissionError::Full => queue_full_notice(),
             }
         })
     }
@@ -12835,6 +12855,7 @@ impl ChatState {
 
     /// Open the session picker over `sessions`, selecting the first row.
     fn open_session_list(&mut self, sessions: Vec<SessionEntry>) {
+        self.clear_info_notice();
         let mut list_state = ListState::default();
         if !sessions.is_empty() {
             list_state.select(Some(0));
@@ -25886,6 +25907,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scrolling_a_different_session_under_the_pointer_breaks_double_click() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let area = Rect::new(0, 0, 80, 20);
+        let modal = session_list_overlay_area(area);
+        let sessions: Vec<SessionEntry> = (0..24)
+            .map(|i| SessionEntry {
+                session_id: format!("saved-{i:02}"),
+                session_key: format!("saved-{i:02}"),
+                created_at: "2026-07-07T00:00:00Z".into(),
+                last_activity: "2026-07-07T00:00:00Z".into(),
+                message_count: 1,
+                agent_alias: Some("test".into()),
+                channel_id: None,
+                name: None,
+            })
+            .collect();
+        let mut active = state();
+        active.open_session_list(sessions);
+        chat.phase = ChatPhase::Active(Box::new(active));
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: modal.x + 4,
+            row: modal.bottom() - 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        let draw_row = |term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+                        chat: &mut Chat| {
+            term.draw(|f| chat.draw(f, area)).unwrap();
+            overlay_text(term, Rect::new(modal.x, click.row, modal.width, 1))
+        };
+        let before = draw_row(&mut term, &mut chat);
+        chat.handle_mouse(click, area).await;
+        chat.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                ..click
+            },
+            area,
+        )
+        .await;
+        let after = draw_row(&mut term, &mut chat);
+        assert_ne!(
+            before, after,
+            "scroll puts a different session under the pointer"
+        );
+
+        tokio::select! {
+            biased;
+            request = rx.recv() => panic!("click on a different session tried to resume it: {request:?}"),
+            () = chat.handle_mouse(click, area) => {}
+        }
+        assert_eq!(chat.current_session_id(), Some("sess-1"));
+        assert!(matches!(
+            active_state(&mut chat).session_overlay,
+            SessionOverlay::List { .. }
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn session_picker_double_click_resumes_selected_session() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -26405,6 +26494,72 @@ mod tests {
             rx.try_recv().is_err(),
             "switching must not cancel/close the old session"
         );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn saved_sessions_distinguish_list_errors_from_an_empty_store() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let mut term = key_term();
+        for (kind, method) in [
+            (PaneKind::Chat, method::SESSION_LIST),
+            (PaneKind::Acp, method::SESSION_LIST_ACP),
+        ] {
+            for command in [false, true] {
+                let (tx, mut rx) = mpsc::channel(2);
+                let rpc = Arc::new(RpcOutbound::new(tx));
+                let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+                let mut chat = Chat::new(client, kind);
+                chat.phase = ChatPhase::Active(Box::new(state()));
+                for failure in [true, false] {
+                    let key = if command {
+                        for c in "/load-session".chars() {
+                            chat.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut term)
+                                .await;
+                        }
+                        KeyEvent::from(KeyCode::Enter)
+                    } else {
+                        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+                    };
+                    tokio::join!(chat.handle_key(key, &mut term), async {
+                        let request = next_rpc_request(&mut rx, "list saved sessions").await;
+                        assert_eq!(request["method"], method);
+                        if failure {
+                            respond_err(&rpc, &request, -32000, "store is temporarily unavailable");
+                        } else {
+                            respond_ok(&rpc, &request, serde_json::json!({"sessions": []}));
+                        }
+                    });
+                    assert_eq!(chat.current_session_id(), Some("sess-1"));
+                    assert!(rx.try_recv().is_err());
+                    let state = active_state(&mut chat);
+                    if failure {
+                        assert!(matches!(state.session_overlay, SessionOverlay::None));
+                        let notice = &state
+                            .info_message
+                            .as_ref()
+                            .expect("listing error notice")
+                            .text;
+                        assert!(notice.starts_with("Failed to list saved sessions:"));
+                        assert!(notice.contains("store is temporarily unavailable"));
+                    } else {
+                        assert!(matches!(
+                            &state.session_overlay,
+                            SessionOverlay::List { sessions, .. } if sessions.is_empty()
+                        ));
+                        assert!(
+                            state.info_message.is_none(),
+                            "success clears the stale error"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // This test intentionally holds the process-global keymap test guard while
@@ -32390,6 +32545,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_cleans_background_turn_without_touching_unsent_attachments() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let active = dir.path().join("active.png");
+        let draft = dir.path().join("draft.png");
+        let queued = dir.path().join("queued.png");
+        for path in [&active, &draft, &queued] {
+            std::fs::write(path, b"clipboard").expect("write clipboard temp");
+        }
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let client = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut background = state_for("background", "beta");
+        background.active_turn_attachments = vec![clipboard_att(&active, "active.png")];
+        background.input_bar.load_for_edit(
+            "draft".to_string(),
+            vec![clipboard_att(&draft, "draft.png")],
+        );
+        background
+            .enqueue_message(
+                "queued".to_string(),
+                vec![clipboard_att(&queued, "queued.png")],
+            )
+            .expect("enqueue message");
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.background.push(background);
+
+        chat.cleanup_active_turn_on_disconnect();
+
+        assert!(!active.exists());
+        assert!(draft.exists());
+        assert!(queued.exists());
+        let background = &chat.background[0];
+        assert_eq!(background.input_bar.input(), "draft");
+        assert_eq!(background.input_bar.pending_attachments().len(), 1);
+        assert_eq!(background.queue_len(), 1);
+    }
+
+    #[tokio::test]
     async fn reconnect_adoption_restores_active_turn_cleanup_failure_notice() {
         let dir = tempfile::tempdir().expect("temp dir");
         let blocked_path = dir.path().join("cleanup-failure");
@@ -33090,6 +33283,90 @@ mod tests {
         assert!(s.queue_paused());
         assert!(!s.toggle_queue_pause());
         assert!(!s.queue_paused());
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn full_queue_rejects_the_send_without_consuming_the_draft() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let mut term = key_term();
+        let inject = crate::keymap::Chord::with_primary(KeyCode::Enter, KeyModifiers::NONE);
+        for (key, draft) in [
+            (KeyEvent::from(KeyCode::Enter), "  keep draft  "),
+            (
+                KeyEvent::new(KeyCode::Enter, inject.effective_modifiers()),
+                "  ",
+            ),
+        ] {
+            let (mut chat, mut requests) = test_chat();
+            let dir = tempfile::tempdir().unwrap();
+            let attachment = dir.path().join("draft.png");
+            std::fs::write(&attachment, b"test attachment").unwrap();
+            let mut active = state();
+            active.turn_in_flight = true;
+            for n in 0..MessageQueue::CAPACITY {
+                active
+                    .enqueue_message(format!("queued {n}"), Vec::new())
+                    .unwrap();
+            }
+            active
+                .input_bar
+                .load_for_edit(String::new(), vec![clipboard_att(&attachment, "draft.png")]);
+            for c in draft.chars() {
+                active
+                    .input_bar
+                    .handle_key(KeyEvent::from(KeyCode::Char(c)));
+            }
+            active.input_bar.move_cursor_left();
+            let cursor = active.input_bar.cursor();
+            chat.phase = ChatPhase::Active(Box::new(active));
+
+            chat.handle_key(key, &mut term).await;
+
+            let active = active_state(&mut chat);
+            assert_eq!(active.input_bar.input(), draft);
+            assert_eq!(active.input_bar.cursor(), cursor);
+            assert_eq!(active.input_bar.pending_attachments().len(), 1);
+            assert!(attachment.is_file());
+            assert_eq!(active.queue_len(), MessageQueue::CAPACITY);
+            assert!(
+                matches!(active.entries.last(), Some(ChatEntry::SystemMessage(text)) if text.as_ref().starts_with("Queue is full"))
+            );
+            assert!(
+                requests.try_recv().is_err(),
+                "no cancellation or submission on refusal"
+            );
+
+            // The dock's delete action frees a slot without editing the draft.
+            let id = active.message_queue.items()[0].id;
+            assert!(active.delete_queued_by_id(id));
+            chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+                .await;
+            let active = active_state(&mut chat);
+            assert_eq!(active.queue_len(), MessageQueue::CAPACITY);
+            let sent = active.message_queue.items().back().expect("queued draft");
+            assert_eq!(sent.text, draft);
+            assert_eq!(sent.attachments.len(), 1);
+            assert!(active.input_bar.pending_attachments().is_empty());
+            assert!(attachment.is_file());
+
+            // A local command still works at capacity, with surrounding space.
+            for c in "  /clear-queue 1  ".chars() {
+                chat.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut term)
+                    .await;
+            }
+            chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+                .await;
+            assert_eq!(
+                active_state(&mut chat).queue_len(),
+                MessageQueue::CAPACITY - 1
+            );
+        }
     }
 
     #[test]

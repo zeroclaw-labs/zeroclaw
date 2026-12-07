@@ -4,6 +4,8 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDate};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
+const CONTINUATION_INDENT: &str = "  ";
+
 fn entry_in_window(
     timestamp: &str,
     since: Option<&DateTime<FixedOffset>>,
@@ -128,36 +130,55 @@ impl MarkdownMemory {
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
 
-        content
-            .lines()
-            .filter(|line| {
-                let trimmed = line.trim();
+        let mut lines = content.lines().peekable();
+        std::iter::from_fn(|| {
+            let line = lines.by_ref().find(|line| {
+                let trimmed = line.trim_start();
                 !trimmed.is_empty() && !trimmed.starts_with('#')
-            })
-            .enumerate()
-            .map(|(i, line)| {
-                let trimmed = line.trim();
-                let clean = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-                MemoryEntry {
-                    principal_id: None,
-                    id: format!("{filename}:{i}"),
-                    key: format!("{filename}:{i}"),
-                    content: clean.to_string(),
-                    category: category.clone(),
-                    timestamp: filename.to_string(),
-                    session_id: None,
-                    score: None,
-                    namespace: "default".into(),
-                    importance: None,
-                    superseded_by: None,
-                    kind: None,
-                    pinned: false,
-                    tenant_id: None,
-                    agent_alias: None,
-                    agent_id: None,
+            })?;
+            // Only top-level keyed bullets use the continuation format. Older
+            // indented bullets are still read as separate entries.
+            if let Some(row) = line.strip_prefix("- ")
+                && row.starts_with("**")
+                && row.contains("**: ")
+                && lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with(CONTINUATION_INDENT))
+            {
+                let mut note = row.to_owned();
+                while let Some(continuation) = lines
+                    .peek()
+                    .and_then(|next| next.strip_prefix(CONTINUATION_INDENT))
+                {
+                    note.push('\n');
+                    note.push_str(continuation);
+                    lines.next();
                 }
-            })
-            .collect()
+                return Some(note);
+            }
+            let trimmed = line.trim();
+            Some(trimmed.strip_prefix("- ").unwrap_or(trimmed).to_owned())
+        })
+        .enumerate()
+        .map(|(i, content)| MemoryEntry {
+            principal_id: None,
+            id: format!("{filename}:{i}"),
+            key: format!("{filename}:{i}"),
+            content,
+            category: category.clone(),
+            timestamp: filename.to_string(),
+            session_id: None,
+            score: None,
+            namespace: "default".into(),
+            importance: None,
+            superseded_by: None,
+            kind: None,
+            pinned: false,
+            tenant_id: None,
+            agent_alias: None,
+            agent_id: None,
+        })
+        .collect()
     }
 
     async fn read_all_entries(&self) -> anyhow::Result<Vec<MemoryEntry>> {
@@ -209,7 +230,14 @@ impl Memory for MarkdownMemory {
         category: MemoryCategory,
         _session_id: Option<&str>,
     ) -> anyhow::Result<()> {
-        let entry = format!("- **{key}**: {content}");
+        let mut lines = content.split('\n');
+        let first_line = lines.next().unwrap_or_default();
+        let mut entry = format!("- **{key}**: {first_line}");
+        for line in lines {
+            entry.push('\n');
+            entry.push_str(CONTINUATION_INDENT);
+            entry.push_str(line);
+        }
         let path = match category {
             MemoryCategory::Core => self.core_path(),
             _ => self.daily_path(),
@@ -298,15 +326,19 @@ impl Memory for MarkdownMemory {
             })
             .collect();
 
-        scored.sort_by(|a, b| {
-            if keywords.is_empty() {
-                b.timestamp.as_str().cmp(a.timestamp.as_str())
-            } else {
+        if keywords.is_empty() {
+            // Files are already ordered by their timestamps. Within each file,
+            // later appends appear after earlier entries.
+            for entries in scored.chunk_by_mut(|a, b| a.timestamp == b.timestamp) {
+                entries.reverse();
+            }
+        } else {
+            scored.sort_by(|a, b| {
                 b.score
                     .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
-            }
-        });
+            });
+        }
         scored.truncate(limit);
         Ok(scored)
     }

@@ -324,8 +324,7 @@ pub struct Config {
     #[group = "Agent"]
     pub scheduler: SchedulerConfig,
 
-    /// Agent evaluation harness (`[eval]`) — surfaced via `zeroclaw eval`.
-    /// Distinct from `[agent.eval]`, which is the in-loop response-quality scorer.
+    /// Agent evaluation harness (`[eval]`) used by `zeroclaw eval run`.
     #[serde(default)]
     #[nested]
     #[group = "Operations"]
@@ -649,7 +648,7 @@ pub struct Config {
     #[group = "Agent"]
     pub hooks: HooksConfig,
 
-    /// Hardware configuration (wizard-driven physical world setup).
+    /// Hardware configuration (physical world setup).
     #[serde(default)]
     #[nested]
     pub hardware: HardwareConfig,
@@ -1168,6 +1167,9 @@ pub struct ModelProviderConfig {
     /// Set this only after confirming the configured endpoint and model
     /// accept the native tool schema. Providers routed through
     /// `wire_api = "responses"` are inherently native and ignore this setting.
+    /// Groq and Custom chat-completions aliases default to text-fallback;
+    /// set `native_tools = true` for endpoints and models that support it.
+    /// Hailo-Ollama has no native tool calling and rejects `Some(true)`.
     #[tab(Advanced)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_tools: Option<bool>,
@@ -2857,6 +2859,41 @@ model = "gpt-5.4-mini"
     }
 }
 
+// ── Obscurify.ai ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ObscurifyEndpoint {
+    #[default]
+    Default,
+}
+
+impl ObscurifyEndpoint {
+    /// Canonical Obscurify.ai endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `ObscurifyModelProviderConfig` references this const so the schema and
+    /// factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://obscurify.ai/v1";
+}
+
+impl ModelEndpoint for ObscurifyEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.obscurify"]
+pub struct ObscurifyModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4072,6 +4109,7 @@ impl_default_family_endpoint! {
     AtlasCloudModelProviderConfig,
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
+    ObscurifyModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -5926,7 +5964,7 @@ where
     Ok(value.filter(|s| !s.trim().is_empty()))
 }
 
-// ── Hardware Config (wizard-driven) ─────────────────────────────
+// ── Hardware Config ─────────────────────────────
 
 /// Hardware transport mode.
 #[derive(
@@ -5952,7 +5990,7 @@ impl std::fmt::Display for HardwareTransport {
     }
 }
 
-/// Wizard-driven hardware configuration for physical world interaction.
+/// Hardware configuration for physical world interaction.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "hardware"]
@@ -5983,13 +6021,6 @@ pub struct HardwareConfig {
 
 fn default_baud_rate() -> u32 {
     115_200
-}
-
-impl HardwareConfig {
-    /// Return the active transport mode.
-    pub fn transport_mode(&self) -> HardwareTransport {
-        self.transport.clone()
-    }
 }
 
 impl Default for HardwareConfig {
@@ -6211,7 +6242,7 @@ fn mcp_required_by_transport() -> serde_json::Value {
 }
 
 /// Configuration for a single external MCP server.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema-export",
@@ -6282,6 +6313,43 @@ pub struct McpServerConfig {
     /// plaintext URLs and downgrade redirects are rejected. Ignored by stdio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_cert_path: Option<String>,
+    /// Optional working directory for `stdio` transport child processes.
+    /// Must be an existing absolute directory path (no `~` expansion or relative
+    /// paths). When unset, stdio servers inherit ZeroClaw's process working
+    /// directory. Ignored by HTTP/SSE transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    /// Enforce `SecurityPolicy` filesystem and shell path checks on tool,
+    /// resource, and prompt arguments routed to this server (default: `true`).
+    /// Set to `false` for non-filesystem servers (e.g., REST, browser,
+    /// database, or remote-shell integrations) whose arguments carry URL
+    /// paths, XPaths, or remote commands rather than local filesystem paths.
+    #[serde(default = "default_mcp_enforce_path_policy")]
+    pub enforce_path_policy: bool,
+}
+
+fn default_mcp_enforce_path_policy() -> bool {
+    true
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            transport: McpTransport::default(),
+            url: None,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            tool_timeout_secs: None,
+            max_response_bytes: None,
+            pinned_resources: Vec::new(),
+            tls_ca_cert_path: None,
+            working_dir: None,
+            enforce_path_policy: default_mcp_enforce_path_policy(),
+        }
+    }
 }
 
 /// External MCP client configuration (`[mcp]` section).
@@ -7559,6 +7627,9 @@ pub struct SkillImprovementConfig {
     pub cooldown_secs: u64,
     /// Spawn a review fork once at least this many tool-call iterations have
     /// accumulated in the current run. `0` disables iteration-based triggering.
+    /// Native tool calling counts one iteration per call, while prompt-mode
+    /// (text tool calls) counts one per tool round, so a round of parallel
+    /// calls counts once and reaches the threshold later in prompt mode.
     /// Default: `10`.
     #[serde(default = "default_nudge_interval_iterations")]
     pub nudge_interval_iterations: u32,
@@ -9792,6 +9863,11 @@ pub struct WebSearchConfig {
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
+    /// Absolute path to a PEM CA bundle trusted for the SearXNG instance, in addition to the built-in
+    /// roots (e.g. a self-hosted instance behind a private CA). Requires an `https://` instance URL;
+    /// redirects to plaintext are refused. Chain and hostname verification stay on.
+    #[serde(default)]
+    pub searxng_tls_ca_cert_path: Option<String>,
     /// Maximum results per search (1-10)
     #[serde(default = "default_web_search_max_results")]
     pub max_results: usize,
@@ -9826,6 +9902,7 @@ impl Default for WebSearchConfig {
             keenable_api_key: None,
             firecrawl_api_key: None,
             searxng_instance_url: None,
+            searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
             timeout_secs: default_web_search_timeout_secs(),
         }
@@ -11749,7 +11826,13 @@ impl ProxyConfig {
             ("all_proxy", self.all_proxy.as_deref()),
         ] {
             if let Some(url) = normalize_proxy_url_option(value) {
-                validate_proxy_url(field, &url)?;
+                validate_proxy_url(field, &url).with_context(|| {
+                    crate::api_error::ConfigApiError::new(
+                        crate::api_error::ConfigApiCode::InvalidFormat,
+                        "invalid proxy URL",
+                    )
+                    .with_path(format!("proxy.{field}"))
+                })?;
             }
         }
 
@@ -11883,23 +11966,39 @@ impl ProxyConfig {
         builder
     }
 
-    pub fn apply_to_process_env(&self) {
-        set_proxy_env_pair("HTTP_PROXY", self.http_proxy.as_deref());
-        set_proxy_env_pair("HTTPS_PROXY", self.https_proxy.as_deref());
-        set_proxy_env_pair("ALL_PROXY", self.all_proxy.as_deref());
+    /// # Safety
+    /// Mutates the process environment (`std::env::set_var` / `remove_var`), which is
+    /// undefined behavior in Rust 2024 if called concurrently with any other thread reading
+    /// environment variables. Callers must ensure single-threaded startup before spawning
+    /// background threads or the async runtime.
+    pub unsafe fn apply_to_process_env(&self) {
+        // SAFETY: caller upholds the single-threaded precondition.
+        unsafe {
+            set_proxy_env_pair("HTTP_PROXY", self.http_proxy.as_deref());
+            set_proxy_env_pair("HTTPS_PROXY", self.https_proxy.as_deref());
+            set_proxy_env_pair("ALL_PROXY", self.all_proxy.as_deref());
 
-        let no_proxy_joined = {
-            let list = self.normalized_no_proxy();
-            (!list.is_empty()).then(|| list.join(","))
-        };
-        set_proxy_env_pair("NO_PROXY", no_proxy_joined.as_deref());
+            let no_proxy_joined = {
+                let list = self.normalized_no_proxy();
+                (!list.is_empty()).then(|| list.join(","))
+            };
+            set_proxy_env_pair("NO_PROXY", no_proxy_joined.as_deref());
+        }
     }
 
-    pub fn clear_process_env() {
-        clear_proxy_env_pair("HTTP_PROXY");
-        clear_proxy_env_pair("HTTPS_PROXY");
-        clear_proxy_env_pair("ALL_PROXY");
-        clear_proxy_env_pair("NO_PROXY");
+    /// # Safety
+    /// Mutates the process environment (`std::env::remove_var`), which is undefined
+    /// behavior in Rust 2024 if called concurrently with any other thread reading
+    /// environment variables. Callers must ensure single-threaded startup before
+    /// spawning background threads or the async runtime.
+    pub unsafe fn clear_process_env() {
+        // SAFETY: caller upholds the single-threaded precondition.
+        unsafe {
+            clear_proxy_env_pair("HTTP_PROXY");
+            clear_proxy_env_pair("HTTPS_PROXY");
+            clear_proxy_env_pair("ALL_PROXY");
+            clear_proxy_env_pair("NO_PROXY");
+        }
     }
 
     fn no_proxy_value(&self) -> Option<reqwest::NoProxy> {
@@ -12067,6 +12166,21 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         "mcp.servers[{i}] with transport=stdio requires non-empty command"
                     );
                 }
+                if let Some(dir) = server.working_dir.as_deref() {
+                    let trimmed = dir.trim();
+                    if trimmed.is_empty() {
+                        validation_bail!(
+                            RequiredFieldEmpty,
+                            format!("mcp.servers[{i}].working_dir"),
+                            "mcp.servers[{i}].working_dir must not be empty"
+                        );
+                    }
+                    if !std::path::Path::new(trimmed).is_absolute() {
+                        anyhow::bail!(
+                            "mcp.servers[{i}].working_dir must be an absolute path (got {trimmed:?}; '~' is not expanded)"
+                        );
+                    }
+                }
             }
             McpTransport::Http | McpTransport::Sse => {
                 let url = server
@@ -12122,14 +12236,15 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
 }
 
 fn validate_proxy_url(field: &str, url: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(url)
-        .with_context(|| format!("Invalid {field} URL: '{url}' is not a valid URL"))?;
+    // Validation diagnostics may be returned to a reload caller. A proxy
+    // URL can contain credentials; identify the setting, not its contents.
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("Invalid proxy.{field} URL"))?;
 
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" | "socks" => {}
-        scheme => {
+        _ => {
             anyhow::bail!(
-                "Invalid {field} URL scheme '{scheme}'. Allowed: http, https, socks5, socks5h, socks"
+                "Invalid proxy.{field} URL scheme. Allowed: http, https, socks5, socks5h, socks"
             );
         }
     }
@@ -12237,16 +12352,16 @@ pub(crate) fn validate_required_field(
     Ok(())
 }
 
-fn set_proxy_env_pair(key: &str, value: Option<&str>) {
+unsafe fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     let lowercase_key = key.to_ascii_lowercase();
     if let Some(value) = value.and_then(|candidate| normalize_proxy_url_option(Some(candidate))) {
-        // SAFETY: called during single-threaded config init before async runtime starts.
+        // SAFETY: caller guarantees no other threads are concurrently reading process env.
         unsafe {
             std::env::set_var(key, &value);
             std::env::set_var(lowercase_key, value);
         }
     } else {
-        // SAFETY: called during single-threaded config init before async runtime starts.
+        // SAFETY: caller guarantees no other threads are concurrently reading process env.
         unsafe {
             std::env::remove_var(key);
             std::env::remove_var(lowercase_key);
@@ -12254,8 +12369,8 @@ fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     }
 }
 
-fn clear_proxy_env_pair(key: &str) {
-    // SAFETY: called during single-threaded config init before async runtime starts.
+unsafe fn clear_proxy_env_pair(key: &str) {
+    // SAFETY: caller guarantees no other threads are concurrently reading process env.
     unsafe {
         std::env::remove_var(key);
         std::env::remove_var(key.to_ascii_lowercase());
@@ -13711,22 +13826,6 @@ pub fn validate_memory_semantics(
         inert.push((
             "memory.fts_early_return_score",
             "the staged retrieval pipeline is not wired into the recall path yet",
-        ));
-    }
-
-    // The proposed rerank stage was never landed, so these knobs remain inert.
-    // `DefaultMemoryStrategy::new` logs the same fact at agent start; this
-    // config-time copy reaches `config validate` and dashboard callers too.
-    if memory.rerank_enabled {
-        inert.push((
-            "memory.rerank_enabled",
-            "the rerank stage is not yet implemented",
-        ));
-    }
-    if memory.rerank_threshold != default_rerank_threshold() {
-        inert.push((
-            "memory.rerank_threshold",
-            "the rerank stage is not yet implemented",
         ));
     }
 
@@ -15906,7 +16005,14 @@ pub struct RuntimeProfileConfig {
     /// Enable pre-turn tool-elicitation hints (prefilter + ephemeral hint).
     /// `None` inherits (default off).
     pub tool_elicitation: Option<bool>,
-    /// Tool dispatch strategy (e.g. `"auto"`). `None` inherits.
+    /// Tool dispatch strategy: `"auto"` (default), `"native"`, or `"xml"`.
+    /// `"auto"` selects the native dispatcher only when the provider reports
+    /// native tool calling, while `"native"` and `"xml"` force one strategy
+    /// regardless of provider capability. Forcing `"native"` on a provider
+    /// whose factory disabled native tool calling (for example a
+    /// chat-completions `custom` alias without `native_tools = true`) sends no
+    /// `tools` in the request, so the model cannot emit native tool calls.
+    /// `None` inherits.
     pub tool_dispatcher: Option<String>,
     /// Tools exempt from within-turn dedup check.
     pub tool_call_dedup_exempt: Vec<String>,
@@ -17036,6 +17142,22 @@ pub enum ModelFallbackNotice {
     Detailed,
 }
 
+/// Where the provider fallback notice goes when a reply was served by a different
+/// provider than the one requested.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFallbackFooter {
+    /// Append the notice to the reply itself (default).
+    #[default]
+    Inline,
+    /// Deliver the reply bare, then the notice as its own message right after it, so the
+    /// reply can be forwarded or copied without the notice.
+    Separate,
+}
+
 /// Top-level channel configurations (`[channels]` section).
 ///
 /// each channel type is a keyed table of named instances (aliases).
@@ -17228,6 +17350,14 @@ pub struct ChannelsConfig {
     /// channel audience. Cross-family and safeguard notices are unchanged.
     #[serde(default)]
     pub model_fallback_notice: ModelFallbackNotice,
+    /// Where the notice goes when a channel reply was served by a different provider than
+    /// the one requested: `inline` (default: appended to the reply) or `separate` (the reply
+    /// is delivered bare and the notice follows as its own message). The notice is always
+    /// sent. Channel delivery only: agent turns (gateway, cron, TUI) are unchanged.
+    /// Read from live config at outbound delivery. Safeguard notices and
+    /// `model_fallback_notice` are separate settings and are not affected.
+    #[serde(default)]
+    pub provider_fallback_footer: ProviderFallbackFooter,
     /// Persist channel conversation history to JSONL files so sessions survive
     /// daemon restarts. Files are stored in `{workspace}/sessions/`. Default: `true`.
     #[serde(default = "default_true")]
@@ -17687,6 +17817,7 @@ impl Default for ChannelsConfig {
             ack_reactions: true,
             show_tool_calls: false,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -20995,7 +21126,9 @@ pub struct OtpConfig {
     #[serde(default = "default_otp_token_ttl_secs")]
     pub token_ttl_secs: u64,
 
-    /// Reuse window for recently validated OTP codes.
+    /// Minimum in-memory replay-rejection window (in seconds) for recently used
+    /// OTP codes. Retained under the legacy field name for config compatibility;
+    /// each TOTP code is strictly one-time use per validator instance.
     #[serde(default = "default_otp_cache_valid_secs")]
     pub cache_valid_secs: u64,
 
@@ -22620,12 +22753,12 @@ pub fn ftl_locale_dir(locale: &str) -> Result<PathBuf> {
 pub const FTL_CATALOGS: &[(&str, &str, &str)] = &[
     (
         "cli",
-        "crates/zeroclaw-runtime/locales/{locale}/cli.ftl",
+        "crates/zeroclaw-i18n/locales/{locale}/cli.ftl",
         "cli.ftl",
     ),
     (
         "tools",
-        "crates/zeroclaw-runtime/locales/{locale}/tools.ftl",
+        "crates/zeroclaw-i18n/locales/{locale}/tools.ftl",
         "tools.ftl",
     ),
     (
@@ -25845,7 +25978,7 @@ impl Config {
                 retainable_bail!(
                     pass,
                     InvalidFormat,
-                    flag_path,
+                    flag_path => "memory.backend",
                     related = &[
                         "memory.backend".to_string(),
                         "memory.types.enabled".to_string(),
@@ -25861,7 +25994,7 @@ impl Config {
                     retainable_bail!(
                         pass,
                         InvalidFormat,
-                        format!("agents.{alias}.memory.backend"),
+                        format!("agents.{alias}.memory.backend") => flag_path,
                         related = &[
                             "memory.types.enabled".to_string(),
                             "memory.consolidation_extract_facts".to_string()
@@ -26075,7 +26208,9 @@ impl Config {
             // allowlist is contradictory — reject it instead of silently
             // preferring one side.
             if profile.deny_all_tools && !profile.allowed_tools.is_empty() {
-                anyhow::bail!(
+                validation_bail!(
+                    InvalidFormat,
+                    format!("risk_profiles.{profile_alias}.deny_all_tools"),
                     "risk_profiles.{profile_alias}.deny_all_tools cannot be combined with a non-empty allowed_tools list: deny_all_tools denies every tool, while allowed_tools = [] alone means unrestricted"
                 );
             }
@@ -28067,14 +28202,11 @@ impl Config {
         let zeroclaw_dir = config_path
             .parent()
             .context("Config path must have a parent directory")?;
-        let store = crate::secrets::SecretStore::new(zeroclaw_dir, self.secrets.encrypt);
 
         // Restore env-overridden paths to their pre-override snapshots before
-        // encryption, so values supplied via `ZEROCLAW_*` env vars never reach
-        // disk. Snapshots were captured at apply time from the post-decrypt
-        // in-memory state, so secrets carry the original plaintext that
-        // `encrypt_secrets()` will re-encrypt to fresh ciphertext that
-        // decrypts back to the same value.
+        // constructing SecretStore or encrypting, so a transient
+        // `ZEROCLAW_secrets__encrypt=false` override never causes secrets to be
+        // written in plaintext while the persisted config declares `encrypt = true`.
         if !self.pre_override_snapshots.is_empty() {
             crate::env_overrides::mask_env_overrides_for_save(
                 &mut config_to_save,
@@ -28086,6 +28218,7 @@ impl Config {
             &self.onepassword_reference_snapshots,
             &self.dirty_paths,
         )?;
+        let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
 
         // Encrypt all #[secret]-annotated fields via Configurable derive
         config_to_save.encrypt_secrets(&store)?;
@@ -28224,7 +28357,6 @@ impl Config {
         let zeroclaw_dir = config_path
             .parent()
             .context("Config path must have a parent directory")?;
-        let store = crate::secrets::SecretStore::new(zeroclaw_dir, self.secrets.encrypt);
 
         if !self.pre_override_snapshots.is_empty() {
             crate::env_overrides::mask_env_overrides_for_save(
@@ -28237,6 +28369,7 @@ impl Config {
             &self.onepassword_reference_snapshots,
             &self.dirty_paths,
         )?;
+        let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
         config_to_save.encrypt_secrets(&store)?;
 
         let full_table: toml::Table = toml::Value::try_from(&config_to_save)
@@ -28502,6 +28635,20 @@ enum PostReplaceSync {
     Real,
     #[cfg(any(test, feature = "test-helpers"))]
     FailForTest,
+    #[cfg(test)]
+    FailBackupDirForTest,
+}
+
+async fn sync_backup_directory(parent_dir: &Path, mode: PostReplaceSync) -> Result<()> {
+    match mode {
+        PostReplaceSync::Real => sync_directory(parent_dir).await,
+        #[cfg(any(test, feature = "test-helpers"))]
+        PostReplaceSync::FailForTest => sync_directory(parent_dir).await,
+        #[cfg(test)]
+        PostReplaceSync::FailBackupDirForTest => {
+            anyhow::bail!("injected backup-directory sync failure")
+        }
+    }
 }
 
 /// Test-only fault injection: when armed for a specific config path, the
@@ -28592,17 +28739,16 @@ async fn write_config_atomically_with_sync(
     let temp_path = parent_dir.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
     let backup_path = parent_dir.join(format!("{file_name}.bak"));
 
-    let mut temp_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp_path)
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to create temporary config file: {}",
-                temp_path.display()
-            )
-        })?;
+    let mut temp_opts = OpenOptions::new();
+    temp_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    temp_opts.mode(0o600);
+    let mut temp_file = temp_opts.open(&temp_path).await.with_context(|| {
+        format!(
+            "Failed to create temporary config file: {}",
+            temp_path.display()
+        )
+    })?;
     temp_file
         .write_all(toml_str.as_bytes())
         .await
@@ -28615,42 +28761,25 @@ async fn write_config_atomically_with_sync(
 
     let had_existing_config = config_path.exists();
     if had_existing_config {
-        fs::copy(config_path, &backup_path).await.with_context(|| {
+        let source = config_path.to_owned();
+        let backup = backup_path.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::migration::replace_private_backup(&source, &backup)
+        })
+        .await
+        .context("Config backup task failed")?
+        .with_context(|| {
             format!(
                 "Failed to create config backup before atomic replace: {}",
                 backup_path.display()
             )
         })?;
-        // The post-rename uncertainty path retains this copy as recovery
-        // material, so make that promise durable before the replacement can
-        // become visible. `copy` alone only establishes an immediately
-        // readable file; syncing both its contents and the parent directory
-        // pins the backup data and directory entry across a crash. Any failure
-        // here is still pre-commit and therefore returns with `config.toml`
-        // unchanged.
-        // The handle must carry write access: on Windows `sync_all` reaches
-        // `FlushFileBuffers`, which rejects a handle opened without
-        // `GENERIC_WRITE`. `write(true)` without `truncate`/`create_new`
-        // keeps the freshly copied bytes intact and only widens the access
-        // rights, so the fsync below is portable rather than Unix-only.
-        let backup_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&backup_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to open config backup for fsync: {}",
-                    backup_path.display()
-                )
-            })?;
-        backup_file
-            .sync_all()
-            .await
-            .with_context(|| format!("Failed to fsync config backup: {}", backup_path.display()))?;
-        sync_directory(parent_dir)
-            .await
-            .context("Failed to fsync config backup directory entry before atomic replace")?;
+        // Preserve the Windows-aware directory durability check after publishing
+        // the backup entry and before replacing the canonical config file.
+        if let Err(err) = sync_backup_directory(parent_dir, post_replace_sync).await {
+            let _ = fs::remove_file(&temp_path).await;
+            return Err(err);
+        }
     }
 
     if let Err(e) = fs::rename(&temp_path, config_path).await {
@@ -28696,6 +28825,8 @@ async fn write_config_atomically_with_sync(
         PostReplaceSync::FailForTest => Err(anyhow::Error::msg(
             "injected post-replace directory sync failure",
         )),
+        #[cfg(test)]
+        PostReplaceSync::FailBackupDirForTest => sync_directory(parent_dir).await,
     };
     if let Err(err) = post_replace_sync_result {
         // The rename is already visible and the replacement file itself was
@@ -28985,10 +29116,19 @@ fn apply_dirty_natural_key_path(
         // because two parallel walks (in-memory vs on-disk) drifted apart;
         // a forked copy here would recreate exactly that hazard, so any
         // future fix to dash handling lands in both code paths at once.
-        let inner_segments: Vec<String> = match mem_entry {
-            Some(table) => resolve_dirty_segments(table, &inner_raw),
-            None => inner_raw.iter().map(|s| (*s).to_string()).collect(),
-        };
+        // A deleted dotted map key is only present in the persisted entry.
+        let disk_entry = find_array_of_tables_entry_mut(
+            root,
+            parent_segs,
+            array_key,
+            section.natural_key_field,
+            alias,
+        );
+        let inner_segments = resolve_dirty_segments_from_sources(
+            mem_entry,
+            disk_entry.map(|table| table as &dyn toml_edit::TableLike),
+            &inner_raw,
+        );
         let inner_segs: Vec<&str> = inner_segments.iter().map(String::as_str).collect();
 
         let mem_inner_val = mem_entry.and_then(|t| lookup_path_in_table(t, &inner_segs));
@@ -36838,6 +36978,7 @@ auto_save = true
                 ack_reactions: true,
                 show_tool_calls: true,
                 model_fallback_notice: ModelFallbackNotice::default(),
+                provider_fallback_footer: ProviderFallbackFooter::default(),
                 session_persistence: true,
                 session_backend: default_session_backend(),
                 session_ttl_hours: 0,
@@ -37887,6 +38028,14 @@ default_temperature = 0.7
             .await
             .unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644))
+                .await
+                .unwrap();
+        }
+
         let result = write_config_atomically_with_sync(
             &config_path,
             "schema_version = 2\n",
@@ -37908,6 +38057,20 @@ default_temperature = 0.7
             "schema_version = 1\n",
             "durability uncertainty must retain the pre-replace backup"
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&backup_path)
+                    .await
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir).await;
     }
@@ -37953,6 +38116,44 @@ default_temperature = 0.7
         assert!(
             !backup_path.exists(),
             "a fully durable save consumes the backup rather than leaving it behind"
+        );
+
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn backup_directory_sync_failure_propagates_before_replacing_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "zeroclaw_test_backup_dir_sync_fail_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).await.unwrap();
+        let config_path = dir.join("config.toml");
+        let backup_path = dir.join("config.toml.bak");
+        fs::write(&config_path, "schema_version = 1\n")
+            .await
+            .unwrap();
+
+        let err = write_config_atomically_with_sync(
+            &config_path,
+            "schema_version = 2\n",
+            PostReplaceSync::FailBackupDirForTest,
+        )
+        .await
+        .expect_err("directory sync failure after backup rename must propagate");
+        assert!(
+            err.to_string().contains("backup-directory sync failure"),
+            "unexpected error: {err}"
+        );
+        // The canonical config must remain untouched because the error propagated
+        // before the second rename.
+        assert_eq!(
+            fs::read_to_string(&config_path).await.unwrap(),
+            "schema_version = 1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&backup_path).await.unwrap(),
+            "schema_version = 1\n"
         );
 
         let _ = fs::remove_dir_all(&dir).await;
@@ -39668,6 +39869,7 @@ access_token = "tok"
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -39688,6 +39890,55 @@ access_token = "tok"
         let c = ChannelsConfig::default();
         assert!(c.imessage.is_empty());
         assert!(c.matrix.is_empty());
+    }
+
+    #[test]
+    async fn provider_fallback_footer_defaults_inline_and_round_trips() {
+        let parsed: Config = toml::from_str("[channels]").unwrap();
+        assert_eq!(
+            parsed.channels.provider_fallback_footer,
+            ProviderFallbackFooter::Inline
+        );
+        assert_eq!(
+            ChannelsConfig::default().provider_fallback_footer,
+            ProviderFallbackFooter::Inline
+        );
+
+        let mut config = Config::default();
+        for (value, mode) in [
+            ("inline", ProviderFallbackFooter::Inline),
+            ("separate", ProviderFallbackFooter::Separate),
+        ] {
+            config
+                .set_prop("channels.provider_fallback_footer", value)
+                .unwrap();
+            assert_eq!(config.channels.provider_fallback_footer, mode);
+            assert_eq!(
+                config
+                    .get_prop("channels.provider_fallback_footer")
+                    .unwrap(),
+                value
+            );
+
+            let serialized = toml::to_string(&config.channels).unwrap();
+            assert!(serialized.contains(&format!("provider_fallback_footer = \"{value}\"")));
+            let round_trip: ChannelsConfig = toml::from_str(&serialized).unwrap();
+            assert_eq!(round_trip.provider_fallback_footer, mode);
+        }
+
+        // Anything else is refused and leaves the last good value.
+        for bad in ["maybe", "off", "false"] {
+            assert!(
+                config
+                    .set_prop("channels.provider_fallback_footer", bad)
+                    .is_err()
+            );
+        }
+        assert!(toml::from_str::<ChannelsConfig>("provider_fallback_footer = false").is_err());
+        assert_eq!(
+            config.channels.provider_fallback_footer,
+            ProviderFallbackFooter::Separate
+        );
     }
 
     #[test]
@@ -40287,6 +40538,7 @@ allowed_numbers = ["+1", "+2"]
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -46760,6 +47012,22 @@ high_entropy_tokens = false
         };
         let err = validate_mcp_config(&cfg).expect_err("invalid url should fail");
         assert!(err.to_string().contains("valid URL"), "got: {err}");
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_non_absolute_working_dir() {
+        for bad_dir in ["~/proj", "relative/dir"] {
+            let mut server = stdio_server("svc", "echo");
+            server.working_dir = Some(bad_dir.to_string());
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![server],
+                ..Default::default()
+            };
+            let err = validate_mcp_config(&cfg)
+                .expect_err(&format!("non-absolute working_dir `{bad_dir}` must fail"));
+            assert!(err.to_string().contains("absolute path"), "got: {err}");
+        }
     }
 
     #[test]
@@ -54868,6 +55136,11 @@ allowed_users = []
         let err = config
             .validate()
             .expect_err("typed memory on a non-sqlite global backend must fail validation");
+        assert_eq!(
+            err.downcast_ref::<crate::api_error::ConfigApiError>()
+                .and_then(|field| field.related_setting),
+            Some("memory.backend")
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("memory.types.enabled") && msg.contains("SQLite-only"),
@@ -54894,6 +55167,11 @@ allowed_users = []
         let err = config
             .validate()
             .expect_err("typed memory with a non-sqlite agent backend must fail validation");
+        assert_eq!(
+            err.downcast_ref::<crate::api_error::ConfigApiError>()
+                .and_then(|field| field.related_setting),
+            Some("memory.consolidation_extract_facts")
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("memory.consolidation_extract_facts")
@@ -56857,6 +57135,12 @@ group_policy = "all"
         config.memory.retrieval_stages = vec!["fts".into()];
 
         assert_eq!(inert_knob_paths(&config), vec!["memory.retrieval_stages"]);
+        let warnings = warnings_with_code(&config, INERT_MEMORY_KNOB_WARNING);
+        assert!(
+            warnings[0].message.contains("currently has no effect"),
+            "warning should state the knob has no effect: {}",
+            warnings[0].message
+        );
     }
 
     #[test]
@@ -56871,37 +57155,30 @@ group_policy = "all"
     }
 
     #[test]
-    async fn validate_memory_semantics_warns_for_rerank_enabled() {
+    async fn validate_memory_semantics_silent_for_rerank_enabled() {
         let mut config = Config::default();
         config.memory.rerank_enabled = true;
 
-        let warnings = warnings_with_code(&config, INERT_MEMORY_KNOB_WARNING);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].path, "memory.rerank_enabled");
-        assert!(
-            warnings[0].message.contains("currently has no effect"),
-            "warning should state the knob has no effect: {}",
-            warnings[0].message
-        );
+        assert!(inert_knob_paths(&config).is_empty());
     }
 
     #[test]
-    async fn validate_memory_semantics_warns_for_non_default_rerank_threshold() {
+    async fn validate_memory_semantics_silent_for_non_default_rerank_threshold() {
         let mut config = Config::default();
         config.memory.rerank_threshold = 10;
 
-        assert_eq!(inert_knob_paths(&config), vec!["memory.rerank_threshold"]);
+        assert!(inert_knob_paths(&config).is_empty());
     }
 
     #[test]
     async fn validate_memory_semantics_reports_each_set_knob() {
         let mut config = Config::default();
-        config.memory.rerank_enabled = true;
-        config.memory.rerank_threshold = 10;
+        config.memory.retrieval_stages = vec!["fts".into()];
+        config.memory.fts_early_return_score = 0.5;
 
         assert_eq!(
             inert_knob_paths(&config),
-            vec!["memory.rerank_enabled", "memory.rerank_threshold"]
+            vec!["memory.retrieval_stages", "memory.fts_early_return_score"]
         );
     }
 

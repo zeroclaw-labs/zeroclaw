@@ -2172,6 +2172,7 @@ pub async fn run(
             // temporaries without touching the composer or queued messages, so
             // the cached pane stays live for reconnect.
             chat_pane.cleanup_active_turn_on_disconnect();
+            acp_pane.cleanup_active_turn_on_disconnect();
             if should_respawn_ephemeral(
                 owned_daemon_pid,
                 ephemeral_respawn_done,
