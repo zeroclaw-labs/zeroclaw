@@ -400,7 +400,8 @@ mod tests {
             result("call-2", "second result"),
         ];
         let wire =
-            serde_json::to_value(ChatRequest::from_history(&messages, "fixture", None)).unwrap();
+            serde_json::to_value(ChatRequest::from_history(&messages, "fixture", None, None))
+                .unwrap();
         let messages = wire["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1]["role"], "assistant");

@@ -818,7 +818,7 @@ mod tests {
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: "call_fixture".to_string(),
                 tool_name: "fixture".to_string(),
-                content: tool_text,
+                content: tool_text.clone(),
                 success: Some(true),
                 attachments: Vec::new(),
             }),
