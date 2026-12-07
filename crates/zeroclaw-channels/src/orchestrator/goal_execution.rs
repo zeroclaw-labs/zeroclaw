@@ -1789,7 +1789,9 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                     min_relevance_score: self.context.min_relevance_score,
                     ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &self.context.prompt_config.memory,
-                        zeroclaw_runtime::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                        self.context
+                            .prompt_config
+                            .effective_memory_recall_limit(&self.context.agent_alias),
                     )
                 },
             }),
@@ -6554,7 +6556,10 @@ mod tests {
         }
     }
 
-    async fn assert_matrix_goal_recall_is_turn_local(recover_first_request: bool) {
+    async fn assert_matrix_goal_recall_is_turn_local(
+        recover_first_request: bool,
+        profile_limit: Option<(usize, usize)>,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(GoalMemoryRecordingProvider {
             requests: Mutex::new(Vec::new()),
@@ -6566,7 +6571,17 @@ mod tests {
             provider.clone(),
             0,
         );
-        Arc::get_mut(&mut context).unwrap().memory = Arc::new(super::super::tests::RecallMemory);
+        let ctx = Arc::get_mut(&mut context).unwrap();
+        if let Some((configured, _)) = profile_limit {
+            Arc::make_mut(&mut ctx.prompt_config)
+                .runtime_profiles
+                .get_mut("test")
+                .unwrap()
+                .memory_recall_limit = Some(configured);
+        }
+        ctx.memory = Arc::new(super::super::tests::RecallMemory {
+            expected_limit: profile_limit.map(|(_, expected)| expected),
+        });
         let session_key = GoalSessionKey::matrix("matrix_goal_memory_fixture").unwrap();
         let history_key = session_key.durable_id();
         install_matrix_test_control_plane(&context, tmp.path(), &history_key);
@@ -7959,7 +7974,13 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_recall_does_not_accumulate_across_continuations() {
-        assert_matrix_goal_recall_is_turn_local(false).await;
+        assert_matrix_goal_recall_is_turn_local(false, None).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_recall_honors_the_agent_profile_limit() {
+        assert_matrix_goal_recall_is_turn_local(false, Some((3, 3))).await;
+        assert_matrix_goal_recall_is_turn_local(false, Some((0, usize::MAX))).await;
     }
 
     /// Prompt-guided results add a user row without starting another recall.
@@ -8056,7 +8077,7 @@ mod tests {
                 0,
             );
             let ctx = Arc::get_mut(&mut context).unwrap();
-            ctx.memory = Arc::new(super::super::tests::RecallMemory);
+            ctx.memory = Arc::new(super::super::tests::RecallMemory::default());
             ctx.tools_registry = Arc::new(
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
                     Box::new(GoalPolicyCountingTool(calls.clone())),
@@ -8229,7 +8250,7 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_recall_strip_follows_recovery_trim_remapping() {
-        assert_matrix_goal_recall_is_turn_local(true).await;
+        assert_matrix_goal_recall_is_turn_local(true, None).await;
     }
 
     #[tokio::test]
@@ -8245,7 +8266,8 @@ mod tests {
             provider.clone(),
             0,
         );
-        Arc::get_mut(&mut context).unwrap().memory = Arc::new(super::super::tests::RecallMemory);
+        Arc::get_mut(&mut context).unwrap().memory =
+            Arc::new(super::super::tests::RecallMemory::default());
         let session_key = GoalSessionKey::matrix("matrix_goal_marker_fixture").unwrap();
         let history_key = session_key.durable_id();
         install_matrix_test_control_plane(&context, tmp.path(), &history_key);
@@ -10447,7 +10469,7 @@ mod tests {
             config.reliability.provider_retries = 0;
             ctx.provider_runtime_options.native_tools = Some(native);
             if recall {
-                ctx.memory = Arc::new(super::super::tests::RecallMemory);
+                ctx.memory = Arc::new(super::super::tests::RecallMemory::default());
             }
             let target = config.providers.models.ensure("custom", "target").unwrap();
             target.uri = Some(server.uri());
