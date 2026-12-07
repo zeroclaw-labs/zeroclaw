@@ -1549,7 +1549,7 @@ pub async fn mutate_http_credential(
                     return StatusCode::BAD_REQUEST.into_response();
                 }
                 let Some(stored) = credentials.get(&mutation.name) else {
-                    return StatusCode::NOT_FOUND.into_response();
+                    return StatusCode::CONFLICT.into_response();
                 };
                 let store = SecretStore::new(dir, true);
                 let decoded = if stored.starts_with("enc2:") {
