@@ -2672,6 +2672,21 @@ fn normalize_cached_channel_turns(turns: Vec<ChatMessage>) -> Vec<ChatMessage> {
                     normalized.push(turn);
                 }
             }
+            // The trim breadcrumb is a row of its own that the owner's
+            // `trim_breadcrumb` flag describes by position. Merging the first
+            // retained user turn into it would make that turn part of the
+            // breadcrumb: never trimmed again, and pinned ahead of every later
+            // turn. Keep the breadcrumb and the turn after it apart.
+            (false, "user")
+                if normalized.last().is_some_and(|last| {
+                    last.role == "user"
+                        && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(
+                            &last.content,
+                        )
+                }) =>
+            {
+                normalized.push(turn);
+            }
             // Interrupted channel turns can produce consecutive user messages
             // (no assistant persisted yet). Merge instead of dropping.
             (false, "user") | (true, "assistant") => {
@@ -4202,6 +4217,7 @@ fn append_sender_turn(
     if !hydrate_sender_history_if_missing(ctx, sender_key) {
         return None;
     }
+    let crumb_present = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
 
     // Persist to JSONL before adding to in-memory history.
     if let Some(ref store) = ctx.session_store
@@ -4223,10 +4239,92 @@ fn append_sender_turn(
         .unwrap_or_else(|e| e.into_inner());
     let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
     turns.push(turn);
-    while turns.len() > max_history {
-        turns.remove(0);
-    }
+    evict_cached_turns_to_cap(turns, max_history, crumb_present);
     Some(turns.clone())
+}
+
+/// Whether `message` is the synthetic trim breadcrumb row.
+fn is_breadcrumb_row(message: &ChatMessage) -> bool {
+    message.role == "user"
+        && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&message.content)
+}
+
+/// Drop the oldest cached rows until `turns` fits `max_history`. When the
+/// owner records a trim breadcrumb, the breadcrumb is the front row and the
+/// `trim_breadcrumb` flag describes that position, so the rows after it are
+/// evicted instead: evicting the breadcrumb itself would leave the flag
+/// pointing at the first real user turn, which every later trim would then
+/// treat as the breadcrumb and pin ahead of the conversation forever.
+fn evict_cached_turns_to_cap(
+    turns: &mut Vec<ChatMessage>,
+    max_history: usize,
+    crumb_present: bool,
+) {
+    let keep_crumb =
+        crumb_present && max_history >= 2 && turns.first().is_some_and(is_breadcrumb_row);
+    while turns.len() > max_history {
+        turns.remove(usize::from(keep_crumb));
+    }
+}
+
+/// Lower a recorded trim breadcrumb flag that no longer describes the cached
+/// transcript, and return the flag that does. The flag says "the front row is
+/// the synthetic breadcrumb"; when the front row is anything else (the
+/// breadcrumb was evicted or merged away by an older build), trusting it
+/// would make the next trim keep that row as if it were the breadcrumb and
+/// drop every turn after it. Only ever lowers the flag, and only when the
+/// front row is provably not the breadcrumb text, so a genuine user message
+/// can never be promoted to a breadcrumb here. The caller must hold the
+/// sender's persist lock.
+fn reconcile_breadcrumb_flag_with_cache(ctx: &ChannelRuntimeContext, sender_key: &str) -> bool {
+    let front_is_crumb = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender_key)
+        .and_then(|turns| turns.first())
+        .is_some_and(is_breadcrumb_row);
+    let recorded = ctx
+        .history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender_key)
+        .copied();
+    let recorded = match recorded {
+        Some(flag) => flag,
+        None => ctx.session_store.as_ref().is_some_and(|store| {
+            matches!(
+                store.get_session_trim_breadcrumb(sender_key),
+                Ok(Some(true))
+            )
+        }),
+    };
+    if !recorded || front_is_crumb {
+        return recorded;
+    }
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({"sender_key": sender_key})),
+        "Trim breadcrumb flag did not match the cached transcript; lowering it"
+    );
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender_key.to_string(), false);
+    if let Some(ref store) = ctx.session_store
+        && let Err(e) = store.set_session_trim_breadcrumb(sender_key, false)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+            "Failed to persist the lowered trim breadcrumb flag"
+        );
+    }
+    false
 }
 
 /// The user-configured max_history_messages, falling back to
@@ -4261,6 +4359,7 @@ fn append_bound_exchange(
     if !hydrate_sender_history_if_missing(ctx, sender_key) {
         anyhow::bail!("conversation history exists but could not be verified");
     }
+    let crumb_present = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
 
     let mut kept = messages.len();
     let mut failure = None;
@@ -4290,9 +4389,7 @@ fn append_bound_exchange(
             .unwrap_or_else(|e| e.into_inner());
         let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
         turns.extend(messages[..kept].iter().cloned());
-        while turns.len() > max_history {
-            turns.remove(0);
-        }
+        evict_cached_turns_to_cap(turns, max_history, crumb_present);
     }
 
     match failure {
@@ -20810,6 +20907,7 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 pub(crate) mod tests {
     use super::*;
 
+    mod history_breadcrumb;
     mod max_iteration_history;
 
     #[test]
