@@ -15,10 +15,6 @@ pub mod embedding;
 pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
-pub mod transcription;
-pub mod tts;
-pub mod turn_accounting;
-// glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
 pub mod kilocli;
 pub mod model_pin;
@@ -38,6 +34,9 @@ pub mod safeguard_notice;
 pub(crate) mod stream_guard;
 pub mod telnyx;
 pub mod traits;
+pub mod transcription;
+pub mod tts;
+pub mod turn_accounting;
 pub mod vision_override;
 
 pub use anthropic::AnthropicRefusalError;
@@ -2297,6 +2296,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("cheaperinference", "Cheaper Inference", false),
             ("trustedrouter", "TrustedRouter", false),
             ("bf16", "bf16.ai", false),
+            ("obscurify", "Obscurify.ai", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2604,6 +2604,24 @@ mod tests {
         assert!(
             create_model_provider("bf16", Some("sk-bf16-v1-test")).is_ok(),
             "bf16.ai should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn obscurify_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let obscurify = providers
+            .iter()
+            .find(|provider| provider.name == "obscurify")
+            .expect("Obscurify.ai provider should be listed");
+        assert_eq!(obscurify.display_name, "Obscurify.ai");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("obscurify"),
+            "obscurify"
+        );
+        assert!(
+            create_model_provider("obscurify", Some("provider-test-credential")).is_ok(),
+            "Obscurify.ai should construct through the OpenAI-compatible family factory"
         );
     }
 

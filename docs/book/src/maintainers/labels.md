@@ -253,7 +253,6 @@ to one provider.
 | `provider:compatible` | `compatible.rs` |
 | `provider:copilot` | `copilot.rs` |
 | `provider:gemini` | `gemini.rs` |
-| `provider:glm` | `glm.rs` |
 | `provider:kilocli` | `kilocli.rs` |
 | `provider:ollama` | `ollama.rs` |
 | `provider:openai` | `openai.rs`, `openai_codex.rs` |
