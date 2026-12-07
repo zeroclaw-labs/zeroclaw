@@ -17808,23 +17808,23 @@ mod tests {
         let locales: [(&str, &str); 5] = [
             (
                 "en",
-                include_str!("../crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/en/cli.ftl"),
             ),
             (
                 "es",
-                include_str!("../crates/zeroclaw-runtime/locales/es/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/es/cli.ftl"),
             ),
             (
                 "fr",
-                include_str!("../crates/zeroclaw-runtime/locales/fr/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/fr/cli.ftl"),
             ),
             (
                 "ja",
-                include_str!("../crates/zeroclaw-runtime/locales/ja/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/ja/cli.ftl"),
             ),
             (
                 "zh-CN",
-                include_str!("../crates/zeroclaw-runtime/locales/zh-CN/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/zh-CN/cli.ftl"),
             ),
         ];
 
@@ -17877,23 +17877,23 @@ mod tests {
         let locales: [(&str, &str); 5] = [
             (
                 "en",
-                include_str!("../crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/en/cli.ftl"),
             ),
             (
                 "es",
-                include_str!("../crates/zeroclaw-runtime/locales/es/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/es/cli.ftl"),
             ),
             (
                 "fr",
-                include_str!("../crates/zeroclaw-runtime/locales/fr/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/fr/cli.ftl"),
             ),
             (
                 "ja",
-                include_str!("../crates/zeroclaw-runtime/locales/ja/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/ja/cli.ftl"),
             ),
             (
                 "zh-CN",
-                include_str!("../crates/zeroclaw-runtime/locales/zh-CN/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/zh-CN/cli.ftl"),
             ),
         ];
         for key in crate::config::migration::RETIRED_KEYS {
@@ -17931,7 +17931,7 @@ mod tests {
         // 1 and every label fitted to ".". Both must now be rejected before
         // any interaction can start.
         let rows = quickstart_checklist_rows_for_locale(include_str!(
-            "../crates/zeroclaw-runtime/locales/en/cli.ftl"
+            "../crates/zeroclaw-i18n/locales/en/cli.ftl"
         ));
 
         for width in [0usize, 1, 2, 3, 4, 5, 10, 19] {
