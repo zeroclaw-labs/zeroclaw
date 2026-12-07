@@ -9632,19 +9632,25 @@ impl ScopedCredentialSource {
                     ],
                 )
             }
-            (Self::Azure, [vault, name]) if parts.iter().all(|p| valid(p)) => (
-                "az",
-                vec![
-                    "keyvault".into(),
-                    "secret".into(),
-                    "show".into(),
-                    format!("--vault-name={vault}"),
-                    format!("--name={name}"),
-                    "--query=value".into(),
-                    "--output=tsv".into(),
-                    "--only-show-errors".into(),
-                ],
-            ),
+            (Self::Azure, [vault, name])
+                if parts.iter().all(|p| {
+                    valid(p) && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) =>
+            {
+                (
+                    "az",
+                    vec![
+                        "keyvault".into(),
+                        "secret".into(),
+                        "show".into(),
+                        format!("--vault-name={vault}"),
+                        format!("--name={name}"),
+                        "--query=value".into(),
+                        "--output=tsv".into(),
+                        "--only-show-errors".into(),
+                    ],
+                )
+            }
             (Self::Aws, [region, id @ ..]) if !id.is_empty() && parts.iter().all(|p| valid(p)) => (
                 "aws",
                 vec![
@@ -9679,6 +9685,27 @@ impl ScopedCredentialSource {
 
 #[cfg(test)]
 mod scoped_credential_source_tests {
+    #[test]
+    fn azure_arguments_cannot_reference_local_files() {
+        for reference in [
+            "@local-file/secret",
+            "vault/@local-file",
+            "vault:alias/secret",
+            "vault/name=value",
+        ] {
+            assert!(
+                super::ScopedCredentialSource::Azure
+                    .command(reference)
+                    .is_none()
+            );
+        }
+        assert!(
+            super::ScopedCredentialSource::Azure
+                .command("example-vault/secret-name")
+                .is_some()
+        );
+    }
+
     use super::ScopedCredentialSource as Source;
 
     #[test]
