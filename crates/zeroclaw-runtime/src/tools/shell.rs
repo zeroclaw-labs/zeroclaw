@@ -441,6 +441,8 @@ impl Tool for ShellTool {
         } else {
             execution.await
         };
+        // Keep `cancel` alive across `.await`; dropping the caller closes the
+        // channel and signals cancellation to the detached cleanup owner.
         drop(cancel);
 
         // The command ran inside an ephemeral workspace: any files it wrote are
@@ -485,6 +487,7 @@ async fn wait_for_shell_command(
     };
     let needs_cleanup =
         !matches!(&exit, ShellCommandExit::Finished(Ok(status)) if status.success());
+    let preserve_command_error = matches!(&exit, ShellCommandExit::Finished(_));
 
     let mut result = match exit {
         ShellCommandExit::Finished(Ok(status)) => {
@@ -569,10 +572,12 @@ async fn wait_for_shell_command(
                     "shell runtime resource cleanup failed"
                 );
                 // Do not claim that the command was killed if the daemon did
-                // not confirm removal of its resource.
-                result.error = Some(crate::i18n::get_required_cli_string_with_args(
-                    "tool-shell-cleanup-failed",
-                    &[("error", &error)],
+                // not confirm removal of its resource; preserve finished-command
+                // exit diagnostics while reporting unconfirmed cleanup.
+                result.error = Some(format_cleanup_failure_error(
+                    preserve_command_error,
+                    result.error.take(),
+                    &error,
                 ));
             }
             // Cleanup may have reaped the launcher. Resolve its still-owned
@@ -588,6 +593,23 @@ async fn wait_for_shell_command(
         }
     }
     result
+}
+
+fn format_cleanup_failure_error(
+    preserve_command_error: bool,
+    previous_error: Option<String>,
+    cleanup_error: &str,
+) -> String {
+    let cleanup_message = crate::i18n::get_required_cli_string_with_args(
+        "tool-shell-cleanup-failed",
+        &[("error", cleanup_error)],
+    );
+    match (preserve_command_error, previous_error) {
+        (true, Some(existing)) if !existing.trim().is_empty() => {
+            format!("{existing}\n{cleanup_message}")
+        }
+        _ => cleanup_message,
+    }
 }
 
 struct DrainHandle {

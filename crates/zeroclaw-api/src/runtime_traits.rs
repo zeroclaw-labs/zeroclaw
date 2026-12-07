@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[async_trait::async_trait]
 pub trait ShellCommandCleanup: Send {
     /// Stop this invocation's resources. `process` supplies the final child
-    /// environment, including explicit removals; it may have a sandbox wrapper.
+    /// environment and working directory, including explicit removals.
     /// The caller bounds the cleanup duration and reaps `child` afterwards.
     async fn cleanup(
         &mut self,

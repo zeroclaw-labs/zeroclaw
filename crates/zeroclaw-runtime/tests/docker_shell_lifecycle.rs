@@ -298,6 +298,24 @@ mod without_daemon {
     }
 
     #[tokio::test]
+    async fn nonzero_exit_cleanup_failure_preserves_command_diagnostic() {
+        let fixture = DockerFixture::new();
+        fixture.touch("fail-launch");
+        fixture.touch("fail-cleanup");
+        let result = fixture
+            .tool(5)
+            .execute(json!({"command": "sleep 75"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        assert!(error.contains("exit status 125"), "{error}");
+        assert!(error.contains("cannot start fixture container"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
+        assert!(error.contains("daemon unavailable"), "{error}");
+    }
+
+    #[tokio::test]
     async fn cleanup_of_an_unresponsive_daemon_is_bounded() {
         let fixture = DockerFixture::new();
         fixture.touch("hang-cleanup");
