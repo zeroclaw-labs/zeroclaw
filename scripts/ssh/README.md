@@ -167,3 +167,6 @@ With the wrapper first on PATH, git, scp, sftp and `rsync -e ssh` are refused;
 use the explicit managed `ssh HOST COMMAND` interface. A readiness failure fails
 the turn before tool execution. Task broker variables are supplied only to the
 native runtime, never to Docker or another container runtime.
+
+Tool-registry initialization logs a localized warning when this helper is
+configured alongside an OS sandbox, before the first refused tool launch.
