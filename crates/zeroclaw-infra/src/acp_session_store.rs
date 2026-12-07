@@ -8805,6 +8805,8 @@ mod tests {
                     content: output.into(),
                     tool_name: "tool_a".into(),
                     session_prompt_tool_result: false,
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ]
@@ -9374,6 +9376,8 @@ mod tests {
                     content: "x".into(),
                     tool_name: "t".into(),
                     session_prompt_tool_result: false,
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ];
