@@ -205,3 +205,11 @@ The native replacement remains gated on the parity checklist in #12518; the
 Python helper is retained until parity is demonstrated, then removed in this PR.
 The extra coding-CLI task-identity injection has been removed from this increment;
 its approved shared sandbox wrapper remains inherited from #11869.
+
+When a turn forwards no session agent, the helper inherits the daemon's
+`SSH_AUTH_SOCK`; provision that daemon identity deliberately. Any same-UID
+process can reach the broker: task ownership is not a same-UID security boundary.
+With the wrapper first on PATH, git, scp, sftp and `rsync -e ssh` are refused;
+use the explicit managed `ssh HOST COMMAND` interface. A readiness failure fails
+the turn before tool execution. Task broker variables are supplied only to the
+native runtime, never to Docker or another container runtime.

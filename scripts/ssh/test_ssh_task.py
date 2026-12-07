@@ -198,6 +198,23 @@ class TaskTransportTests(unittest.TestCase):
                 self.assertTrue(entry['log'].closed)
                 self.assertFalse(pathlib.Path(entry['path']).exists())
 
+    def test_invalid_user_and_port_are_rejected(self):
+        for flag, values in [('-p', ['0', '65536', '-1', '22x', '\u0662\u0662']),
+                             ('-l', ['-root', 'a b', 'a\n', 'a' * 65])]:
+            for value in values:
+                with self.subTest(flag=flag, value=value), self.assertRaises(ValueError):
+                    module.parse_args([flag, value, 'host', 'true'])
+        self.assertEqual(module.parse_args(['-l', 'svc-user', '-p', '2222', 'host', 'true'])[0],
+                         ['-l', 'svc-user', '-p', '2222'])
+
+    def test_reaped_supervisor_never_receives_a_process_group_signal(self):
+        self.pool.acquire('reaped', [], 'host')
+        master = FakeMaster.starts[0]
+        master.returncode = 0
+        with patch.object(module.os, 'killpg') as signal_group:
+            self.pool.close()
+        signal_group.assert_not_called()
+
     def test_task_end_closes_all_hosts_immediately_and_rejects_new_commands(self):
         self.pool.acquire('one', [], 'host-a')
         self.pool.acquire('two', [], 'host-b')
