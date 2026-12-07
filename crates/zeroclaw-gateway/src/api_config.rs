@@ -1470,6 +1470,7 @@ pub async fn list_http_credentials(
                 ));
             }
             rows.sort_by_key(|(name, _)| *name);
+            unavailable.sort();
             Json(serde_json::json!({
                 "encryption_enabled": config.secrets.encrypt,
                 "credentials": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
@@ -1523,11 +1524,6 @@ pub async fn mutate_http_credential(
             let credentials = &mut config.http_request.scoped_credentials;
             let present = credentials.contains_key(&mutation.name);
             if let Some(permissions) = mutation.permissions {
-                if permissions.expected_revision.as_deref()
-                    != Some(format!("{:?}", guard.published_revision()).as_str())
-                {
-                    return StatusCode::CONFLICT.into_response();
-                }
                 if mutation.credential.is_some()
                     || !matches!(mutation.operation, CredentialOperation::Replace)
                 {
@@ -1545,8 +1541,13 @@ pub async fn mutate_http_credential(
                 let Ok(mut record) = decoded.and_then(|value| {
                     serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
                 }) else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                 };
+                if permissions.expected_revision.as_deref()
+                    != Some(format!("{:?}", guard.published_revision()).as_str())
+                {
+                    return StatusCode::CONFLICT.into_response();
+                }
                 let grant = serde_json::json!({
                     "http_allowed": permissions.http_allowed,
                     "ssh_destination_count": permissions.destinations.as_ref().map(Vec::len),
