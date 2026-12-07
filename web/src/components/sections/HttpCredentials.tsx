@@ -119,7 +119,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
                 {credential}: {destination.username}@{destination.host}:{destination.port}
               </li>
             ))}</ul>
-          </div>
+          </div>}
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
               void update({ name: row.name, operation: "replace", permissions: { expected_revision: row.permission_revision, http_allowed: !row.http_allowed } });
