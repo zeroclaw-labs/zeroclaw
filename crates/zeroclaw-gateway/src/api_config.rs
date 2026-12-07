@@ -1649,7 +1649,7 @@ pub async fn mutate_http_credential(
                     let Ok(previous) = decoded.and_then(|value| {
                         serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
                     }) else {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                     };
                     if std::mem::discriminant(&previous.auth)
                         != std::mem::discriminant(&credential.auth)
@@ -1694,7 +1694,6 @@ pub async fn mutate_http_credential(
                     }
                     ScopedHttpAuth::ApiKey { .. } => {
                         ScopedHttpCredential::configured_https_origin(&credential.origin)
-                            .filter(|origin| credential.origin.trim_end_matches('/') == origin)
                     }
                 };
                 let Some(destination) = destination else {
