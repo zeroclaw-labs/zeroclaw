@@ -103,6 +103,18 @@ does with the key off, and a warning is logged. Only PDFs are previewed.
 The rasteriser parses whatever PDF the agent sends, including files it
 downloaded, so keep poppler-utils up to date on hosts where this is on.
 
+## Captioned media
+
+When a reply contains both text and a media marker, the first `[IMAGE:...]`,
+`[VIDEO:...]`, or `[DOCUMENT:...]` marker carries the text as its caption, so
+the recipient sees one message instead of a picture and a separate text
+bubble. Any further media in the same reply is sent without a caption.
+
+`[AUDIO:...]`, `[VOICE:...]`, and `[LOCATION:...]` messages have no caption
+field, so text next to them stays in its own message. A reply whose text is
+longer than the 1024-character caption limit also keeps the two-message form:
+WhatsApp rejects an over-limit caption rather than truncating it.
+
 ## Restricting which groups (`allowed_groups`)
 
 `allowed_groups` (Web mode) scopes the bot to a named set of group chats by JID. It is independent of `mode` - it applies in both business and personal mode, and runs before the chat-type policy. An empty list is **not** permission: what it means is decided by `group_policy`. Under `allowlist` (the default) or `ignore` an empty list admits no group, and under `all` it admits every group. A list that admits everything cannot be told apart from a list nobody configured, so open group access has to be asked for by name. A non-empty list drops every group message whose chat JID matches no entry, and keeps doing so under every policy including `all`, so `all` widens the empty-list default rather than overriding an explicit list. **Direct messages always bypass this filter.**

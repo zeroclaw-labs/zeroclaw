@@ -119,6 +119,18 @@ Telegram client that does not implement Bot API 10.1 still shows its own
 "message is not supported" placeholder for the native rich bubble; that
 placeholder is client-side and is not the text ZeroClaw stores.
 
+### Captioned media
+
+When a reply contains both text and an `[IMAGE:...]`, `[VIDEO:...]`, or
+`[DOCUMENT:...]` marker, the first such marker carries the text as its caption
+instead of the text going out as its own message; further media in the same
+reply is sent without a caption. Captions are sent as plain text.
+
+`[AUDIO:...]` and `[VOICE:...]` markers cannot carry a caption, so a reply
+whose media are only those keeps the text in its own message; the same applies
+to a reply whose text is longer than the Bot API's 1024-character caption
+limit.
+
 ## 3. Choose how the first users are authorized
 
 Choose one of the following paths before starting the bot.
