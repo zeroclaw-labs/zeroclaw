@@ -994,7 +994,25 @@ fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
             }
         }
     }
-    None
+    parse_limit_reset_ms(&msg, chrono::Utc::now())
+}
+
+/// Parse a LiteLLM-style `Limit resets at: 2026-12-07 15:01:23 UTC` marker and
+/// return the milliseconds from `now` until that instant (0 if already past).
+///
+/// LiteLLM reports TPM/RPM exhaustion as a 429 with no `Retry-After` header;
+/// the reset time exists only in the body, so without this the retry loop
+/// sleeps a few seconds and burns every attempt inside the same window.
+fn parse_limit_reset_ms(msg: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    const MARKER: &str = "limit resets at:";
+    let pos = msg.to_ascii_lowercase().find(MARKER)?;
+    let rest = msg[pos + MARKER.len()..].trim_start();
+    let stamp: String = rest.chars().take(19).collect();
+    let reset = chrono::NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S")
+        .ok()?
+        .and_utc();
+    let millis = (reset - now).num_milliseconds().max(0);
+    u64::try_from(millis).ok()
 }
 
 fn failure_reason(rate_limited: bool, non_retryable: bool) -> &'static str {
@@ -2059,6 +2077,10 @@ pub struct ReliableModelProvider {
     model_providers: Vec<ReliableModelProviderEntry>,
     max_retries: u32,
     base_backoff_ms: u64,
+    /// Longest single wait honoured from a server-provided retry hint.
+    /// Source of truth: `[reliability].rate_limit_max_wait_secs`, applied via
+    /// `with_max_rate_limit_wait_secs`; the default is the config default.
+    max_rate_limit_wait_ms: u64,
     /// Extra API keys for rotation (index tracks round-robin position).
     api_keys: Vec<String>,
     key_index: AtomicUsize,
@@ -2098,11 +2120,22 @@ impl ReliableModelProvider {
             model_providers,
             max_retries,
             base_backoff_ms: base_backoff_ms.max(50),
+            max_rate_limit_wait_ms: neuro_config::schema::ReliabilityConfig::default()
+                .rate_limit_max_wait_secs
+                .saturating_mul(1_000),
             api_keys: Vec::new(),
             key_index: AtomicUsize::new(0),
             model_fallbacks: HashMap::new(),
             rate_limit_cooldowns: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Set the longest single wait honoured from a `Retry-After` / reset-time
+    /// hint (`[reliability].rate_limit_max_wait_secs`).
+    #[must_use]
+    pub fn with_max_rate_limit_wait_secs(mut self, secs: u64) -> Self {
+        self.max_rate_limit_wait_ms = secs.saturating_mul(1_000);
+        self
     }
 
     /// Build a provider whose entries mirror `push_pinned_entries`: every entry
@@ -2166,8 +2199,9 @@ impl ReliableModelProvider {
     /// Compute backoff duration, respecting Retry-After if present.
     fn compute_backoff(&self, base: u64, err: &anyhow::Error) -> u64 {
         if let Some(retry_after) = parse_retry_after_ms(err) {
-            // Use Retry-After but cap at 30s to avoid indefinite waits
-            retry_after.min(30_000).max(base)
+            // Use Retry-After / reset time but cap to avoid indefinite waits.
+            // The cap covers one full 60s TPM/RPM window plus a margin.
+            retry_after.min(self.max_rate_limit_wait_ms).max(base)
         } else if is_overloaded(err) {
             // Overload sheds arrive without a Retry-After; an immediate
             // re-send lands back in the same shed window, so hold at least
@@ -2367,7 +2401,7 @@ impl ReliableModelProvider {
 
     fn set_rate_limit_cooldown(&self, cooldown_key: &str, err: &anyhow::Error) -> Duration {
         let cooldown = parse_retry_after_ms(err)
-            .map(|ms| Duration::from_millis(ms.min(60_000)))
+            .map(|ms| Duration::from_millis(ms.min(self.max_rate_limit_wait_ms)))
             .unwrap_or(Self::RATE_LIMIT_COOLDOWN);
 
         let mut cooldowns = self
@@ -8824,10 +8858,21 @@ mod tests {
     }
 
     #[test]
-    fn compute_backoff_caps_at_30s() {
+    fn compute_backoff_caps_at_rate_limit_window() {
         let model_provider = ReliableModelProvider::new("test", vec![], 0, 500);
         let err = anyhow::Error::msg("429 Retry-After: 120");
-        assert_eq!(model_provider.compute_backoff(500, &err), 30_000);
+        assert_eq!(model_provider.compute_backoff(500, &err), 65_000);
+    }
+
+    #[test]
+    fn compute_backoff_honours_configured_rate_limit_wait() {
+        let err = anyhow::Error::msg("429 Retry-After: 120");
+        let short =
+            ReliableModelProvider::new("test", vec![], 0, 500).with_max_rate_limit_wait_secs(10);
+        assert_eq!(short.compute_backoff(500, &err), 10_000);
+        let off =
+            ReliableModelProvider::new("test", vec![], 0, 500).with_max_rate_limit_wait_secs(0);
+        assert_eq!(off.compute_backoff(500, &err), 500);
     }
 
     #[test]
@@ -9163,6 +9208,21 @@ mod tests {
     }
 
     // ── §2.2 Rate limit Retry-After edge cases ───────────────
+
+    #[test]
+    fn parse_limit_reset_waits_until_reset() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-07T15:00:23Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let msg = "429: Rate limit exceeded Limit type: tokens. Current limit: 80000, \
+                   Remaining: 29128. Limit resets at: 2026-12-07 15:01:23 UTC";
+        assert_eq!(parse_limit_reset_ms(msg, now), Some(60_000));
+        let past = chrono::DateTime::parse_from_rfc3339("2026-12-07T15:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(parse_limit_reset_ms(msg, past), Some(0));
+        assert_eq!(parse_limit_reset_ms("no marker", now), None);
+    }
 
     #[test]
     fn parse_retry_after_zero() {

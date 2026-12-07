@@ -1817,7 +1817,8 @@ pub fn create_resilient_model_provider_with_options(
         reliability.provider_retries,
         reliability.provider_backoff_ms,
     )
-    .with_api_keys(reliability.api_keys.clone());
+    .with_api_keys(reliability.api_keys.clone())
+    .with_max_rate_limit_wait_secs(reliability.rate_limit_max_wait_secs);
 
     Ok(Box::new(reliable))
 }
@@ -1887,7 +1888,8 @@ fn create_resilient_model_provider_for_alias_with_model_override(
         reliability.provider_retries,
         reliability.provider_backoff_ms,
     )
-    .with_api_keys(reliability.api_keys.clone());
+    .with_api_keys(reliability.api_keys.clone())
+    .with_max_rate_limit_wait_secs(reliability.rate_limit_max_wait_secs);
 
     Ok(Box::new(reliable))
 }

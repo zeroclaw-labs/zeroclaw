@@ -15736,6 +15736,13 @@ pub struct ReliabilityConfig {
     /// Base backoff (ms) for model_provider retry delay.
     #[serde(default = "default_provider_backoff_ms")]
     pub provider_backoff_ms: u64,
+    /// Longest single wait (seconds) honoured after a rate-limit (429) when the
+    /// server says when it clears (`Retry-After`, or LiteLLM's
+    /// `Limit resets at: <UTC time>`). The default covers one full 60s
+    /// TPM/RPM window. `0` disables the long wait: retries then use only the
+    /// short exponential backoff.
+    #[serde(default = "default_rate_limit_max_wait_secs")]
+    pub rate_limit_max_wait_secs: u64,
     /// Additional API keys for round-robin rotation on rate-limit (429) errors.
     /// The primary `api_key` is always tried first; these are extras.
     #[serde(default)]
@@ -15765,6 +15772,10 @@ fn default_provider_backoff_ms() -> u64 {
     500
 }
 
+fn default_rate_limit_max_wait_secs() -> u64 {
+    65
+}
+
 fn default_channel_backoff_secs() -> u64 {
     2
 }
@@ -15786,6 +15797,7 @@ impl Default for ReliabilityConfig {
         Self {
             provider_retries: default_provider_retries(),
             provider_backoff_ms: default_provider_backoff_ms(),
+            rate_limit_max_wait_secs: default_rate_limit_max_wait_secs(),
             api_keys: Vec::new(),
             channel_initial_backoff_secs: default_channel_backoff_secs(),
             channel_max_backoff_secs: default_channel_backoff_max_secs(),
