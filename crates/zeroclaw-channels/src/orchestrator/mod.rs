@@ -33060,10 +33060,10 @@ BTC is currently around $65,000 based on latest tool output."#
             model_provider_ref: Arc::new("test-provider".to_string()),
             agent_alias: Arc::new("test-agent".to_string()),
             agent_cfg: Arc::new(zeroclaw_config::schema::AliasedAgentConfig::default()),
-            memory: Arc::new(RecallMemory),
+            memory: Arc::new(RecallMemory::default()),
             memory_strategy: Arc::new(
                 zeroclaw_runtime::agent::memory_strategy::DefaultMemoryStrategy::with_config(
-                    Arc::new(RecallMemory),
+                    Arc::new(RecallMemory::default()),
                     zeroclaw_config::schema::MemoryConfig::default(),
                     std::path::PathBuf::new(),
                 ),
@@ -37833,7 +37833,10 @@ api_key = "other-key"
         }
     }
 
-    pub(super) struct RecallMemory;
+    #[derive(Default)]
+    pub(super) struct RecallMemory {
+        pub(super) expected_limit: Option<usize>,
+    }
 
     #[async_trait::async_trait]
     impl Memory for RecallMemory {
@@ -37854,11 +37857,14 @@ api_key = "other-key"
         async fn recall(
             &self,
             _query: &str,
-            _limit: usize,
+            limit: usize,
             _session_id: Option<&str>,
             _since: Option<&str>,
             _until: Option<&str>,
         ) -> anyhow::Result<Vec<zeroclaw_memory::MemoryEntry>> {
+            if let Some(expected) = self.expected_limit {
+                assert_eq!(limit, expected, "memory backend recall limit");
+            }
             Ok(vec![zeroclaw_memory::MemoryEntry {
                 principal_id: None,
                 id: "entry-1".to_string(),
