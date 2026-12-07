@@ -478,6 +478,7 @@ mod tests {
                     request_id: "earlier-prompt".into(),
                     tool_name: "file_write".into(),
                     arguments_summary: "path=earlier.txt".into(),
+                    arguments: None,
                     timeout_secs: 30,
                 })
                 .expect("fill outbound queue");
