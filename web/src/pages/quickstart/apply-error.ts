@@ -17,13 +17,16 @@ export function applyErrorMessage(
   ) {
     return fallback;
   }
-  const state = detail.published ? "published" : "notPublished";
   if (!("cancelled_goals" in detail)) {
-    return translate(`quickstart.goal.${state}`);
+    return translate(
+      detail.published ? "quickstart.goal.published" : "quickstart.goal.notPublished",
+    );
   }
   const count = detail.cancelled_goals;
   if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
     return fallback;
   }
-  return translate(`quickstart.goal.${state}Count`).replace("{count}", String(count));
+  return translate(
+    detail.published ? "quickstart.goal.publishedCount" : "quickstart.goal.notPublishedCount",
+  ).replace("{count}", String(count));
 }

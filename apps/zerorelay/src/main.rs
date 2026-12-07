@@ -19,7 +19,10 @@
 //! `zerorelay` is a standalone networking app (not daemon-path code), so bare
 //! `tokio::spawn` is the right primitive here; the `zeroclaw_spawn::spawn!` rule
 //! is for in-daemon tasks. Mirrors the `apps/zerocode` exemption (and lib.rs).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "zerorelay is a standalone app; its tasks have no daemon attribution span for spawn!"
+)]
 
 use std::fs::File;
 use std::io::BufReader;
