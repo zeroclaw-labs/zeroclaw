@@ -29,7 +29,10 @@
 //! `zerorelay` is a standalone networking app (not daemon-path code), so bare
 //! `tokio::spawn` is the right primitive here; the `zeroclaw_spawn::spawn!` rule
 //! is for in-daemon tasks. Mirrors the `apps/zerocode` exemption.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "zerorelay is a standalone app; its tasks have no daemon attribution span for spawn!"
+)]
 
 mod dashboard;
 mod enroll_proxy;
@@ -3005,7 +3008,6 @@ mod refusal_bound_tests {
     /// One client that completes the upgrade, names a node that does not exist,
     /// and never reads the refusal. Returns its end of the link (held open so
     /// the link stays up, never polled) and the relay task.
-    #[allow(clippy::type_complexity)]
     async fn park_a_refusal(
         server: &RelayServer,
         node_id: &str,

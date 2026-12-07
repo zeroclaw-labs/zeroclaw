@@ -2667,7 +2667,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the env lock serializes tests that change process environment, across awaits"
+    )]
     async fn chat_honors_disabled_ec2_metadata() {
         let _env_lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2696,7 +2699,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the env lock serializes tests that change process environment, across awaits"
+    )]
     async fn environment_credentials_precede_disabled_imds() {
         let _env_lock = env_lock();
         let _ak = EnvGuard::set("AWS_ACCESS_KEY_ID", Some("FROM_ENV_WHILE_IMDS_DISABLED"));
