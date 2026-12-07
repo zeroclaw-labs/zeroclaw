@@ -1528,10 +1528,10 @@ mod tests {
         assert!(disk.contains("enc2:"));
         assert!(!disk.contains("synthetic-credential"));
 
-        let stale_revision = body["credentials"][0]["permission_revision"].clone();
+        let stale_revision = body["credentials"][0]["revision"].clone();
         for allowed in [true, false] {
             let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
-            let revision = catalog["credentials"][0]["permission_revision"].clone();
+            let revision = catalog["credentials"][0]["revision"].clone();
             let update = serde_json::json!({
                 "name": "TEST_HTTP",
                 "operation": "replace",
@@ -1590,7 +1590,7 @@ mod tests {
             let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
             let mut permissions = permissions;
             permissions["expected_revision"] =
-                catalog["credentials"][0]["permission_revision"].clone();
+                catalog["credentials"][0]["revision"].clone();
             assert_eq!(send(&router,"POST",url,OPERATOR.0,OPERATOR.1,Some(serde_json::json!({"name":"LOGIN","operation":"replace","permissions":permissions}))).await.0,StatusCode::NO_CONTENT);
         }
         for origin in ["https://a.example.test", "https://b.example.test"] {
@@ -1628,7 +1628,7 @@ mod tests {
             .find(|row| row["name"] == "LDAP")
             .unwrap();
         let grant = serde_json::json!({"name":"LDAP","operation":"replace","permissions":{
-            "expected_revision":row["permission_revision"],"http_origins":["https://a.example.test"]}});
+            "expected_revision":row["revision"],"http_origins":["https://a.example.test"]}});
         assert_eq!(
             send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(grant))
                 .await
@@ -1665,7 +1665,7 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
-        let revision = catalog["credentials"][0]["permission_revision"].clone();
+        let revision = catalog["credentials"][0]["revision"].clone();
         let grant = serde_json::json!({"name": "TEST_HTTP", "operation": "replace",
             "permissions": {"expected_revision": revision,
                 "http_origins": ["https://example.com", "https://example.org"]}});
@@ -1690,7 +1690,7 @@ mod tests {
         }
         // Both operator tabs loaded this revision before either edited it.
         let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
-        let revision = catalog["credentials"][0]["permission_revision"].clone();
+        let revision = catalog["credentials"][0]["revision"].clone();
         let revoke = serde_json::json!({"name": "TEST_HTTP", "operation": "replace",
             "permissions": {"expected_revision": revision,
                 "http_origins": ["https://example.org"]}});

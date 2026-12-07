@@ -1353,7 +1353,7 @@ export type RemoteFilesResource = { resource: string; root: string };
 export type RemoteFilesGrant = RemoteFilesResource & {
   rights: { operations: string[]; require_human_approval: boolean };
 };
-export type HttpCredentialRow = { name: string; permission_revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; http_allowed?: boolean | null; http_origins?: string[]; remote_files_grants?: RemoteFilesGrant[]; remote_files_resources?: RemoteFilesResource[]; browser_origin?: string | null; browser_origins?: string[]; header?: "bearer" | "x_api_key" | "token" | null };
+export type HttpCredentialRow = { name: string; revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; http_allowed?: boolean | null; http_origins?: string[]; remote_files_grants?: RemoteFilesGrant[]; remote_files_resources?: RemoteFilesResource[]; browser_origin?: string | null; browser_origins?: string[]; header?: "bearer" | "x_api_key" | "token" | null };
 type HttpCredentialAuth =
   | { kind: "totp"; seed: string }
   | { kind: "user_password"; username: string; password: string }

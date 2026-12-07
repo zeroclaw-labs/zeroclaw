@@ -1483,7 +1483,7 @@ pub async fn list_http_credentials(
                 rows.push((
                     name,
                     serde_json::json!({
-                        "name": name, "permission_revision": format!("{:?}", guard.published_revision()), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_allowed": http_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>(), "remote_files_grants": record.remote_files_grants, "remote_files_resources": remote_files_resources
+                        "name": name, "revision": format!("{:?}", guard.published_revision()), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_allowed": http_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>(), "remote_files_grants": record.remote_files_grants, "remote_files_resources": remote_files_resources
                     }),
                 ));
             }
