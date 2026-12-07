@@ -85,13 +85,9 @@ For `scoped`, the Windows job passes explicit `-p` arguments to `cargo nextest`;
 
 ### Scheduled Platform Tests (`platform-tests.yml`)
 
-Runs `cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast` on `macos-15` and `windows-latest` after a cheap Linux formatting check. This nightly full-workspace run is the backstop for label-selected Windows coverage and inventories failures with `--no-fail-fast`. The matrix runs for:
+Runs `cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast` on `macos-15` and `windows-latest` after a cheap Linux formatting check. This full-workspace run is the backstop for label-selected Windows coverage. The matrix runs nightly at 03:17 UTC, on manual dispatch, and for pull requests that match the [workflow's path filters](https://github.com/zeroclaw-labs/zeroclaw/blob/master/.github/workflows/platform-tests.yml).
 
-- pull requests that change `platform-tests.yml` itself;
-- manual dispatches; and
-- the nightly 03:17 UTC schedule.
-
-The jobs use `continue-on-error` and do not feed `CI Required Gate`. They are portability evidence, not merge requirements. Ordinary code PRs do not launch this full matrix automatically; maintainers can manually dispatch it against a branch when full platform proof is useful. The workflow does not run for ordinary `push` or `merge_group` events. Nightly and manually dispatched runs on `master` can write trusted caches; pull-request runs cannot. `--no-fail-fast` keeps every platform failure visible in a single run.
+A macOS test failure makes the workflow fail. The Windows leg uses `continue-on-error` because of a [cron workspace path mismatch](https://github.com/zeroclaw-labs/zeroclaw/issues/10561). Inspect its `Run tests` step to confirm the result. This workflow supplies portability evidence outside `CI Required Gate`. For pull requests outside the path filter, maintainers can dispatch the workflow against the branch when full platform proof is useful. Cache writes are reserved for runs on `master`.
 
 ### Desktop App Check (`desktop-check.yml`)
 
@@ -136,11 +132,20 @@ The `checkver` and `autoupdate` blocks are already load-bearing for the planned 
 
 ### PR Path Labeler (`pr-path-labeler.yml`)
 
-Auto-applies path and scope labels based on changed files. It runs on PR open, reopen, and every pushed update to the PR branch. Because `sync-labels: true` is enabled, labels defined in `.github/labeler.yml` are recalculated from the current PR file set.
+Auto-applies path and scope labels based on changed files. It runs on PR open, reopen, and every pushed update to the PR branch, for PRs that target `master`. Because `sync-labels: true` is enabled, labels defined in `.github/labeler.yml` are recalculated from the current PR file set.
 
 This workflow does not apply `risk:*`, `size:*`, `type:*`, contributor-tier, status, resolution, stale, or pickup labels. If a PR is missing a path/scope label, check whether the paths in `.github/labeler.yml` cover the changes.
 
 Dependabot has separate label configuration in `.github/dependabot.yml` for its own PRs. Cargo update PRs start with `dependencies`; GitHub Actions and Docker update PRs start with `ci` and `dependencies`.
+
+### Actions policies for the PR labelers
+
+GitHub blocks `pull_request_target` on public repositories unless an Actions policy allows it. Two repository Actions policies (Settings → Actions → Policies) allow it for the three PR labelers only, by exact workflow path:
+
+- "Allow pull_request_target: PR path and size labelers" targets `.github/workflows/pr-path-labeler.yml` and `.github/workflows/pr-size-labeler.yml` and allows `pull_request_target`.
+- "Allow pull_request_target: PR risk report" targets `.github/workflows/pr-risk-labeler.yml` and allows `pull_request_target` and `workflow_dispatch`.
+
+Every other workflow stays under GitHub's default block. A new workflow that needs `pull_request_target` must be added to a policy deliberately, after review. If a labeler run ends in `startup_failure` with "GitHub restricts `pull_request_target`", check that its path is still listed in these policies.
 
 ### PR Size Labeler (`pr-size-labeler.yml`)
 
@@ -150,7 +155,7 @@ This workflow runs in `pull_request_target` so it can write labels on fork PRs, 
 
 ### PR Risk Report (`pr-risk-labeler.yml`)
 
-Runs on PR updates and risk/security label changes through `pull_request_target`, plus manual dispatch for one PR. It fetches the classifier and JSON-compatible policy from the trusted workflow revision, reads PR metadata, changed files, labels, and API source text only when the #9530 test-only proof needs it, and writes a human-readable step summary plus JSON evidence. It never checks out, builds, imports, sources, or executes pull-request code.
+Runs on PR updates and risk/security label changes through `pull_request_target`, plus manual dispatch for one PR. It resolves the trusted revision to one commit and fetches the classifier and JSON-compatible policy from that commit, reads PR metadata, changed files, labels, and API source text only when the #9530 test-only proof needs it, and writes a human-readable step summary plus JSON evidence. It never checks out, builds, imports, sources, or executes pull-request code.
 
 Phase 2 is report-only: the workflow has `contents: read` and `pull-requests: read` permissions, does not add, remove, or replace labels, does not create commit statuses, does not enforce approval counts, and does not require a repository ruleset. `risk:manual` is reported as a hard freeze for future mutation, while `domain:security` is reported independently from the proposed `risk:*` result.
 

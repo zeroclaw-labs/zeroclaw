@@ -409,6 +409,7 @@ fn late_inputs() -> (Vec<u8>, Vec<u8>, LateValue) {
         "wit/v0/inbound.wit",
         "wit/v0/logging.wit",
         "wit/v0/memory.wit",
+        "wit/v0/observer.wit",
         "wit/v0/plugin-info.wit",
         "wit/v0/secrets.wit",
         "wit/v0/sockets.wit",
