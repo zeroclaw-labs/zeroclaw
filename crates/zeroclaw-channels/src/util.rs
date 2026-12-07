@@ -2,7 +2,6 @@
     test,
     feature = "channel-discord",
     feature = "channel-lark",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -18,7 +17,6 @@ use std::{collections::HashMap, sync::Arc};
     test,
     feature = "channel-discord",
     feature = "channel-lark",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -32,7 +30,6 @@ pub(crate) struct PendingApprovalGuard<V: Send + 'static> {
     test,
     feature = "channel-discord",
     feature = "channel-lark",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -64,7 +61,6 @@ impl<V: Send + 'static> PendingApprovalGuard<V> {
     test,
     feature = "channel-discord",
     feature = "channel-lark",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -131,9 +127,209 @@ pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     s.floor_char_boundary(max_bytes)
 }
 
+#[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
+pub(crate) struct OpenedWorkspaceAttachment {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Open a local attachment strictly relative to `workspace_dir` using a
+/// capability-scoped `cap_std::fs::Dir` handle, verify it is a regular file
+/// before and after opening (preventing FIFO blocking and TOCTOU swaps below
+/// the workspace root), and read its bytes directly from that handle while
+/// enforcing `max_bytes`.
+#[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
+pub(crate) fn read_workspace_attachment_limited(
+    workspace_dir: Option<&std::path::Path>,
+    raw_target: &str,
+    max_bytes: u64,
+) -> anyhow::Result<OpenedWorkspaceAttachment> {
+    use anyhow::Context;
+    use cap_std::ambient_authority;
+    use cap_std::fs::Dir;
+    use std::io::Read;
+    use std::path::{Component, Path, PathBuf};
+
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+
+    let workspace_dir = workspace_dir.ok_or_else(|| {
+        anyhow::Error::msg(
+            "workspace directory is not configured; cannot send local attachment path",
+        )
+    })?;
+    let workspace_norm = normalize_lexical(workspace_dir);
+    let workspace_canon = std::fs::canonicalize(workspace_dir).with_context(|| {
+        format!(
+            "workspace_dir {} could not be canonicalized",
+            workspace_dir.display()
+        )
+    })?;
+    let root_dir =
+        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+            format!(
+                "workspace_dir {} could not be opened",
+                workspace_canon.display()
+            )
+        })?;
+
+    let target = raw_target.trim();
+    let target = target.strip_prefix("file://").unwrap_or(target);
+
+    let rel_path: PathBuf = if let Some(rel) = target.strip_prefix("/workspace/") {
+        let candidate = normalize_lexical(&workspace_canon.join(rel));
+        candidate
+            .strip_prefix(&workspace_canon)
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                anyhow::Error::msg(format!(
+                    "attachment path {raw_target} resolves outside workspace {}",
+                    workspace_canon.display()
+                ))
+            })?
+    } else {
+        let raw_path = Path::new(target);
+        if raw_path.is_absolute() {
+            // Try matching against both the canonical workspace prefix and the
+            // lexically normalized configured workspace prefix so symlinked
+            // workspaces (e.g. macOS `/var` -> `/private/var`, bind mounts) and
+            // Windows `\\?\C:\...` vs `C:\...` paths resolve cleanly before
+            // `cap-std` enforces strict handle confinement.
+            let norm_abs = normalize_lexical(raw_path);
+            norm_abs
+                .strip_prefix(&workspace_canon)
+                .or_else(|_| norm_abs.strip_prefix(&workspace_norm))
+                .map(Path::to_path_buf)
+                .or_else(|_| {
+                    let canon = std::fs::canonicalize(&norm_abs)?;
+                    canon
+                        .strip_prefix(&workspace_canon)
+                        .map(Path::to_path_buf)
+                        .map_err(anyhow::Error::from)
+                })
+                .map_err(|_| {
+                    anyhow::Error::msg(format!(
+                        "attachment path {raw_target} resolves outside workspace {}",
+                        workspace_canon.display()
+                    ))
+                })?
+        } else {
+            let candidate = normalize_lexical(&workspace_canon.join(raw_path));
+            candidate
+                .strip_prefix(&workspace_canon)
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    anyhow::Error::msg(format!(
+                        "attachment path {raw_target} resolves outside workspace {}",
+                        workspace_canon.display()
+                    ))
+                })?
+        }
+    };
+
+    if rel_path.as_os_str().is_empty() {
+        anyhow::bail!("attachment path is not a regular file: {raw_target}");
+    }
+
+    // Open strictly through the capability-scoped Dir handle (`cap-std` rejects
+    // symlinks or traversals escaping `root_dir`) using `O_NONBLOCK` on Unix so
+    // a pre-existing or concurrently swapped FIFO/special file always returns
+    // promptly without blocking a worker thread, then verify `is_file()` and
+    // read bounded bytes directly from that exact file handle.
+    let mut open_opts = cap_std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = root_dir.open_with(&rel_path, &open_opts).with_context(|| {
+        format!("attachment path {raw_target} cannot be opened within workspace")
+    })?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to stat attachment handle for {raw_target}"))?;
+    if !metadata.is_file() {
+        anyhow::bail!("attachment path is not a regular file: {raw_target}");
+    }
+    if metadata.len() > max_bytes {
+        anyhow::bail!(
+            "attachment too large ({} bytes, max {}): {raw_target}",
+            metadata.len(),
+            max_bytes
+        );
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read attachment handle for {raw_target}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        anyhow::bail!(
+            "attachment grew past limit ({} bytes, max {}): {raw_target}",
+            bytes.len(),
+            max_bytes
+        );
+    }
+
+    let file_name = rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("file")
+        .to_string();
+
+    Ok(OpenedWorkspaceAttachment { file_name, bytes })
+}
+
+/// Pull at most `max_bytes` of the response body, returning what was read and
+/// whether the body continued past the limit.
+///
+/// The limit is applied while reading, so a server that keeps streaming cannot
+/// grow the buffer past `max_bytes`; callers that want the rest of the body
+/// rejected must use [`read_response_body_limited`].
+pub(crate) async fn read_response_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        let room = usize::try_from(remaining).unwrap_or(usize::MAX);
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((body, false))
+}
+
+/// Read at most `max_bytes` of the response body, dropping anything past the limit.
+pub(crate) async fn read_response_body_truncated(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let (body, _truncated) = read_response_body_capped(response, max_bytes).await?;
+    Ok(body)
+}
+
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(content_length) = response.content_length()
@@ -144,23 +340,15 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
-    let mut body = Vec::new();
-
-    while let Some(chunk) = response.chunk().await? {
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_len = u64::try_from(body.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(chunk_len);
-        if next_len > max_bytes {
-            anyhow::bail!("response body exceeds {max_bytes}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
+    let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
+    if truncated {
+        anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
     Ok(body)
 }
 
-#[cfg(all(test, any(feature = "channel-mattermost", feature = "channel-qq")))]
+#[cfg(test)]
 pub(crate) async fn spawn_raw_http_response(
     raw_response: Vec<u8>,
     hold_open: bool,
@@ -710,29 +898,48 @@ pub(crate) fn build_approve_deny_approval_prompt(
     arguments_summary: &str,
     position: Option<(u32, u32)>,
 ) -> String {
-    let position_line = approval_position_line(position);
-    let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
-    let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
-    let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
+    let header = build_approval_prompt_header(token, tool_name, arguments_summary, position);
+    let reply = build_approve_deny_reply_instruction(token);
+    format!("{header}\n\n{reply}")
+}
+
+/// The `<TOKEN> approve` / `<TOKEN> deny` / `<TOKEN> always` reply line of an
+/// approve/deny approval prompt.
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn build_approve_deny_reply_instruction(token: &str) -> String {
     let approve_command = format!("{token} {APPROVAL_REPLY_APPROVE}");
     let deny_command = format!("{token} {APPROVAL_REPLY_DENY}");
     let always_command = format!("{token} {APPROVAL_REPLY_ALWAYS}");
-    let reply = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+    zeroclaw_runtime::i18n::get_required_cli_string_with_args(
         "channel-approval-reply-instruction-approve-deny",
         &[
             ("approve_command", approve_command.as_str()),
             ("deny_command", deny_command.as_str()),
             ("always_command", always_command.as_str()),
         ],
-    );
+    )
+}
+
+/// Heading, position, tool and arguments lines of a Matrix approval prompt,
+/// without the reply instruction.
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn build_approval_prompt_header(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+) -> String {
+    let position_line = approval_position_line(position);
+    let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
+    let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
+    let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
     format!(
-        "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}\n\n{reply}"
+        "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"
     )
 }
 
 #[cfg(any(
     feature = "channel-discord",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
@@ -777,7 +984,6 @@ impl PendingApprovalResolution {
 
 #[cfg(any(
     feature = "channel-discord",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     test
@@ -802,7 +1008,6 @@ pub(crate) async fn resolve_pending_approval(
 
 #[cfg(any(
     feature = "channel-discord",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
@@ -918,7 +1123,6 @@ mod tests {
         assert_eq!(floor_char_boundary(text, usize::MAX), text.len());
     }
 
-    #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
     async fn response_from_raw_http(
         raw_response: Vec<u8>,
         hold_open: bool,
@@ -966,6 +1170,47 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn truncated_response_body_stops_at_the_limit_of_an_unterminated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_truncated(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn capped_response_body_reports_a_truncated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let (body, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_capped(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+        assert!(truncated);
     }
 
     #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
@@ -1774,5 +2019,109 @@ mod tests {
             "a consumed approval must not fall through after its receiver closes"
         );
         assert!(pending.lock().await.is_empty());
+    }
+
+    #[test]
+    fn read_workspace_attachment_limited_confines_handle_and_bounds_size() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("workspace");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let inside = ws.join("sub/report.txt");
+        std::fs::write(&inside, b"hello").unwrap();
+        let outside = root.path().join("secret.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+
+        // No workspace configured -> fail closed
+        assert!(read_workspace_attachment_limited(None, inside.to_str().unwrap(), 64).is_err());
+
+        // Inside workspace (relative, /workspace/, absolute) -> read from handle
+        for target in [
+            "sub/report.txt",
+            "/workspace/sub/report.txt",
+            inside.to_str().unwrap(),
+        ] {
+            let opened = read_workspace_attachment_limited(Some(&ws), target, 5).unwrap();
+            assert_eq!(opened.file_name, "report.txt");
+            assert_eq!(opened.bytes, b"hello");
+        }
+
+        // Exact size boundary: 5 bytes passes at max=5, fails at max=4.
+        assert!(read_workspace_attachment_limited(Some(&ws), "sub/report.txt", 4).is_err());
+
+        // Directory is not a regular file -> rejected
+        assert!(read_workspace_attachment_limited(Some(&ws), "sub", 64).is_err());
+
+        // Outside workspace (absolute and traversal) -> rejected
+        assert!(
+            read_workspace_attachment_limited(Some(&ws), outside.to_str().unwrap(), 64).is_err()
+        );
+        assert!(read_workspace_attachment_limited(Some(&ws), "../secret.txt", 64).is_err());
+        assert!(
+            read_workspace_attachment_limited(Some(&ws), "/workspace/../secret.txt", 64).is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let link = ws.join("escape.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(read_workspace_attachment_limited(Some(&ws), "escape.txt", 64).is_err());
+
+            // Replacing a workspace file with an escaping symlink before read fails closed.
+            let swapped = ws.join("swap.txt");
+            std::fs::write(&swapped, b"safe").unwrap();
+            assert_eq!(
+                read_workspace_attachment_limited(Some(&ws), "swap.txt", 64)
+                    .unwrap()
+                    .bytes,
+                b"safe"
+            );
+            std::fs::remove_file(&swapped).unwrap();
+            std::os::unix::fs::symlink(&outside, &swapped).unwrap();
+            assert!(read_workspace_attachment_limited(Some(&ws), "swap.txt", 64).is_err());
+
+            // Non-canonical (symlinked) workspace_dir still accepts absolute paths
+            // spelled with either the symlinked or canonical workspace prefix.
+            let ws_alias = root.path().join("ws-symlink");
+            std::os::unix::fs::symlink(&ws, &ws_alias).unwrap();
+            let aliased_abs = ws_alias.join("sub/report.txt");
+            assert_eq!(
+                read_workspace_attachment_limited(
+                    Some(&ws_alias),
+                    aliased_abs.to_str().unwrap(),
+                    64
+                )
+                .unwrap()
+                .bytes,
+                b"hello"
+            );
+            assert_eq!(
+                read_workspace_attachment_limited(Some(&ws_alias), inside.to_str().unwrap(), 64)
+                    .unwrap()
+                    .bytes,
+                b"hello"
+            );
+
+            // FIFO inside workspace must fail promptly via O_NONBLOCK open
+            // rather than blocking indefinitely (assert bounded completion time).
+            let fifo = ws.join("pipe.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo should exist on unix");
+            assert!(status.success());
+            let ws_for_fifo = ws.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = read_workspace_attachment_limited(Some(&ws_for_fifo), "pipe.fifo", 64);
+                let _ = tx.send(res.is_err());
+            });
+            let is_err = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("opening a workspace FIFO must return promptly without blocking");
+            assert!(
+                is_err,
+                "workspace FIFO must be rejected as non-regular file"
+            );
+        }
     }
 }

@@ -64,26 +64,27 @@ feature_members() {
 # Aggregate/meta features and deprecated aliases: internal groupings, not
 # individual picker rows. The single source of truth for what to skip when
 # rendering rows and what to expand when resolving `default`.
-NON_ROW_FEATURES="default default-channels channels-full ci-all fantoccini landlock metrics embedded-web"
+NON_ROW_FEATURES="default default-channels channels-full ci-all fantoccini landlock metrics embedded-web tool-gemini-cli"
 
 is_aggregate() {
   case " $NON_ROW_FEATURES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
-# Expand `default` to the picker rows it implies: walk aggregates
-# (default-channels, etc.) until only real feature names remain. Reads the
-# graph from Cargo.toml — no hardcoded channel list.
-expand_default_features() {
-  local toml="$1" queue leaf=" " f members
-  queue=$(printf '%s' "$DEFAULT_FEATURES" | tr ',' ' ')
+# Walk aggregates (default-channels, ci-all, aliases, etc.) to find the
+# selectable feature rows implied by a feature list from Cargo.toml.
+expand_feature_rows() {
+  local toml="$1" features="$2" queue leaf=" " seen=" " f members
+  queue=$(printf '%s' "$features" | tr ',' ' ')
   while [ -n "$queue" ]; do
     f=${queue%% *}; queue=${queue#"$f"}; queue=${queue# }
-    case "$f" in dep:* | */*) continue ;; esac
+    case "$f" in '' | dep:* | */*) continue ;; esac
+    case "$seen" in *" $f "*) continue ;; esac
+    seen="$seen$f "
     if is_aggregate "$f"; then
       members=$(feature_members "$toml" "$f" | tr '\n' ' ')
       queue="$queue $members"
     else
-      case "$leaf" in *" $f "*) ;; *) leaf="$leaf$f " ;; esac
+      leaf="$leaf$f "
     fi
   done
   printf '%s' "$leaf"
@@ -353,7 +354,7 @@ install_prebuilt() {
     return 0
   fi
 
-  tmp_dir=$(mktemp -d)
+  tmp_dir=$(mktemp -d) || die "Could not create a temporary directory for the release download"
   trap 'rm -rf "$tmp_dir"' EXIT
 
   # Fetch the checksum manifest first — it lists every published asset, so we
@@ -364,6 +365,8 @@ install_prebuilt() {
   if ! curl -fsSL "$sha256_url" -o "$tmp_dir/SHA256SUMS" 2>/dev/null; then
     warn "Could not fetch SHA256SUMS — falling back to source build"
     rm -rf "$tmp_dir"
+    # tmp_dir is local to this function, so its trap cannot outlive a fallback.
+    trap - EXIT
     return 1
   fi
 
@@ -371,6 +374,7 @@ install_prebuilt() {
   if [ -z "$expected" ]; then
     warn "No pre-built binary published for $triple — falling back to source build"
     rm -rf "$tmp_dir"
+    trap - EXIT
     return 1
   fi
 
@@ -378,6 +382,7 @@ install_prebuilt() {
     {
       warn "Download failed — falling back to source build"
       rm -rf "$tmp_dir"
+      trap - EXIT
       return 1
     }
 
@@ -388,6 +393,7 @@ install_prebuilt() {
   else
     warn "No checksum tool available (sha256sum/shasum) — falling back to source build"
     rm -rf "$tmp_dir"
+    trap - EXIT
     return 1
   fi
 
@@ -396,17 +402,18 @@ install_prebuilt() {
   fi
   info "Checksum verified"
 
-  tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir"
-  mkdir -p "$CARGO_HOME/bin"
-  install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw"
+  # The caller tests this function in an if statement, so set -e is inactive here.
+  tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir" || die "Could not extract the release archive $asset_name"
+  mkdir -p "$CARGO_HOME/bin" || die "Could not create the binary install directory $CARGO_HOME/bin"
+  install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw" || die "Could not install zeroclaw to $CARGO_HOME/bin"
   if [ -f "$tmp_dir/$TUI_BIN_NAME" ]; then
-    install -m 755 "$tmp_dir/$TUI_BIN_NAME" "$CARGO_HOME/bin/$TUI_BIN_NAME"
+    install -m 755 "$tmp_dir/$TUI_BIN_NAME" "$CARGO_HOME/bin/$TUI_BIN_NAME" || die "Could not install $TUI_BIN_NAME to $CARGO_HOME/bin"
   fi
 
   # Install web dashboard assets bundled in the release tarball
   if [ -d "$tmp_dir/web/dist" ]; then
-    mkdir -p "$web_data_dir"
-    cp -r "$tmp_dir/web/dist/." "$web_data_dir/"
+    mkdir -p "$web_data_dir" || die "Could not create the dashboard directory $web_data_dir"
+    cp -r "$tmp_dir/web/dist/." "$web_data_dir/" || die "Could not copy dashboard files to $web_data_dir"
     info "Web dashboard installed to $web_data_dir"
   fi
 
@@ -593,7 +600,7 @@ interactive_feature_picker() {
   # `default = [...]` list, expanded transitively so aggregate defaults like
   # `default-channels` pre-check their leaf channel-* rows.
   selected_apps="$DEFAULT_APPS"
-  selected_features=$(expand_default_features "$toml")
+  selected_features=$(expand_feature_rows "$toml" "$DEFAULT_FEATURES")
 
   # Flat entry list, in display order: apps, then features, then channels.
   # Each entry is tagged "app:" or "feat:" so toggling routes to the right
@@ -977,6 +984,12 @@ fi
     SIZE=$(du -h "$BIN" | awk '{print $1}')
     echo
     info "Installed: $BIN (v$NEW_VERSION, $SIZE)"
+
+    ACTIVE_BIN=$(PATH="$ORIGINAL_PATH" command -v zeroclaw 2>/dev/null || true)
+    if [ -n "$ACTIVE_BIN" ] && [ ! "$ACTIVE_BIN" -ef "$BIN" ]; then
+      warn "zeroclaw at $ACTIVE_BIN will shadow the v$NEW_VERSION binary installed at $BIN"
+      warn "Put $CARGO_HOME/bin earlier in your PATH to use the new binary"
+    fi
   fi
   TUI_BIN="$CARGO_HOME/bin/$TUI_BIN_NAME"
   if [ -f "$TUI_BIN" ]; then
@@ -1052,21 +1065,6 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
   fi
   # >>> end generated:rust-bootstrap <<<
 
-  # ── Preflight: 32-bit ARM ────────────────────────────────────────
-
-  case "$(uname -m)" in
-  armv7l | armv6l | armhf)
-    die "32-bit ARM detected — the default feature 'observability-prometheus'
-requires 64-bit atomics and will not compile on this architecture.
-
-Example (full agent without prometheus):
-  $0 --minimal --features agent-runtime,schema-export
-
-See all available features:
-  $0 --list-features"
-    ;;
-  esac
-
   # ── Build feature flags ──────────────────────────────────────────
   #
   # Cargo cannot remove individual entries from `default`, so toggling
@@ -1089,10 +1087,12 @@ See all available features:
 
   # `--without-gateway` overrides the default-features set: switch to
   # --no-default-features and re-add everything in `default` except gateway.
-  if [ "$WITH_GATEWAY" = "false" ] && [ "$MINIMAL" != true ]; then
-    CARGO_FLAGS="--no-default-features"
+  if [ "$WITH_GATEWAY" = "false" ]; then
     defaults_no_gateway=$(printf '%s' "$DEFAULT_FEATURES" | tr ',' '\n' | grep -vx gateway | paste -sd, -)
-    USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}$defaults_no_gateway"
+    CARGO_FLAGS="--no-default-features"
+    if [ "$MINIMAL" != true ]; then
+      USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}$defaults_no_gateway"
+    fi
   fi
 
   # `--with-gateway` is a no-op when default features are on (gateway is
@@ -1132,6 +1132,16 @@ See all available features:
     fi
     CARGO_FLAGS="--no-default-features"
     USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}$cli_only_features"
+  fi
+
+  # Apply the toggle after the preset and user options have added their features.
+  # An explicitly selected `default` must also be expanded without the gateway.
+  if [ "$WITH_GATEWAY" = "false" ]; then
+    USER_FEATURES=$(printf '%s\n' "$USER_FEATURES" | tr ',[:space:]' '\n' |
+      awk -v defaults="$defaults_no_gateway" '
+        $0 == "default" { print defaults; next }
+        NF && $0 != "gateway"
+      ' | paste -sd, -)
   fi
 
   # Interactive picker — only when the operator did not pin features or
@@ -1177,6 +1187,30 @@ See all available features:
   fi
   # >>> end generated:feature-picker <<<
 
+  # ── Preflight: 32-bit ARM ────────────────────────────────────────
+
+  case "$(uname -m)" in
+  armv7l | armv6l | armhf)
+    arm_features="$USER_FEATURES"
+    case "$CARGO_FLAGS" in
+    *--no-default-features*) ;;
+    *) arm_features="default${arm_features:+,$arm_features}" ;;
+    esac
+    case "$(expand_feature_rows Cargo.toml "$arm_features")" in
+    *" observability-prometheus "*)
+      die "32-bit ARM detected — 'observability-prometheus' requires 64-bit
+atomics and will not compile on this architecture.
+
+Example (agent runtime without Prometheus):
+  $0 --minimal --features agent-runtime,schema-export
+
+See all available features:
+  $0 --list-features"
+      ;;
+    esac
+    ;;
+  esac
+
   # ── Detect existing installs ──────────────────────────────────────
 
   PATH_BIN=$(PATH="$ORIGINAL_PATH" command -v zeroclaw 2>/dev/null || true)
@@ -1214,7 +1248,7 @@ See all available features:
   # ── Build and install ─────────────────────────────────────────────
 
   WANT_EMBEDDED_WEB=false
-  if selected_feature_enabled embedded-web; then
+  if [ "$WITH_GATEWAY" != "false" ] && selected_feature_enabled embedded-web; then
     WANT_EMBEDDED_WEB=true
   fi
 
