@@ -761,7 +761,7 @@ mod tests {
     async fn sends_inline_user_images_and_preserves_tool_result_text() -> anyhow::Result<()> {
         use axum::{Json, Router, routing::post};
         use serde_json::{Value, json};
-        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+        use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 
         const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -804,9 +804,9 @@ mod tests {
         let tool_text = format!("Marker from tool output: [IMAGE:{IMAGE}]");
         let prompt_tool = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
             &tool_text,
-            &[AttachmentReference {
+            &[RenderedMarker {
                 target: IMAGE.to_string(),
-                kind: AttachmentKind::Image,
+                kind: MarkerKind::Image,
             }],
         );
         let messages = [
