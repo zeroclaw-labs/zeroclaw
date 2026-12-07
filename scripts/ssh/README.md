@@ -100,3 +100,11 @@ With `ZEROCLAW_SSH_TASK_HELPER` set, each turn starts the helper and may wait up
 to five seconds for readiness even when no SSH command is used. OS-sandboxed
 shell, coding CLI and Git launches are refused daemon-wide while this opt-in is
 set, including launches outside the broker-owning turn; they never run unwrapped.
+
+When a turn forwards no session agent, the helper inherits the daemon's
+`SSH_AUTH_SOCK`; provision that daemon identity deliberately. Any same-UID
+process can reach the broker: task ownership is not a same-UID security boundary.
+With the wrapper first on PATH, git, scp, sftp and `rsync -e ssh` are refused;
+use the explicit managed `ssh HOST COMMAND` interface. A readiness failure fails
+the turn before tool execution. Task broker variables are supplied only to the
+native runtime, never to Docker or another container runtime.
