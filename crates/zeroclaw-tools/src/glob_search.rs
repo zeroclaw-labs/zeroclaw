@@ -65,10 +65,12 @@ impl Tool for GlobSearchTool {
         // Security: reject patterns that leave the workspace unless the resolved
         // target is under a readable allowed root (read-write or read-only); each
         // match is still checked for readability. Patterns that do not start
-        // with a separator are judged by the path the glob will walk: `~/x`
+        // with a separator are judged by the path they resolve to: `~/x`
         // (expanded to the home directory) and a Windows drive prefix (`C:\x`,
         // `C:x`) lead outside the workspace. Patterns that start with `/` or `\`
-        // stay gated whatever they resolve to.
+        // stay gated whatever they resolve to. The comparison is lexical
+        // (`starts_with`), so `..` segments are not resolved here; the traversal
+        // check below rejects them before the glob walks anything.
         let resolved_pattern = self.security.resolve_tool_path(pattern);
         let escapes_workspace = !resolved_pattern.starts_with(&self.security.workspace_dir);
         let looks_absolute = pattern.starts_with('/') || pattern.starts_with('\\');
@@ -77,10 +79,16 @@ impl Tool for GlobSearchTool {
                 .security
                 .is_under_any_allowed_root(&resolved_pattern.to_string_lossy())
         {
+            let error = if looks_absolute {
+                "Absolute paths are not allowed. Use a relative glob pattern."
+            } else {
+                "Pattern resolves outside the workspace and the allowed roots. \
+                 Use a relative glob pattern or one under an allowed root."
+            };
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
-                error: Some("Absolute paths are not allowed. Use a relative glob pattern.".into()),
+                error: Some(error.into()),
             });
         }
 
@@ -611,18 +619,28 @@ mod tests {
 
     /// Same lookup `~` uses in `zeroclaw_config::policy` (`HOME`; on Windows
     /// `USERPROFILE` first).
-    fn home_for_tilde() -> PathBuf {
+    fn home_for_tilde() -> Option<PathBuf> {
         #[cfg(windows)]
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
         #[cfg(not(windows))]
         let home = std::env::var_os("HOME");
-        PathBuf::from(home.expect("home directory for `~` expansion"))
+        home.map(PathBuf::from)
+    }
+
+    /// A temporary directory under the home directory, or `None` (with a note
+    /// on stderr) where there is no writable home: the `~` tests need one.
+    fn home_tempdir() -> Option<TempDir> {
+        let dir = home_for_tilde().and_then(|home| TempDir::new_in(home).ok());
+        if dir.is_none() {
+            eprintln!("skipped: no writable home directory for `~` expansion");
+        }
+        dir
     }
 
     /// A directory under the home directory holding `secret.txt`, and the
     /// `~/<dir>/*.txt` pattern that reaches it.
-    fn tilde_target() -> (TempDir, String) {
-        let dir = TempDir::new_in(home_for_tilde()).unwrap();
+    fn tilde_target() -> Option<(TempDir, String)> {
+        let dir = home_tempdir()?;
         std::fs::write(dir.path().join("secret.txt"), "s").unwrap();
         let name = dir
             .path()
@@ -631,10 +649,16 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let pattern = format!("~/{name}/*.txt");
-        (dir, pattern)
+        Some((dir, pattern))
     }
 
-    fn assert_rejected_as_absolute(result: &ToolResult) {
+    /// Error for a pattern that does not start with a separator but resolves
+    /// outside the workspace and every allowed root.
+    const OUTSIDE_ROOTS_ERROR: &str = "resolves outside the workspace and the allowed roots";
+    /// Error for a pattern that starts with `/` or `\` outside every allowed root.
+    const ABSOLUTE_ERROR: &str = "Absolute paths are not allowed";
+
+    fn assert_rejected(result: &ToolResult, expected_error: &str) {
         assert!(
             !result.success,
             "must be rejected: {:?}",
@@ -645,7 +669,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap_or_default()
-                .contains("Absolute paths are not allowed"),
+                .contains(expected_error),
             "unexpected error: {:?}",
             result.error
         );
@@ -655,7 +679,9 @@ mod tests {
     #[tokio::test]
     async fn glob_search_rejects_tilde_pattern_outside_allowed_roots() {
         let workspace = TempDir::new().unwrap();
-        let (_dir, pattern) = tilde_target();
+        let Some((_dir, pattern)) = tilde_target() else {
+            return;
+        };
         let security = open_filesystem_policy(workspace.path().to_path_buf(), Vec::new());
 
         let result = GlobSearchTool::new(security)
@@ -663,13 +689,15 @@ mod tests {
             .await
             .unwrap();
 
-        assert_rejected_as_absolute(&result);
+        assert_rejected(&result, OUTSIDE_ROOTS_ERROR);
     }
 
     #[tokio::test]
     async fn glob_search_rejects_tilde_pattern_for_full_autonomy_profile_in_production_stack() {
         let workspace = TempDir::new().unwrap();
-        let (_dir, pattern) = tilde_target();
+        let Some((_dir, pattern)) = tilde_target() else {
+            return;
+        };
         // `level = Full` turns `workspace_only` off whatever the profile says.
         let risk = zeroclaw_config::schema::RiskProfileConfig {
             level: AutonomyLevel::Full,
@@ -685,13 +713,15 @@ mod tests {
             .await
             .unwrap();
 
-        assert_rejected_as_absolute(&result);
+        assert_rejected(&result, OUTSIDE_ROOTS_ERROR);
     }
 
     #[tokio::test]
     async fn glob_search_lists_tilde_pattern_under_an_allowed_root() {
         let workspace = TempDir::new().unwrap();
-        let (dir, pattern) = tilde_target();
+        let Some((dir, pattern)) = tilde_target() else {
+            return;
+        };
         let security = open_filesystem_policy(
             workspace.path().to_path_buf(),
             vec![dir.path().to_path_buf()],
@@ -708,6 +738,24 @@ mod tests {
             "a `~/` pattern under an allowed root must still be listed; got: {}",
             result.output
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_search_keeps_the_absolute_path_error_for_patterns_starting_with_a_slash() {
+        let workspace = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "s").unwrap();
+        let pattern = outside.path().join("*.txt").display().to_string();
+        assert!(pattern.starts_with('/'), "{pattern}");
+        let security = open_filesystem_policy(workspace.path().to_path_buf(), Vec::new());
+
+        let result = GlobSearchTool::new(security)
+            .execute(json!({ "pattern": pattern }))
+            .await
+            .unwrap();
+
+        assert_rejected(&result, ABSOLUTE_ERROR);
     }
 
     #[cfg(unix)]
@@ -745,12 +793,12 @@ mod tests {
                 .execute(json!({ "pattern": pattern }))
                 .await
                 .unwrap();
-            assert_rejected_as_absolute(&direct);
+            assert_rejected(&direct, OUTSIDE_ROOTS_ERROR);
             let guarded = production_stack(&security)
                 .execute(json!({ "pattern": pattern }))
                 .await
                 .unwrap();
-            assert_rejected_as_absolute(&guarded);
+            assert_rejected(&guarded, OUTSIDE_ROOTS_ERROR);
         }
     }
 
@@ -761,7 +809,10 @@ mod tests {
         // against the current directory of that drive, not the workspace.
         let workspace = TempDir::new().unwrap();
         let cwd = std::env::current_dir().unwrap();
-        let outside = tempfile::Builder::new().tempdir_in(&cwd).unwrap();
+        let Ok(outside) = tempfile::Builder::new().tempdir_in(&cwd) else {
+            eprintln!("skipped: working directory is not writable");
+            return;
+        };
         std::fs::write(outside.path().join("secret.txt"), "s").unwrap();
         let name = outside
             .path()
@@ -781,12 +832,12 @@ mod tests {
             .execute(json!({ "pattern": pattern }))
             .await
             .unwrap();
-        assert_rejected_as_absolute(&direct);
+        assert_rejected(&direct, OUTSIDE_ROOTS_ERROR);
         let guarded = production_stack(&security)
             .execute(json!({ "pattern": pattern }))
             .await
             .unwrap();
-        assert_rejected_as_absolute(&guarded);
+        assert_rejected(&guarded, OUTSIDE_ROOTS_ERROR);
     }
 
     #[cfg(windows)]
@@ -812,7 +863,9 @@ mod tests {
 
     #[tokio::test]
     async fn glob_search_lists_tilde_pattern_into_the_workspace_itself() {
-        let workspace = TempDir::new_in(home_for_tilde()).unwrap();
+        let Some(workspace) = home_tempdir() else {
+            return;
+        };
         std::fs::write(workspace.path().join("secret.txt"), "s").unwrap();
         let name = workspace
             .path()
@@ -870,6 +923,6 @@ mod tests {
             .execute(json!({ "pattern": rooted(outside.path()) }))
             .await
             .unwrap();
-        assert_rejected_as_absolute(&elsewhere);
+        assert_rejected(&elsewhere, ABSOLUTE_ERROR);
     }
 }
