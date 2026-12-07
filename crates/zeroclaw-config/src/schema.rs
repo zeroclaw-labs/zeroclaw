@@ -17635,7 +17635,6 @@ impl ChannelsConfig {
             "nextcloud_talk" => excluded!(nextcloud_talk),
             "email" => excluded!(email),
             "gmail_push" => excluded!(gmail_push),
-            "irc" => excluded!(irc),
             "lark" => excluded!(lark),
             "line" => excluded!(line),
             "dingtalk" => excluded!(dingtalk),
@@ -17656,8 +17655,8 @@ impl ChannelsConfig {
             "mqtt" => excluded!(mqtt),
             "amqp" => excluded!(amqp),
             "filesystem" => excluded!(filesystem),
-            // These channel types have no `excluded_tools` setting.
-            "twitch" | "plugin" => Vec::new(),
+            // Plugin channels have no `excluded_tools` setting.
+            "plugin" => Vec::new(),
             _ => return None,
         })
     }
