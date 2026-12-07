@@ -20,9 +20,6 @@ export function PairingDialog({
   const [displayCode, setDisplayCode] = useState<string | null>(null);
   const [codeLoading, setCodeLoading] = useState(true);
 
-  // The browser knows the gateway's real host:port (it is talking to it), so it
-  // can show the exact recovery command — including the alternate port that made
-  // the config-default `get-paircode` miss the running instance (#5266).
   const gatewayPort = window.location.port;
   const cliRecoveryCommand = `zeroclaw gateway get-paircode --new${gatewayPort ? ` --port ${gatewayPort}` : ""}`;
   const [recoveryBeforeCommand, recoveryAfterCommand] = t("auth.signin.pairing_recovery").split("{command}");
