@@ -23,7 +23,7 @@ test("unified Add authorization creates, edits and removes a WebDAV grant", asyn
   let revision = 0;
   const row: HttpCredentialRow = {
     name: "REPORT_LOGIN", kind: "user_password", source: "local", origin: "https://files.test",
-    permission_revision: "0", http_origins: ["https://api.test"],
+    revision: "0", http_origins: ["https://api.test"],
     remote_files_resources: [{ resource: "REPORTS", root: "https://files.test/dav/reports/" }],
   };
   globalThis.fetch = async (input, init) => {
@@ -31,9 +31,9 @@ test("unified Add authorization creates, edits and removes a WebDAV grant", asyn
     if (init?.method === "POST") {
       const update = JSON.parse(String(init.body));
       calls.push(update);
-      assert.equal(update.permissions.expected_revision, row.permission_revision);
+      assert.equal(update.permissions.expected_revision, row.revision);
       row.remote_files_grants = update.permissions.remote_files_grants;
-      row.permission_revision = String(++revision);
+      row.revision = String(++revision);
       return new Response(null, { status: 204 });
     }
     return Response.json({ encryption_enabled: true, credentials: [row] });
