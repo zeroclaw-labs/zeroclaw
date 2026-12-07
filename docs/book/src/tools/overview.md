@@ -439,3 +439,9 @@ Retried adds cannot replace an existing AWS or Google resource.
 Other external providers currently support the same reference editor
 with **Link existing secret**. The external creation action is enabled
 only for a backend with a provisioner.
+
+The operator-only catalog response includes external vault references for replacement.
+Secret values are never returned. The 1Password Connect writer currently authorizes
+the configured whole vault; provision a dedicated vault containing only this workload
+and scope its Connect token accordingly. Mutation requests are bounded to 64 KiB,
+including JSON encoding of an OpenSSH private key of up to 32 KiB.

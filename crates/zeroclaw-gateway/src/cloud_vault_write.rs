@@ -335,7 +335,7 @@ async fn execute(
                     name,
                     &write,
                     replace,
-                    time::OffsetDateTime::now_utc(),
+                    (time::OffsetDateTime::now_utc(), uuid::Uuid::new_v4()),
                 )?)
                 .await
                 .map_err(|_| UPSTREAM)?;
@@ -366,11 +366,12 @@ fn aws_request(
     name: &str,
     write: &SecretWrite,
     replace: bool,
-    now: time::OffsetDateTime,
+    signing: (time::OffsetDateTime, uuid::Uuid),
 ) -> Result<Request, StatusCode> {
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
     use zeroize::Zeroizing;
+    let (now, request_token) = signing;
     let id = write.aws_access_key_id.as_deref().ok_or(BAD)?;
     let key = write.aws_secret_access_key.as_deref().ok_or(BAD)?;
     let action = if replace {
@@ -379,7 +380,7 @@ fn aws_request(
         "secretsmanager.CreateSecret"
     };
     let key_field = if replace { "SecretId" } else { "Name" };
-    let payload = json!({(key_field): name, "SecretString": write.value, "ClientRequestToken": uuid::Uuid::new_v4().to_string()}).to_string();
+    let payload = json!({(key_field): name, "SecretString": write.value, "ClientRequestToken": request_token.to_string()}).to_string();
     let now = now.to_offset(time::UtcOffset::UTC);
     let timestamp = now
         .format(time::macros::format_description!(
@@ -495,11 +496,23 @@ mod tests {
             "jarvis-test",
             &write,
             false,
-            time::macros::datetime!(2026-01-02 01:02:03 +02:00),
+            (
+                time::macros::datetime!(2026-01-02 01:02:03 +02:00),
+                uuid::Uuid::nil(),
+            ),
         )
         .unwrap();
 
         assert_eq!(request.headers()["x-amz-date"], "20260101T230203Z");
+        // Fixed payload/time vector, independently derived with Python hashlib/hmac.
+        assert_eq!(
+            request.headers()["authorization"]
+                .to_str()
+                .unwrap()
+                .split("Signature=")
+                .nth(1),
+            Some("dd5472390d895b9ac1d2e6b06703d2301dc12bfcd77d2f14409cdc1af2e6685f")
+        );
         assert!(
             request.headers()["authorization"]
                 .to_str()

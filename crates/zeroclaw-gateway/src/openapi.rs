@@ -242,7 +242,7 @@ pub fn build_spec() -> serde_json::Value {
             "summary": "List scoped credential metadata",
             "responses": {
                 "200": {
-                    "description": "Credential metadata. Secret values and references are omitted.",
+                    "description": "Operator-only credential metadata. Secret values are omitted; external vault references are returned to authenticated config operators for replacement.",
                     "content": {"application/json": {"schema": {
                         "type": "object",
                         "required": ["encryption_enabled", "credentials"],

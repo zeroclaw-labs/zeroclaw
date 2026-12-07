@@ -88,7 +88,7 @@ impl SecretWrite {
         let disabled = StatusCode::PRECONDITION_FAILED;
         let prefix = configured_prefix().ok_or(disabled)?;
         let parts = reference.split('/').collect::<Vec<_>>();
-        let [mount, path @ .., field] = parts.as_slice() else {
+        let [_, path @ .., _] = parts.as_slice() else {
             return Err(bad);
         };
         if !in_scope(&prefix, reference) || path.is_empty() {
@@ -117,15 +117,6 @@ impl SecretWrite {
             }
         }
         let client = client.build().map_err(|_| upstream)?;
-        let endpoint = |kind: &str| -> Result<Url, StatusCode> {
-            let mut url = base.clone();
-            url.path_segments_mut()
-                .map_err(|_| disabled)?
-                .clear()
-                .extend(["v1", *mount, kind])
-                .extend(path.iter().copied());
-            Ok(url)
-        };
         let managed;
         let token = if self.token.is_empty() {
             let path = writer_token_path()
@@ -163,57 +154,84 @@ impl SecretWrite {
         }
         let mut token = reqwest::header::HeaderValue::from_str(token).map_err(|_| bad)?;
         token.set_sensitive(true);
-        let version = if replace {
-            let mut response = client
-                .get(endpoint("metadata")?)
-                .header("X-Vault-Token", token.clone())
-                .send()
-                .await
-                .map_err(|_| upstream)?
-                .error_for_status()
-                .map_err(|_| upstream)?;
-            let mut raw = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| upstream)? {
-                if raw.len() + chunk.len() > 65536 {
-                    return Err(upstream);
-                }
-                raw.extend_from_slice(&chunk);
-            }
-            serde_json::from_slice::<Value>(&raw)
-                .map_err(|_| upstream)?
-                .pointer("/data/current_version")
-                .and_then(Value::as_u64)
-                .filter(|v| *v > 0)
-                .ok_or(upstream)?
-        } else {
-            0
-        };
-        let mut request = client
-            .request(
-                if replace {
-                    reqwest::Method::PATCH
-                } else {
-                    reqwest::Method::POST
-                },
-                endpoint("data")?,
-            )
-            .header("X-Vault-Token", token);
-        if replace {
-            request = request.header("Content-Type", "application/merge-patch+json");
-        }
-        let status = request
-            .json(&json!({ "options": {"cas": version}, "data": { (*field): self.value } }))
+        execute_write(&client, &base, reference, token, self.value, replace).await
+    }
+}
+
+async fn execute_write(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    reference: &str,
+    token: reqwest::header::HeaderValue,
+    value: String,
+    replace: bool,
+) -> Result<(), StatusCode> {
+    use reqwest::Url;
+    let disabled = StatusCode::PRECONDITION_FAILED;
+    let upstream = StatusCode::BAD_GATEWAY;
+    let parts = reference.split('/').collect::<Vec<_>>();
+    let [mount, path @ .., field] = parts.as_slice() else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let endpoint = |kind: &str| -> Result<Url, StatusCode> {
+        let mut url = base.clone();
+        url.path_segments_mut()
+            .map_err(|_| disabled)?
+            .clear()
+            .extend(["v1", *mount, kind])
+            .extend(path.iter().copied());
+        Ok(url)
+    };
+    let version = if replace {
+        let mut response = client
+            .get(endpoint("metadata")?)
+            .header("X-Vault-Token", token.clone())
             .send()
             .await
             .map_err(|_| upstream)?
-            .status();
-        if status.is_success() {
-            Ok(())
-        } else if status.as_u16() == 400 {
-            Err(StatusCode::CONFLICT)
-        } else {
-            Err(upstream)
+            .error_for_status()
+            .map_err(|_| upstream)?;
+        let mut raw = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| upstream)? {
+            if raw.len() + chunk.len() > 65536 {
+                return Err(upstream);
+            }
+            raw.extend_from_slice(&chunk);
         }
+        serde_json::from_slice::<Value>(&raw)
+            .map_err(|_| upstream)?
+            .pointer("/data/current_version")
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0)
+            .ok_or(upstream)?
+    } else {
+        0
+    };
+    let mut request = client
+        .request(
+            if replace {
+                reqwest::Method::PATCH
+            } else {
+                reqwest::Method::POST
+            },
+            endpoint("data")?,
+        )
+        .header("X-Vault-Token", token);
+    if replace {
+        request = request.header("Content-Type", "application/merge-patch+json");
+    }
+    let status = request
+        .json(&json!({ "options": {"cas": version}, "data": { (*field): value } }))
+        .send()
+        .await
+        .map_err(|_| upstream)?
+        .status();
+    if status.is_success() {
+        Ok(())
+    } else if status.as_u16() == 400 {
+        Err(StatusCode::CONFLICT)
+    } else {
+        Err(upstream)
     }
 }
 
@@ -282,6 +300,83 @@ mod tests {
             "secret/jarvis/a%2Fb/seed",
         ] {
             assert!(!in_scope("secret/jarvis", invalid), "{invalid}");
+        }
+    }
+    #[tokio::test]
+    async fn writes_create_rotation_and_cas_conflict_against_provider() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, header, method, path},
+        };
+        let server = MockServer::start().await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let token = reqwest::header::HeaderValue::from_static("synthetic-token");
+        Mock::given(method("POST"))
+            .and(path("/v1/kv/data/service/item"))
+            .and(header("x-vault-token", "synthetic-token"))
+            .and(body_json(
+                serde_json::json!({"options":{"cas":0},"data":{"value":"synthetic-create"}}),
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            super::execute_write(
+                &client,
+                &base,
+                "kv/service/item/value",
+                token.clone(),
+                "synthetic-create".into(),
+                false
+            )
+            .await,
+            Ok(())
+        );
+        Mock::given(method("GET"))
+            .and(path("/v1/kv/metadata/service/item"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data":{"current_version":7}})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        for (value, status, expected) in [
+            ("synthetic-rotation", 200, Ok(())),
+            (
+                "synthetic-conflict",
+                400,
+                Err(axum::http::StatusCode::CONFLICT),
+            ),
+        ] {
+            Mock::given(method("PATCH"))
+                .and(path("/v1/kv/data/service/item"))
+                .and(header("content-type", "application/merge-patch+json"))
+                .and(body_json(
+                    serde_json::json!({"options":{"cas":7},"data":{"value":value}}),
+                ))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                super::execute_write(
+                    &client,
+                    &base,
+                    "kv/service/item/value",
+                    token.clone(),
+                    value.into(),
+                    true
+                )
+                .await,
+                expected
+            );
         }
     }
 }
