@@ -284,9 +284,20 @@ esac
 
 [Jails](https://docs.freebsd.org/en/books/handbook/jails/) give ZeroClaw an isolated root with its own packages, service user, and optionally its own IP, useful if the host runs other services or you want to constrain the agent. **The service setup is identical to the host case; you just run it *inside* the jail.** This walks through a classic thick jail with base-system tooling (no jail manager required).
 
-> **One-step option.** [`dist/freebsd/zeroclaw-jail-setup.sh`](https://github.com/zeroclaw-labs/zeroclaw/tree/master/dist/freebsd) automates steps 1–3 below: it creates the jail, extracts a matching base, adds the `/etc/jail.conf` entry, starts the jail, and installs the launcher + hardened `rc.d` script inside it (`doas sh zeroclaw-jail-setup.sh`, with `JAIL_NAME` / `JAIL_PATH` / `ZPOOL` / `ZEROCLAW_USER` overridable via env). The manual walkthrough below explains what it does.
+> **One-step option.** [`dist/freebsd/zeroclaw-jail-setup.sh`](https://github.com/zeroclaw-labs/zeroclaw/tree/master/dist/freebsd)
+> strips the installed patch suffix from the host's FreeBSD version to select
+> the base archive. It creates the jail, extracts the archive, adds the
+> `/etc/jail.conf` entry, starts the jail, and installs the launcher and
+> hardened `rc.d` script inside it (`doas sh zeroclaw-jail-setup.sh`, with
+> `JAIL_NAME` / `JAIL_PATH` / `ZPOOL` / `ZEROCLAW_USER` overridable via env).
+> To apply FreeBSD updates to the jail before its first start, follow the
+> manual steps below.
 
 ### 1. Create the jail
+
+The downloaded `base.txz` contains the host's release at patch level 0.
+Apply the latest updates for that release to the jail's userland before its
+first start. See [Creating a Classic Jail in the FreeBSD Handbook](https://docs.freebsd.org/en/books/handbook/jails/#creating-classic-jail).
 
 <div class="os-tabs-src">
 
@@ -296,11 +307,14 @@ esac
 # ZFS dataset for the jail (use a plain directory if you're on UFS).
 doas zfs create -o mountpoint=/jails/zeroclaw zroot/jails/zeroclaw   # adjust pool
 
-# Extract a base matching the HOST's release into it.
+# Download directories use the release name without the installed patch suffix.
+release=$(freebsd-version -u | sed 's/-p[0-9]*$//')
 doas fetch -o /tmp/base.txz \
-    "https://download.freebsd.org/releases/$(uname -m)/$(freebsd-version -u)/base.txz"
+    "https://download.freebsd.org/releases/$(uname -m)/${release}/base.txz"
 doas tar -xpf /tmp/base.txz -C /jails/zeroclaw
 doas cp /etc/resolv.conf /jails/zeroclaw/etc/
+
+doas freebsd-update -b /jails/zeroclaw --currently-running "${release}" fetch install
 ```
 
 </div>
@@ -365,6 +379,12 @@ doas jexec zeroclaw service zeroclaw status
 
 ### Jail-specific notes
 
+- **Apply FreeBSD patches to a running thick jail.** If you installed the jail
+  from `base.txz`, run `doas freebsd-update -j zeroclaw fetch install` on the
+  host, then run `doas service jail restart zeroclaw` to restart the jail.
+  Use the jail's actual name in both commands if it differs from `zeroclaw`.
+  The restart interrupts services in that jail. See the
+  [FreeBSD Handbook's classic jail update steps](https://docs.freebsd.org/en/books/handbook/jails/#jails-updating).
 - **Edit jail files from the host with `tee`, not `cp /dev/stdin`.** Pipe through `… | doas tee /jails/zeroclaw/usr/local/etc/rc.d/zeroclaw >/dev/null`; `doas cp /dev/stdin …` can fail mid-copy with `cp: /dev/stdin: File changed`.
 - **The gateway binds inside the jail.** The daemon listens on loopback by default: to reach it from the host or LAN, launch zeroclaw with `--host 0.0.0.0` (edit `zeroclaw-run.sh`) and give the jail a reachable address, or proxy from the host.
 - **Prefer the hardened `rc.d` script in a jail.** You'll typically drive `service` non-interactively via `jexec`/`ssh`, which is exactly where the basic script's `start` hang and orphan-stacking bite: see [Hardening](#4-hardening-for-unattended-and-remote-operation). It also keeps `/var/run/zeroclaw` root-owned inside the jail so the unprivileged service user can't forge the supervisor pidfile.
