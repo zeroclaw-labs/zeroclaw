@@ -1544,7 +1544,7 @@ mod tests {
             } else {
                 assert_eq!(
                     result.unwrap_err().to_string(),
-                    scoped_credential_message("tool-http-credential-not-granted")
+                    scoped_credential_message("tool-http-credential-origin")
                 );
                 assert!(headers.is_empty());
             }
