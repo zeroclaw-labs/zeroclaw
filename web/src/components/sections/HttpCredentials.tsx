@@ -112,6 +112,14 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
         <div key={row.name} className="space-y-2 rounded-md border p-3">
           <p className="break-all font-medium">{row.name}</p>
           <p className="break-all text-sm">{row.origin} · {t("plugin_tls.configured")}</p>
+          {!!row.ssh_factor_uses?.length && <div className="text-sm" role="note">
+            <p>{t("ssh_authorization.factor_uses")}</p>
+            <ul>{row.ssh_factor_uses.map(({ credential, destination }) => (
+              <li key={`${credential}:${destination.username}@${destination.host}:${destination.port}`}>
+                {credential}: {destination.username}@{destination.host}:{destination.port}
+              </li>
+            ))}</ul>
+          </div>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
               void update({ name: row.name, operation: "replace", permissions: { expected_revision: row.permission_revision, http_allowed: !row.http_allowed } });

@@ -1671,6 +1671,22 @@ pub async fn list_http_credentials(
                     }),
                 ));
             }
+            // Make secondary-factor use visible on the factor alias itself.
+            let mut factor_uses: std::collections::BTreeMap<String, Vec<serde_json::Value>> = std::collections::BTreeMap::new();
+            for (_, row) in &rows {
+                if let Some(profiles) = row["ssh_profiles"].as_array() {
+                    for profile in profiles {
+                        if let Some(alias) = profile["authentication"]["totp_alias"].as_str() {
+                            factor_uses.entry(alias.to_owned()).or_default().push(serde_json::json!({
+                                "credential": row["name"], "destination": profile["destination"]
+                            }));
+                        }
+                    }
+                }
+            }
+            for (name, row) in &mut rows {
+                row["ssh_factor_uses"] = serde_json::json!(factor_uses.remove(*name).unwrap_or_default());
+            }
             rows.sort_by_key(|(name, _)| *name);
             unavailable.sort();
             Json(serde_json::json!({
