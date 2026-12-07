@@ -27792,18 +27792,28 @@ BTC is currently around $65,000 based on latest tool output."#
                 1,
             );
             let temp = tempfile::tempdir().unwrap();
-            let backend: Arc<dyn SessionBackend> =
-                Arc::new(zeroclaw_infra::session_store::SessionStore::new(temp.path()).unwrap());
             let channel = Arc::new(RecordingChannel::default());
+            let agent = zeroclaw_config::schema::AliasedAgentConfig {
+                channels: vec!["test-channel".into()],
+                ..Default::default()
+            };
+            let mut config = Config {
+                data_dir: temp.path().to_owned(),
+                ..Default::default()
+            };
+            config.agents.insert("test-agent".into(), agent.clone());
+            config.peer_groups.insert(
+                "fixture".into(),
+                peer_group("test-channel", &["test-sender"], false),
+            );
             let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
                 channel.clone(),
                 Arc::new(reliable),
-                Config::default(),
-                Default::default(),
+                config,
+                agent,
                 "custom.primary",
                 None,
             );
-            Arc::make_mut(&mut ctx).session_store = Some(backend.clone());
             Arc::make_mut(&mut ctx).workspace_dir = Arc::new(temp.path().to_path_buf());
             Arc::make_mut(&mut ctx).model = Arc::new("model-a".into());
             let live_config = zeroclaw_config::live::LiveConfig::new(ctx.live_config.snapshot());
@@ -27815,6 +27825,15 @@ BTC is currently around $65,000 based on latest tool output."#
                 config.channels.provider_fallback_footer = mode;
                 let revision = live_config.next_revision().unwrap();
                 live_config.publish(revision, config).unwrap();
+
+                // A fresh hub and empty cache must recover the unadorned
+                // transcript from the native store on each subsequent turn.
+                let inner = Arc::make_mut(&mut ctx);
+                inner.conversation_histories.lock().unwrap().clear();
+                inner.history_crumb_flags.lock().unwrap().clear();
+                inner.native_sessions = Some(Arc::new(
+                    zeroclaw_session_host::NativeSessionHub::new(inner.live_config.clone()),
+                ));
 
                 let before = channel.sent_messages.lock().await.len();
                 let finals_before = channel.final_send_calls.load(Ordering::SeqCst);
@@ -27855,7 +27874,13 @@ BTC is currently around $65,000 based on latest tool output."#
                     }
                 }
                 // The notice is delivery-only: history keeps the bare answer.
-                let stored = backend.load(&history_key);
+                let stored = ctx
+                    .conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek(&history_key)
+                    .expect("recovered history")
+                    .clone();
                 let assistant: Vec<_> = stored.iter().filter(|m| m.role == "assistant").collect();
                 assert_eq!(assistant.len(), index + 1, "{stored:?}");
                 assert!(assistant.iter().all(|m| m.content == "accepted answer"));
@@ -31103,7 +31128,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: zeroclaw_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
             show_tool_calls: true,
-            session_store: None,
+            native_sessions: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &zeroclaw_config::schema::RiskProfileConfig {
                     level: zeroclaw_config::autonomy::AutonomyLevel::Full,
