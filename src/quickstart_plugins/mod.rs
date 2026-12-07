@@ -6920,7 +6920,7 @@ enum = ["", "auto"]
     fn every_plugins_step_string_formats_with_its_placeables() {
         let english = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                .join("crates/zeroclaw-i18n/locales/en/cli.ftl"),
         )
         .expect("read the English CLI catalogue");
         let english = english.as_str();

@@ -258,6 +258,35 @@ allowed_users = ["@u:matrix.org"]
 }
 
 #[test]
+fn empty_unversioned_channel_table_produces_no_default_alias() {
+    let raw = "[channels.matrix]\n";
+
+    let (migrated, _) = migrate_file_with_notices(raw)
+        .expect("empty channel table migrates")
+        .expect("unversioned input is migrated");
+    assert!(
+        !migrated.contains("[channels.matrix.default]"),
+        "migration must not write an empty default alias:\n{migrated}"
+    );
+
+    let cfg = migrate_to_current(raw).expect("migrated config loads strictly");
+    assert!(
+        !cfg.channels.matrix.contains_key("default"),
+        "empty matrix table must not synthesize a default alias"
+    );
+
+    let load = migrate_to_current_salvaged(raw);
+    assert!(
+        !load
+            .dropped
+            .iter()
+            .any(|path| path == "channels.matrix.default"),
+        "the migrated config must not need malformed-alias salvage: {:?}",
+        load.dropped
+    );
+}
+
+#[test]
 fn t2_slack_channel_id_folds_into_channel_ids() {
     let raw = r#"
 default_provider = "openai"
