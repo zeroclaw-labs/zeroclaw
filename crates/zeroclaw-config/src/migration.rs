@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
+use crate::api_error::{ConfigApiCode, ConfigApiError};
 use crate::schema::Config;
 use crate::schema::v1::V1Config;
 use crate::schema::v2::V2Config;
@@ -506,10 +507,10 @@ pub fn detect_version(value: &toml::Value) -> Result<u32> {
             }
         },
         Some(toml::Value::Integer(n)) if *n >= 1 => u32::try_from(*n).map_err(|_| {
-            anyhow::Error::msg(format!(
-                "config schema_version {n} is newer than this binary supports \
-                 ({CURRENT_SCHEMA_VERSION})"
-            ))
+            ConfigApiError::new(ConfigApiCode::InvalidFormat, format!(
+                "config schema_version {n} is newer than this binary supports ({CURRENT_SCHEMA_VERSION})"
+            )).with_path("schema_version").into()
+
         }),
         Some(other) => {
             ::zeroclaw_log::record!(
@@ -519,7 +520,7 @@ pub fn detect_version(value: &toml::Value) -> Result<u32> {
                     .with_attrs(::serde_json::json!({"found": other.to_string()})),
                 "config schema_version is not a positive integer"
             );
-            anyhow::bail!("schema_version must be a positive integer, got {other}")
+            crate::validation_bail!(InvalidFormat, "schema_version", "schema_version must be a positive integer, got {other}")
         }
     }
 }
@@ -605,6 +606,33 @@ const LEGACY_LAYOUT_PATHS: &[&[&str]] = &[
     &["channels", "feishu"],
 ];
 
+/// Channel types the V3 layout had that were retired later, so
+/// [`crate::schema::v2::V3_CHANNEL_TYPES`] no longer lists them. Their aliases
+/// (`[channels.irc.lobby]`) are still sections only the V3 layout has, and
+/// [`unversioned_shape`] reads them as V3 evidence; the current layout then
+/// drops them with a notice (see [`RETIRED_KEYS`]). Listed by hand: not every
+/// retired `[channels.<key>]` was a channel type (`notion` never was). A type
+/// listed here that `V3_CHANNEL_TYPES` still has is read as a live type.
+const RETIRED_V3_CHANNEL_TYPES: &[&str] = &["wati", "irc", "twitch", "voice_duplex"];
+
+/// The first section of a [`RETIRED_V3_CHANNEL_TYPES`] type, under any
+/// spelling of `channels`, that holds aliases and nothing else, or `None`.
+/// One that is empty or holds fields directly is evidence of neither layout:
+/// either reading drops it.
+fn retired_channel_aliases(table: &toml::Table) -> Option<String> {
+    spellings_of(&["channels"])
+        .into_iter()
+        .find_map(|spelling| {
+            let root = spelling[0];
+            let channels = table.get(root)?.as_table()?;
+            RETIRED_V3_CHANNEL_TYPES.iter().find_map(|kind| {
+                let section = channels.get(*kind)?.as_table()?;
+                (!section.is_empty() && section.values().all(toml::Value::is_table))
+                    .then(|| format!("{root}.{kind}"))
+            })
+        })
+}
+
 /// How a config with no `schema_version` key is to be read.
 ///
 /// A missing key historically meant V1, since V1 files predate the key. But a
@@ -623,7 +651,8 @@ const LEGACY_LAYOUT_PATHS: &[&[&str]] = &[
 /// - an alias-keyed section, `providers.models.<family>` or `channels.<type>`
 ///   (also under `channels_config`, a spelling the current schema accepts),
 ///   meaning a table whose every value is a table
-///   (`[providers.models.ollama.default]`, `[channels.discord.work]`);
+///   (`[providers.models.ollama.default]`, `[channels.discord.work]`), for a
+///   current channel type or one in [`RETIRED_V3_CHANNEL_TYPES`];
 /// - a child table of a section holding V2 fields that is not one of those
 ///   fields with what it actually holds (see [`holds_a_v2_field`]), so a V3
 ///   alias beside them;
@@ -739,6 +768,11 @@ fn unversioned_shape(table: &toml::Table) -> UnversionedShape {
     }
     if current.is_none() {
         current = v3_only_destination(table);
+    }
+    // Weighed last, so a file with other V3 evidence is described by it.
+    if current.is_none() {
+        current =
+            retired_channel_aliases(table).map(|path| format!("`[{path}]` is in the V3 layout"));
     }
 
     match (current, legacy) {
@@ -1371,7 +1405,9 @@ fn migrate_toml(value: toml::Value) -> Result<Option<Migrated>> {
                 })),
             "config schema_version is newer than this binary supports"
         );
-        anyhow::bail!(
+        crate::validation_bail!(
+            InvalidFormat,
+            "schema_version",
             "config schema_version {from} is newer than this binary supports ({CURRENT_SCHEMA_VERSION})"
         );
     }
@@ -1648,8 +1684,15 @@ fn encrypt_in_place(value: &mut toml::Value, store: &crate::secrets::SecretStore
 pub fn migrate_to_current(input: &str) -> Result<Config> {
     let _attribution = ::zeroclaw_log::attribution_span!(&ConfigLoadAttribution).entered();
     let (final_value, _notices) = migrate_value(input)?;
-    final_value
-        .try_into()
+    serde_path_to_error::deserialize(final_value)
+        .map_err(|e| {
+            let field = ConfigApiError::new(
+                ConfigApiCode::ValueTypeMismatch,
+                "value does not match the current schema",
+            )
+            .with_path(e.path().to_string());
+            anyhow::Error::new(e.into_inner()).context(field)
+        })
         .context("migrated config failed to deserialize as current schema")
 }
 
@@ -6144,6 +6187,96 @@ mention_only = false
         );
     }
 
+    /// A file whose only V3 evidence is an alias of a retired channel type.
+    /// Read as V1, the empty `[channels.matrix]` beside it became a `default`
+    /// alias with no homeserver.
+    #[test]
+    fn a_retired_channel_alias_is_still_v3_evidence() {
+        for (root, kind, reason_id) in [
+            ("channels", "irc", "cli-config-retired-reason-irc"),
+            ("channels", "twitch", "cli-config-retired-reason-twitch"),
+            ("channels", "wati", "cli-config-retired-reason-wati"),
+            ("channels_config", "irc", "cli-config-retired-reason-irc"),
+        ] {
+            let raw = format!("[{root}.matrix]\n\n[{root}.{kind}.lobby]\nenabled = true\n");
+            let v: toml::Value = toml::from_str(&raw).unwrap();
+            assert_eq!(
+                detect_version(&v).unwrap(),
+                INFERRED_SCHEMA_VERSION,
+                "{raw}"
+            );
+
+            let (migrated, notices) = migrate_file_with_notices(&raw).unwrap().unwrap();
+            assert_eq!(notices.first(), Some(&MigrationNotice::InferredV3), "{raw}");
+            let removed: Vec<(&str, Option<&str>)> = notices
+                .iter()
+                .filter_map(|notice| match notice {
+                    MigrationNotice::Removed { path, reason } => {
+                        Some((path.as_str(), retirement_reason_id(reason)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let path = format!("{root}.{kind}");
+            assert_eq!(removed, [(path.as_str(), Some(reason_id))], "{raw}");
+            assert!(!migrated.contains(kind), "{migrated}");
+            let config = migrate_to_current(&migrated).unwrap();
+            assert!(config.channels.matrix.is_empty(), "{migrated}");
+
+            let load = migrate_to_current_salvaged(&raw);
+            assert_eq!(load.notices.first(), Some(&MigrationNotice::InferredV3));
+            assert!(
+                load.dropped.is_empty() && load.dropped_security.is_empty(),
+                "{raw}: {:?} {:?}",
+                load.dropped,
+                load.dropped_security
+            );
+            assert!(load.config.channels.matrix.is_empty(), "{raw}");
+        }
+
+        // Beside a setting only an older layout has, the file mixes layouts
+        // and is refused, as with the aliases of a live channel type.
+        let raw = "api_key = \"legacy\"\n\n[channels.irc.lobby]\nenabled = true\n";
+        let err = detect_version(&toml::from_str(raw).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mixes layouts") && err.contains("`[channels.irc]`"),
+            "{err}"
+        );
+    }
+
+    /// An empty retired channel section, or one holding fields directly (the
+    /// V1 and V2 shape), is evidence of neither layout: either reading drops
+    /// it. Only its aliases are V3 evidence.
+    #[test]
+    fn an_empty_or_flat_retired_channel_section_is_no_layout_evidence() {
+        for (raw, expected) in [
+            ("[channels.matrix]\n\n[channels.irc]\n", 1),
+            ("[channels.irc]\nserver = \"irc.example\"\n", 1),
+            (
+                "[channels.matrix]\n\n[channels.irc]\nserver = \"irc.example\"\n",
+                1,
+            ),
+            ("[channels_config.twitch]\nbot_username = \"bot\"\n", 1),
+            (
+                "[channels.irc]\nserver = \"irc.example\"\n\n\
+                 [channels.irc.lobby]\nserver = \"irc.example\"\n",
+                1,
+            ),
+            (
+                "[channels.telegram.main]\nbot_token = \"t\"\n\n\
+                 [channels.wati]\napi_token = \"t\"\n",
+                INFERRED_SCHEMA_VERSION,
+            ),
+            // Retired too, but never a channel type.
+            ("[channels.notion.main]\ntoken = \"t\"\n", 1),
+        ] {
+            let v: toml::Value = toml::from_str(raw).unwrap();
+            assert_eq!(detect_version(&v).unwrap(), expected, "{raw}");
+        }
+    }
+
     #[test]
     fn an_explicit_version_is_never_reported_as_inferred() {
         let raw = format!("schema_version = 3\n{HAND_WRITTEN_V3_WITHOUT_VERSION}");
@@ -8118,6 +8251,38 @@ mention_only = false
                     "`{channel_type}` is a live channel type and cannot be retired"
                 );
             }
+        }
+    }
+
+    /// A retired channel type stays V3 evidence in a file with no
+    /// `schema_version`, so retiring one lists it in
+    /// `RETIRED_V3_CHANNEL_TYPES`; `notion` was never a channel type. Every
+    /// type listed there is retired or still live, and the scan finds an alias
+    /// of each, whether or not the live scan also does.
+    #[test]
+    fn every_retired_channel_type_is_listed_as_v3_evidence() {
+        for key in RETIRED_KEYS {
+            if let ["channels", channel_type] = key.path {
+                assert!(
+                    RETIRED_V3_CHANNEL_TYPES.contains(channel_type) || *channel_type == "notion",
+                    "`channels.{channel_type}` is retired but not in RETIRED_V3_CHANNEL_TYPES"
+                );
+            }
+        }
+        for channel_type in RETIRED_V3_CHANNEL_TYPES {
+            assert!(
+                retired_key_covering(&["channels", *channel_type]).is_some()
+                    || crate::schema::v2::V3_CHANNEL_TYPES.contains(channel_type),
+                "`{channel_type}` is neither retired nor a channel type"
+            );
+        }
+        for channel_type in ["wati", "irc", "twitch", "voice_duplex"] {
+            let section: toml::Table =
+                toml::from_str(&format!("[channels.{channel_type}.main]\n")).unwrap();
+            assert_eq!(
+                retired_channel_aliases(&section),
+                Some(format!("channels.{channel_type}"))
+            );
         }
     }
 

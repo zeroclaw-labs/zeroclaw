@@ -37,6 +37,16 @@ cargo web install       # npm install in web/
 3. Update consumers in `web/src/` to match.
 4. `cargo web build` for the final bundle.
 
+## Logic tests
+
+Tests for plain functions sit next to the code they cover and end in `.logic.test.ts`. `npm run test:logic` runs every such file under `src/` with Node's test runner, so a new one runs without being added to `package.json`. A `.logic.test.ts` file, and every module it imports, must therefore load under plain Node with type stripping:
+
+- import other modules at runtime by relative path, with the `.ts` extension (`import type` statements are erased);
+- use the `@/` alias only in `import type` statements;
+- avoid JSX and TypeScript syntax that type stripping can't remove, such as enums and constructor parameter properties.
+
+Tests that need the alias at runtime, JSX, or a DOM stub use another name and run under `jiti`, listed explicitly in a `test:*` script. CI runs `npm run test:logic` in the Web Permission Tests job, with most of the dashboard's other test scripts.
+
 ## CI and release builds
 
 The required CI gate runs `cargo web check` when the dashboard, its toolchain, the Rust crates that own the exported schemas (`zeroclaw-config`, `zeroclaw-gateway`, `zeroclaw-runtime`, and `zeroclaw-sop-graph`), the `xtask` generator, workspace manifests, or this workflow changes. This regenerates the ignored TypeScript client and typechecks the dashboard without producing a bundle. The Rust lint/build/test jobs still use a `web/dist/.gitkeep` placeholder so the gateway crate can compile without the bundle. Producing a release artifact that includes the dashboard is a separate step:

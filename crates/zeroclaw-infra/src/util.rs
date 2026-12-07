@@ -108,7 +108,7 @@ pub fn release_freed_heap() {}
 /// Render `value` as one POSIX shell word. A value made only of ASCII
 /// alphanumerics and `-_./:=+` is returned as it is; anything else is
 /// single-quoted, with each `'` written as `'\''`.
-pub(crate) fn shell_escape(value: &std::ffi::OsStr) -> String {
+pub fn shell_escape(value: &std::ffi::OsStr) -> String {
     let value = value.to_string_lossy();
     if value
         .chars()
