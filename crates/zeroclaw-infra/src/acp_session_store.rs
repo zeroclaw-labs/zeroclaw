@@ -8384,6 +8384,8 @@ mod tests {
                     tool_call_id: "call-1".into(),
                     content: output.into(),
                     tool_name: "tool_a".into(),
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ]
@@ -8952,6 +8954,8 @@ mod tests {
                     tool_call_id: "nope".into(),
                     content: "x".into(),
                     tool_name: "t".into(),
+                    success: None,
+                    attachments: Vec::new(),
                 },
             ]),
         ];
