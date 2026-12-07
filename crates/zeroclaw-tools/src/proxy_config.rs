@@ -348,19 +348,22 @@ impl ProxyConfigTool {
         cfg.save().await?;
         set_runtime_proxy_config(proxy.clone());
 
-        if proxy.enabled && proxy.scope == ProxyScope::Environment {
-            proxy.apply_to_process_env();
-        } else if previous_scope == ProxyScope::Environment {
-            ProxyConfig::clear_process_env();
-        }
+        let env_restart_required = (proxy.enabled && proxy.scope == ProxyScope::Environment)
+            || previous_scope == ProxyScope::Environment;
+        let message = if env_restart_required {
+            "Proxy configuration updated (process environment variables cannot be mutated safely on a live multi-threaded runtime; update HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY in your service manager or shell environment before restarting the daemon, or switch to scope 'zeroclaw' / 'services' for live routing)"
+        } else {
+            "Proxy configuration updated"
+        };
 
         Ok(ToolResult {
             success: true,
             output: serde_json::to_string_pretty(&json!({
-                "message": "Proxy configuration updated",
+                "message": message,
                 "proxy": Self::proxy_json(&proxy),
                 "environment": Self::env_snapshot(),
                 "warnings": warnings,
+                "restart_required_for_env": env_restart_required,
             }))?
             .into(),
             error: None,
@@ -375,20 +378,23 @@ impl ProxyConfigTool {
 
         set_runtime_proxy_config(cfg.proxy.clone());
 
-        let clear_env = args
+        let clear_env_requested = args
             .get("clear_env")
             .and_then(Value::as_bool)
             .unwrap_or(clear_env_default);
-        if clear_env {
-            ProxyConfig::clear_process_env();
-        }
+        let message = if clear_env_requested {
+            "Proxy disabled (process environment variables cannot be mutated safely on a live multi-threaded runtime; unset HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY in your service manager or shell environment before restarting the daemon)"
+        } else {
+            "Proxy disabled"
+        };
 
         Ok(ToolResult {
             success: true,
             output: serde_json::to_string_pretty(&json!({
-                "message": "Proxy disabled",
+                "message": message,
                 "proxy": Self::proxy_json(&cfg.proxy),
                 "environment": Self::env_snapshot(),
+                "restart_required_for_env": clear_env_requested,
             }))?
             .into(),
             error: None,
@@ -396,49 +402,15 @@ impl ProxyConfigTool {
     }
 
     fn handle_apply_env(&self) -> anyhow::Result<ToolResult> {
-        let cfg = self.load_config_without_env()?;
-        let proxy = cfg.proxy.clone();
-        proxy.validate()?;
-
-        if !proxy.enabled {
-            anyhow::bail!("Proxy is disabled. Use action 'set' with enabled=true first");
-        }
-
-        if proxy.scope != ProxyScope::Environment {
-            anyhow::bail!(
-                "apply_env only works when proxy.scope is 'environment' (current: {:?})",
-                proxy.scope
-            );
-        }
-
-        proxy.apply_to_process_env();
-        set_runtime_proxy_config(proxy.clone());
-        let warnings = Self::dns_pinned_tool_warnings(&cfg);
-
-        Ok(ToolResult {
-            success: true,
-            output: serde_json::to_string_pretty(&json!({
-                "message": "Proxy environment variables applied",
-                "proxy": Self::proxy_json(&proxy),
-                "environment": Self::env_snapshot(),
-                "warnings": warnings,
-            }))?
-            .into(),
-            error: None,
-        })
+        anyhow::bail!(
+            "Mutating process environment variables at runtime is unsafe in a multi-threaded daemon (Rust 2024 UB). Use scope 'zeroclaw' or 'services' for live proxy routing, or export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY before starting ZeroClaw."
+        )
     }
 
     fn handle_clear_env(&self) -> anyhow::Result<ToolResult> {
-        ProxyConfig::clear_process_env();
-        Ok(ToolResult {
-            success: true,
-            output: serde_json::to_string_pretty(&json!({
-                "message": "Proxy environment variables cleared",
-                "environment": Self::env_snapshot(),
-            }))?
-            .into(),
-            error: None,
-        })
+        anyhow::bail!(
+            "Clearing process environment variables at runtime is unsafe in a multi-threaded daemon (Rust 2024 UB). Disable the proxy in config and restart the daemon."
+        )
     }
 }
 
@@ -834,5 +806,29 @@ mod tests {
         let parsed: Value = serde_json::from_str(&get_result.output).unwrap();
         assert!(parsed["proxy"]["http_proxy"].is_null());
         assert!(parsed["runtime_proxy"]["http_proxy"].is_null());
+    }
+
+    #[tokio::test]
+    async fn apply_env_and_clear_env_refuse_live_process_env_mutation() {
+        let tmp = TempDir::new().unwrap();
+        let tool = ProxyConfigTool::new(Box::pin(test_config(&tmp)).await, test_security());
+
+        let apply = tool.execute(json!({"action": "apply_env"})).await.unwrap();
+        assert!(!apply.success);
+        assert!(
+            apply
+                .error
+                .unwrap_or_default()
+                .contains("multi-threaded daemon")
+        );
+
+        let clear = tool.execute(json!({"action": "clear_env"})).await.unwrap();
+        assert!(!clear.success);
+        assert!(
+            clear
+                .error
+                .unwrap_or_default()
+                .contains("multi-threaded daemon")
+        );
     }
 }

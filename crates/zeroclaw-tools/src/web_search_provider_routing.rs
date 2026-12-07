@@ -9,6 +9,7 @@ pub enum WebSearchProviderRoute {
     AnySearch,
     Serply,
     Keenable,
+    Parallel,
     Firecrawl,
 }
 
@@ -105,6 +106,11 @@ pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProvide
         "keenable" | "keenable-search" | "keenable_search" => WebSearchProviderResolution {
             route: WebSearchProviderRoute::Keenable,
             canonical_provider: KEENABLE_PROVIDER,
+            used_fallback: false,
+        },
+        "parallel" => WebSearchProviderResolution {
+            route: WebSearchProviderRoute::Parallel,
+            canonical_provider: "parallel",
             used_fallback: false,
         },
         "firecrawl" | "firecrawl-search" | "firecrawl_search" => WebSearchProviderResolution {
@@ -235,6 +241,14 @@ mod tests {
             assert_eq!(resolved.canonical_provider, KEENABLE_PROVIDER);
             assert!(!resolved.used_fallback);
         }
+    }
+
+    #[test]
+    fn resolves_parallel() {
+        assert_eq!(
+            resolve_web_search_provider("parallel").route,
+            WebSearchProviderRoute::Parallel
+        );
     }
 
     #[test]

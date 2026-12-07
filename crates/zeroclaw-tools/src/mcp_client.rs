@@ -34,7 +34,8 @@ const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 180;
 const MAX_TOOL_TIMEOUT_SECS: u64 = 600;
 
 /// Maximum automatic reconnect attempts when a request is known not to have
-/// been written. Outcome-unknown requests are never replayed.
+/// been written or not to have been executed (a Streamable HTTP stale-session
+/// rejection). Outcome-unknown requests are never replayed.
 const MAX_RECONNECT_ATTEMPTS: u32 = 2;
 
 /// Perform the MCP `initialize` + `notifications/initialized` handshake on a
@@ -274,6 +275,55 @@ impl Drop for WriteBarrierArm<'_> {
 
 // ── McpServer ──────────────────────────────────────────────────────────────
 
+/// Per-server path-validation context captured when connecting an MCP server.
+#[derive(Debug, Clone)]
+pub(crate) struct McpServerPathContext {
+    pub(crate) enforce_path_policy: bool,
+    pub(crate) is_stdio: bool,
+    pub(crate) working_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for McpServerPathContext {
+    fn default() -> Self {
+        Self {
+            enforce_path_policy: true,
+            is_stdio: false,
+            working_dir: None,
+        }
+    }
+}
+
+impl McpServerPathContext {
+    pub(crate) fn from_config(config: &McpServerConfig) -> Self {
+        let is_stdio = config.transport == McpTransport::Stdio;
+        let working_dir = if is_stdio {
+            match config
+                .working_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(dir) => {
+                    let path = std::path::PathBuf::from(dir);
+                    if path.is_absolute() {
+                        Some(path)
+                    } else {
+                        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+                    }
+                }
+                None => std::env::current_dir().ok(),
+            }
+        } else {
+            None
+        };
+        Self {
+            enforce_path_policy: config.enforce_path_policy,
+            is_stdio,
+            working_dir,
+        }
+    }
+}
+
 /// A live connection to one MCP server (any transport).
 #[derive(Clone)]
 pub struct McpServer {
@@ -287,6 +337,8 @@ pub struct McpServer {
     /// outcome-unknown request has been recovered (or fails them closed after a
     /// failed recovery).
     recovery: Arc<RecoveryBarrier>,
+    /// Path-enforcement metadata captured at spawn/connect time.
+    path_context: McpServerPathContext,
 }
 
 struct OutcomeUnknownGuard {
@@ -324,7 +376,6 @@ impl Drop for OutcomeUnknownGuard {
 impl McpServer {
     /// Connect to the server, perform the initialize handshake, and fetch the tool list.
     pub async fn connect(config: McpServerConfig) -> Result<Self> {
-        // Create transport based on config
         let transport: Arc<dyn SharedMcpTransportConn> =
             Arc::from(create_shared_transport(&config).with_context(|| {
                 format!(
@@ -332,6 +383,14 @@ impl McpServer {
                     config.name
                 )
             })?);
+        Self::connect_with_transport(config, transport).await
+    }
+
+    pub(crate) async fn connect_with_transport(
+        config: McpServerConfig,
+        transport: Arc<dyn SharedMcpTransportConn>,
+    ) -> Result<Self> {
+        let path_context = McpServerPathContext::from_config(&config);
         let epoch_gate = Arc::new(RwLock::new(0));
         let serial_gate =
             (config.transport != McpTransport::Stdio).then(|| Arc::new(Mutex::new(())));
@@ -399,7 +458,12 @@ impl McpServer {
             epoch_gate,
             serial_gate,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context,
         })
+    }
+
+    pub(crate) fn path_context(&self) -> &McpServerPathContext {
+        &self.path_context
     }
 
     /// Tools advertised by this server.
@@ -703,14 +767,14 @@ impl McpServer {
                                 return Err(anyhow::Error::new(join_error)).with_context(|| {
                                     format!(
                                         "MCP server `{server_name}` recovery task failed before \
-                                         writing {operation}"
+                                         (re)sending {operation}"
                                     )
                                 });
                             }
                             Err(_) => {
                                 bail!(
                                     "MCP server `{server_name}` exhausted the {timeout_secs}s \
-                                     budget recovering before writing {operation}"
+                                     budget recovering before (re)sending {operation}"
                                 );
                             }
                         }
@@ -995,6 +1059,7 @@ impl McpRegistry {
                 epoch_gate: Arc::new(RwLock::new(0)),
                 serial_gate: None,
                 recovery: Arc::new(RecoveryBarrier::new()),
+                path_context: McpServerPathContext::default(),
             }
         }
 
@@ -1147,6 +1212,7 @@ impl McpRegistry {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -1160,6 +1226,24 @@ impl McpRegistry {
         server_name: &str,
         tool: &str,
         result: serde_json::Value,
+    ) -> Self {
+        Self::for_test_with_tool_server_context(
+            server_name,
+            tool,
+            result,
+            McpServerPathContext::default(),
+        )
+    }
+
+    /// Like [`Self::for_test_with_tool_server`], with an explicit
+    /// [`McpServerPathContext`] (for testing `enforce_path_policy` opt-outs and
+    /// `stdio` working-directory resolution).
+    #[cfg(test)]
+    pub(crate) fn for_test_with_tool_server_context(
+        server_name: &str,
+        tool: &str,
+        result: serde_json::Value,
+        path_context: McpServerPathContext,
     ) -> Self {
         use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
         use async_trait::async_trait;
@@ -1211,6 +1295,7 @@ impl McpRegistry {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context,
         };
         let mut tool_index = HashMap::new();
         tool_index.insert(format!("{server_name}__{tool}"), (0usize, tool.to_string()));
@@ -1286,6 +1371,23 @@ impl McpRegistry {
     /// Names of all connected servers.
     pub fn server_names(&self) -> Vec<String> {
         self.server_index.keys().cloned().collect()
+    }
+
+    /// Return the path-enforcement metadata captured for a registered tool's
+    /// owning server, if known.
+    pub(crate) fn server_path_context_for_tool(
+        &self,
+        prefixed_name: &str,
+    ) -> Option<&McpServerPathContext> {
+        let (server_idx, _) = self.tool_index.get(prefixed_name)?;
+        self.servers.get(*server_idx).map(McpServer::path_context)
+    }
+
+    /// Return the path-enforcement metadata captured for `server_name`, if
+    /// registered.
+    pub(crate) fn server_path_context(&self, server_name: &str) -> Option<&McpServerPathContext> {
+        let &server_idx = self.server_index.get(server_name)?;
+        self.servers.get(server_idx).map(McpServer::path_context)
     }
 
     /// Check health of every connected server. Returns names of dead servers.
@@ -1681,6 +1783,7 @@ mod tests {
             headers: std::collections::HashMap::default(),
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         };
         let result = McpServer::connect(config).await;
         assert!(result.is_err());
@@ -1703,6 +1806,7 @@ mod tests {
             headers: std::collections::HashMap::default(),
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         }];
         let registry = McpRegistry::connect_all(&configs)
             .await
@@ -1855,6 +1959,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2341,6 +2446,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2370,6 +2476,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2477,6 +2584,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2683,6 +2791,7 @@ done
             headers: std::collections::HashMap::default(),
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         };
 
         let registry = McpRegistry::connect_all(&[config])
@@ -3048,23 +3157,41 @@ done
         }
     }
 
-    #[tokio::test]
-    async fn call_tool_recovers_stale_session_without_replaying_tool() {
-        use wiremock::matchers::{body_partial_json, method};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+    async fn assert_call_tool_replays_once_after_stale_session(stale_status: u16) {
+        use wiremock::matchers::{body_partial_json, header, method};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
         let server = MockServer::start().await;
 
-        // initialize → 200 + session header. Hit twice: initial connect plus the
-        // reconnect that follows the stale-session error.
+        // Both handshakes must start without a session id: the initial connect
+        // gets `sess-1`, the reconnect after the stale-session error gets
+        // `sess-2`. An initialize that still carries the expired id matches
+        // neither mock.
+        let no_session_header = |req: &Request| !req.headers.contains_key("Mcp-Session-Id");
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method": "initialize"})))
+            .and(no_session_header)
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("Mcp-Session-Id", "sess-1")
                     .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
             )
-            .expect(2)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "initialize"})))
+            .and(no_session_header)
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Mcp-Session-Id", "sess-2")
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
+            )
+            .with_priority(2)
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -3087,15 +3214,106 @@ done
             .mount(&server)
             .await;
 
-        // tools/call → 404 (stale session). Even though the response indicates
-        // a stale session, the request crossed the write boundary, so the
-        // client recovers the connection but does not replay the tool.
+        // tools/call → `stale_status` (stale session). The transport reads it,
+        // on a request that carried a session id, as a terminated session that
+        // did not execute the call: the client re-establishes the session and
+        // replays the call once.
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/call"})))
+            .and(header("Mcp-Session-Id", "sess-1"))
+            .respond_with(ResponseTemplate::new(stale_status))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // The replayed call (next request id) succeeds only on the fresh
+        // session; a replay that still carries `sess-1` is rejected again.
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/call", "id": 4})))
+            .and(header("Mcp-Session-Id", "sess-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "result": {"content": [{"type": "text", "text": "ok"}]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let srv = McpServer::connect(http_server_config(server.uri()))
+            .await
+            .expect("connect");
+        let result = srv
+            .call_tool("echo", json!({}))
+            .await
+            .expect("tool call is replayed on the re-established session");
+        assert_eq!(result["content"][0]["text"], "ok", "got: {result}");
+        assert_eq!(
+            *srv.epoch_gate.read().await,
+            1,
+            "session re-established once"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn call_tool_replays_once_after_stale_session() {
+        assert_call_tool_replays_once_after_stale_session(404).await;
+    }
+
+    /// 410 Gone is not part of the MCP session contract, but the transport
+    /// accepts it as the same stale-session signal, so it must take the same
+    /// replay path as 404.
+    #[tokio::test]
+    async fn call_tool_replays_once_after_gone_session() {
+        assert_call_tool_replays_once_after_stale_session(410).await;
+    }
+
+    #[tokio::test]
+    async fn call_tool_stale_session_replays_are_bounded() {
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        // Initial connect plus one re-handshake per replay
+        // (MAX_RECONNECT_ATTEMPTS = 2).
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "initialize"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Mcp-Session-Id", "sess-1")
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {}})),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({"method": "notifications/initialized"}),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/list"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"tools": [{"name": "echo", "description": "d", "inputSchema": {"type": "object"}}]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Every tools/call is rejected as a stale session: the first attempt
+        // plus two replays, then the error surfaces.
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method": "tools/call"})))
             .respond_with(ResponseTemplate::new(404))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .expect(1)
+            .expect(3)
             .mount(&server)
             .await;
 
@@ -3105,21 +3323,11 @@ done
         let error = srv
             .call_tool("echo", json!({}))
             .await
-            .expect_err("outcome-unknown tool call must not be replayed");
+            .expect_err("a session the server keeps rejecting must surface an error");
         assert!(
-            error.to_string().contains("request was not replayed"),
+            format!("{error:#}").contains("MCP session is stale (HTTP 404)"),
             "got: {error:#}"
         );
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if *srv.epoch_gate.read().await == 1 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("stale-session recovery did not complete");
         server.verify().await;
     }
 
