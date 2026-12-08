@@ -4079,12 +4079,7 @@ fn compact_sender_history(ctx: &ChannelRuntimeContext, sender_key: &str) -> bool
         }
     };
 
-    if crumb_recorded && !front_is_crumb {
-        ctx.history_crumb_flags
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(sender_key.to_string(), false);
-    }
+    lower_crumb_record_when_marker_left_the_cache(ctx, sender_key, crumb_recorded, front_is_crumb);
     compacted_any
 }
 
@@ -4273,8 +4268,11 @@ fn append_sender_turn(
         .unwrap_or_else(|e| e.into_inner());
     let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
     turns.push(turn);
-    evict_cached_turns_to_cap(turns, max_history, crumb_present);
-    Some(turns.clone())
+    let marker_in_cache = evict_cached_turns_to_cap(turns, max_history, crumb_present);
+    let cached = turns.clone();
+    drop(histories);
+    lower_crumb_record_when_marker_left_the_cache(ctx, sender_key, crumb_present, marker_in_cache);
+    Some(cached)
 }
 
 /// Whether `message` is the synthetic trim breadcrumb row.
@@ -4289,15 +4287,37 @@ fn is_breadcrumb_row(message: &ChatMessage) -> bool {
 /// evicted instead: evicting the breadcrumb itself would leave the flag
 /// pointing at the first real user turn, which every later trim would then
 /// treat as the breadcrumb and pin ahead of the conversation forever.
+///
+/// Returns whether the cache still leads with the marker, so the caller can
+/// lower the record when a cap too small to hold the marker and a message (one
+/// row) evicted it.
 fn evict_cached_turns_to_cap(
     turns: &mut Vec<ChatMessage>,
     max_history: usize,
     crumb_present: bool,
-) {
+) -> bool {
     let keep_crumb =
         crumb_present && max_history >= 2 && turns.first().is_some_and(is_breadcrumb_row);
     while turns.len() > max_history {
         turns.remove(usize::from(keep_crumb));
+    }
+    turns.first().is_some_and(is_breadcrumb_row)
+}
+
+/// Lower the in-memory record when a cache-only change took the marker out of
+/// the first row. The persisted transcript and its flag are not touched: the
+/// transcript still starts with the marker.
+fn lower_crumb_record_when_marker_left_the_cache(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    crumb_recorded: bool,
+    marker_in_cache: bool,
+) {
+    if crumb_recorded && !marker_in_cache {
+        ctx.history_crumb_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(sender_key.to_string(), false);
     }
 }
 
@@ -4417,13 +4437,21 @@ fn append_bound_exchange(
 
     if kept > 0 {
         let max_history = channel_history_cap(ctx);
-        let mut histories = ctx
-            .conversation_histories
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
-        turns.extend(messages[..kept].iter().cloned());
-        evict_cached_turns_to_cap(turns, max_history, crumb_present);
+        let marker_in_cache = {
+            let mut histories = ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
+            turns.extend(messages[..kept].iter().cloned());
+            evict_cached_turns_to_cap(turns, max_history, crumb_present)
+        };
+        lower_crumb_record_when_marker_left_the_cache(
+            ctx,
+            sender_key,
+            crumb_present,
+            marker_in_cache,
+        );
     }
 
     match failure {
@@ -21136,6 +21164,58 @@ fn append_after_compaction_keeps_the_persisted_record_true_to_the_transcript() {
         Some(stored_leads_with_marker),
         "the persisted record must match the first persisted row"
     );
+}
+
+/// A row cap of one cannot hold the marker and a message, so the marker is
+/// evicted and the record has to follow; a cap of two keeps both.
+#[cfg(test)]
+#[test]
+fn row_cap_below_two_does_not_leave_a_true_record_without_the_marker() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let mut observed = Vec::new();
+    for cap in [1_usize, 2] {
+        let tmp = TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let mut ctx = test_channel_ctx_with_backend(backend);
+        Arc::get_mut(&mut ctx)
+            .expect("sole owner right after construction")
+            .agent_cfg = Arc::new({
+            let mut cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+            cfg.resolved.max_history_messages = cap;
+            cfg
+        });
+        let key = "crumb_row_cap_edge_key";
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_string(), crumb_led_history(2));
+        ctx.history_crumb_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_string(), true);
+
+        let returned = append_sender_turn(ctx.as_ref(), key, ChatMessage::user("q-new"))
+            .expect("a cached history appends");
+        assert_eq!(returned.len(), cap, "row cap {cap}: the cache fits the cap");
+        assert_eq!(
+            returned.last().map(|row| row.content.as_str()),
+            Some("q-new"),
+            "row cap {cap}: the newest row is kept"
+        );
+        observed.push((cap, cached_crumb_record_and_head(ctx.as_ref(), key)));
+    }
+    for (cap, (record, leads_with_marker, head)) in &observed {
+        assert_eq!(
+            record, leads_with_marker,
+            "row cap {cap}: the breadcrumb record must match the first cached row \
+             (first row: {head}); all: {observed:?}"
+        );
+    }
 }
 
 /// A history that exists on disk but cannot be verified is an error to the
