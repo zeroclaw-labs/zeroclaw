@@ -754,6 +754,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_env_override_for_a_retired_voice_duplex_channel_is_ignored() {
+        let _lock = env_test_lock().await;
+        let _var = EnvVarGuard::set("ZEROCLAW_channels__voice_duplex__default__enabled", "true");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("a retired key does not fail");
+        assert!(applied.paths.is_empty());
+        assert!(config.migration_notices.iter().any(|notice| matches!(
+            notice,
+            crate::migration::MigrationNotice::IgnoredEnvOverride { variable, .. }
+                if variable == "ZEROCLAW_channels__voice_duplex__default__enabled"
+        )));
+    }
+
+    #[tokio::test]
     async fn openai_stt_environment_does_not_enable_an_absent_provider() {
         let _guard = super::env_test_lock().await;
         let env = EnvSnapshot::clear(&[

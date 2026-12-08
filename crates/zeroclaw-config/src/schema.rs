@@ -322,8 +322,7 @@ pub struct Config {
     #[group = "Agent"]
     pub scheduler: SchedulerConfig,
 
-    /// Agent evaluation harness (`[eval]`) — surfaced via `zeroclaw eval`.
-    /// Distinct from `[agent.eval]`, which is the in-loop response-quality scorer.
+    /// Agent evaluation harness (`[eval]`) used by `zeroclaw eval run`.
     #[serde(default)]
     #[nested]
     #[group = "Operations"]
@@ -1159,6 +1158,9 @@ pub struct ModelProviderConfig {
     /// Set this only after confirming the configured endpoint and model
     /// accept the native tool schema. Providers routed through
     /// `wire_api = "responses"` are inherently native and ignore this setting.
+    /// Groq and Custom chat-completions aliases default to text-fallback;
+    /// set `native_tools = true` for endpoints and models that support it.
+    /// Hailo-Ollama has no native tool calling and rejects `Some(true)`.
     #[tab(Advanced)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_tools: Option<bool>,
@@ -2848,6 +2850,41 @@ model = "gpt-5.4-mini"
     }
 }
 
+// ── Obscurify.ai ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ObscurifyEndpoint {
+    #[default]
+    Default,
+}
+
+impl ObscurifyEndpoint {
+    /// Canonical Obscurify.ai endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `ObscurifyModelProviderConfig` references this const so the schema and
+    /// factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://obscurify.ai/v1";
+}
+
+impl ModelEndpoint for ObscurifyEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.obscurify"]
+pub struct ObscurifyModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4063,6 +4100,7 @@ impl_default_family_endpoint! {
     AtlasCloudModelProviderConfig,
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
+    ObscurifyModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -7580,6 +7618,9 @@ pub struct SkillImprovementConfig {
     pub cooldown_secs: u64,
     /// Spawn a review fork once at least this many tool-call iterations have
     /// accumulated in the current run. `0` disables iteration-based triggering.
+    /// Native tool calling counts one iteration per call, while prompt-mode
+    /// (text tool calls) counts one per tool round, so a round of parallel
+    /// calls counts once and reaches the threshold later in prompt mode.
     /// Default: `10`.
     #[serde(default = "default_nudge_interval_iterations")]
     pub nudge_interval_iterations: u32,
@@ -9813,6 +9854,11 @@ pub struct WebSearchConfig {
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
+    /// Absolute path to a PEM CA bundle trusted for the SearXNG instance, in addition to the built-in
+    /// roots (e.g. a self-hosted instance behind a private CA). Requires an `https://` instance URL;
+    /// redirects to plaintext are refused. Chain and hostname verification stay on.
+    #[serde(default)]
+    pub searxng_tls_ca_cert_path: Option<String>,
     /// Maximum results per search (1-10)
     #[serde(default = "default_web_search_max_results")]
     pub max_results: usize,
@@ -9847,6 +9893,7 @@ impl Default for WebSearchConfig {
             keenable_api_key: None,
             firecrawl_api_key: None,
             searxng_instance_url: None,
+            searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
             timeout_secs: default_web_search_timeout_secs(),
         }
@@ -11770,7 +11817,13 @@ impl ProxyConfig {
             ("all_proxy", self.all_proxy.as_deref()),
         ] {
             if let Some(url) = normalize_proxy_url_option(value) {
-                validate_proxy_url(field, &url)?;
+                validate_proxy_url(field, &url).with_context(|| {
+                    crate::api_error::ConfigApiError::new(
+                        crate::api_error::ConfigApiCode::InvalidFormat,
+                        "invalid proxy URL",
+                    )
+                    .with_path(format!("proxy.{field}"))
+                })?;
             }
         }
 
@@ -12174,14 +12227,15 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
 }
 
 fn validate_proxy_url(field: &str, url: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(url)
-        .with_context(|| format!("Invalid {field} URL: '{url}' is not a valid URL"))?;
+    // Validation diagnostics may be returned to a reload caller. A proxy
+    // URL can contain credentials; identify the setting, not its contents.
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("Invalid proxy.{field} URL"))?;
 
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" | "socks" => {}
-        scheme => {
+        _ => {
             anyhow::bail!(
-                "Invalid {field} URL scheme '{scheme}'. Allowed: http, https, socks5, socks5h, socks"
+                "Invalid proxy.{field} URL scheme. Allowed: http, https, socks5, socks5h, socks"
             );
         }
     }
@@ -13763,22 +13817,6 @@ pub fn validate_memory_semantics(
         inert.push((
             "memory.fts_early_return_score",
             "the staged retrieval pipeline is not wired into the recall path yet",
-        ));
-    }
-
-    // The proposed rerank stage was never landed, so these knobs remain inert.
-    // `DefaultMemoryStrategy::new` logs the same fact at agent start; this
-    // config-time copy reaches `config validate` and dashboard callers too.
-    if memory.rerank_enabled {
-        inert.push((
-            "memory.rerank_enabled",
-            "the rerank stage is not yet implemented",
-        ));
-    }
-    if memory.rerank_threshold != default_rerank_threshold() {
-        inert.push((
-            "memory.rerank_threshold",
-            "the rerank stage is not yet implemented",
         ));
     }
 
@@ -15912,7 +15950,14 @@ pub struct RuntimeProfileConfig {
     /// Enable pre-turn tool-elicitation hints (prefilter + ephemeral hint).
     /// `None` inherits (default off).
     pub tool_elicitation: Option<bool>,
-    /// Tool dispatch strategy (e.g. `"auto"`). `None` inherits.
+    /// Tool dispatch strategy: `"auto"` (default), `"native"`, or `"xml"`.
+    /// `"auto"` selects the native dispatcher only when the provider reports
+    /// native tool calling, while `"native"` and `"xml"` force one strategy
+    /// regardless of provider capability. Forcing `"native"` on a provider
+    /// whose factory disabled native tool calling (for example a
+    /// chat-completions `custom` alias without `native_tools = true`) sends no
+    /// `tools` in the request, so the model cannot emit native tool calls.
+    /// `None` inherits.
     pub tool_dispatcher: Option<String>,
     /// Tools exempt from within-turn dedup check.
     pub tool_call_dedup_exempt: Vec<String>,
@@ -17042,6 +17087,22 @@ pub enum ModelFallbackNotice {
     Detailed,
 }
 
+/// Where the provider fallback notice goes when a reply was served by a different
+/// provider than the one requested.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFallbackFooter {
+    /// Append the notice to the reply itself (default).
+    #[default]
+    Inline,
+    /// Deliver the reply bare, then the notice as its own message right after it, so the
+    /// reply can be forwarded or copied without the notice.
+    Separate,
+}
+
 /// Top-level channel configurations (`[channels]` section).
 ///
 /// each channel type is a keyed table of named instances (aliases).
@@ -17171,10 +17232,6 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub voice_wake: HashMap<String, VoiceWakeConfig>,
-    /// Voice duplex instances (`[channels.voice_duplex.<alias>]`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[nested]
-    pub voice_duplex: HashMap<String, VoiceDuplexConfig>,
     /// MQTT channel instances (`[channels.mqtt.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17234,6 +17291,14 @@ pub struct ChannelsConfig {
     /// channel audience. Cross-family and safeguard notices are unchanged.
     #[serde(default)]
     pub model_fallback_notice: ModelFallbackNotice,
+    /// Where the notice goes when a channel reply was served by a different provider than
+    /// the one requested: `inline` (default: appended to the reply) or `separate` (the reply
+    /// is delivered bare and the notice follows as its own message). The notice is always
+    /// sent. Channel delivery only: agent turns (gateway, cron, TUI) are unchanged.
+    /// Read from live config at outbound delivery. Safeguard notices and
+    /// `model_fallback_notice` are separate settings and are not affected.
+    #[serde(default)]
+    pub provider_fallback_footer: ProviderFallbackFooter,
     /// Persist channel conversation history to JSONL files so sessions survive
     /// daemon restarts. Files are stored in `{workspace}/sessions/`. Default: `true`.
     #[serde(default = "default_true")]
@@ -17538,7 +17603,6 @@ impl ChannelsConfig {
             || self.bluesky.values().any(|c| c.enabled)
             || self.voice_call.values().any(|c| c.enabled)
             || self.voice_wake.values().any(|c| c.enabled)
-            || self.voice_duplex.values().any(|c| c.enabled)
             || self.mqtt.values().any(|c| c.enabled)
             || self.amqp.values().any(|c| c.enabled)
             || self.filesystem.values().any(|c| c.enabled)
@@ -17553,7 +17617,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 33] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -17584,7 +17648,6 @@ impl ChannelsConfig {
             ("git", !self.git.is_empty(), true),
             ("voice_call", !self.voice_call.is_empty(), true),
             ("voice_wake", !self.voice_wake.is_empty(), false),
-            ("voice_duplex", !self.voice_duplex.is_empty(), false),
             ("mqtt", !self.mqtt.is_empty(), false),
             ("amqp", !self.amqp.is_empty(), false),
             ("filesystem", !self.filesystem.is_empty(), false),
@@ -17681,7 +17744,6 @@ impl Default for ChannelsConfig {
             git: HashMap::new(),
             voice_call: HashMap::new(),
             voice_wake: HashMap::new(),
-            voice_duplex: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
             filesystem: HashMap::new(),
@@ -17693,6 +17755,7 @@ impl Default for ChannelsConfig {
             ack_reactions: true,
             show_tool_calls: false,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -21866,25 +21929,6 @@ pub struct GitEventRoute {
     pub sop: Option<String>,
 }
 
-/// Voice duplex configuration (`[channels.voice_duplex]`).
-///
-/// Enables full-duplex voice event handling over WebSocket.
-/// When disabled (default), voice events are rejected as unknown types.
-#[derive(Debug, Clone, Serialize, Deserialize, Configurable, Default)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-pub struct VoiceDuplexConfig {
-    /// Whether this channel is active. The runtime only loads channels whose
-    /// `enabled = true`. Default: `false` so an operator who pastes a partial
-    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
-    /// live before the rest of its config is filled in.
-    #[serde(default)]
-    pub enabled: bool,
-    /// Tools excluded from this channel's tool spec. When set, these tools
-    /// are not exposed to the model when responding via this channel.
-    #[serde(default)]
-    pub excluded_tools: Vec<String>,
-}
-
 /// Voice wake word detection channel configuration.
 ///
 /// Listens on the default microphone for a configurable wake word,
@@ -22627,12 +22671,12 @@ pub fn ftl_locale_dir(locale: &str) -> Result<PathBuf> {
 pub const FTL_CATALOGS: &[(&str, &str, &str)] = &[
     (
         "cli",
-        "crates/zeroclaw-runtime/locales/{locale}/cli.ftl",
+        "crates/zeroclaw-i18n/locales/{locale}/cli.ftl",
         "cli.ftl",
     ),
     (
         "tools",
-        "crates/zeroclaw-runtime/locales/{locale}/tools.ftl",
+        "crates/zeroclaw-i18n/locales/{locale}/tools.ftl",
         "tools.ftl",
     ),
     (
@@ -25388,6 +25432,13 @@ impl Config {
         self.cost.rates.validate()?;
 
         for (profile_alias, profile) in &self.runtime_profiles {
+            if profile.eval.enabled {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("runtime_profiles.{profile_alias}.eval.enabled"),
+                    "runtime_profiles.{profile_alias}.eval.enabled must be false: in-loop response scoring is not implemented"
+                );
+            }
             if profile.max_execution_tree_iterations == Some(0) {
                 validation_bail!(
                     InvalidNumericRange,
@@ -25780,7 +25831,7 @@ impl Config {
             if backend_kind != "sqlite" {
                 validation_bail!(
                     InvalidFormat,
-                    flag_path,
+                    flag_path => "memory.backend",
                     "{flag_path} = true requires memory.backend = \"sqlite\" (typed memory storage is SQLite-only), but memory.backend = {:?}",
                     self.memory.backend
                 );
@@ -25790,7 +25841,7 @@ impl Config {
                     let agent_backend = agent.memory.backend;
                     validation_bail!(
                         InvalidFormat,
-                        format!("agents.{alias}.memory.backend"),
+                        format!("agents.{alias}.memory.backend") => flag_path,
                         "{flag_path} = true requires every agent on the sqlite memory backend (typed memory storage is SQLite-only), but agents.{alias}.memory.backend = {agent_backend:?}",
                     );
                 }
@@ -25986,7 +26037,9 @@ impl Config {
             // allowlist is contradictory — reject it instead of silently
             // preferring one side.
             if profile.deny_all_tools && !profile.allowed_tools.is_empty() {
-                anyhow::bail!(
+                validation_bail!(
+                    InvalidFormat,
+                    format!("risk_profiles.{profile_alias}.deny_all_tools"),
                     "risk_profiles.{profile_alias}.deny_all_tools cannot be combined with a non-empty allowed_tools list: deny_all_tools denies every tool, while allowed_tools = [] alone means unrestricted"
                 );
             }
@@ -28654,10 +28707,19 @@ fn apply_dirty_natural_key_path(
         // because two parallel walks (in-memory vs on-disk) drifted apart;
         // a forked copy here would recreate exactly that hazard, so any
         // future fix to dash handling lands in both code paths at once.
-        let inner_segments: Vec<String> = match mem_entry {
-            Some(table) => resolve_dirty_segments(table, &inner_raw),
-            None => inner_raw.iter().map(|s| (*s).to_string()).collect(),
-        };
+        // A deleted dotted map key is only present in the persisted entry.
+        let disk_entry = find_array_of_tables_entry_mut(
+            root,
+            parent_segs,
+            array_key,
+            section.natural_key_field,
+            alias,
+        );
+        let inner_segments = resolve_dirty_segments_from_sources(
+            mem_entry,
+            disk_entry.map(|table| table as &dyn toml_edit::TableLike),
+            &inner_raw,
+        );
         let inner_segs: Vec<&str> = inner_segments.iter().map(String::as_str).collect();
 
         let mem_inner_val = mem_entry.and_then(|t| lookup_path_in_table(t, &inner_segs));
@@ -36494,7 +36556,6 @@ auto_save = true
                 bluesky: HashMap::new(),
                 git: HashMap::new(),
                 voice_call: HashMap::new(),
-                voice_duplex: HashMap::new(),
                 voice_wake: HashMap::new(),
                 mqtt: HashMap::new(),
                 amqp: HashMap::new(),
@@ -36507,6 +36568,7 @@ auto_save = true
                 ack_reactions: true,
                 show_tool_calls: true,
                 model_fallback_notice: ModelFallbackNotice::default(),
+                provider_fallback_footer: ProviderFallbackFooter::default(),
                 session_persistence: true,
                 session_backend: default_session_backend(),
                 session_ttl_hours: 0,
@@ -39033,7 +39095,6 @@ access_token = "tok"
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
-            voice_duplex: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -39046,6 +39107,7 @@ access_token = "tok"
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -39066,6 +39128,55 @@ access_token = "tok"
         let c = ChannelsConfig::default();
         assert!(c.imessage.is_empty());
         assert!(c.matrix.is_empty());
+    }
+
+    #[test]
+    async fn provider_fallback_footer_defaults_inline_and_round_trips() {
+        let parsed: Config = toml::from_str("[channels]").unwrap();
+        assert_eq!(
+            parsed.channels.provider_fallback_footer,
+            ProviderFallbackFooter::Inline
+        );
+        assert_eq!(
+            ChannelsConfig::default().provider_fallback_footer,
+            ProviderFallbackFooter::Inline
+        );
+
+        let mut config = Config::default();
+        for (value, mode) in [
+            ("inline", ProviderFallbackFooter::Inline),
+            ("separate", ProviderFallbackFooter::Separate),
+        ] {
+            config
+                .set_prop("channels.provider_fallback_footer", value)
+                .unwrap();
+            assert_eq!(config.channels.provider_fallback_footer, mode);
+            assert_eq!(
+                config
+                    .get_prop("channels.provider_fallback_footer")
+                    .unwrap(),
+                value
+            );
+
+            let serialized = toml::to_string(&config.channels).unwrap();
+            assert!(serialized.contains(&format!("provider_fallback_footer = \"{value}\"")));
+            let round_trip: ChannelsConfig = toml::from_str(&serialized).unwrap();
+            assert_eq!(round_trip.provider_fallback_footer, mode);
+        }
+
+        // Anything else is refused and leaves the last good value.
+        for bad in ["maybe", "off", "false"] {
+            assert!(
+                config
+                    .set_prop("channels.provider_fallback_footer", bad)
+                    .is_err()
+            );
+        }
+        assert!(toml::from_str::<ChannelsConfig>("provider_fallback_footer = false").is_err());
+        assert_eq!(
+            config.channels.provider_fallback_footer,
+            ProviderFallbackFooter::Separate
+        );
     }
 
     #[test]
@@ -39652,7 +39763,6 @@ allowed_numbers = ["+1", "+2"]
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
-            voice_duplex: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -39665,6 +39775,7 @@ allowed_numbers = ["+1", "+2"]
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -56251,6 +56362,12 @@ group_policy = "all"
         config.memory.retrieval_stages = vec!["fts".into()];
 
         assert_eq!(inert_knob_paths(&config), vec!["memory.retrieval_stages"]);
+        let warnings = warnings_with_code(&config, INERT_MEMORY_KNOB_WARNING);
+        assert!(
+            warnings[0].message.contains("currently has no effect"),
+            "warning should state the knob has no effect: {}",
+            warnings[0].message
+        );
     }
 
     #[test]
@@ -56265,37 +56382,30 @@ group_policy = "all"
     }
 
     #[test]
-    async fn validate_memory_semantics_warns_for_rerank_enabled() {
+    async fn validate_memory_semantics_silent_for_rerank_enabled() {
         let mut config = Config::default();
         config.memory.rerank_enabled = true;
 
-        let warnings = warnings_with_code(&config, INERT_MEMORY_KNOB_WARNING);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].path, "memory.rerank_enabled");
-        assert!(
-            warnings[0].message.contains("currently has no effect"),
-            "warning should state the knob has no effect: {}",
-            warnings[0].message
-        );
+        assert!(inert_knob_paths(&config).is_empty());
     }
 
     #[test]
-    async fn validate_memory_semantics_warns_for_non_default_rerank_threshold() {
+    async fn validate_memory_semantics_silent_for_non_default_rerank_threshold() {
         let mut config = Config::default();
         config.memory.rerank_threshold = 10;
 
-        assert_eq!(inert_knob_paths(&config), vec!["memory.rerank_threshold"]);
+        assert!(inert_knob_paths(&config).is_empty());
     }
 
     #[test]
     async fn validate_memory_semantics_reports_each_set_knob() {
         let mut config = Config::default();
-        config.memory.rerank_enabled = true;
-        config.memory.rerank_threshold = 10;
+        config.memory.retrieval_stages = vec!["fts".into()];
+        config.memory.fts_early_return_score = 0.5;
 
         assert_eq!(
             inert_knob_paths(&config),
-            vec!["memory.rerank_enabled", "memory.rerank_threshold"]
+            vec!["memory.retrieval_stages", "memory.fts_early_return_score"]
         );
     }
 
@@ -56999,7 +57109,7 @@ model_provider = \"ollama.default\"
         undeliverable.sort_unstable();
         assert_eq!(
             undeliverable,
-            ["amqp", "filesystem", "mqtt", "voice_duplex", "voice_wake"],
+            ["amqp", "filesystem", "mqtt", "voice_wake"],
             "only input-only transports may be non-deliverable; update channel_presence and is_channel_deliverable together"
         );
     }
@@ -57264,6 +57374,28 @@ model_provider = \"ollama.default\"
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn runtime_profile_cannot_enable_unimplemented_response_scoring() {
+        let mut config = Config::default();
+        let profile = config.runtime_profiles.entry("quality".into()).or_default();
+        profile.eval.enabled = true;
+        let error = config
+            .validate()
+            .expect_err("reserved scoring option must fail validation");
+        assert!(
+            error
+                .to_string()
+                .contains("runtime_profiles.quality.eval.enabled")
+        );
+        config
+            .runtime_profiles
+            .get_mut("quality")
+            .unwrap()
+            .eval
+            .enabled = false;
+        config.validate().expect("disabled scoring remains valid");
     }
 
     #[tokio::test]
