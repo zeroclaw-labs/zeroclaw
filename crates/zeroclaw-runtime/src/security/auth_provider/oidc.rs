@@ -312,6 +312,28 @@ fn audience_is_exactly(aud: Option<&serde_json::Value>, expected: &str) -> bool 
     }
 }
 
+/// Whether `aud` names `audience` and nothing else except, optionally, the
+/// issuer itself. Pocket ID adds its issuer to the audience of every access
+/// token granted an identity scope (`openid`, `profile`, ...) so the token
+/// also works at its own userinfo endpoint; the issuer is not another
+/// resource server.
+fn audience_is_own_or_issuer(
+    aud: Option<&serde_json::Value>,
+    audience: &str,
+    issuer: &str,
+) -> bool {
+    match aud {
+        Some(serde_json::Value::String(s)) => s == audience,
+        Some(serde_json::Value::Array(items)) => {
+            audience_matches(aud, audience)
+                && items
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|v| v == audience || v == issuer))
+        }
+        _ => false,
+    }
+}
+
 /// The verified top-level claim `name` when it is a nonblank string. Any
 /// other shape (absent, null, number, object, blank) counts as absent.
 fn nonblank_str_claim<'a>(
@@ -844,9 +866,10 @@ impl OidcAuthProvider {
 
     /// Issuers built on fosite (Pocket ID) never write `token_type` in
     /// their introspection answers. Its absence is accepted only for an
-    /// interactive client's own login token: `aud` is exactly the configured
-    /// audience, the answer's `client_id` is that same client, and that
-    /// client is declared in `interactive_clients`. Client identity does not
+    /// interactive client's own login token: `aud` is the configured
+    /// audience (plus, optionally, the issuer itself, which Pocket ID adds
+    /// for identity scopes), the answer's `client_id` is that same client,
+    /// and that client is declared in `interactive_clients`. Client identity does not
     /// establish token purpose; see [`Self::is_issuer_signed_access_token`].
     fn untyped_introspection_is_own_login_token(&self, claims: &Claims) -> bool {
         let audience = self.config.audience.as_str();
@@ -855,7 +878,7 @@ impl OidcAuthProvider {
             .iter()
             .any(|client| client == audience)
             && claims.client_id.as_deref() == Some(audience)
-            && audience_is_exactly(claims.aud.as_ref(), audience)
+            && audience_is_own_or_issuer(claims.aud.as_ref(), audience, &self.config.issuer)
     }
 
     /// The operator's declaration for a verified client, if any.
@@ -3498,10 +3521,37 @@ mod tests {
     #[tokio::test]
     async fn untyped_introspection_accepted_only_for_own_interactive_login_token() {
         // fosite-based issuers (Pocket ID) omit token_type; the answer is
-        // accepted only when aud is exactly the configured audience, which is
-        // also the answer's client_id and a declared interactive client.
+        // accepted only when aud is the configured audience (optionally plus
+        // the issuer, as Pocket ID writes for identity scopes), which is also
+        // the answer's client_id and a declared interactive client.
+        // `ISSUER` stands for the test issuer's URL.
         for (aud, client_id, interactive, allowed) in [
             (serde_json::json!(["zeroclaw"]), "zeroclaw", true, true),
+            (
+                serde_json::json!(["zeroclaw", "ISSUER"]),
+                "zeroclaw",
+                true,
+                true,
+            ),
+            (
+                serde_json::json!(["ISSUER", "zeroclaw"]),
+                "zeroclaw",
+                true,
+                true,
+            ),
+            (serde_json::json!(["ISSUER"]), "zeroclaw", true, false),
+            (
+                serde_json::json!(["zeroclaw", "ISSUER", "other"]),
+                "zeroclaw",
+                true,
+                false,
+            ),
+            (
+                serde_json::json!(["zeroclaw", "ISSUER"]),
+                "zeroclaw",
+                false,
+                false,
+            ),
             (serde_json::json!("zeroclaw"), "zeroclaw", true, true),
             (serde_json::json!(["zeroclaw"]), "zeroclaw", false, false),
             (serde_json::json!(["zeroclaw"]), "other-client", true, false),
@@ -3514,14 +3564,19 @@ mod tests {
             (serde_json::json!(["other"]), "zeroclaw", true, false),
         ] {
             let idp = start_idp().await;
+            let aud: serde_json::Value =
+                serde_json::from_str(&aud.to_string().replace("ISSUER", &idp.issuer)).unwrap();
             mount_untyped_introspection(&idp, aud.clone(), client_id).await;
             let mut config = own_login_client_config(&idp);
             if !interactive {
                 config.interactive_clients = vec!["zerocode-cli".into()];
             }
             let provider = OidcAuthProvider::new("test", config).unwrap();
-            // An issuer-signed RFC 9068 access token, as Pocket ID mints.
-            let token = idp.mint(own_login_claims(&idp));
+            // An issuer-signed RFC 9068 access token, as Pocket ID mints,
+            // carrying the same audience as the introspection answer.
+            let mut claims = own_login_claims(&idp);
+            claims["aud"] = aud.clone();
+            let token = idp.mint(claims);
             assert_eq!(
                 provider.verify(&bearer(token)).await.is_allowed(),
                 allowed,
