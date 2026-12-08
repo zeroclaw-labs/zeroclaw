@@ -9523,8 +9523,9 @@ fn default_allowed_domains_star() -> Vec<String> {
 /// Domain filtering: `allowed_domains` controls which hosts are reachable (use `["*"]`
 /// for all public hosts). `blocked_domains` takes priority over `allowed_domains`.
 /// If `allowed_domains` is empty, all requests are rejected (deny-by-default).
-/// Same-host redirects are followed; cross-host redirects are rejected so the
-/// validated DNS answers remain pinned to the request transport.
+/// Up to 10 redirects are followed. Each redirect target passes the same checks
+/// as the first URL (domain lists, private hosts, public DNS answers) and its
+/// validated DNS answers are pinned for that hop.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "web_fetch"]
