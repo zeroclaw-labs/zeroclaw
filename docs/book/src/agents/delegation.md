@@ -231,7 +231,7 @@ Without a complete target route, independent targets with non-empty `always_ask`
 ### `delegate`: output strings the model sees
 
 User-visible failure strings are localized Fluent messages. Their English source
-of truth is `crates/zeroclaw-runtime/locales/en/cli.ftl`; examples below show
+of truth is `crates/zeroclaw-i18n/locales/en/cli.ftl`; examples below show
 the current English catalog values, not a wire-level string contract. The
 remaining listed strings are protocol/tool outputs unless this section labels
 them as Fluent keys.
