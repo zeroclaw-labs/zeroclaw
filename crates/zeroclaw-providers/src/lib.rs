@@ -2295,6 +2295,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("atlascloud", "Atlas Cloud", false),
             ("cheaperinference", "Cheaper Inference", false),
             ("bf16", "bf16.ai", false),
+            ("lunomi", "Lunomi", false),
             ("obscurify", "Obscurify.ai", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
@@ -2603,6 +2604,39 @@ mod tests {
         assert!(
             create_model_provider("bf16", Some("sk-bf16-v1-test")).is_ok(),
             "bf16.ai should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn resolve_lunomi_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("LUNOMI_API_KEY", Some("  lunomi-env-key  "));
+        assert!(resolve_model_provider_credential("lunomi", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("lunomi", Some("  sk-lunomi-explicit  ")).as_deref(),
+            Some("sk-lunomi-explicit")
+        );
+    }
+
+    #[test]
+    fn lunomi_uses_canonical_provider_id_only() {
+        assert_eq!(canonicalize_v2_model_provider_name("lunomi"), "lunomi");
+        for alias in ["lunomi.io", "lunomi-ai", "lunomi_ai"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn lunomi_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let lunomi = providers
+            .iter()
+            .find(|provider| provider.name == "lunomi")
+            .expect("Lunomi provider should be listed");
+        assert_eq!(lunomi.display_name, "Lunomi");
+        assert!(
+            create_model_provider("lunomi", Some("sk-lunomi-test")).is_ok(),
+            "Lunomi should construct through the OpenAI-compatible family factory"
         );
     }
 
@@ -4059,6 +4093,10 @@ mod tests {
         assert_eq!(
             default_model_provider_url("bf16"),
             Some("https://api.bf16.ai/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("lunomi"),
+            Some("https://api.lunomi.io/v1")
         );
     }
 

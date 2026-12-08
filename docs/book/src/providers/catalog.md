@@ -637,6 +637,26 @@ To bridge an existing `BF16_API_KEY` shell variable into ZeroClaw's
 schema-mirror env surface, set
 `ZEROCLAW_providers__models__bf16__default__api_key="$BF16_API_KEY"`.
 
+**Lunomi**: slot `lunomi`. An OpenAI-compatible inference API serving 1M-context
+open-weight FP8 text models (`deepseek-v4.1-flash-uncensored`,
+`deepseek-v4.1-flash-uncensored-nothink`, `qwen4-35b-a3b-uncensored`,
+`qwen4-35b-a3b-uncensored-nothink`) with tool calling, automatic prefix caching,
+and zero data retention. Current models and prices are on
+[lunomi.io/pricing](https://lunomi.io/pricing). The endpoint is
+`https://api.lunomi.io/v1` with bearer-token auth; `/v1/models` requires a key.
+Create a key at [lunomi.io/keys](https://lunomi.io/keys). Use the canonical
+`lunomi` slot only.
+
+```toml
+[providers.models.lunomi.default]
+model = "deepseek-v4.1-flash-uncensored"
+api_key = "..."
+```
+
+To bridge an existing `LUNOMI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__lunomi__default__api_key="$LUNOMI_API_KEY"`.
+
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
 gateway with one endpoint for models from several labs. Current models and
 prices are on [cheaperinference.com](https://cheaperinference.com/#models). The

@@ -2788,6 +2788,64 @@ pub struct Bf16ModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LunomiEndpoint {
+    #[default]
+    Default,
+}
+
+impl LunomiEndpoint {
+    /// Canonical Lunomi endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `LunomiModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.lunomi.io/v1";
+}
+
+impl ModelEndpoint for LunomiEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.lunomi"]
+pub struct LunomiModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod lunomi_tests {
+    use super::*;
+
+    #[test]
+    fn lunomi_endpoint_uri() {
+        assert_eq!(LunomiEndpoint::Default.uri(), "https://api.lunomi.io/v1");
+    }
+
+    #[test]
+    fn lunomi_config_deserializes_with_defaults() {
+        let cfg: LunomiModelProviderConfig = toml::from_str(
+            r#"
+            model = "deepseek-v4.1-flash-uncensored"
+            api_key = "sk-lunomi-test"
+            "#,
+        )
+        .expect("lunomi config should deserialize");
+        assert_eq!(
+            cfg.base.model.as_deref(),
+            Some("deepseek-v4.1-flash-uncensored")
+        );
+        assert_eq!(cfg.base.api_key.as_deref(), Some("sk-lunomi-test"));
+    }
+}
+
 #[cfg(test)]
 mod bf16_tests {
     use super::*;
@@ -4100,6 +4158,7 @@ impl_default_family_endpoint! {
     AtlasCloudModelProviderConfig,
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
+    LunomiModelProviderConfig,
     ObscurifyModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
