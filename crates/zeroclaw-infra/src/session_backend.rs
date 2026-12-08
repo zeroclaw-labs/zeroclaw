@@ -484,6 +484,20 @@ pub trait SessionBackend: Send + Sync {
         ))
     }
 
+    /// Enqueue under the storage mutation lock, retaining the caller's live
+    /// authorization guard through commit. The callback receives the verified
+    /// source owner; the caller authorizes the complete sender/recipient binding.
+    fn store_session_message_authorized(
+        &self,
+        _message: &zeroclaw_api::session_message::SessionMessage,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session backend has no authorized message enqueue",
+        ))
+    }
+
     /// The oldest message addressed to `target_session_key` that the
     /// receiver has not admitted yet. Reading it does not admit it.
     fn next_pending_session_message(
@@ -493,6 +507,19 @@ pub trait SessionBackend: Send + Sync {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "session backend has no message store",
+        ))
+    }
+
+    /// Recheck both session identities and acquire live authorization under the
+    /// storage lock, then retain the guard through the admission commit.
+    fn mark_session_message_admitted_authorized(
+        &self,
+        _message: &zeroclaw_api::session_message::SessionMessage,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session backend has no authorized message admission",
         ))
     }
 

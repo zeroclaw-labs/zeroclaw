@@ -5,7 +5,10 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
-use zeroclaw_api::session_message::{MessageValidationError, SessionMessage};
+#[cfg(feature = "session-messages")]
+use zeroclaw_api::session_message::{
+    MessageValidationError, SessionMessage, SessionMessageBinding,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -15,6 +18,7 @@ use zeroclaw_infra::acp_session_store::{
 use zeroclaw_infra::session_backend::SessionBackend;
 
 static SESSIONS_SEND_DESCRIPTION: OnceLock<String> = OnceLock::new();
+#[cfg(feature = "session-messages")]
 static SESSIONS_MESSAGE_DESCRIPTION: OnceLock<String> = OnceLock::new();
 
 /// Agent-scoped access to the durable ACP session store.
@@ -589,6 +593,17 @@ fn session_not_found(session_id: &str) -> ToolResult {
 
 // ── SessionsMessageTool ─────────────────────────────────────────────
 
+/// The executing RPC turn supplies this capability. A tool instance alone is
+/// never authority to send as the session named by the task-local key.
+#[cfg(feature = "session-messages")]
+pub type SessionMessageEnqueue = Arc<dyn Fn(&SessionMessage) -> std::io::Result<()> + Send + Sync>;
+
+#[cfg(feature = "session-messages")]
+tokio::task_local! {
+    pub static SESSION_MESSAGE_ENQUEUE: Option<SessionMessageEnqueue>;
+}
+
+#[cfg(feature = "session-messages")]
 /// Async receiver-discretionary session messaging. Stores a durable message
 /// event for the target session instead of appending to its history; the
 /// receiving agent decides whether and how to respond.
@@ -601,6 +616,7 @@ pub struct SessionsMessageTool {
     agent_alias: Option<String>,
 }
 
+#[cfg(feature = "session-messages")]
 impl SessionsMessageTool {
     pub fn new(
         backend: Arc<dyn SessionBackend>,
@@ -647,6 +663,7 @@ impl SessionsMessageTool {
     }
 }
 
+#[cfg(feature = "session-messages")]
 #[async_trait]
 impl Tool for SessionsMessageTool {
     fn requires_unrestricted_principal(&self) -> bool {
@@ -765,6 +782,18 @@ impl Tool for SessionsMessageTool {
             return Ok(Self::failure(error));
         }
 
+        let (Some(source), Some(target)) = (source_metadata.as_ref(), target_metadata.as_ref())
+        else {
+            return Ok(Self::failure(tool_msg(
+                "tool-sessions-message-error-unsupported",
+            )));
+        };
+        let binding = SessionMessageBinding {
+            source_owner: source.principal_id.clone(),
+            target_owner: target.principal_id.clone(),
+            source_created_at: source.created_at,
+            target_created_at: target.created_at,
+        };
         let delivery_id = uuid::Uuid::new_v4().to_string();
         let message = SessionMessage::new(
             delivery_id.clone(),
@@ -773,9 +802,19 @@ impl Tool for SessionsMessageTool {
             message_body.to_string(),
             Some(source_alias.to_string()),
             target_alias.map(String::from),
-        );
+        )
+        .with_binding(binding);
 
-        match self.backend.store_session_message(&message) {
+        let enqueue = SESSION_MESSAGE_ENQUEUE
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        let Some(enqueue) = enqueue else {
+            return Ok(Self::failure(tool_msg(
+                "tool-sessions-message-error-unsupported",
+            )));
+        };
+        match enqueue(&message) {
             Ok(()) => Ok(ToolResult {
                 success: true,
                 output: tool_msg_with_args(
@@ -1340,6 +1379,7 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
     use zeroclaw_api::model_provider::ChatMessage;
+    #[cfg(feature = "session-messages")]
     use zeroclaw_api::session_message::{MAX_MESSAGE_BODY_BYTES, SessionMessage};
     use zeroclaw_infra::session_backend::SessionMetadata;
     use zeroclaw_infra::session_store::SessionStore;
@@ -2642,11 +2682,13 @@ mod tests {
 
     // ── SessionsMessageTool tests ──────────────────────────────────
 
+    #[cfg(feature = "session-messages")]
     struct MessageCapturingBackend {
         inner: Arc<dyn SessionBackend>,
         messages: Mutex<Vec<SessionMessage>>,
     }
 
+    #[cfg(feature = "session-messages")]
     impl MessageCapturingBackend {
         fn new(inner: Arc<dyn SessionBackend>) -> Self {
             Self {
@@ -2660,6 +2702,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "session-messages")]
     impl SessionBackend for MessageCapturingBackend {
         fn load(&self, key: &str) -> Vec<ChatMessage> {
             self.inner.load(key)
@@ -2691,6 +2734,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_creates_durable_event() {
         let (_tmp, inner) = seeded_metadata_backend(vec![
@@ -2703,13 +2747,19 @@ mod tests {
         let tool =
             SessionsMessageTool::new(backend.clone(), test_security(), Some("agent1".into()));
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let store = tool.backend.clone();
+        let enqueue: SessionMessageEnqueue =
+            Arc::new(move |message| store.store_session_message(message));
+        let result = SESSION_MESSAGE_ENQUEUE
             .scope(
-                Some("alice_session".into()),
-                tool.execute(json!({
-                    "target_session_id": "bob_session",
-                    "message": "Hello from Alice"
-                })),
+                Some(enqueue),
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                    Some("alice_session".into()),
+                    tool.execute(json!({
+                        "target_session_id": "bob_session",
+                        "message": "Hello from Alice"
+                    })),
+                ),
             )
             .await
             .unwrap();
@@ -2725,6 +2775,28 @@ mod tests {
         assert!(!captured[0].admitted);
     }
 
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn sessions_message_requires_runtime_enqueue_authority() {
+        let (_tmp, inner) = seeded_metadata_backend(vec![
+            session_metadata("rpc_alice_session", Some("agent1"), None, 2),
+            session_metadata("rpc_bob_session", Some("agent1"), None, 1),
+        ]);
+        let backend = Arc::new(MessageCapturingBackend::new(inner));
+        let tool =
+            SessionsMessageTool::new(backend.clone(), test_security(), Some("agent1".into()));
+        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(
+                Some("alice_session".into()),
+                tool.execute(json!({"target_session_id": "bob_session", "message": "hello"})),
+            )
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(backend.captured_messages().is_empty());
+    }
+
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_rejects_cross_alias() {
         let (_tmp, backend) = seeded_metadata_backend(vec![
@@ -2758,6 +2830,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_rejects_missing_source_alias() {
         let (_tmp, backend) = seeded_metadata_backend(vec![
@@ -2785,6 +2858,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_validates_body_size() {
         let (_tmp, inner) = seeded_metadata_backend(vec![
@@ -2825,6 +2899,7 @@ mod tests {
         assert!(capturing_backend.captured_messages().is_empty());
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_rejects_unknown_target() {
         let (_tmp, backend) = seeded_metadata_backend(vec![session_metadata(
@@ -2851,6 +2926,7 @@ mod tests {
         assert!(result.error.unwrap().contains("not found"));
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_requires_session_context() {
         let (_tmp, backend) = test_backend();
@@ -2871,6 +2947,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "session-messages")]
     #[test]
     fn sessions_message_tool_name_and_schema() {
         let (_tmp, backend) = test_backend();
@@ -2891,6 +2968,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_rejects_source_alias_other_than_bound_agent() {
         let (_tmp, inner) = seeded_metadata_backend(vec![
@@ -2926,6 +3004,7 @@ mod tests {
         assert!(capturing_backend.captured_messages().is_empty());
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_reports_backend_without_message_store() {
         let (_tmp, backend) = seeded_metadata_backend(vec![
@@ -2952,6 +3031,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_refuses_a_target_whose_turns_never_read_messages() {
         let (_tmp, inner) = seeded_metadata_backend(vec![
@@ -2987,6 +3067,7 @@ mod tests {
         assert!(capturing_backend.captured_messages().is_empty());
     }
 
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_persists_between_rpc_sessions_in_the_default_backend() {
         let tmp = TempDir::new().unwrap();
@@ -3001,10 +3082,16 @@ mod tests {
         let tool = SessionsMessageTool::new(backend, test_security(), Some("agent1".into()));
 
         // RPC turns run under the bare session ID.
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let store = tool.backend.clone();
+        let enqueue: SessionMessageEnqueue =
+            Arc::new(move |message| store.store_session_message(message));
+        let result = SESSION_MESSAGE_ENQUEUE
             .scope(
-                Some("alice".into()),
-                tool.execute(json!({"target_session_id": "bob", "message": "status?"})),
+                Some(enqueue),
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                    Some("alice".into()),
+                    tool.execute(json!({"target_session_id": "bob", "message": "status?"})),
+                ),
             )
             .await
             .unwrap();
@@ -3020,6 +3107,7 @@ mod tests {
         assert!(result.output.contains(&pending.delivery_id));
     }
 
+    #[cfg(feature = "session-messages")]
     #[test]
     fn sessions_message_is_withheld_from_restricted_principals() {
         let (_tmp, backend) = test_backend();

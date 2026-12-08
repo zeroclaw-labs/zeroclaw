@@ -104,6 +104,8 @@ process-wrap = { version = "=9.0.0", default-features = false, features = ["job-
 
 [features]
 default = ["observability-prometheus", "schema-export"]
+# Durable, receiver-discretionary session messaging is opt-in.
+session-messages = ["zeroclaw-tools/session-messages", "zeroclaw-infra/session-messages"]
 observability-prometheus = ["dep:prometheus"]
 observability-otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 sandbox-landlock = ["dep:landlock"]

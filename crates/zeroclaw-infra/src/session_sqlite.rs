@@ -156,20 +156,6 @@ impl SqliteSessionBackend {
                 name         TEXT
              );
 
-             CREATE TABLE IF NOT EXISTS session_messages (
-                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-                delivery_id        TEXT NOT NULL UNIQUE,
-                source_session_key TEXT NOT NULL,
-                target_session_key TEXT NOT NULL,
-                body               TEXT NOT NULL,
-                accepted_at        TEXT NOT NULL,
-                source_agent_alias TEXT,
-                target_agent_alias TEXT,
-                admitted_at        TEXT
-             );
-             CREATE INDEX IF NOT EXISTS idx_session_messages_pending
-                ON session_messages(target_session_key, admitted_at, id);
-
              CREATE TABLE IF NOT EXISTS jsonl_import_receipts (
                 source_name  TEXT PRIMARY KEY,
                 session_key  TEXT NOT NULL,
@@ -198,6 +184,35 @@ impl SqliteSessionBackend {
              END;",
         )
         .context("Failed to initialize session schema")?;
+
+        #[cfg(feature = "session-messages")]
+        {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS session_messages (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    delivery_id        TEXT NOT NULL UNIQUE,
+                    source_session_key TEXT NOT NULL,
+                    target_session_key TEXT NOT NULL,
+                    body               TEXT NOT NULL,
+                    accepted_at        TEXT NOT NULL,
+                    source_agent_alias TEXT,
+                    target_agent_alias TEXT,
+                    binding            TEXT,
+                    admitted_at        TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_session_messages_pending
+                    ON session_messages(target_session_key, admitted_at, id);",
+            )
+            .context("Failed to initialize session inbox schema")?;
+            let has_binding: bool = tx.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('session_messages') WHERE name = 'binding'",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_binding {
+                tx.execute("ALTER TABLE session_messages ADD COLUMN binding TEXT", [])?;
+            }
+        }
 
         for (column, ddl) in [
             ("name", "ALTER TABLE session_metadata ADD COLUMN name TEXT"),
@@ -318,6 +333,155 @@ impl SqliteSessionBackend {
                 .with_context(|| format!("Failed to add session metadata column {column}"))?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "session-messages")]
+    fn session_message_binding_on(
+        conn: &Connection,
+        message: &zeroclaw_api::session_message::SessionMessage,
+    ) -> std::io::Result<String> {
+        let identity = |key: &str| {
+            let row = conn
+                .query_row(
+                    "SELECT principal_id, agent_alias, created_at \
+                     FROM session_metadata WHERE session_key = ?1",
+                    params![key],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(std::io::Error::other)?
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "message session does not exist",
+                    )
+                })?;
+            let created = DateTime::parse_from_rfc3339(&row.2)
+                .map_err(std::io::Error::other)?
+                .with_timezone(&Utc);
+            Ok::<_, std::io::Error>((row.0, row.1, created))
+        };
+        let target = identity(&message.target_session_key)?;
+        let source = identity(&message.source_session_key)?;
+        let binding = message.binding.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "session message has no authorized binding",
+            )
+        })?;
+        if message.source_agent_alias.is_none()
+            || message.target_agent_alias.is_none()
+            || source
+                != (
+                    binding.source_owner.clone(),
+                    message.source_agent_alias.clone(),
+                    binding.source_created_at,
+                )
+            || target
+                != (
+                    binding.target_owner.clone(),
+                    message.target_agent_alias.clone(),
+                    binding.target_created_at,
+                )
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "session message ownership or identity changed",
+            ));
+        }
+        serde_json::to_string(binding).map_err(std::io::Error::other)
+    }
+
+    #[cfg(feature = "session-messages")]
+    fn store_session_message_with_authorization(
+        &self,
+        message: &zeroclaw_api::session_message::SessionMessage,
+        authorize: Option<&crate::session_backend::SessionEffectAuthorization<'_>>,
+    ) -> std::io::Result<()> {
+        let mut conn = self.conn.lock();
+        // Serialize with every connection that can replace a session or its
+        // ownership. The envelope creates an enqueue identity, never a policy.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let binding_json = Self::session_message_binding_on(&tx, message)?;
+        let _authority = authorize
+            .map(|authorize| {
+                authorize(
+                    message
+                        .binding
+                        .as_ref()
+                        .and_then(|binding| binding.source_owner.as_deref()),
+                )
+            })
+            .transpose()?;
+
+        tx.execute(
+            "INSERT INTO session_messages (delivery_id, source_session_key, target_session_key, \
+             body, accepted_at, source_agent_alias, target_agent_alias, binding, admitted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                message.delivery_id,
+                message.source_session_key,
+                message.target_session_key,
+                message.body,
+                message.accepted_at.to_rfc3339(),
+                message.source_agent_alias,
+                message.target_agent_alias,
+                binding_json,
+                message.admitted_at.map(|at| at.to_rfc3339()),
+            ],
+        )
+        .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)
+    }
+
+    #[cfg(feature = "session-messages")]
+    fn mark_session_message_admitted_with_authorization(
+        &self,
+        message: &zeroclaw_api::session_message::SessionMessage,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let binding_json = Self::session_message_binding_on(&tx, message)?;
+        let _authority = authorize(
+            message
+                .binding
+                .as_ref()
+                .and_then(|binding| binding.source_owner.as_deref()),
+        )?;
+
+        let rows = tx
+            .execute(
+                "UPDATE session_messages SET admitted_at = ?2 \
+             WHERE delivery_id = ?1 AND admitted_at IS NULL \
+             AND source_session_key = ?3 AND target_session_key = ?4 \
+             AND source_agent_alias IS ?5 AND target_agent_alias IS ?6 AND binding = ?7 \
+             AND body = ?8 AND accepted_at = ?9",
+                params![
+                    message.delivery_id,
+                    Utc::now().to_rfc3339(),
+                    message.source_session_key,
+                    message.target_session_key,
+                    message.source_agent_alias,
+                    message.target_agent_alias,
+                    binding_json,
+                    message.body,
+                    message.accepted_at.to_rfc3339(),
+                ],
+            )
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(rows == 1)
     }
 
     fn append_on(
@@ -1313,6 +1477,7 @@ impl SessionBackend for SqliteSessionBackend {
                 params![key],
             )
             .map_err(std::io::Error::other)?;
+            #[cfg(feature = "session-messages")]
             tx.execute(
                 "DELETE FROM session_messages WHERE target_session_key = ?1",
                 params![key],
@@ -1383,6 +1548,7 @@ impl SessionBackend for SqliteSessionBackend {
         .map_err(std::io::Error::other)?;
 
         // A deleted session keeps none of its messages, received or pending.
+        #[cfg(feature = "session-messages")]
         tx.execute(
             "DELETE FROM session_messages WHERE target_session_key = ?1",
             params![session_key],
@@ -1446,6 +1612,7 @@ impl SessionBackend for SqliteSessionBackend {
             params![session_key, expected_owner],
         )
         .map_err(std::io::Error::other)?;
+        #[cfg(feature = "session-messages")]
         tx.execute(
             "DELETE FROM session_messages WHERE target_session_key = ?1",
             params![session_key],
@@ -1512,6 +1679,7 @@ impl SessionBackend for SqliteSessionBackend {
             params![session_key],
         )
         .map_err(std::io::Error::other)?;
+        #[cfg(feature = "session-messages")]
         tx.execute(
             "DELETE FROM session_messages WHERE target_session_key = ?1",
             params![session_key],
@@ -1521,40 +1689,24 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(true)
     }
 
+    #[cfg(feature = "session-messages")]
     fn store_session_message(
         &self,
         message: &zeroclaw_api::session_message::SessionMessage,
     ) -> std::io::Result<()> {
-        let conn = self.conn.lock();
-        // Check the target and insert in one statement under the connection
-        // lock that session deletion also holds, so a message cannot land
-        // after its recipient is deleted.
-        let rows = conn.execute(
-            "INSERT INTO session_messages (delivery_id, source_session_key, target_session_key, \
-             body, accepted_at, source_agent_alias, target_agent_alias, admitted_at) \
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 \
-             WHERE EXISTS (SELECT 1 FROM session_metadata WHERE session_key = ?3)",
-            params![
-                message.delivery_id,
-                message.source_session_key,
-                message.target_session_key,
-                message.body,
-                message.accepted_at.to_rfc3339(),
-                message.source_agent_alias,
-                message.target_agent_alias,
-                message.admitted_at.map(|at| at.to_rfc3339()),
-            ],
-        )
-        .map_err(std::io::Error::other)?;
-        if rows == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "target session does not exist",
-            ));
-        }
-        Ok(())
+        self.store_session_message_with_authorization(message, None)
     }
 
+    #[cfg(feature = "session-messages")]
+    fn store_session_message_authorized(
+        &self,
+        message: &zeroclaw_api::session_message::SessionMessage,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<()> {
+        self.store_session_message_with_authorization(message, Some(authorize))
+    }
+
+    #[cfg(feature = "session-messages")]
     fn next_pending_session_message(
         &self,
         target_session_key: &str,
@@ -1563,7 +1715,7 @@ impl SessionBackend for SqliteSessionBackend {
         let row = conn
             .query_row(
                 "SELECT delivery_id, source_session_key, body, accepted_at, \
-                 source_agent_alias, target_agent_alias FROM session_messages \
+                 source_agent_alias, target_agent_alias, binding FROM session_messages \
                  WHERE target_session_key = ?1 AND admitted_at IS NULL ORDER BY id LIMIT 1",
                 params![target_session_key],
                 |row| {
@@ -1574,12 +1726,15 @@ impl SessionBackend for SqliteSessionBackend {
                         row.get::<_, String>(3)?,
                         row.get::<_, Option<String>>(4)?,
                         row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
                     ))
                 },
             )
             .optional()
             .map_err(std::io::Error::other)?;
-        let Some((delivery_id, source, body, accepted_at, source_alias, target_alias)) = row else {
+        let Some((delivery_id, source, body, accepted_at, source_alias, target_alias, binding)) =
+            row
+        else {
             return Ok(None);
         };
         let accepted_at = DateTime::parse_from_rfc3339(&accepted_at)
@@ -1593,11 +1748,17 @@ impl SessionBackend for SqliteSessionBackend {
             accepted_at,
             source_agent_alias: source_alias,
             target_agent_alias: target_alias,
+            binding: binding
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(std::io::Error::other)?,
             admitted: false,
             admitted_at: None,
         }))
     }
 
+    #[cfg(feature = "session-messages")]
     fn mark_session_message_admitted(&self, delivery_id: &str) -> std::io::Result<bool> {
         let conn = self.conn.lock();
         let rows = conn
@@ -1608,6 +1769,15 @@ impl SessionBackend for SqliteSessionBackend {
             )
             .map_err(std::io::Error::other)?;
         Ok(rows == 1)
+    }
+
+    #[cfg(feature = "session-messages")]
+    fn mark_session_message_admitted_authorized(
+        &self,
+        message: &zeroclaw_api::session_message::SessionMessage,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        self.mark_session_message_admitted_with_authorization(message, authorize)
     }
 
     fn clear_agent_attribution(&self, agent_alias: &str) -> std::io::Result<usize> {
@@ -2111,11 +2281,21 @@ mod tests {
     use std::time::Duration as StdDuration;
     use tempfile::TempDir;
 
+    #[cfg(feature = "session-messages")]
     fn peer_message(
+        backend: &SqliteSessionBackend,
         id: &str,
         target: &str,
         body: &str,
     ) -> zeroclaw_api::session_message::SessionMessage {
+        backend
+            .set_session_agent_alias("source_session", "agent")
+            .unwrap();
+        if backend.session_exists(target) {
+            backend.set_session_agent_alias(target, "agent").unwrap();
+        }
+        let source = backend.get_session_metadata("source_session").unwrap();
+        let target_metadata = backend.get_session_metadata(target);
         zeroclaw_api::session_message::SessionMessage::new(
             id,
             "source_session",
@@ -2124,22 +2304,31 @@ mod tests {
             Some("agent".into()),
             Some("agent".into()),
         )
+        .with_binding(zeroclaw_api::session_message::SessionMessageBinding {
+            source_owner: source.principal_id,
+            target_owner: target_metadata
+                .as_ref()
+                .and_then(|m| m.principal_id.clone()),
+            source_created_at: source.created_at,
+            target_created_at: target_metadata.map_or_else(Utc::now, |m| m.created_at),
+        })
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn session_messages_are_pending_in_order_until_admitted() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
         backend.append("target", &ChatMessage::user("hi")).unwrap();
         backend.append("other", &ChatMessage::user("hi")).unwrap();
         backend
-            .store_session_message(&peer_message("d1", "target", "first"))
+            .store_session_message(&peer_message(&backend, "d1", "target", "first"))
             .unwrap();
         backend
-            .store_session_message(&peer_message("d2", "target", "second"))
+            .store_session_message(&peer_message(&backend, "d2", "target", "second"))
             .unwrap();
         backend
-            .store_session_message(&peer_message("d3", "other", "elsewhere"))
+            .store_session_message(&peer_message(&backend, "d3", "other", "elsewhere"))
             .unwrap();
 
         let next = backend
@@ -2193,17 +2382,18 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn session_messages_survive_reopen_and_duplicate_delivery_ids_are_rejected() {
         let tmp = TempDir::new().unwrap();
         {
             let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
             backend.append("target", &ChatMessage::user("hi")).unwrap();
             backend
-                .store_session_message(&peer_message("d1", "target", "durable"))
+                .store_session_message(&peer_message(&backend, "d1", "target", "durable"))
                 .unwrap();
             assert!(
                 backend
-                    .store_session_message(&peer_message("d1", "target", "again"))
+                    .store_session_message(&peer_message(&backend, "d1", "target", "again"))
                     .is_err()
             );
         }
@@ -2216,18 +2406,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn a_message_for_a_missing_or_deleted_session_is_not_stored() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
         let missing = backend
-            .store_session_message(&peer_message("d0", "target", "early"))
+            .store_session_message(&peer_message(&backend, "d0", "target", "early"))
             .unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
 
         backend.append("target", &ChatMessage::user("hi")).unwrap();
         assert!(backend.delete_session("target").unwrap());
         let deleted = backend
-            .store_session_message(&peer_message("d1", "target", "late"))
+            .store_session_message(&peer_message(&backend, "d1", "target", "late"))
             .unwrap_err();
         assert_eq!(deleted.kind(), std::io::ErrorKind::NotFound);
 
@@ -2244,6 +2435,7 @@ mod tests {
     }
 
     /// Every row addressed to `target`, received or pending.
+    #[cfg(feature = "session-messages")]
     fn stored_message_rows(backend: &SqliteSessionBackend, target: &str) -> i64 {
         backend
             .conn
@@ -2258,22 +2450,24 @@ mod tests {
 
     /// A session `target` owned by Alice holding one received and one
     /// pending message.
+    #[cfg(feature = "session-messages")]
     fn session_with_received_and_pending_messages(backend: &SqliteSessionBackend) {
         backend.append("target", &ChatMessage::user("hi")).unwrap();
         backend
             .set_session_principal("target", "user:alice")
             .unwrap();
         backend
-            .store_session_message(&peer_message("d-read", "target", "already read"))
+            .store_session_message(&peer_message(backend, "d-read", "target", "already read"))
             .unwrap();
         assert!(backend.mark_session_message_admitted("d-read").unwrap());
         backend
-            .store_session_message(&peer_message("d-new", "target", "not read yet"))
+            .store_session_message(&peer_message(backend, "d-new", "target", "not read yet"))
             .unwrap();
         assert_eq!(stored_message_rows(backend, "target"), 2);
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn delete_session_removes_received_and_pending_messages() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -2283,6 +2477,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn authorized_delete_removes_received_and_pending_messages() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -2299,6 +2494,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn owned_delete_removes_received_and_pending_messages() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -2312,6 +2508,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn stale_cleanup_removes_messages_so_a_reused_id_starts_empty() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -2341,6 +2538,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn stale_cleanup_reports_a_failed_delete() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -2363,6 +2561,7 @@ mod tests {
 
     /// Make every inbox delete on this connection fail, after the transcript
     /// and metadata deletes have already run.
+    #[cfg(feature = "session-messages")]
     fn fail_inbox_deletes(backend: &SqliteSessionBackend) {
         backend
             .conn
@@ -2376,6 +2575,7 @@ mod tests {
 
     /// The recipient's transcript, metadata and both inbox rows are all still
     /// present, so a failed removal rolled back as one unit.
+    #[cfg(feature = "session-messages")]
     fn assert_target_session_intact(backend: &SqliteSessionBackend) {
         let conn = backend.conn.lock();
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
@@ -2397,6 +2597,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn a_failed_inbox_delete_rolls_back_delete_session() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -2407,6 +2608,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn a_failed_inbox_delete_rolls_back_owned_delete() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -2421,6 +2623,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn a_failed_inbox_delete_rolls_back_stale_cleanup() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -2440,12 +2643,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "session-messages")]
     fn deleting_a_session_drops_its_pending_messages() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
         backend.append("target", &ChatMessage::user("hi")).unwrap();
         backend
-            .store_session_message(&peer_message("d1", "target", "pending"))
+            .store_session_message(&peer_message(&backend, "d1", "target", "pending"))
             .unwrap();
         assert!(backend.delete_session("target").unwrap());
         backend
@@ -2456,6 +2660,253 @@ mod tests {
                 .next_pending_session_message("target")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "session-messages"))]
+    fn default_build_has_no_session_inbox() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let inbox_exists: bool = backend
+            .conn
+            .lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'session_messages')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!inbox_exists);
+        assert_eq!(
+            backend
+                .next_pending_session_message("target")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "session-messages")]
+    fn bound_message_roundtrips_and_admits_once() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("target", &ChatMessage::user("hi")).unwrap();
+        let message = peer_message(&backend, "bound", "target", "hello");
+        backend.store_session_message(&message).unwrap();
+        let pending = backend
+            .next_pending_session_message("target")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending, message);
+        assert!(
+            backend
+                .mark_session_message_admitted_authorized(&pending, &|_| Ok(Box::new(())))
+                .unwrap()
+        );
+        assert!(
+            !backend
+                .mark_session_message_admitted_authorized(&pending, &|_| Ok(Box::new(())))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "session-messages")]
+    fn legacy_inbox_migrates_without_granting_unbound_mail_admission() {
+        let tmp = TempDir::new().unwrap();
+        {
+            let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+            backend.append("target", &ChatMessage::user("hi")).unwrap();
+            let message = peer_message(&backend, "legacy", "target", "old mail");
+            let conn = backend.conn.lock();
+            conn.execute_batch(
+                "DROP TABLE session_messages;
+                 CREATE TABLE session_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    delivery_id TEXT NOT NULL UNIQUE,
+                    source_session_key TEXT NOT NULL,
+                    target_session_key TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    accepted_at TEXT NOT NULL,
+                    source_agent_alias TEXT,
+                    target_agent_alias TEXT,
+                    admitted_at TEXT
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_messages (delivery_id, source_session_key, target_session_key,
+                 body, accepted_at, source_agent_alias, target_agent_alias)
+                 VALUES ('legacy', 'source_session', 'target', 'old mail', ?1, 'agent', 'agent')",
+                params![message.accepted_at.to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let pending = backend
+            .next_pending_session_message("target")
+            .unwrap()
+            .unwrap();
+        assert!(pending.binding.is_none());
+        assert_eq!(
+            backend
+                .mark_session_message_admitted_authorized(&pending, &|_| Ok(Box::new(())))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "session-messages")]
+    fn message_binding_rejects_ownership_change_before_enqueue() {
+        for key in ["source_session", "target"] {
+            let tmp = TempDir::new().unwrap();
+            let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+            backend.append("target", &ChatMessage::user("hi")).unwrap();
+            let message = peer_message(&backend, "bound", "target", "hello");
+            backend
+                .set_session_principal(key, "user:new-owner")
+                .unwrap();
+            assert_eq!(
+                backend.store_session_message(&message).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert!(
+                backend
+                    .next_pending_session_message("target")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "session-messages")]
+    fn message_binding_rechecks_ownership_and_incarnation_at_admission() {
+        for (key, change) in [
+            ("source_session", "owner"),
+            ("target", "owner"),
+            ("source_session", "alias"),
+            ("target", "alias"),
+            ("source_session", "created_at"),
+            ("target", "created_at"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+            backend.append("target", &ChatMessage::user("hi")).unwrap();
+            let message = peer_message(&backend, "bound", "target", "hello");
+            backend.store_session_message(&message).unwrap();
+            match change {
+                "owner" => backend
+                    .set_session_principal(key, "user:new-owner")
+                    .unwrap(),
+                "alias" => backend.set_session_agent_alias(key, "new-agent").unwrap(),
+                "created_at" => {
+                    backend
+                        .conn
+                        .lock()
+                        .execute(
+                            "UPDATE session_metadata SET created_at = ?1 WHERE session_key = ?2",
+                            params![(Utc::now() + Duration::seconds(1)).to_rfc3339(), key],
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                backend
+                    .mark_session_message_admitted_authorized(&message, &|_| Ok(Box::new(())))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{key}: {change}"
+            );
+            assert_eq!(
+                backend
+                    .next_pending_session_message("target")
+                    .unwrap()
+                    .unwrap(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "session-messages")]
+    fn live_message_authorization_refusal_prevents_enqueue_and_admission() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .set_session_principal("source_session", "user:alice")
+            .unwrap();
+        backend
+            .set_session_principal("target", "user:alice")
+            .unwrap();
+        let message = peer_message(&backend, "bound", "target", "hello");
+        let refuse = |owner: Option<&str>| -> std::io::Result<Box<dyn crate::session_backend::SessionEffectGuard>> {
+            assert_eq!(owner, Some("user:alice"));
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "live permission revoked"))
+        };
+        assert_eq!(
+            backend
+                .store_session_message_authorized(&message, &refuse)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            backend
+                .next_pending_session_message("target")
+                .unwrap()
+                .is_none()
+        );
+        backend.store_session_message(&message).unwrap();
+        assert_eq!(
+            backend
+                .mark_session_message_admitted_authorized(&message, &refuse)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            backend
+                .next_pending_session_message("target")
+                .unwrap()
+                .unwrap(),
+            message
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "session-messages")]
+    fn message_admission_write_failure_is_reported_and_remains_pending() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("target", &ChatMessage::user("hi")).unwrap();
+        let message = peer_message(&backend, "bound", "target", "hello");
+        backend.store_session_message(&message).unwrap();
+        backend
+            .conn
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_inbox_admit BEFORE UPDATE ON session_messages \
+             BEGIN SELECT RAISE(ABORT, 'injected admission write failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            backend
+                .mark_session_message_admitted_authorized(&message, &|_| Ok(Box::new(())))
+                .is_err()
+        );
+        assert_eq!(
+            backend
+                .next_pending_session_message("target")
+                .unwrap()
+                .unwrap(),
+            message
         );
     }
 

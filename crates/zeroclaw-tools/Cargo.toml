@@ -73,6 +73,7 @@ libc = "0.2"
 
 [features]
 default = []
+session-messages = ["zeroclaw-infra/session-messages"]
 browser-native = ["tools-external", "dep:fantoccini"]
 tools-external = ["zeroclaw-config/tools-external"]
 probe = ["dep:probe-rs"]

@@ -140,9 +140,11 @@ pub use zeroclaw_tools::screenshot::ScreenshotTool;
 pub use zeroclaw_tools::send_via::{
     AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
 };
+#[cfg(feature = "session-messages")]
+pub use zeroclaw_tools::sessions::SessionsMessageTool;
 pub use zeroclaw_tools::sessions::{
     AcpSessionReadView, SessionDeleteTool, SessionResetTool, SessionsCurrentTool,
-    SessionsHistoryTool, SessionsListTool, SessionsMessageTool, SessionsSendTool,
+    SessionsHistoryTool, SessionsListTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::text_browser::TextBrowserTool;
@@ -3075,6 +3077,7 @@ fn all_tools_with_runtime_on_thread(
         "sessions_list",
         "sessions_history",
         "sessions_send",
+        #[cfg(feature = "session-messages")]
         "sessions_message",
     ]
     .iter()
@@ -3083,6 +3086,7 @@ fn all_tools_with_runtime_on_thread(
         && let Ok(backend) =
             zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
     {
+        #[cfg(feature = "session-messages")]
         register_tool!(
             "sessions_message",
             Arc::new(SessionsMessageTool::new(
@@ -8639,6 +8643,17 @@ permissions = ["http_client"]
             .iter()
             .map(|tool| tool.name().to_string())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn session_message_registration_follows_feature() {
+        let tmp = TempDir::new().unwrap();
+        let registered = maximal_registry_names(&tmp).await;
+        assert_eq!(
+            registered.contains("sessions_message"),
+            cfg!(feature = "session-messages"),
+            "session messaging registration must match the compiled feature",
+        );
     }
 
     #[tokio::test]

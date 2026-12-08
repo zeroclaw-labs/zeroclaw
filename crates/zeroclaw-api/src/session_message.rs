@@ -11,6 +11,18 @@ use std::fmt;
 /// Maximum UTF-8 byte length for message body (32 KiB).
 pub const MAX_MESSAGE_BODY_BYTES: usize = 32 * 1024;
 
+/// The session identities authorized when a message was enqueued.
+///
+/// This is historical provenance, not cached permission: delivery must resolve
+/// both sessions and live authorization again before consuming the body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionMessageBinding {
+    pub source_owner: Option<String>,
+    pub target_owner: Option<String>,
+    pub source_created_at: DateTime<Utc>,
+    pub target_created_at: DateTime<Utc>,
+}
+
 /// A durable peer-to-peer session message event.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionMessage {
@@ -28,6 +40,9 @@ pub struct SessionMessage {
     pub source_agent_alias: Option<String>,
     /// Target agent alias for authorization.
     pub target_agent_alias: Option<String>,
+    /// Enqueue-time identity. Legacy envelopes without it are not deliverable.
+    #[serde(default)]
+    pub binding: Option<SessionMessageBinding>,
     /// Whether the receiver has admitted this message for processing.
     pub admitted: bool,
     /// When the receiver admitted this message (if admitted).
@@ -52,9 +67,15 @@ impl SessionMessage {
             accepted_at: Utc::now(),
             source_agent_alias,
             target_agent_alias,
+            binding: None,
             admitted: false,
             admitted_at: None,
         }
+    }
+
+    pub fn with_binding(mut self, binding: SessionMessageBinding) -> Self {
+        self.binding = Some(binding);
+        self
     }
 
     /// Mark this message as admitted by the receiver.

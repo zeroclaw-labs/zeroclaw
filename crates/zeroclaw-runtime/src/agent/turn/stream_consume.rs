@@ -110,6 +110,8 @@ pub(crate) async fn consume_provider_streaming_response(
         draft_reasoning,
         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
         guard_tools,
+        #[cfg(feature = "session-messages")]
+        false,
     )
     .await
 }
@@ -130,7 +132,15 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     draft_reasoning: StreamReasoningMode,
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
+    #[cfg(feature = "session-messages")] mail_attached: bool,
 ) -> Result<StreamedChatOutcome> {
+    #[cfg(feature = "session-messages")]
+    if mail_attached {
+        if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
+            return Err(super::outcome::ToolLoopCancelled.into());
+        }
+        crate::rpc::dispatch::session_mail::admit()?;
+    }
     let request_tools = request.tools;
     let mut provider_stream = ProviderDispatch::from_ref(model_provider)
         .stream_chat_with_tool_round_policy(
@@ -140,6 +150,26 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
             zeroclaw_providers::traits::StreamOptions::new(true),
             policy,
         );
+    // A committed mail receipt must be followed by provider first-poll, not
+    // by a cancellation select that can discard an entirely unpolled stream.
+    #[cfg(feature = "session-messages")]
+    let mut first_chunk = if mail_attached {
+        match std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(futures_util::Stream::poll_next(
+                provider_stream.as_mut(),
+                cx,
+            ))
+        })
+        .await
+        {
+            std::task::Poll::Ready(chunk) => Some(chunk),
+            std::task::Poll::Pending => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "session-messages"))]
+    let mut first_chunk = None;
     let mut outcome = StreamedChatOutcome::default();
     let mut delta_sender = on_delta;
     let mut think_stripper = StreamThinkTagStripper::default();
@@ -198,7 +228,9 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     }
 
     loop {
-        let next_chunk = if let Some(token) = cancellation_token {
+        let next_chunk = if let Some(chunk) = first_chunk.take() {
+            chunk
+        } else if let Some(token) = cancellation_token {
             tokio::select! {
                 () = token.cancelled() => {
                     // Cancel after visible streamed text: persist-worthy,
