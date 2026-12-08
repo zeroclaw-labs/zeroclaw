@@ -14,7 +14,7 @@ use zeroclaw_api::channel::{
     GateChoiceEmphasis, SendMessage,
 };
 use zeroclaw_api::media::{
-    MarkerKind, MediaAttachment, RenderedMarker, provider_loadable_image_mime_for,
+    AttachmentKind, AttachmentReference, MediaAttachment, provider_loadable_image_mime_for,
 };
 use zeroclaw_runtime::i18n;
 
@@ -119,7 +119,7 @@ pub struct DiscordChannel {
     multi_message_thread_ts: Mutex<HashMap<String, Option<String>>>,
     /// Stall-watchdog timeout in seconds (0 = disabled).
     stall_timeout_secs: u64,
-    pending_approvals: Arc<AsyncMutex<HashMap<String, crate::util::PendingApproval>>>,
+    pending_approvals: Arc<AsyncMutex<HashMap<String, crate::approval::PendingApproval>>>,
     /// Seconds to wait for an operator reply to a `request_approval` prompt
     /// before treating the silence as a deny. Default 300.
     approval_timeout_secs: u64,
@@ -790,7 +790,7 @@ impl DiscordChannel {
 
     async fn take_authorized_component(
         components: &parking_lot::Mutex<pending::PendingComponents>,
-        approvals: &AsyncMutex<HashMap<String, crate::util::PendingApproval>>,
+        approvals: &AsyncMutex<HashMap<String, crate::approval::PendingApproval>>,
         custom_id: &str,
         destination: &str,
     ) -> Option<ComponentIntent> {
@@ -799,8 +799,14 @@ impl DiscordChannel {
         // Checking and consuming the intent stays atomic for every component kind.
         let approvals = approvals.lock().await;
         components.lock().take_if(custom_id, |intent| match intent {
-            ComponentIntent::Approval { token, .. } => approvals.get(token).is_none_or(|pending| {
-                !destination.is_empty() && pending.destination == destination
+            ComponentIntent::Approval {
+                token,
+                registration_id,
+                ..
+            } => approvals.get(token).is_none_or(|pending| {
+                pending.registration_id == *registration_id
+                    && !destination.is_empty()
+                    && pending.destination == destination
             }),
             _ => true,
         })
@@ -817,18 +823,25 @@ impl DiscordChannel {
         responder: &str,
         responder_is_bot: bool,
         destination: &str,
-    ) -> Option<crate::util::PendingApprovalResolution> {
-        let (token, response) = crate::util::parse_approval_reply(content)?;
-        Some(
-            crate::util::resolve_pending_approval(
+    ) -> anyhow::Result<Option<crate::approval::PendingApprovalResolution>> {
+        let Some((token, response)) = crate::util::parse_approval_reply(content) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            crate::approval::resolve_pending_approval(
                 &self.pending_approvals,
-                &token,
-                response,
-                !responder_is_bot && self.is_user_allowed(responder),
-                &Self::canonical_approval_destination(destination),
+                crate::approval::PendingApprovalReply {
+                    token: &token,
+                    registration_id: None,
+                    response,
+                    actor: crate::approval::reply_actor(self, responder),
+                    destination: &Self::canonical_approval_destination(destination),
+                },
+                || !responder_is_bot && self.is_user_allowed(responder),
             )
-            .await,
-        )
+            .await?
+            .0,
+        ))
     }
 
     fn bot_user_id_from_token(token: &str) -> Option<String> {
@@ -892,8 +905,9 @@ impl DiscordChannel {
         channel_id: &str,
         token: &str,
         request: &ChannelApprovalRequest,
+        registration_id: uuid::Uuid,
     ) -> anyhow::Result<()> {
-        let (row, bindings) = approval::build_approval_row(token);
+        let (row, bindings) = approval::build_approval_row(&registration_id.to_string());
         // Register every button's intent first. Single-use is enforced by the
         // registry's `take`; the per-click `interaction_gate` is enforced by the
         // type-3 dispatch before any `take`.
@@ -905,6 +919,7 @@ impl DiscordChannel {
                         wire,
                         ComponentIntent::Approval {
                             token: token.to_string(),
+                            registration_id,
                             decision: *decision,
                         },
                     );
@@ -1353,9 +1368,11 @@ async fn process_attachments(
             // identify the marker just rendered above — record the target and
             // disposition so a later stage reads the verdict rather than
             // re-deciding it from the payload.
-            marker: (saved_locally || marker_kind == MarkerKind::Image).then(|| RenderedMarker {
-                target: marker_target.clone(),
-                kind: marker_kind,
+            marker: (saved_locally || marker_kind == AttachmentKind::Image).then(|| {
+                AttachmentReference {
+                    target: marker_target.clone(),
+                    kind: marker_kind,
+                }
             }),
         });
     }
@@ -1450,35 +1467,40 @@ fn is_discord_audio_attachment(content_type: &str, filename: &str) -> bool {
 /// `process_attachments` so the dispatch can be unit-tested without a live HTTP
 /// download.
 ///
-/// An `image/*` content type is only an [`MarkerKind::Image`] when the provider
+/// An `image/*` content type is only an [`AttachmentKind::Image`] when the provider
 /// loader would actually accept the format; the same HEIC/TIFF/SVG/BMP the
 /// Telegram path keeps out of `[IMAGE:]` markers render as documents here too,
 /// so the shared pipeline never reclassifies them into an `[IMAGE:data:...]`
 /// copy the provider rejects.
-fn marker_kind_for(content_type: &str, file_name: &str, data: &[u8], is_audio: bool) -> MarkerKind {
+fn marker_kind_for(
+    content_type: &str,
+    file_name: &str,
+    data: &[u8],
+    is_audio: bool,
+) -> AttachmentKind {
     if content_type.starts_with("image/") {
         if provider_loadable_image_mime_for(file_name, data).is_some() {
-            MarkerKind::Image
+            AttachmentKind::Image
         } else {
-            MarkerKind::Document
+            AttachmentKind::Document
         }
     } else if is_audio {
-        MarkerKind::Audio
+        AttachmentKind::Audio
     } else if content_type.starts_with("video/") {
-        MarkerKind::Video
+        AttachmentKind::Video
     } else {
-        MarkerKind::Document
+        AttachmentKind::Document
     }
 }
 
 /// The uppercase `[KIND:target]` label Discord renders for a disposition. The
-/// label format is Discord's own; `MarkerKind` stays channel-agnostic.
-fn discord_marker_label(kind: MarkerKind) -> &'static str {
+/// label format is Discord's own; `AttachmentKind` stays channel-agnostic.
+fn discord_marker_label(kind: AttachmentKind) -> &'static str {
     match kind {
-        MarkerKind::Image => "IMAGE",
-        MarkerKind::Audio => "AUDIO",
-        MarkerKind::Video => "VIDEO",
-        MarkerKind::Document => "DOCUMENT",
+        AttachmentKind::Image => "IMAGE",
+        AttachmentKind::Audio => "AUDIO",
+        AttachmentKind::Video => "VIDEO",
+        AttachmentKind::Document => "DOCUMENT",
     }
 }
 
@@ -2688,6 +2710,7 @@ impl Channel for DiscordChannel {
                                     let thread_channels = Arc::clone(&self.thread_channels);
                                     let pending = Arc::clone(&self.pending_interactions);
                                     let pending_components = Arc::clone(&self.pending_components);
+                                                        let approval_peers = Arc::clone(&self.peer_resolver);
                                     let pending_approvals = Arc::clone(&self.pending_approvals);
                                     let alias = self.alias.clone();
                                     let tx = tx.clone();
@@ -2953,20 +2976,37 @@ impl Channel for DiscordChannel {
                                             &interaction_channel,
                                         ).await;
                                         let prompt = match intent {
-                                            Some(ComponentIntent::Approval { token, decision }) => {
-                                                let resolution = crate::util::resolve_pending_approval(
+                                            Some(ComponentIntent::Approval { token, registration_id, decision }) => {
+                                                let resolution = match crate::approval::resolve_pending_approval(
                                                     &pending_approvals,
-                                                    &token,
-                                                    decision.response(),
-                                                    true,
-                                                    &Self::canonical_approval_destination(
-                                                        &interaction_channel,
+                                                    crate::approval::PendingApprovalReply {
+                                                        token: &token,
+                                                        registration_id: Some(registration_id),
+                                                        response: decision.response(),
+                                                        actor: zeroclaw_api::session_events::EventActor::ChannelResponder {
+                                                            channel: format!("discord.{alias}"),
+                                                            responder_id: user_id.clone(),
+                                                        },
+                                                        destination: &Self::canonical_approval_destination(&interaction_channel),
+                                                    },
+                                                    || crate::allowlist::is_user_allowed(
+                                                        &(approval_peers)(), &user_id, crate::allowlist::Match::Sensitive,
                                                     ),
-                                                )
-                                                .await;
+                                                ).await {
+                                                    Ok((resolution, _)) => resolution,
+                                                    Err(error) => {
+                                                        ::zeroclaw_log::record!(ERROR,
+                                                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                                                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                                                .with_attrs(serde_json::json!({"error":format!("{error:#}")})),
+                                                            "Discord approval capture failed"
+                                                        );
+                                                        return;
+                                                    }
+                                                };
                                                 let key = if matches!(
                                                     resolution,
-                                                    crate::util::PendingApprovalResolution::Resolved
+                                                                        crate::approval::PendingApprovalResolution::Resolved
                                                 ) {
                                                     "channel-discord-approval-recorded"
                                                 } else {
@@ -3372,10 +3412,10 @@ impl Channel for DiscordChannel {
                     // Intercept approval replies before forwarding to the agent.
                     if let Some(resolution) = self
                         .resolve_approval_reply(&final_content, author_id, author_is_bot, &channel_id)
-                        .await
+                                            .await?
                         && !matches!(
                             resolution,
-                            crate::util::PendingApprovalResolution::NotFound
+                                                crate::approval::PendingApprovalResolution::NotFound
                         )
                     {
                         continue;
@@ -4045,33 +4085,39 @@ impl Channel for DiscordChannel {
         }
         let token = crate::util::new_approval_token();
 
-        let (tx, rx) = oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let (tx, mut rx) = oneshot::channel();
+        let mut guard = crate::approval::PendingApprovalGuard::register(
+            Arc::clone(&self.pending_approvals),
             token.clone(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: Self::canonical_approval_destination(recipient),
                 tool_name: request.tool_name.clone(),
             },
-        );
-        let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
-            token.clone(),
-        );
+        )
+        .await?;
 
         // Strip thread suffix — approval message goes to the channel root.
         let channel_id = recipient.split(':').next().unwrap_or(recipient);
 
-        let emitted = if self.slash_commands {
-            self.send_buttoned_approval(channel_id, &token, request)
-                .await
-        } else {
-            self.send_plaintext_approval(channel_id, &token, request)
-                .await
+        let send_prompt = async {
+            if self.slash_commands {
+                self.send_buttoned_approval(channel_id, &token, request, guard.registration_id())
+                    .await
+            } else {
+                self.send_plaintext_approval(channel_id, &token, request)
+                    .await
+            }
         };
-        if let Err(err) = emitted {
-            guard.remove().await;
-            return Err(err);
+        match zeroclaw_kernel::approval_gate::await_approval_prompt_send(send_prompt, &mut rx)
+            .await?
+        {
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(()) => {}
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
+            }
         }
 
         // Timeout → Deny, preserving the deny-by-default silence semantics. The
@@ -4082,7 +4128,7 @@ impl Channel for DiscordChannel {
             match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
                 Ok(Ok(resp)) => {
                     guard.disarm();
-                    zeroclaw_api::channel::AttributedApprovalResponse::operator(resp)
+                    resp?
                 }
                 Ok(Err(_)) => {
                     // Sender dropped: the gateway task went away without a click.
@@ -4544,7 +4590,7 @@ mod tests {
         assert_eq!(media.len(), 1, "one attachment in, one envelope out");
         assert_eq!(
             media[0].marker.as_ref().map(|m| m.kind),
-            Some(MarkerKind::Document),
+            Some(AttachmentKind::Document),
             "an unloadable image must be owned as a document, not an image"
         );
         assert!(
@@ -7255,27 +7301,27 @@ mod tests {
     fn marker_kind_for_classifies_each_mime_family() {
         assert_eq!(
             marker_kind_for("image/png", "photo.png", b"", false),
-            MarkerKind::Image
+            AttachmentKind::Image
         );
         assert_eq!(
             marker_kind_for("image/jpeg", "photo.jpg", b"", false),
-            MarkerKind::Image
+            AttachmentKind::Image
         );
         assert_eq!(
             marker_kind_for("video/mp4", "clip.mp4", b"", false),
-            MarkerKind::Video
+            AttachmentKind::Video
         );
         assert_eq!(
             marker_kind_for("application/pdf", "doc.pdf", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
         assert_eq!(
             marker_kind_for("application/zip", "archive.zip", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
         assert_eq!(
             marker_kind_for("", "blob", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
     }
 
@@ -7286,11 +7332,11 @@ mod tests {
         // rather than an image the shared pipeline would try to re-inline.
         assert_eq!(
             marker_kind_for("image/heic", "photo.heic", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
         assert_eq!(
             marker_kind_for("image/tiff", "scan.tiff", b"", false),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
         // A recognized-but-rejected extension wins over the payload: BMP bytes
         // that carry a PNG magic prefix stay a document, matching the loader's
@@ -7303,7 +7349,7 @@ mod tests {
                 &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
                 false
             ),
-            MarkerKind::Document
+            AttachmentKind::Document
         );
     }
 
@@ -7318,7 +7364,7 @@ mod tests {
                 &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
                 false
             ),
-            MarkerKind::Image
+            AttachmentKind::Image
         );
     }
 
@@ -7328,11 +7374,11 @@ mod tests {
         // as AUDIO, matching the unified inbound pipeline.
         assert_eq!(
             marker_kind_for("", "clip.ogg", b"", true),
-            MarkerKind::Audio
+            AttachmentKind::Audio
         );
         assert_eq!(
             marker_kind_for("application/octet-stream", "clip.ogg", b"", true),
-            MarkerKind::Audio
+            AttachmentKind::Audio
         );
     }
 
@@ -7343,7 +7389,7 @@ mod tests {
         // image bytes through the MediaAttachment path.
         assert_eq!(
             marker_kind_for("image/png", "photo.png", b"", true),
-            MarkerKind::Image
+            AttachmentKind::Image
         );
     }
 
@@ -7965,22 +8011,38 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
+                registration_id: uuid::Uuid::from_u128(1),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
             },
         );
-        let resolution = crate::util::resolve_pending_approval(
+        let resolution = crate::approval::resolve_pending_approval(
             &ch.pending_approvals,
-            "abc123",
-            ChannelApprovalResponse::Deny,
-            true,
-            "c1",
+            crate::approval::PendingApprovalReply {
+                token: "abc123",
+                registration_id: None,
+                response: ChannelApprovalResponse::Deny,
+                actor: zeroclaw_api::session_events::EventActor::System {
+                    component: "fixture_approval".into(),
+                },
+                destination: "c1",
+            },
+            || true,
         )
-        .await;
-        assert_eq!(resolution, crate::util::PendingApprovalResolution::Resolved);
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Deny);
+        .await
+        .expect("resolve")
+        .0;
+        assert_eq!(
+            resolution,
+            crate::approval::PendingApprovalResolution::Resolved
+        );
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Deny
+        );
     }
 
     /// Compose the production component take and resolver after the ingress gate.
@@ -7989,7 +8051,7 @@ mod tests {
         user_id: &str,
         custom_id: &str,
         pending_components: &parking_lot::Mutex<pending::PendingComponents>,
-        pending_approvals: &AsyncMutex<HashMap<String, crate::util::PendingApproval>>,
+        pending_approvals: &AsyncMutex<HashMap<String, crate::approval::PendingApproval>>,
         destination: &str,
     ) -> bool {
         // Fail-closed authz BEFORE any take. DM-style (no guild/channel filter)
@@ -8005,16 +8067,31 @@ mod tests {
         )
         .await;
         match intent {
-            Some(ComponentIntent::Approval { token, decision }) => {
-                let resolution = crate::util::resolve_pending_approval(
+            Some(ComponentIntent::Approval {
+                token,
+                registration_id,
+                decision,
+            }) => {
+                let resolution = crate::approval::resolve_pending_approval(
                     pending_approvals,
-                    &token,
-                    decision.response(),
-                    true,
-                    destination,
+                    crate::approval::PendingApprovalReply {
+                        token: &token,
+                        registration_id: Some(registration_id),
+                        response: decision.response(),
+                        actor: zeroclaw_api::session_events::EventActor::System {
+                            component: "fixture_approval".into(),
+                        },
+                        destination,
+                    },
+                    || true,
                 )
-                .await;
-                matches!(resolution, crate::util::PendingApprovalResolution::Resolved)
+                .await
+                .expect("resolve")
+                .0;
+                matches!(
+                    resolution,
+                    crate::approval::PendingApprovalResolution::Resolved
+                )
             }
             _ => false,
         }
@@ -8032,6 +8109,7 @@ mod tests {
             wire.clone(),
             ComponentIntent::Approval {
                 token: token.to_string(),
+                registration_id: uuid::Uuid::from_u128(1),
                 decision,
             },
         );
@@ -8039,7 +8117,9 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         approvals.lock().await.insert(
             token.to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
+                registration_id: uuid::Uuid::from_u128(1),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8050,7 +8130,10 @@ mod tests {
             dispatch_approval_click(&[String::from("*")], "u1", &wire, &reg, &approvals, "c1")
                 .await;
         assert!(resolved, "authorized click resolves the oneshot");
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[tokio::test]
@@ -8065,6 +8148,7 @@ mod tests {
             wire.clone(),
             ComponentIntent::Approval {
                 token: token.to_string(),
+                registration_id: uuid::Uuid::from_u128(1),
                 decision,
             },
         );
@@ -8072,7 +8156,9 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         approvals.lock().await.insert(
             token.to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
+                registration_id: uuid::Uuid::from_u128(1),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8118,7 +8204,9 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         ch.pending_approvals.lock().await.insert(
             "tok123".to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
+                registration_id: uuid::Uuid::from_u128(1),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8127,34 +8215,42 @@ mod tests {
 
         assert_eq!(
             ch.resolve_approval_reply("tok123 yes", "intruder", false, "c1")
-                .await,
-            Some(crate::util::PendingApprovalResolution::Rejected)
+                .await
+                .unwrap(),
+            Some(crate::approval::PendingApprovalResolution::Rejected)
         );
         assert_eq!(
             ch.resolve_approval_reply("tok123 yes", "u1", false, "c2")
-                .await,
-            Some(crate::util::PendingApprovalResolution::Rejected)
+                .await
+                .unwrap(),
+            Some(crate::approval::PendingApprovalResolution::Rejected)
         );
         // An allowlisted peer bot may talk to the agent but must not answer
         // its approvals, even in the prompt's own destination.
         assert_eq!(
             ch.resolve_approval_reply("tok123 yes", "peer-bot", true, "c1")
-                .await,
-            Some(crate::util::PendingApprovalResolution::Rejected)
+                .await
+                .unwrap(),
+            Some(crate::approval::PendingApprovalResolution::Rejected)
         );
         assert!(ch.pending_approvals.lock().await.contains_key("tok123"));
         assert!(rx.try_recv().is_err());
 
         assert_eq!(
             ch.resolve_approval_reply("tok123 yes", "u1", false, "c1:thread")
-                .await,
-            Some(crate::util::PendingApprovalResolution::Resolved)
+                .await
+                .unwrap(),
+            Some(crate::approval::PendingApprovalResolution::Resolved)
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert_eq!(
             ch.resolve_approval_reply("tok123 no", "u1", false, "c1")
-                .await,
-            Some(crate::util::PendingApprovalResolution::NotFound)
+                .await
+                .unwrap(),
+            Some(crate::approval::PendingApprovalResolution::NotFound)
         );
     }
 
@@ -8207,6 +8303,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_approval_component_cannot_claim_successor_registration() {
+        let components = parking_lot::Mutex::new(pending::PendingComponents::default());
+        let approvals = AsyncMutex::new(HashMap::new());
+        let (tx, mut rx) = oneshot::channel();
+        let current = uuid::Uuid::new_v4();
+        approvals.lock().await.insert(
+            "reused".into(),
+            crate::approval::PendingApproval {
+                registration_id: current,
+                audit: None,
+                sender: tx,
+                destination: "c1".into(),
+                tool_name: "tool".into(),
+            },
+        );
+        for registration_id in [uuid::Uuid::new_v4(), current] {
+            let (id, decision) = approval::approval_button_binding(
+                &registration_id.to_string(),
+                approval::ApprovalDecision::AllowOnce,
+            );
+            let wire = id.encode().unwrap();
+            components.lock().register(
+                wire.clone(),
+                ComponentIntent::Approval {
+                    token: "reused".into(),
+                    registration_id,
+                    decision,
+                },
+            );
+            let intent =
+                DiscordChannel::take_authorized_component(&components, &approvals, &wire, "c1")
+                    .await;
+            assert_eq!(intent.is_some(), registration_id == current);
+            assert_eq!(approvals.lock().await["reused"].registration_id, current);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn registered_button_wrong_destination_preserves_component_until_right_click() {
         let token = "tok123";
         let (cid, decision) =
@@ -8217,6 +8355,7 @@ mod tests {
             wire.clone(),
             ComponentIntent::Approval {
                 token: token.to_string(),
+                registration_id: uuid::Uuid::from_u128(1),
                 decision,
             },
         );
@@ -8224,7 +8363,9 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         approvals.lock().await.insert(
             token.to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
+                registration_id: uuid::Uuid::from_u128(1),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8242,7 +8383,10 @@ mod tests {
             dispatch_approval_click(&[String::from("*")], "u1", &wire, &reg, &approvals, "c1",)
                 .await
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(reg.lock().take(&wire).is_none());
         assert!(
             !dispatch_approval_click(&[String::from("*")], "u1", &wire, &reg, &approvals, "c1",)
@@ -8262,6 +8406,7 @@ mod tests {
             wire.clone(),
             ComponentIntent::Approval {
                 token: token.to_string(),
+                registration_id: uuid::Uuid::from_u128(1),
                 decision,
             },
         );
@@ -8269,7 +8414,9 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         approvals.lock().await.insert(
             token.to_string(),
-            crate::util::PendingApproval {
+            crate::approval::PendingApproval {
+                registration_id: uuid::Uuid::from_u128(1),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8280,7 +8427,10 @@ mod tests {
             dispatch_approval_click(&[String::from("*")], "u1", &wire, &reg, &approvals, "c1",)
                 .await
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Deny);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Deny
+        );
         // The component entry is gone (single-use take), so a replay of the same
         // custom_id resolves nothing even from an authorized user.
         assert!(
@@ -8313,6 +8463,7 @@ mod tests {
                     cid.encode().unwrap(),
                     ComponentIntent::Approval {
                         token: token.to_string(),
+                        registration_id: uuid::Uuid::from_u128(1),
                         decision: *decision,
                     },
                 );
@@ -8324,6 +8475,7 @@ mod tests {
                 got,
                 Some(ComponentIntent::Approval {
                     token: token.to_string(),
+                    registration_id: uuid::Uuid::from_u128(1),
                     decision: *decision,
                 }),
                 "each button resolves to its server-bound decision"

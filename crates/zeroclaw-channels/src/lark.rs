@@ -711,7 +711,9 @@ async fn build_lark_file_upload_form(
 /// Used to (a) wake the awaiting future via `sender` and (b) re-render
 /// the card after the click so the buttons disappear.
 struct PendingApproval {
-    sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
+    registration_id: uuid::Uuid,
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
+    sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
     destination: String,
     /// `data.message_id` returned by the send-card POST. Empty string is a
     /// sentinel meaning "card was sent but message_id was missing from the
@@ -719,6 +721,12 @@ struct PendingApproval {
     message_id: String,
     tool_name: String,
     arguments_summary: String,
+}
+
+impl crate::approval::ApprovalRegistration for PendingApproval {
+    fn registration_id(&self) -> uuid::Uuid {
+        self.registration_id
+    }
 }
 
 #[derive(Clone)]
@@ -1022,12 +1030,23 @@ async fn handle_lark_http_event(
         .pointer("/header/event_type")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if state
+    match state
         .channel
         .handle_card_action_ingress(event_type, payload.get("event"))
         .await
     {
-        return (StatusCode::OK, "ok").into_response();
+        Ok(true) => return (StatusCode::OK, "ok").into_response(),
+        Ok(false) => {}
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(serde_json::json!({"error":format!("{error:#}")})),
+                "Lark approval capture failed"
+            );
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
 
     let messages = state.channel.parse_event_payload_async(&payload).await;
@@ -1589,7 +1608,7 @@ impl LarkChannel {
                     };
                     if self
                         .handle_card_action_ingress(&event.header.event_type, Some(&event.event))
-                        .await
+                        .await?
                     {
                         continue;
                     }
@@ -3185,23 +3204,23 @@ impl Channel for LarkChannel {
             &request.arguments_summary,
             request.position_counter(),
         );
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut guard = crate::approval::PendingApprovalGuard::register(
+            Arc::clone(&self.pending_approvals),
             approval_id.clone(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: recipient.to_string(),
                 message_id: String::new(),
                 tool_name: request.tool_name.clone(),
                 arguments_summary: request.arguments_summary.clone(),
             },
-        );
-        let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
-            approval_id.clone(),
-        );
+        )
+        .await?;
 
-        let send_result = async {
+        let send_prompt = async {
             let token = self.get_tenant_access_token().await?;
             let url = self.send_message_url(recipient);
             let body = serde_json::json!({
@@ -3244,22 +3263,23 @@ impl Channel for LarkChannel {
                     String::new()
                 });
             anyhow::Ok(message_id)
-        }
-        .await;
-
-        match send_result {
-            Ok(message_id) => {
-                if let Some(pending) = self.pending_approvals.lock().await.get_mut(&approval_id) {
+        };
+        match zeroclaw_kernel::approval_gate::await_approval_prompt_send(send_prompt, &mut rx)
+            .await?
+        {
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(message_id) => {
+                if let Some(pending) = self.pending_approvals.lock().await.get_mut(&approval_id)
+                    && pending.registration_id == guard.registration_id()
+                {
                     pending.message_id = message_id;
                 }
             }
-            Err(err) => {
-                guard.remove().await;
-                return Err(err);
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
             }
         }
 
-        Ok(Some(self.wait_for_decision(rx, &mut guard).await))
+        Ok(Some(self.wait_for_decision(rx, &mut guard).await?))
     }
 
     fn supports_draft_updates(&self) -> bool {
@@ -3527,30 +3547,30 @@ impl LarkChannel {
     /// deny, so the caller does not report an operator refusal nobody made.
     async fn wait_for_decision(
         &self,
-        rx: tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ChannelApprovalResponse>,
-        guard: &mut crate::util::PendingApprovalGuard<PendingApproval>,
-    ) -> zeroclaw_api::channel::AttributedApprovalResponse {
+        rx: tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult>,
+        guard: &mut crate::approval::PendingApprovalGuard<PendingApproval>,
+    ) -> anyhow::Result<zeroclaw_api::channel::AttributedApprovalResponse> {
         use zeroclaw_api::channel::{
             ApprovalSource, AttributedApprovalResponse, ChannelApprovalResponse,
         };
         match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
             Ok(Ok(response)) => {
                 guard.disarm();
-                AttributedApprovalResponse::operator(response)
+                response
             }
             Ok(Err(_)) => {
                 guard.remove().await;
-                AttributedApprovalResponse::from_runtime(
+                Ok(AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     ApprovalSource::Unreachable,
-                )
+                ))
             }
             Err(_) => {
                 guard.remove().await;
-                AttributedApprovalResponse::from_runtime(
+                Ok(AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     ApprovalSource::TimedOut,
-                )
+                ))
             }
         }
     }
@@ -3714,9 +3734,9 @@ impl LarkChannel {
         &self,
         event_type: &str,
         event_payload: Option<&serde_json::Value>,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         if event_type != "card.action.trigger" {
-            return false;
+            return Ok(false);
         }
         let Some(event_payload) = event_payload else {
             ::zeroclaw_log::record!(
@@ -3725,9 +3745,12 @@ impl LarkChannel {
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure),
                 "Lark card action ingress: missing event payload"
             );
-            return true;
+            return Ok(true);
         };
         if let Err(e) = self.handle_card_action_event(event_payload).await {
+            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                return Err(e);
+            }
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch)
@@ -3736,7 +3759,7 @@ impl LarkChannel {
                 "Lark card action ingress: callback rejected"
             );
         }
-        true
+        Ok(true)
     }
 
     async fn handle_card_action_event(
@@ -3815,6 +3838,14 @@ impl LarkChannel {
                         .with_attrs(::serde_json::json!({"decision_str": other})),
                     "Lark: unknown approval decision — rejecting the callback without resolving the approval"
                 );
+                self.record_pending_rejection(
+                    approval_id,
+                    "malformed_reply",
+                    serde_json::json!({"request_id":approval_id,"action":value,
+                        "operator":event_payload.get("operator"),
+                        "destination":event_payload.pointer("/context/open_chat_id")}),
+                )
+                .await?;
                 return Err(anyhow::Error::msg(
                     "card.action.trigger: unknown decision value",
                 ));
@@ -3830,69 +3861,126 @@ impl LarkChannel {
             .pointer("/context/open_chat_id")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        let pending = self
-            .take_pending_approval(approval_id, responder, destination)
-            .await;
-        let Some(pending) = pending else {
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({
-                        "approval_id": approval_id,
-                        "decision": format!("{decision:?}"),
-                    })),
-                "Lark: card action for unknown/expired approval_id"
-            );
-            return Ok(());
+        let reply = crate::approval::PendingApprovalReply {
+            token: approval_id,
+            registration_id: None,
+            response: decision.clone(),
+            actor: crate::approval::reply_actor(self, responder),
+            destination,
         };
-
-        ::zeroclaw_log::record!(
-            INFO,
+        let resolution =
+            if let Some(pending) = self.take_pending_approval(&reply, responder).await? {
+                let resolution = crate::approval::deliver_approval_reply(
+                    crate::approval::ApprovalReplySink {
+                        audit: pending.audit,
+                        sender: pending.sender,
+                    },
+                    reply,
+                    || !responder.is_empty() && self.is_user_allowed(responder),
+                )
+                .await?;
+                if resolution == crate::approval::PendingApprovalResolution::Resolved
+                    && !pending.message_id.is_empty()
+                {
+                    self.patch_approval_card_resolved(
+                        &pending.message_id,
+                        &pending.tool_name,
+                        &pending.arguments_summary,
+                        decision,
+                    )
+                    .await;
+                }
+                resolution
+            } else {
+                crate::approval::PendingApprovalResolution::NotFound
+            };
+        ::zeroclaw_log::record!(INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Receive)
-                .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                .with_attrs(::serde_json::json!({
-                    "approval_id": approval_id,
-                    "decision": format!("{decision:?}"),
-                    "message_id": pending.message_id,
-                    "has_message_id": !pending.message_id.is_empty(),
-                })),
-            "Lark: card action received"
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(serde_json::json!({"approval_id":approval_id,"resolution":format!("{resolution:?}")})),
+            "Lark approval callback processed"
         );
-
-        let _ = pending.sender.send(decision.clone());
-
-        if !pending.message_id.is_empty() {
-            self.patch_approval_card_resolved(
-                &pending.message_id,
-                &pending.tool_name,
-                &pending.arguments_summary,
-                decision,
-            )
-            .await;
-        }
-
         Ok(())
     }
 
     async fn take_pending_approval(
         &self,
-        approval_id: &str,
+        reply: &crate::approval::PendingApprovalReply<'_>,
         responder: &str,
-        destination: &str,
-    ) -> Option<PendingApproval> {
-        if responder.is_empty() || destination.is_empty() || !self.is_user_allowed(responder) {
-            return None;
+    ) -> anyhow::Result<Option<PendingApproval>> {
+        let allowed = !responder.is_empty() && self.is_user_allowed(responder);
+        let mut approvals = self.pending_approvals.lock().await;
+        let Some(entry) = approvals.get(reply.token) else {
+            return Ok(None);
+        };
+        if reply
+            .registration_id
+            .is_some_and(|id| id != entry.registration_id)
+        {
+            return Ok(None);
         }
+        if !allowed || reply.destination.is_empty() || entry.destination != reply.destination {
+            drop(approvals);
+            self.record_pending_rejection(
+                reply.token,
+                if allowed {
+                    "wrong_destination"
+                } else {
+                    "unauthorized_responder"
+                },
+                reply.rejection_evidence(),
+            )
+            .await?;
+            return Ok(None);
+        }
+        Ok(approvals.remove(reply.token))
+    }
 
-        let mut pending_approvals = self.pending_approvals.lock().await;
-        let destination_matches = pending_approvals
+    /// Keep a valid prompt available after a rejected callback. If observing
+    /// the rejection fails, fail only the waiter owning this registration.
+    async fn record_pending_rejection(
+        &self,
+        approval_id: &str,
+        classification: &str,
+        evidence: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let Some((registration, audit)) = self
+            .pending_approvals
+            .lock()
+            .await
             .get(approval_id)
-            .is_some_and(|pending| pending.destination == destination);
-        if !destination_matches {
-            return None;
+            .and_then(|entry| {
+                entry
+                    .audit
+                    .clone()
+                    .map(|audit| (entry.registration_id, audit))
+            })
+        else {
+            return Ok(());
+        };
+        if let Err(error) = audit
+            .record_approval_reply_rejected(classification.into(), evidence)
+            .await
+        {
+            let (handler_error, waiter_error) =
+                zeroclaw_api::session_events::capture::share_capture_failure(error);
+            let entry = {
+                let mut approvals = self.pending_approvals.lock().await;
+                if approvals
+                    .get(approval_id)
+                    .is_some_and(|entry| entry.registration_id == registration)
+                {
+                    approvals.remove(approval_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = entry {
+                let _ = entry.sender.send(Err(waiter_error));
+            }
+            return Err(handler_error);
         }
-        pending_approvals.remove(approval_id)
+        Ok(())
     }
 }
 
@@ -4303,6 +4391,263 @@ fn should_respond_in_group(
 mod tests {
     use super::*;
     use axum::{body::to_bytes, extract::State, http::StatusCode};
+
+    struct ApprovalAudit {
+        arrived: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        fail_reply: bool,
+        fail_rejection: bool,
+        replies: parking_lot::Mutex<
+            Vec<(
+                zeroclaw_api::session_events::EventActor,
+                zeroclaw_api::channel::ChannelApprovalResponse,
+            )>,
+        >,
+        rejections: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl zeroclaw_api::session_events::capture::PreparedToolPort for ApprovalAudit {
+        async fn verify_action(&self, _: &str, _: &serde_json::Value) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn request_approval(
+            &self,
+            _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn resolve_approval(
+            &self,
+            _: zeroclaw_api::channel::ChannelApprovalResponse,
+            _: &str,
+            _: Option<zeroclaw_api::session_events::EventId>,
+            _: serde_json::Value,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn start(
+            &self,
+        ) -> anyhow::Result<Arc<dyn zeroclaw_api::session_events::capture::ToolObservationPort>>
+        {
+            unreachable!()
+        }
+        async fn record_approval_reply(
+            &self,
+            actor: zeroclaw_api::session_events::EventActor,
+            response: zeroclaw_api::channel::ChannelApprovalResponse,
+            _: serde_json::Value,
+        ) -> anyhow::Result<zeroclaw_api::session_events::EventId> {
+            self.arrived.notify_one();
+            self.release.notified().await;
+            if self.fail_reply {
+                return Err(std::io::Error::other("reply_observation_failed").into());
+            }
+            self.replies.lock().push((actor, response));
+            Ok(zeroclaw_api::session_events::EventId::parse(
+                "fixture-recorded-reply",
+            )?)
+        }
+        async fn record_approval_reply_rejected(
+            &self,
+            classification: String,
+            _: serde_json::Value,
+        ) -> anyhow::Result<()> {
+            if self.fail_rejection {
+                return Err(std::io::Error::other("rejection_observation_failed").into());
+            }
+            self.rejections.lock().push(classification);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn http_card_reply_records_before_delivery_and_rechecks_current_peers() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+        use zeroclaw_api::session_events::EventActor;
+        for case in ["delivered", "revoked", "append_failed", "receiver_closed"] {
+            let peers = Arc::new(parking_lot::RwLock::new(vec!["ou_testuser123".to_string()]));
+            let live_peers = peers.clone();
+            let mut channel = make_channel();
+            channel.peer_resolver = Arc::new(move || live_peers.read().clone());
+            let channel = Arc::new(channel);
+            let audit = Arc::new(ApprovalAudit {
+                arrived: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail_reply: case == "append_failed",
+                fail_rejection: false,
+                replies: parking_lot::Mutex::new(Vec::new()),
+                rejections: parking_lot::Mutex::new(Vec::new()),
+            });
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut rx = Some(rx);
+            channel.pending_approvals.lock().await.insert(
+                "fixture-approval".into(),
+                PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: Some(audit.clone()),
+                    sender: tx,
+                    destination: "oc_origin".into(),
+                    message_id: String::new(),
+                    tool_name: "tool".into(),
+                    arguments_summary: String::new(),
+                },
+            );
+            let event = serde_json::json!({
+                "header": {"event_type":"card.action.trigger", "token":"test_verification_token"},
+                "event": {
+                    "action": {"value": {"approval_id":"fixture-approval", "decision":"always"}},
+                    "context": {"open_chat_id":"oc_origin"}, "operator": {"open_id":"ou_testuser123"},
+                },
+            });
+            let (messages, mut inbound) = tokio::sync::mpsc::channel(1);
+            let callback = handle_lark_http_event(
+                State(LarkHttpAppState {
+                    verification_token: "test_verification_token".into(),
+                    channel: channel.clone(),
+                    tx: messages,
+                }),
+                axum::http::HeaderMap::new(),
+                axum::body::Bytes::from(serde_json::to_vec(&event).unwrap()),
+            );
+            tokio::pin!(callback);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    _ = &mut callback => panic!("HTTP callback completed before persistence"),
+                    _ = audit.arrived.notified() => {}
+                }
+            })
+            .await
+            .expect("append reached");
+            assert!(matches!(
+                rx.as_mut().unwrap().try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            if case == "revoked" {
+                peers.write().clear();
+            }
+            if case == "receiver_closed" {
+                drop(rx.take());
+            }
+            audit.release.notify_one();
+            let response = tokio::time::timeout(Duration::from_secs(5), callback)
+                .await
+                .expect("HTTP callback completes");
+            if case == "append_failed" {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let error = rx.take().unwrap().await.unwrap().unwrap_err();
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &error
+                ));
+                assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+                assert!(audit.replies.lock().is_empty());
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                if case == "revoked" {
+                    assert!(rx.take().unwrap().await.is_err());
+                    assert_eq!(*audit.rejections.lock(), vec!["unauthorized_responder"]);
+                } else if case == "receiver_closed" {
+                    assert_eq!(*audit.rejections.lock(), vec!["receiver_closed"]);
+                } else {
+                    let reply = rx.take().unwrap().await.unwrap().unwrap();
+                    assert_eq!(reply.response, ChannelApprovalResponse::AlwaysApprove);
+                    assert_eq!(
+                        reply.reply_event_id.as_ref().map(|id| id.as_str()),
+                        Some("fixture-recorded-reply")
+                    );
+                }
+                assert_eq!(
+                    *audit.replies.lock(),
+                    vec![(
+                        EventActor::ChannelResponder {
+                            channel: "lark.lark_test_alias".into(),
+                            responder_id: "ou_testuser123".into(),
+                        },
+                        ChannelApprovalResponse::AlwaysApprove
+                    )]
+                );
+            }
+            assert!(channel.pending_approvals.lock().await.is_empty());
+            assert!(
+                inbound.try_recv().is_err(),
+                "card callbacks never become agent messages"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_rejection_capture_failure_is_not_acknowledged_as_success() {
+        for case in ["unauthorized", "wrong_destination", "malformed", "closed"] {
+            let channel = Arc::new(make_channel());
+            let audit = Arc::new(ApprovalAudit {
+                arrived: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail_reply: false,
+                fail_rejection: true,
+                replies: parking_lot::Mutex::new(Vec::new()),
+                rejections: parking_lot::Mutex::new(Vec::new()),
+            });
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut rx = Some(rx);
+            if case == "closed" {
+                drop(rx.take());
+            }
+            channel.pending_approvals.lock().await.insert(
+                "fixture-approval".into(),
+                PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: Some(audit.clone()),
+                    sender: tx,
+                    destination: "oc_origin".into(),
+                    message_id: String::new(),
+                    tool_name: "tool".into(),
+                    arguments_summary: String::new(),
+                },
+            );
+            let event = serde_json::json!({
+                "header": {"event_type":"card.action.trigger", "token":"test_verification_token"},
+                "event": {
+                    "action": {"value": {"approval_id":"fixture-approval", "decision":if case == "malformed" {"bogus"} else {"approve"}}},
+                    "context": {"open_chat_id":if case == "wrong_destination" {"oc_other"} else {"oc_origin"}},
+                    "operator": {"open_id":if case == "unauthorized" {"ou_other"} else {"ou_testuser123"}},
+                },
+            });
+            let (messages, mut inbound) = tokio::sync::mpsc::channel(1);
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                handle_lark_http_event(
+                    State(LarkHttpAppState {
+                        verification_token: "test_verification_token".into(),
+                        channel: channel.clone(),
+                        tx: messages,
+                    }),
+                    axum::http::HeaderMap::new(),
+                    axum::body::Bytes::from(serde_json::to_vec(&event).unwrap()),
+                ),
+            )
+            .await
+            .expect("HTTP callback completes");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            if let Some(rx) = rx {
+                let error = tokio::time::timeout(Duration::from_secs(5), rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err();
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &error
+                ));
+                assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+            }
+            assert!(channel.pending_approvals.lock().await.is_empty());
+            assert!(audit.replies.lock().is_empty());
+            assert!(inbound.try_recv().is_err());
+        }
+    }
 
     fn with_bot_open_id(ch: LarkChannel, bot_open_id: &str) -> LarkChannel {
         ch.set_resolved_bot_open_id(Some(bot_open_id.to_string()));
@@ -6496,6 +6841,8 @@ mod tests {
             ch.pending_approvals.lock().await.insert(
                 approval_id.to_string(),
                 PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: tx,
                     destination: event
                         .pointer("/context/open_chat_id")
@@ -6515,7 +6862,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("receive {name} decision timed out"))
                 .unwrap_or_else(|e| panic!("receive {name} decision: {e}"));
-            assert_eq!(result, expected, "fixture {name}");
+            assert_eq!(result.unwrap().response, expected, "fixture {name}");
         }
     }
 
@@ -6532,6 +6879,8 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "oc_test_chat".to_string(),
                 message_id: String::new(),
@@ -6554,7 +6903,7 @@ mod tests {
         ch.handle_card_action_event(&event)
             .await
             .expect("handler ok");
-        let result = rx.await.expect("oneshot delivered");
+        let result = rx.await.expect("oneshot delivered").unwrap().response;
         assert_eq!(result, ChannelApprovalResponse::AlwaysApprove);
     }
 
@@ -6571,6 +6920,8 @@ mod tests {
             approvals.insert(
                 "AUTH0001".to_string(),
                 PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: approved_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6581,6 +6932,8 @@ mod tests {
             approvals.insert(
                 "WRONG001".to_string(),
                 PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: wrong_chat_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6591,6 +6944,8 @@ mod tests {
             approvals.insert(
                 "OTHER001".to_string(),
                 PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                     sender: unauthorized_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6634,7 +6989,8 @@ mod tests {
                 .expect("outer card-action event type");
             assert!(
                 ch.handle_card_action_ingress(event_type, envelope.get("event"))
-                    .await,
+                    .await
+                    .unwrap(),
                 "card-action envelopes must be consumed before ordinary message dispatch"
             );
             assert!(
@@ -6647,7 +7003,9 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), approved_rx)
                 .await
                 .expect("authorized callback should resolve")
-                .expect("approval sender should stay open"),
+                .expect("approval sender should stay open")
+                .expect("approval observation should succeed")
+                .response,
             ChannelApprovalResponse::Approve
         );
         let approvals = ch.pending_approvals.lock().await;
@@ -6739,6 +7097,8 @@ mod tests {
                 approvals.insert(
                     approval_id.to_string(),
                     PendingApproval {
+                        registration_id: uuid::Uuid::new_v4(),
+                        audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                         sender,
                         destination: destination.to_string(),
                         message_id: String::new(),
@@ -6792,7 +7152,10 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
         }
 
-        assert_eq!(approved_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            approved_rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             channel
                 .pending_approvals
@@ -6870,7 +7233,7 @@ mod tests {
         .await;
         assert_eq!(encrypted_response.status(), StatusCode::OK);
         assert_eq!(
-            encrypted_rx.await.unwrap(),
+            encrypted_rx.await.unwrap().unwrap().response,
             ChannelApprovalResponse::Approve
         );
     }
@@ -6891,6 +7254,8 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: String::new(),
                 message_id: String::new(),
@@ -6951,6 +7316,8 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                registration_id: uuid::Uuid::new_v4(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
                 sender: tx,
                 destination: "oc_origin".to_string(),
                 message_id: String::new(),
@@ -6983,7 +7350,10 @@ mod tests {
             "operator": { "open_id": "ou_testuser123" }
         });
         ch.handle_card_action_event(&authorized).await.unwrap();
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
         assert!(ch.pending_approvals.lock().await.is_empty());
     }
     async fn mount_lark_token_and_send_mocks(
@@ -7045,7 +7415,6 @@ mod tests {
                         "data": { "message_id": "om_early_callback" }
                     })),
             )
-            .expect(1)
             .mount(&mock_server)
             .await;
 

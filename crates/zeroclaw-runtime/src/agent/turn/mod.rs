@@ -8,7 +8,6 @@ pub(crate) mod delivery_defaults;
 pub(crate) mod elicitation;
 pub(crate) mod events;
 pub(crate) mod execution;
-pub(crate) mod history_append;
 pub(crate) mod history_window;
 pub(crate) mod knobs;
 pub(crate) mod max_iter;
@@ -173,13 +172,8 @@ pub(crate) fn retained_context_snapshot_with_memory(
         // Reuse the Agent's canonical replay path so native tool calls/results
         // stay typed and the owner-tracked memory provenance is honored by the
         // caller that has it. This is deliberately not a role-only projection.
-        retained_messages: injected
-            .map_or_else(
-                || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |(preamble, index)| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
-                },
-            )
+        retained_messages: durable_context_snapshot(history, breadcrumb, injected)
+            .messages
             .into_iter()
             .filter(|message| {
                 !matches!(
@@ -202,6 +196,39 @@ pub(crate) fn retained_context_snapshot_with_memory(
             })
             .collect(),
         breadcrumb,
+    }
+}
+
+/// Canonical working context, including provider replay reasoning. Transport
+/// snapshots derive their display projection from this value.
+pub(crate) fn durable_context_snapshot(
+    history: &[ChatMessage],
+    breadcrumb: bool,
+    injected: Option<(&str, usize)>,
+) -> zeroclaw_api::session_events::capture::ContextSnapshot {
+    zeroclaw_api::session_events::capture::ContextSnapshot {
+        messages: injected
+            .map_or_else(
+                || crate::agent::Agent::replay_loop_messages_for_retention(history),
+                |(preamble, index)| {
+                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
+                },
+            )
+            .into_iter()
+            .enumerate()
+            // The engine owns the first system row as its live prompt. Later
+            // system rows may be committed context summaries and must survive
+            // a repair; their provenance is positional, never text-matched.
+            .filter_map(|(index, message)| {
+                (!(index == 0 && matches!(
+                    &message,
+                    zeroclaw_api::model_provider::ConversationMessage::Chat(chat)
+                        if chat.role == "system"
+                )))
+                .then_some(message)
+            })
+            .collect(),
+        history_has_trim_breadcrumb: Some(breadcrumb),
     }
 }
 
@@ -1628,29 +1655,17 @@ impl<'a> TurnState<'a> {
         }
     }
 
-    /// Append assistant + tool-result messages to both buffers and advance
-    /// the cursor.  Wraps `append_tool_round_to_history` + canonical sync.
+    /// Append one canonical tool round to both buffers, independent of the
+    /// provider's eventual wire protocol.
     fn append_tool_round(
         &mut self,
-        assistant_history_content: String,
-        native_tool_calls: &[zeroclaw_providers::ToolCall],
-        individual_results: &[results_collect::ToolRoundResult],
-        tool_results: &str,
-        use_native_tools: bool,
+        assistant: ChatMessage,
+        results: Vec<zeroclaw_providers::ToolResultMessage>,
     ) {
-        let from = self.history.len();
-        crate::agent::turn::history_append::append_tool_round_to_history(
-            self.history,
-            assistant_history_content,
-            native_tool_calls,
-            individual_results,
-            tool_results,
-            use_native_tools,
-        );
-        if let Some(ref mut canonical) = self.canonical {
-            canonical.extend_from_slice(&self.history[from..]);
+        self.push_dual(assistant);
+        for result in results {
+            self.push_dual(ChatMessage::tool_result(result));
         }
-        self.synced = self.canonical.as_ref().map_or(0, |c| c.len());
     }
 }
 
@@ -1708,7 +1723,12 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, Some(subject), reported_usage, repetition_guard)
+    Box::pin(run_tool_call_loop_impl(
+        p,
+        Some(subject),
+        reported_usage,
+        repetition_guard,
+    ))
 }
 
 /// Non-streamed Agent turns own the guard without steering ingress.
@@ -1717,13 +1737,13 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, None, None, repetition_guard)
+    Box::pin(run_tool_call_loop_impl(p, None, None, repetition_guard))
 }
 
 pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_tool_call_loop_impl(p, None, None, None)
+    Box::pin(run_tool_call_loop_impl(p, None, None, None))
 }
 
 async fn run_tool_call_loop_impl<'a>(
@@ -3058,7 +3078,7 @@ async fn run_tool_call_loop_impl<'a>(
             response_text,
             parsed_text,
             tool_calls,
-            assistant_history_content,
+            assistant_history,
             native_tool_calls,
             parse_issue_detected,
             protocol_suppressed,
@@ -3083,7 +3103,7 @@ async fn run_tool_call_loop_impl<'a>(
                     interpreted.response_text,
                     interpreted.parsed_text,
                     interpreted.tool_calls,
-                    interpreted.assistant_history_content,
+                    interpreted.assistant_history,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
                     streamed_protocol_suppressed,
@@ -3099,6 +3119,12 @@ async fn run_tool_call_loop_impl<'a>(
                 // turn fails) — project them now so the gateway ledger stays
                 // complete.
                 emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
+                // A durable capture failure is authoritative: keep the original
+                // error and stop before model-failure recording or any retry /
+                // context-recovery classifier can reinterpret its cause.
+                if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                    return Err(e);
+                }
                 record_llm_failure(&ctx, provider_request_model, llm_started_at, iteration, &e);
                 let recovered = try_recover_context_overflow(
                     injected_memory_preamble,
@@ -3113,7 +3139,7 @@ async fn run_tool_call_loop_impl<'a>(
                     turn_id,
                     &mut turn_state.crumb_present,
                 )
-                .await;
+                .await?;
                 if recovered.recovered() {
                     continue;
                 }
@@ -3387,8 +3413,7 @@ async fn run_tool_call_loop_impl<'a>(
                     .await?;
             }
 
-            let msg = ChatMessage::assistant(response_text.clone());
-            turn_state.push_dual(msg);
+            turn_state.push_dual(assistant_history);
             if let Some(reported) = reported_input_tokens {
                 // Terminal response: no next request will be dispatched, so no
                 // hook reserve is carried — enforcement never executes a
@@ -3487,6 +3512,7 @@ async fn run_tool_call_loop_impl<'a>(
             mut executable_indices,
             mut executable_calls,
             mut stream_calls,
+            mut prepared_tools,
         } = match prepare_tool_calls(
             &ctx,
             tools_registry,
@@ -3508,6 +3534,7 @@ async fn run_tool_call_loop_impl<'a>(
                     executable_indices: Vec::new(),
                     executable_calls: Vec::new(),
                     stream_calls: Vec::new(),
+                    prepared_tools: Vec::new(),
                 }
             }
             Err(aborted) => return Err(aborted.error),
@@ -3527,6 +3554,7 @@ async fn run_tool_call_loop_impl<'a>(
             let mut retained_indices = Vec::new();
             let mut retained_calls = Vec::new();
             let mut retained_stream_calls = Vec::new();
+            let mut invalidation_error = None;
             for ((call_idx, call), stream_call) in executable_indices
                 .drain(..)
                 .zip(executable_calls.drain(..))
@@ -3546,6 +3574,15 @@ async fn run_tool_call_loop_impl<'a>(
                         &[],
                     )
                     .await;
+                    if let Some((_, prepared)) = prepared_tools
+                        .iter()
+                        .find(|(id, _)| call.tool_call_id.as_ref() == Some(id))
+                        && let Err(error) =
+                            prepared.invalidate("repeated_failure_retry_skipped").await
+                        && invalidation_error.is_none()
+                    {
+                        invalidation_error = Some(error);
+                    }
                     let outcome = crate::agent::tool_execution::ToolExecutionOutcome {
                         output: crate::i18n::get_required_cli_string(
                             "turn-repeated-failure-retry-skipped",
@@ -3583,6 +3620,26 @@ async fn run_tool_call_loop_impl<'a>(
             executable_indices = retained_indices;
             executable_calls = retained_calls;
             stream_calls = retained_stream_calls;
+            if let Some(error) = invalidation_error {
+                call_prep::abandon_unexecuted_prepared_contexts(
+                    &ctx,
+                    iteration,
+                    &executable_indices,
+                    &executable_calls,
+                    &[],
+                )
+                .await;
+                call_prep::invalidate_prepared_tools(prepared_tools, "recovery_filter_aborted")
+                    .await?;
+                return Err(zeroclaw_api::session_events::capture::capture_stopped(
+                    error,
+                ));
+            }
+            prepared_tools.retain(|(id, _)| {
+                executable_calls
+                    .iter()
+                    .any(|call| call.tool_call_id.as_ref() == Some(id))
+            });
         }
 
         // Hooks and preparation may rewrite tool names or arguments. Decide
@@ -3592,7 +3649,11 @@ async fn run_tool_call_loop_impl<'a>(
             parallel_tools && should_execute_tools_in_parallel(&executable_calls, approval);
 
         let live_sop_queue = crate::sop::executor::new_live_action_queue();
-        let execution =
+        let execution = zeroclaw_api::session_events::capture::scope_tool_batch(
+            prepared_tools
+                .iter()
+                .map(|(id, prepared)| (id.clone(), Arc::clone(prepared)))
+                .collect(),
             crate::sop::executor::scope_live_action_queue(live_sop_queue.clone(), async {
                 if allow_parallel_execution && executable_calls.len() > 1 {
                     let meta = ctx.meta();
@@ -3631,7 +3692,8 @@ async fn run_tool_call_loop_impl<'a>(
                     )
                     .await
                 }
-            });
+            }),
+        );
         let execution = scope_model_switch_provider_allowlist(
             knobs.provider_attempt_allowlist.clone(),
             execution,
@@ -3661,6 +3723,7 @@ async fn run_tool_call_loop_impl<'a>(
                     &[],
                 )
                 .await;
+                call_prep::invalidate_prepared_tools(prepared_tools, "execution_aborted").await?;
                 return Err(e);
             }
         };
@@ -3749,6 +3812,7 @@ async fn run_tool_call_loop_impl<'a>(
                 &executed_completed_indices,
             )
             .await;
+            call_prep::invalidate_prepared_tools(prepared_tools, "execution_cancelled").await?;
             for (idx, call) in tool_calls.iter().enumerate() {
                 if ordered_results[idx].is_none() {
                     ordered_results[idx] = Some((
@@ -3797,8 +3861,7 @@ async fn run_tool_call_loop_impl<'a>(
         }
 
         let CollectedResults {
-            individual_results,
-            tool_results,
+            results,
             detection_relevant_output,
         } = collect_tool_results(
             ordered_results,
@@ -3826,13 +3889,7 @@ async fn run_tool_call_loop_impl<'a>(
             )?;
         }
 
-        turn_state.append_tool_round(
-            assistant_history_content,
-            &native_tool_calls,
-            &individual_results,
-            &tool_results,
-            use_native_tools,
-        );
+        turn_state.append_tool_round(assistant_history, results);
 
         if cancelled_mid_batch {
             return Err(ToolLoopCancelled.into());
@@ -7073,6 +7130,7 @@ mod active_route_context_tests {
                 cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let specs = IterationToolSpecs {
             tool_specs: Vec::new(),
@@ -7302,6 +7360,7 @@ vision_model_provider = "custom.vision"
                         }],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 } else {
                     Ok(ChatResponse {
@@ -7309,6 +7368,7 @@ vision_model_provider = "custom.vision"
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 }
             }
@@ -7346,9 +7406,9 @@ vision_model_provider = "custom.vision"
                 // The producer declares its image; under the attachment
                 // contract nothing in the result text is promoted.
                 Ok(ToolResult::ok("here it is").with_attachment(
-                    zeroclaw_api::media::RenderedMarker {
+                    zeroclaw_api::media::AttachmentReference {
                         target: self.path.clone(),
-                        kind: zeroclaw_api::media::MarkerKind::Image,
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
                     },
                 ))
             }
@@ -8419,6 +8479,7 @@ mod sop_step_reassembly_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8492,6 +8553,7 @@ mod sop_step_reassembly_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8557,6 +8619,7 @@ mod sop_step_reassembly_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8887,6 +8950,7 @@ mod sop_step_reassembly_tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
 
@@ -8900,6 +8964,7 @@ mod sop_step_reassembly_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9154,6 +9219,7 @@ mod sop_step_reassembly_tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -11258,6 +11324,7 @@ mod sop_step_reassembly_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -11614,6 +11681,7 @@ mod tool_lifecycle_abandonment_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }
     }
 
@@ -12248,6 +12316,7 @@ mod tool_lifecycle_abandonment_tests {
                 ],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         };
         let registry = registry_with(vec![
@@ -12302,6 +12371,7 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         };
         let registry = registry_with(vec![Box::new(FailingTool {
@@ -12349,6 +12419,7 @@ mod tool_lifecycle_abandonment_tests {
                 ],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         };
         let registry = registry_with(vec![
@@ -12519,6 +12590,7 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         };
         let registry = registry_with(vec![Box::new(HangingTool {

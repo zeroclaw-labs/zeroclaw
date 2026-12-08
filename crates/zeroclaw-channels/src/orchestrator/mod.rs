@@ -86,8 +86,8 @@ pub use crate::matrix::MatrixChannel;
 pub use crate::telegram::TelegramChannel;
 #[cfg(feature = "whatsapp-web")]
 pub use crate::whatsapp_web::WhatsAppWebChannel;
+pub use zeroclaw_api::session_backend::SessionBackend;
 pub use zeroclaw_infra::debounce::MessageDebouncer;
-pub use zeroclaw_infra::session_backend::SessionBackend;
 pub use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
 pub use zeroclaw_infra::stall_watchdog::StallWatchdog;
 
@@ -771,7 +771,7 @@ struct ChannelRuntimeContext {
     query_classification: zeroclaw_config::schema::QueryClassificationConfig,
     ack_reactions: bool,
     show_tool_calls: bool,
-    session_store: Option<Arc<dyn zeroclaw_infra::session_backend::SessionBackend>>,
+    session_store: Option<Arc<dyn zeroclaw_api::session_backend::SessionBackend>>,
     /// Non-interactive approval manager for channel-driven runs.
     /// Enforces `auto_approve` / `always_ask` / supervised policy from
     /// `[risk_profiles]` config while preserving the initiating channel as a
@@ -1169,6 +1169,10 @@ struct ConversationLaneRegistry {
     agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
     cancel: CancellationToken,
     tasks: Arc<IngressTaskTracker>,
+    /// Captured from the daemon generation before this registry starts
+    /// detached lane workers. Tokio task-local values do not cross spawn
+    /// boundaries, so every turn must explicitly re-scope this handle.
+    session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
 }
 
 /// Maximum queued turns per conversation lane, excluding the one being
@@ -1245,6 +1249,7 @@ impl ConversationLaneRegistry {
         semaphore: Arc<tokio::sync::Semaphore>,
         agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
         cancel: CancellationToken,
+        session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             lanes: std::sync::Mutex::new(HashMap::new()),
@@ -1253,6 +1258,7 @@ impl ConversationLaneRegistry {
             agent_lifecycle,
             cancel,
             tasks: IngressTaskTracker::new(),
+            session_source,
         })
     }
 
@@ -1406,7 +1412,12 @@ impl ConversationLaneRegistry {
         else {
             return;
         };
-        run_conversation_turn(*turn, permit, self.cancel.clone(), Arc::new(turn_lease)).await;
+        let turn = run_conversation_turn(*turn, permit, self.cancel.clone(), Arc::new(turn_lease));
+        if let Some(source) = self.session_source.as_ref() {
+            zeroclaw_session_host::scope_session_source(Arc::clone(source), turn).await;
+        } else {
+            turn.await;
+        }
     }
 
     fn reserve_turn(
@@ -9341,7 +9352,7 @@ fn stamp_session_routing_context(
                 Some(target)
             }
         });
-    let context = zeroclaw_infra::session_backend::SessionContext {
+    let context = zeroclaw_api::session_backend::SessionContext {
         channel_id: channel_id.as_deref(),
         room_id,
         sender_id: Some(msg.sender.as_str()).filter(|s| !s.is_empty()),
@@ -9389,7 +9400,7 @@ fn record_passive_context(ctx: &ChannelRuntimeContext, msg: &ChannelMessage, his
 /// post-loop resync leaves cache and flag untouched on a provenance-read
 /// error rather than pairing a guess with a possibly-incomplete reload.
 fn resolve_cold_crumb_provenance(
-    store: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
+    store: Option<&dyn zeroclaw_api::session_backend::SessionBackend>,
     history_key: &str,
     history: &[ChatMessage],
 ) -> bool {
@@ -9405,7 +9416,7 @@ fn resolve_cold_crumb_provenance(
 /// trim state must treat `Err(())` as "unreconciled", never as a confirmed
 /// `false`.
 fn resolve_cold_crumb_provenance_result(
-    store: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
+    store: Option<&dyn zeroclaw_api::session_backend::SessionBackend>,
     history_key: &str,
     history: &[ChatMessage],
 ) -> Result<bool, ()> {
@@ -12695,6 +12706,7 @@ async fn run_message_dispatch_loop(
         router,
         max_in_flight_messages,
         CancellationToken::new(),
+        None,
     )
     .await;
 }
@@ -12704,6 +12716,7 @@ async fn run_message_dispatch_loop_until_cancelled(
     router: AgentRouter,
     max_in_flight_messages: usize,
     cancel: CancellationToken,
+    session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_in_flight_messages));
     let pending_budget = Arc::new(tokio::sync::Semaphore::new(GLOBAL_PENDING_TURN_LIMIT));
@@ -12723,6 +12736,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         Arc::clone(&semaphore),
         router.agent_lifecycle.clone(),
         cancel.clone(),
+        session_source,
     );
     // Open debounce buckets, keyed by debounce key: the channel that feeds the
     // lane position reserved by the bucket's first message.
@@ -17094,7 +17108,7 @@ struct HydrationFailed;
 /// accepted would leave the live cache ahead of durable storage until the
 /// next authoritative replacement.
 fn hydrate_session_transcript(
-    store: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    store: &dyn zeroclaw_api::session_backend::SessionBackend,
     session_key: &str,
 ) -> Result<Option<HydratedSession>, HydrationFailed> {
     let mut msgs = match store.try_load(session_key) {
@@ -17395,7 +17409,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     // Single session backend shared across agents — they're scoped by
     // `session_key` (which already encodes `<channel_type>.<alias>`), so
     // multiple agent ctxs reading the same backend never overlap.
-    let shared_session_store: Option<Arc<dyn zeroclaw_infra::session_backend::SessionBackend>> =
+    let shared_session_store: Option<Arc<dyn zeroclaw_api::session_backend::SessionBackend>> =
         if config.channels.session_persistence {
             match zeroclaw_infra::make_session_backend(
                 &config.data_dir,
@@ -18209,7 +18223,19 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     // picker ack registrations are reclaimed.
     #[cfg(feature = "channel-telegram")]
     let _picker_ack_cleanup = ModelPickerAckCleanupGuard;
-    run_message_dispatch_loop_until_cancelled(rx, router, max_in_flight, cancel.clone()).await;
+    let session_source = zeroclaw_session_host::current_session_source().unwrap_or_else(|| {
+        Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            config_arc.clone(),
+        ))
+    });
+    run_message_dispatch_loop_until_cancelled(
+        rx,
+        router,
+        max_in_flight,
+        cancel.clone(),
+        Some(session_source),
+    )
+    .await;
 
     for h in listener_handles {
         let _ = h.await;
@@ -18611,7 +18637,7 @@ fn concurrent_persist_lock_serialization() {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_providers::ChatMessage;
     use zeroclaw_runtime::approval::ApprovalManager;
     use zeroclaw_runtime::observability::NoopObserver;
@@ -18833,7 +18859,7 @@ fn strip_volatile_preamble_before_persist_is_a_no_op_without_raw_content() {
 /// resync tests below so each only has to name the backend under test.
 #[cfg(test)]
 fn test_channel_ctx_with_backend(
-    backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+    backend: Arc<dyn zeroclaw_api::session_backend::SessionBackend>,
 ) -> Arc<ChannelRuntimeContext> {
     Arc::new(ChannelRuntimeContext {
         channels_by_name: Arc::new(HashMap::new()),
@@ -18935,7 +18961,7 @@ fn test_channel_ctx_with_backend(
 /// without needing a real provider-reported budget.
 #[cfg(test)]
 fn test_channel_ctx_with_backend_channel_and_provider(
-    backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+    backend: Arc<dyn zeroclaw_api::session_backend::SessionBackend>,
     channel: Arc<dyn Channel>,
     model_provider: Arc<dyn ModelProvider>,
     context_token_budget: usize,
@@ -19051,7 +19077,7 @@ fn test_channel_ctx_with_backend_channel_and_provider(
 #[test]
 fn channel_trim_resync_survives_restart() {
     use std::sync::Mutex as StdMutex;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_providers::ChatMessage;
 
     // A durable backend that supports `rewrite_messages`, mirroring the
@@ -19234,7 +19260,7 @@ fn channel_trim_resync_survives_restart() {
 #[test]
 fn channel_trim_resync_does_not_record_breadcrumb_when_transcript_write_fails() {
     use std::sync::Mutex as StdMutex;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_providers::ChatMessage;
 
     #[derive(Default)]
@@ -19366,7 +19392,7 @@ fn channel_trim_resync_does_not_record_breadcrumb_when_transcript_write_fails() 
 #[test]
 fn channel_trim_resync_does_not_guess_breadcrumb_when_provenance_read_fails() {
     use std::sync::Mutex as StdMutex;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_providers::ChatMessage;
 
     #[derive(Default)]
@@ -19486,7 +19512,7 @@ fn channel_trim_resync_does_not_guess_breadcrumb_when_provenance_read_fails() {
 #[test]
 fn caller_evicts_cache_and_does_not_guess_flag_when_trim_resync_fails() {
     use std::sync::Mutex as StdMutex;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_providers::ChatMessage;
 
     #[derive(Default)]
@@ -19600,7 +19626,7 @@ fn caller_evicts_cache_and_does_not_guess_flag_when_trim_resync_fails() {
 #[cfg(test)]
 #[test]
 fn cold_crumb_provenance_fails_closed_on_provenance_read_error() {
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_providers::ChatMessage;
 
     fn crumb_text() -> String {
@@ -19696,7 +19722,7 @@ fn cold_crumb_provenance_fails_closed_on_provenance_read_error() {
 #[test]
 fn stale_no_trim_completion_does_not_overwrite_a_newer_trims_flag() {
     use tempfile::TempDir;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -19801,7 +19827,7 @@ fn stale_no_trim_completion_does_not_overwrite_a_newer_trims_flag() {
 #[test]
 fn evicted_cache_reloads_durable_transcript_on_next_append() {
     use tempfile::TempDir;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -19883,7 +19909,7 @@ fn evicted_cache_reloads_durable_transcript_on_next_append() {
 #[test]
 fn channel_trim_resync_preserves_a_concurrent_workers_later_turn() {
     use tempfile::TempDir;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -20000,7 +20026,7 @@ fn test_conversation_binding(key: &str) -> zeroclaw_api::conversation_binding::C
 #[test]
 fn bound_exchange_survives_a_concurrent_channel_turns_trim_resync() {
     use tempfile::TempDir;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -20076,7 +20102,7 @@ fn bound_exchange_survives_a_concurrent_channel_turns_trim_resync() {
 fn bound_exchange_is_contiguous_and_visible_to_the_next_channel_turn() {
     use tempfile::TempDir;
     use zeroclaw_api::conversation_binding::ConversationBindingOwner;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -20156,7 +20182,7 @@ fn bound_exchange_is_contiguous_and_visible_to_the_next_channel_turn() {
 fn bound_load_returns_the_history_a_channel_turn_would_send() {
     use tempfile::TempDir;
     use zeroclaw_api::conversation_binding::ConversationBindingOwner;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -20208,7 +20234,7 @@ fn bound_load_returns_the_history_a_channel_turn_would_send() {
 fn bound_conversation_on_a_route_this_agent_does_not_serve_is_refused() {
     use tempfile::TempDir;
     use zeroclaw_api::conversation_binding::ConversationBindingOwner;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -20266,7 +20292,7 @@ fn bound_conversation_on_a_route_this_agent_does_not_serve_is_refused() {
 fn bound_load_keeps_messages_that_have_no_reply_yet() {
     use tempfile::TempDir;
     use zeroclaw_api::conversation_binding::ConversationBindingOwner;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -20317,7 +20343,7 @@ fn bound_load_keeps_messages_that_have_no_reply_yet() {
 fn bound_load_drops_a_breadcrumb_only_when_record_and_text_agree() {
     use tempfile::TempDir;
     use zeroclaw_api::conversation_binding::ConversationBindingOwner;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -20374,7 +20400,7 @@ fn bound_load_drops_a_breadcrumb_only_when_record_and_text_agree() {
 #[test]
 fn bound_load_reports_an_unverifiable_history() {
     use zeroclaw_api::conversation_binding::ConversationBindingOwner;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_providers::ChatMessage;
 
     struct UnreadableTranscript;
@@ -20419,7 +20445,7 @@ fn bound_load_reports_an_unverifiable_history() {
 #[test]
 fn bound_exchange_that_fails_part_way_is_taken_back() {
     use std::sync::Mutex as StdMutex;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_providers::ChatMessage;
 
     struct SecondAppendFails {
@@ -20495,7 +20521,7 @@ fn bound_exchange_that_fails_part_way_is_taken_back() {
 fn bound_load_of_an_uncached_history_writes_nothing() {
     use tempfile::TempDir;
     use zeroclaw_api::conversation_binding::ConversationBindingOwner;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -20565,7 +20591,7 @@ fn bound_load_of_an_uncached_history_writes_nothing() {
 #[test]
 fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction() {
     use tempfile::TempDir;
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_providers::ChatMessage;
 
@@ -25403,7 +25429,7 @@ api_key = "anthropic-key"
     #[test]
     fn rollback_orphan_user_turn_also_removes_from_session_store() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+        let store: Arc<dyn zeroclaw_api::session_backend::SessionBackend> =
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
 
         let sender = "telegram_u4".to_string();
@@ -25743,7 +25769,7 @@ api_key = "anthropic-key"
         // a cache durable storage did not accept, and a later restart would
         // resurrect the turns the live process discarded.
         use std::sync::Mutex as StdMutex;
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         struct UnwritableBackend {
             messages: StdMutex<Vec<ChatMessage>>,
@@ -25809,7 +25835,7 @@ api_key = "anthropic-key"
         // also stop later turns from retrying hydration, since the cache
         // would then exist).
         use std::sync::Mutex as StdMutex;
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         struct ReadableButUnreconcilableBackend {
             messages: StdMutex<Vec<ChatMessage>>,
@@ -25917,7 +25943,7 @@ api_key = "anthropic-key"
         // No cache entry or crumb flag is installed, and the next turn
         // retries hydration.
         use std::sync::Mutex as StdMutex;
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         struct ReadableTranscriptUnreadableProvenance {
             messages: StdMutex<Vec<ChatMessage>>,
@@ -26084,7 +26110,7 @@ api_key = "anthropic-key"
         // never actually recorded.
         struct FailingBreadcrumbStore(zeroclaw_infra::session_store::SessionStore);
 
-        impl zeroclaw_infra::session_backend::SessionBackend for FailingBreadcrumbStore {
+        impl zeroclaw_api::session_backend::SessionBackend for FailingBreadcrumbStore {
             fn load(&self, session_key: &str) -> Vec<ChatMessage> {
                 self.0.load(session_key)
             }
@@ -26191,7 +26217,7 @@ api_key = "anthropic-key"
         // phantom row. Fail closed instead, leaving the session unreconciled
         // for the next turn to retry.
         use std::sync::Mutex as StdMutex;
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         struct ClosureAppendFailsBackend {
             messages: StdMutex<Vec<ChatMessage>>,
@@ -27772,6 +27798,7 @@ api_key = "anthropic-key"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -28827,7 +28854,7 @@ runtime_profile = "hinted"
     #[tokio::test]
     async fn process_channel_message_does_not_recreate_cache_after_provider_error_and_failed_resync()
      {
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         #[derive(Default)]
         struct FailingRewriteAndProvenanceBackend {
@@ -29345,9 +29372,10 @@ runtime_profile = "hinted"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            let has_tool_results = messages
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"));
+            let has_tool_results = messages.iter().any(|msg| {
+                msg.tool_result.is_some()
+                    || (msg.role == "user" && msg.content.contains("[Tool results]"))
+            });
             if has_tool_results {
                 Ok("BTC is currently around $65,000 based on latest tool output.".to_string())
             } else {
@@ -29468,6 +29496,7 @@ runtime_profile = "hinted"
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -29475,6 +29504,7 @@ runtime_profile = "hinted"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -29555,6 +29585,7 @@ runtime_profile = "hinted"
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -29562,6 +29593,7 @@ runtime_profile = "hinted"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -29691,10 +29723,10 @@ runtime_profile = "hinted"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            if let Some(tool_results) = messages
-                .iter()
-                .find(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
-            {
+            if let Some(tool_results) = messages.iter().find(|msg| {
+                msg.tool_result.is_some()
+                    || (msg.role == "user" && msg.content.contains("[Tool results]"))
+            }) {
                 if tool_results
                     .content
                     .contains("Current session: test-channel_chat-42_alice")
@@ -29744,9 +29776,10 @@ runtime_profile = "hinted"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            let has_tool_results = messages
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"));
+            let has_tool_results = messages.iter().any(|msg| {
+                msg.tool_result.is_some()
+                    || (msg.role == "user" && msg.content.contains("[Tool results]"))
+            });
             if has_tool_results {
                 Ok("BTC alias-tag flow resolved to final text output.".to_string())
             } else {
@@ -29814,7 +29847,10 @@ BTC is currently around $65,000 based on latest tool output."#
         fn completed_tool_iterations(messages: &[ChatMessage]) -> usize {
             messages
                 .iter()
-                .filter(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
+                .filter(|msg| {
+                    msg.tool_result.is_some()
+                        || (msg.role == "user" && msg.content.contains("[Tool results]"))
+                })
                 .count()
         }
     }
@@ -30567,6 +30603,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -30574,6 +30611,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -31553,7 +31591,7 @@ BTC is currently around $65,000 based on latest tool output."#
     /// history key and agent, for the whole tool loop.
     #[tokio::test]
     async fn channel_turn_declares_its_conversation_to_the_tool_loop() {
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
         use zeroclaw_infra::session_store::SessionStore;
 
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -33104,7 +33142,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let tmp = TempDir::new().unwrap();
-        let session_store: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+        let session_store: Arc<dyn zeroclaw_api::session_backend::SessionBackend> =
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -34815,6 +34853,7 @@ api_key = "other-key"
                 tool_calls,
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -37600,6 +37639,7 @@ api_key = "other-key"
                 router,
                 2,
                 dispatch_cancel,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(1), async {
                 while peak_in_flight.load(Ordering::SeqCst) < 2 {
@@ -39349,10 +39389,9 @@ api_key = "other-key"
                 model: &str,
                 temperature: Option<f64>,
             ) -> anyhow::Result<String> {
-                if messages
-                    .iter()
-                    .any(|message| message.content.contains("[Tool results]"))
-                {
+                if messages.iter().any(|message| {
+                    message.tool_result.is_some() || message.content.contains("[Tool results]")
+                }) {
                     Ok("done".into())
                 } else {
                     self.chat_with_system(None, "", model, temperature).await
@@ -42684,6 +42723,7 @@ api_key = "other-key"
             Arc::new(tokio::sync::Semaphore::new(4)),
             Default::default(),
             CancellationToken::new(),
+            None,
         );
         let budget = Arc::new(tokio::sync::Semaphore::new(4));
         let pending_work = Arc::clone(&budget).try_acquire_owned().unwrap();
@@ -42756,6 +42796,7 @@ api_key = "other-key"
             Arc::clone(&execution),
             lifecycle.clone(),
             CancellationToken::new(),
+            None,
         );
         let budget = Arc::new(tokio::sync::Semaphore::new(1));
         let msg = shared_topic_message("alice", "stale", "must not run");
@@ -45741,10 +45782,10 @@ api_key = "other-key"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            if messages
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"))
-            {
+            if messages.iter().any(|msg| {
+                msg.tool_result.is_some()
+                    || (msg.role == "user" && msg.content.contains("[Tool results]"))
+            }) {
                 Ok("the reply".to_string())
             } else {
                 Ok(send_via_text_tool_call())
@@ -47291,6 +47332,7 @@ api_key = "other-key"
             Arc::new(tokio::sync::Semaphore::new(1)),
             zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator::default(),
             CancellationToken::new(),
+            None,
         );
         let worker = zeroclaw_spawn::spawn!(Arc::clone(&lanes).process_turn(turn));
 
@@ -52950,6 +52992,7 @@ This is an example JSON object for profile settings."#;
             AgentRouter::single(ctx),
             1,
             dispatch_cancel,
+            None,
         ));
 
         // Keep the sender alive exactly as a listener/router does. Generation

@@ -152,6 +152,7 @@ use uuid::Uuid;
 ))]
 use zeroclaw_api::channel::Channel;
 use zeroclaw_api::memory_traits::MemoryStrategy;
+use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_api::tool::ToolSpec;
 #[cfg(feature = "channel-email")]
 use zeroclaw_channels::gmail_push::GmailPushChannel;
@@ -163,7 +164,6 @@ use zeroclaw_channels::nextcloud_talk::NextcloudTalkChannel;
 use zeroclaw_channels::whatsapp::WhatsAppChannel;
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::Config;
-use zeroclaw_infra::session_backend::SessionBackend;
 use zeroclaw_memory::{self, Memory, MemoryCategory};
 use zeroclaw_providers::{self, ModelProvider};
 use zeroclaw_runtime::agent::memory_strategy::DefaultMemoryStrategy;
@@ -816,6 +816,10 @@ pub struct AppState {
     pub web_dist_dir: Option<std::path::PathBuf>,
     /// Session backend for persisting gateway WS chat sessions
     pub session_backend: Option<Arc<dyn SessionBackend>>,
+    /// Generation-owned native session composition. Standalone gateways own
+    /// one hub for their live config; supervised gateways share the daemon's
+    /// hub so installation and execution ownership remain process-wide.
+    pub native_session_hub: Arc<zeroclaw_session_host::NativeSessionHub>,
     /// Per-session actor queue for serializing concurrent turns
     pub session_queue: Arc<session_queue::SessionActorQueue>,
     /// Device registry for paired device management
@@ -1447,15 +1451,16 @@ pub async fn run_gateway_with_plugin_webhooks(
         sop_driver_handles,
         dashboard_ingress,
     } = supervision;
-    let (shared_pairing, shared_inbound_auth, shared_config, shared_cert_audit) =
+    let (shared_pairing, shared_inbound_auth, shared_config, shared_cert_audit, native_session_hub) =
         match daemon_authority {
             Some(authority) => (
                 Some(authority.pairing),
                 Some(authority.inbound_auth),
                 Some(authority.config),
                 authority.cert_audit,
+                Some(authority.native_session_hub),
             ),
-            None => (None, None, None, None),
+            None => (None, None, None, None, None),
         };
 
     // The in-process RPC seam: dial the daemon's dispatcher when a
@@ -1488,6 +1493,11 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
     // Supervised HTTP and RPC readers share the daemon's published config.
     let config_state = shared_config.unwrap_or_else(|| authority.live_handle());
+    let native_session_hub = native_session_hub.unwrap_or_else(|| {
+        Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            config_state.clone(),
+        ))
+    });
 
     let addr: SocketAddr = match zeroclaw_infra::parse_gateway_bind_socket_addr(host, port) {
         Ok(a) => a,
@@ -2600,6 +2610,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         node_registry,
         mdns_peer_registry,
         session_backend,
+        native_session_hub,
         session_queue: Arc::new(session_queue::SessionActorQueue::new(8, 30, 600)),
         device_registry,
         path_prefix: path_prefix.unwrap_or("").to_string(),
@@ -3761,90 +3772,97 @@ pub(crate) async fn run_gateway_chat_with_tools(
     agent_override: Option<&str>,
     prior_history: Vec<zeroclaw_providers::ChatMessage>,
 ) -> anyhow::Result<GatewayChatOutcome> {
-    if let Some(err) = needs_quickstart_for(&state.model) {
-        return Err(err);
-    }
+    zeroclaw_session_host::scope_native_session_source(
+        Arc::clone(&state.native_session_hub),
+        Box::pin(async {
+            if let Some(err) = needs_quickstart_for(&state.model) {
+                return Err(err);
+            }
 
-    // Tests exercise webhook infrastructure (idempotency, auth, autosave)
-    // through handle_webhook, so dispatch to the mock model_provider directly
-    // instead of bootstrapping the full agent runtime. The mock path
-    // doesn't go through the cost-tracking scope.
-    #[cfg(test)]
-    {
-        // The mock provider doesn't assemble a real history, so `prior_history`
-        // is only consumed by the production runtime path. The transcript
-        // round-trip itself is covered by the webhook-ingress unit tests.
-        let _ = &prior_history;
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
-        let response = state
-            .model_provider
-            .chat_with_system(None, message, &state.model, state.temperature)
-            .await?;
-        Ok(GatewayChatOutcome { response })
-    }
+            // Tests exercise webhook infrastructure (idempotency, auth, autosave)
+            // through handle_webhook, so dispatch to the mock model_provider directly
+            // instead of bootstrapping the full agent runtime. The mock path
+            // doesn't go through the cost-tracking scope.
+            #[cfg(test)]
+            {
+                // The test provider does not assemble runtime history; the ingress
+                // tests cover the legacy transcript round-trip until cutover.
+                let _ = &prior_history;
+                record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
+                let response = state
+                    .model_provider
+                    .chat_with_system(None, message, &state.model, state.temperature)
+                    .await?;
+                Ok(GatewayChatOutcome { response })
+            }
 
-    #[cfg(not(test))]
-    {
-        let initial_config = state.config.read().clone();
-        let requested_alias = require_gateway_chat_agent_alias(&initial_config, agent_override)?;
-        let execution_capability =
-            zeroclaw_runtime::live_config_authority::AgentExecutionCapability::from_parts(
-                state.config.clone(),
-                state.agent_lifecycle.clone(),
-            );
-        let execution_admission = execution_capability
-            .resolve_and_admit(&requested_alias)
-            .map_err(|error| anyhow::Error::msg(error.to_string()))?;
-        let agent_alias = execution_admission.alias().to_string();
-        let config = execution_admission.config().as_ref().clone();
-        // The admission snapshot is authoritative for both the alias and the
-        // target config, so a delete/recreate cannot run with predecessor data.
-        let current_alias = require_gateway_chat_agent_alias(&config, agent_override)?;
-        anyhow::ensure!(
-            current_alias == agent_alias,
-            "gateway chat agent changed during turn admission"
-        );
+            #[cfg(not(test))]
+            {
+                let initial_config = state.config.read().clone();
+                let requested_alias =
+                    require_gateway_chat_agent_alias(&initial_config, agent_override)?;
+                let execution_capability =
+                    zeroclaw_runtime::live_config_authority::AgentExecutionCapability::from_parts(
+                        state.config.clone(),
+                        state.agent_lifecycle.clone(),
+                    );
+                let execution_admission = execution_capability
+                    .resolve_and_admit(&requested_alias)
+                    .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+                let agent_alias = execution_admission.alias().to_string();
+                let config = execution_admission.config().as_ref().clone();
+                // The admission snapshot is authoritative for both the alias and the
+                // target config, so a delete/recreate cannot run with predecessor data.
+                let current_alias = require_gateway_chat_agent_alias(&config, agent_override)?;
+                anyhow::ensure!(
+                    current_alias == agent_alias,
+                    "gateway chat agent changed during turn admission"
+                );
 
-        // Scope the cost tracking context so per-LLM-call usage flows into
-        // the gateway's cost tracker and costs.jsonl. A separate
-        // `TOOL_LOOP_TURN_USAGE` task-local accumulates this turn's totals so
-        // the runtime-owned lifecycle guard can annotate its `AgentEnd`
-        // without racing concurrent requests sharing the same tracker.
-        // Pricing is built from the
-        // unified `build_model_provider_pricing` (alias-keyed, `cost.rates`
-        // wins over legacy per-alias pricing).
-        let cost_tracking_context = state.cost_tracker.as_ref().map(|tracker| {
-            let pricing = zeroclaw_runtime::agent::cost::build_model_provider_pricing(&config);
-            zeroclaw_runtime::agent::cost::ToolLoopCostTrackingContext::new(
-                tracker.clone(),
-                std::sync::Arc::new(pricing),
-            )
-            .with_agent_alias(&agent_alias)
-        });
-        let turn_usage = state.cost_tracker.as_ref().map(|_| {
-            std::sync::Arc::new(parking_lot::Mutex::new(
-                zeroclaw_runtime::agent::cost::TurnUsage::default(),
-            ))
-        });
-        let response = Box::pin(zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-            turn_usage.clone(),
-            zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
-                    config,
-                    state.config.clone(),
-                    &agent_alias,
-                    message,
-                    session_id,
-                    zeroclaw_api::ingress::TurnOrigin::Interactive,
-                    Some(execution_admission),
-                    prior_history,
-                ),
-            ),
-        ))
-        .await?;
-        Ok(GatewayChatOutcome { response })
-    }
+                // Scope the cost tracking context so per-LLM-call usage flows into
+                // the gateway's cost tracker and costs.jsonl. A separate
+                // `TOOL_LOOP_TURN_USAGE` task-local accumulates this turn's totals so
+                // the runtime-owned lifecycle guard can annotate its `AgentEnd`
+                // without racing concurrent requests sharing the same tracker.
+                // Pricing is built from the
+                // unified `build_model_provider_pricing` (alias-keyed, `cost.rates`
+                // wins over legacy per-alias pricing).
+                let cost_tracking_context = state.cost_tracker.as_ref().map(|tracker| {
+                    let pricing =
+                        zeroclaw_runtime::agent::cost::build_model_provider_pricing(&config);
+                    zeroclaw_runtime::agent::cost::ToolLoopCostTrackingContext::new(
+                        tracker.clone(),
+                        std::sync::Arc::new(pricing),
+                    )
+                    .with_agent_alias(&agent_alias)
+                });
+                let turn_usage = state.cost_tracker.as_ref().map(|_| {
+                    std::sync::Arc::new(parking_lot::Mutex::new(
+                        zeroclaw_runtime::agent::cost::TurnUsage::default(),
+                    ))
+                });
+                let response = Box::pin(zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                    turn_usage.clone(),
+                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        cost_tracking_context,
+                        zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
+                            config,
+                            state.config.clone(),
+                            &agent_alias,
+                            message,
+                            session_id,
+                            zeroclaw_api::ingress::TurnOrigin::Interactive,
+                            Some(execution_admission),
+                            prior_history,
+                        ),
+                    ),
+                ))
+                .await?;
+                Ok(GatewayChatOutcome { response })
+            }
+        }),
+    )
+    .await
 }
 
 fn resolve_gateway_chat_agent_alias(
@@ -4877,72 +4895,78 @@ async fn dispatch_gateway_turn_streaming(
     agent_override: Option<&str>,
     session_key: &str,
 ) -> anyhow::Result<String> {
-    #[cfg(test)]
-    {
-        // Keep the lightweight provider fixture for the existing webhook
-        // infrastructure tests, but allow configured-agent fixtures to run
-        // through the same Agent construction and cost scope as production.
-        let configured_agent = {
-            let config = state.config.read();
-            resolve_gateway_chat_agent_alias(&config, agent_override)
-                .is_some_and(|alias| config.agent(&alias).is_some())
-        };
-        if configured_agent {
-            return dispatch_gateway_turn_streaming_with_agent(
-                state,
-                message,
-                event_tx,
-                cancel_token,
-                session_id,
-                agent_override,
-                session_key,
-            )
-            .await;
-        }
-
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
-        let call =
-            state
-                .model_provider
-                .chat_with_system(None, message, &state.model, state.temperature);
-        tokio::select! {
-            result = call => {
-                let response = result?;
-                // One chunk per line, so a fixture can emit more events than
-                // the relay's queue holds and prove the relay keeps reading.
-                // Delivered events are counted per session, so a test can
-                // tell a relay that closed its receiver early from one that
-                // drained everything.
-                for delta in response.split_inclusive('\n') {
-                    if event_tx
-                        .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: delta.to_owned() })
-                        .await
-                        .is_ok()
-                    {
-                        sse_test_record_event_delivered(session_id.unwrap_or("anonymous"));
-                    }
+    zeroclaw_session_host::scope_native_session_source(
+        Arc::clone(&state.native_session_hub),
+        Box::pin(async {
+            #[cfg(test)]
+            {
+                // Keep the lightweight provider fixture for the existing webhook
+                // infrastructure tests, but allow configured-agent fixtures to run
+                // through the same Agent construction and cost scope as production.
+                let configured_agent = {
+                    let config = state.config.read();
+                    resolve_gateway_chat_agent_alias(&config, agent_override)
+                        .is_some_and(|alias| config.agent(&alias).is_some())
+                };
+                if configured_agent {
+                    return Box::pin(dispatch_gateway_turn_streaming_with_agent(
+                        state,
+                        message,
+                        event_tx,
+                        cancel_token,
+                        session_id,
+                        agent_override,
+                        session_key,
+                    ))
+                    .await;
                 }
-                Ok(response)
-            }
-            _ = cancel_token.cancelled() => Err(anyhow::Error::msg(
-                "streamed webhook turn cancelled",
-            )),
-        }
-    }
 
-    #[cfg(not(test))]
-    {
-        dispatch_gateway_turn_streaming_with_agent(
-            state,
-            message,
-            event_tx,
-            cancel_token,
-            session_id,
-            agent_override,
-            session_key,
-        )
-        .await
-    }
+                record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
+                let call =
+                    state
+                        .model_provider
+                        .chat_with_system(None, message, &state.model, state.temperature);
+                tokio::select! {
+                    result = call => {
+                        let response = result?;
+                        // One chunk per line, so a fixture can emit more events than
+                        // the relay's queue holds and prove the relay keeps reading.
+                        // Delivered events are counted per session, so a test can
+                        // tell a relay that closed its receiver early from one that
+                        // drained everything.
+                        for delta in response.split_inclusive('\n') {
+                            if event_tx
+                                .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: delta.to_owned() })
+                                .await
+                                .is_ok()
+                            {
+                                sse_test_record_event_delivered(session_id.unwrap_or("anonymous"));
+                            }
+                        }
+                        Ok(response)
+                    }
+                    _ = cancel_token.cancelled() => Err(anyhow::Error::msg(
+                        "streamed webhook turn cancelled",
+                    )),
+                }
+            }
+
+            #[cfg(not(test))]
+            {
+                Box::pin(dispatch_gateway_turn_streaming_with_agent(
+                    state,
+                    message,
+                    event_tx,
+                    cancel_token,
+                    session_id,
+                    agent_override,
+                    session_key,
+                ))
+                .await
+            }
+        }),
+    )
+    .await
 }
 
 /// Construct and drive the production Agent for a streamed gateway turn.
@@ -5209,16 +5233,33 @@ async fn process_whatsapp_message(
         else {
             continue;
         };
-        if wa
+        let resolved = wa
             .resolve_pending_approval(
                 &token,
                 response,
                 msg.sender.as_str(),
                 msg.reply_target.as_str(),
             )
-            .await
-        {
-            handled_approval_messages.insert(msg.id.clone());
+            .await;
+        match resolved {
+            Ok(true) => {
+                handled_approval_messages.insert(msg.id.clone());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // The original approval waiter receives this capture error.
+                // Consume this reply and finish the verified batch: retrying
+                // an already partially handled batch could dispatch an earlier
+                // consumed approval token as ordinary conversation.
+                handled_approval_messages.insert(msg.id.clone());
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                    "WhatsApp: approval reply capture failed"
+                );
+            }
         }
     }
     verified.retain(|msg| !handled_approval_messages.contains(&msg.id));
@@ -6703,6 +6744,9 @@ mod tests {
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -10082,6 +10126,9 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -10170,6 +10217,9 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -10718,6 +10768,7 @@ path = "{trigger_path}"
     #[derive(Default)]
     struct MockModelProvider {
         calls: AtomicUsize,
+        expected_session_source: Option<Arc<zeroclaw_session_host::SessionSource>>,
     }
 
     #[async_trait]
@@ -10729,6 +10780,11 @@ path = "{trigger_path}"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
+            if let Some(expected) = self.expected_session_source.as_ref() {
+                let source = zeroclaw_session_host::current_session_source()
+                    .expect("gateway turn must carry its native session source");
+                assert!(Arc::ptr_eq(&source, expected));
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok("ok".into())
         }
@@ -10921,6 +10977,9 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -10935,6 +10994,57 @@ path = "{trigger_path}"
             webauthn: None,
             sop_driver_handles: None,
         }
+    }
+
+    #[tokio::test]
+    async fn http_turns_scope_the_gateway_source_across_spawn_and_restore_the_caller_scope() {
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        let mut state = sse_test_state(Arc::new(MockModelProvider::default()));
+        let expected: Arc<zeroclaw_session_host::SessionSource> = state.native_session_hub.clone();
+        let provider = Arc::new(MockModelProvider {
+            expected_session_source: Some(expected),
+            ..Default::default()
+        });
+        state.model_provider = provider.clone();
+        let caller: Arc<zeroclaw_session_host::SessionSource> = Arc::new(
+            zeroclaw_session_host::NativeSessionHub::new(state.config.clone()),
+        );
+        zeroclaw_spawn::spawn!(async move {
+            assert!(zeroclaw_session_host::current_session_source().is_none());
+            zeroclaw_session_host::scope_session_source(caller.clone(), async {
+                let response = run_gateway_chat_with_tools(
+                    &state,
+                    "source-scope-http",
+                    Some("http"),
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.response, "ok");
+                let (events, mut received) = tokio::sync::mpsc::channel(4);
+                let response = dispatch_gateway_turn_streaming(
+                    &state,
+                    "source-scope-stream",
+                    events,
+                    &tokio_util::sync::CancellationToken::new(),
+                    Some("streamed"),
+                    None,
+                    "streamed",
+                )
+                .await
+                .unwrap();
+                assert_eq!(response, "ok");
+                assert!(received.recv().await.is_some());
+                let restored = zeroclaw_session_host::current_session_source().unwrap();
+                assert!(Arc::ptr_eq(&restored, &caller));
+            })
+            .await;
+            assert!(zeroclaw_session_host::current_session_source().is_none());
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 
     /// A local OpenAI-compatible HTTP fixture used by the production-shaped
@@ -12710,7 +12820,7 @@ data: [DONE]\n\n";
         let (mut state, _) =
             production_sse_state(&tmp, "http://127.0.0.1:9/v1/chat/completions", 1.0, false);
         let session_db = tempfile::tempdir().expect("legacy-resume session db");
-        let backend: std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+        let backend: std::sync::Arc<dyn zeroclaw_api::session_backend::SessionBackend> =
             std::sync::Arc::new(
                 zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(session_db.path())
                     .expect("sqlite session backend"),
@@ -12788,7 +12898,7 @@ data: [DONE]\n\n";
             zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(session_db.path())
                 .expect("sqlite session backend"),
         )
-            as std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend>);
+            as std::sync::Arc<dyn zeroclaw_api::session_backend::SessionBackend>);
 
         let (gateway_addr, gateway_server) = spawn_test_ws_gateway(state.clone()).await;
         let session_id = "transport.api-delivery";
@@ -13029,6 +13139,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -13984,6 +14097,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14108,6 +14224,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14211,6 +14330,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14421,6 +14543,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14511,6 +14636,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14606,6 +14734,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14706,6 +14837,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14800,6 +14934,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14902,6 +15039,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -15055,6 +15195,9 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -16088,6 +16231,9 @@ backend = "markdown"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -16175,6 +16321,9 @@ backend = "markdown"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -16941,6 +17090,9 @@ backend = "markdown"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -17230,7 +17382,10 @@ backend = "markdown"
         ))
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(decision.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            decision.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             gateway_chat_dispatch_captures_for_test()
                 .iter()

@@ -2530,7 +2530,7 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_memory::{Memory, MemoryCategory, MemoryEntry};
@@ -3208,6 +3208,9 @@ pub(crate) mod tests {
             node_registry: Arc::new(nodes::NodeRegistry::new(16)),
             mdns_peer_registry: nodes::mdns::MdnsPeerRegistry::default(),
             session_backend: None,
+            native_session_hub: Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state_authority.live_handle(),
+            )),
             session_queue: Arc::new(crate::session_queue::SessionActorQueue::new(8, 30, 600)),
             device_registry: None,
             path_prefix: String::new(),

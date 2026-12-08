@@ -150,6 +150,13 @@ pub enum ChannelApprovalResponse {
     DenyWithEdit { replacement: String },
 }
 
+/// Result delivered by an approval transport.
+///
+/// The error is part of the response channel because recording an approval
+/// reply is durable work. A caller must not turn a capture failure into a
+/// synthetic operator decision.
+pub type ApprovalReplyResult = anyhow::Result<AttributedApprovalResponse>;
+
 /// An approval response together with the back-channel that produced it.
 ///
 /// When a channel fans one approval request out to several back-channels,
@@ -170,6 +177,9 @@ pub enum ChannelApprovalResponse {
 pub struct AttributedApprovalResponse {
     pub response: ChannelApprovalResponse,
     pub decided_by: Option<String>,
+    /// Durable reply observed by the approval owner for this exact response.
+    /// The event reference is historical evidence, never a permission grant.
+    pub reply_event_id: Option<crate::session_events::EventId>,
     /// WHO produced this response — an operator, or the runtime failing closed.
     ///
     /// This cannot be inferred from the other two fields, which is why it is
@@ -231,6 +241,7 @@ impl AttributedApprovalResponse {
         Self {
             response,
             decided_by: None,
+            reply_event_id: None,
             source: ApprovalSource::Operator,
         }
     }
@@ -240,6 +251,7 @@ impl AttributedApprovalResponse {
         Self {
             response,
             decided_by: None,
+            reply_event_id: None,
             source,
         }
     }
@@ -262,6 +274,15 @@ impl AttributedApprovalResponse {
     #[must_use]
     pub fn with_decider_opt(mut self, decider: Option<String>) -> Self {
         self.decided_by = decider;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reply_event_id(
+        mut self,
+        reply_event_id: Option<crate::session_events::EventId>,
+    ) -> Self {
+        self.reply_event_id = reply_event_id;
         self
     }
 }
