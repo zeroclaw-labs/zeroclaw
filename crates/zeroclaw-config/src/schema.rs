@@ -2885,6 +2885,42 @@ pub struct ObscurifyModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Inference.net ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceNetEndpoint {
+    #[default]
+    Default,
+}
+
+impl InferenceNetEndpoint {
+    /// Canonical Inference.net endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `InferenceNetModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.inference.net/v1";
+}
+
+impl ModelEndpoint for InferenceNetEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.inference_net"]
+pub struct InferenceNetModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4101,6 +4137,7 @@ impl_default_family_endpoint! {
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
     ObscurifyModelProviderConfig,
+    InferenceNetModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
