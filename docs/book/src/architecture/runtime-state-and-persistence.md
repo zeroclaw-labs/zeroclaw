@@ -89,7 +89,219 @@ that moment, the attempt is logged and not repeated until the next process
 start. Only the SQLite backend tracks run state, and its store is settled
 whenever it exists, whichever backend is configured.
 
-## Session backend migration
+## Native event contract and storage foundations
+
+`zeroclaw-api::session_events` defines the additive contract for the replacement
+history store. Native storage, catalog, lifecycle, and migration implementations
+now use this contract. Existing runtime entry points still use the message
+backend described above until the coordinator and host wiring switch them
+together. These foundations do not activate full-trace capture on their own.
+
+The proposed canonical record is an immutable `SessionEvent` envelope with an
+event ID, stream-scoped sequence, branch/turn/invocation references, observed and
+committed timestamps, actor attribution, and an outer `kind` tag. Typed bodies
+cover content, provider attempts and reasoning, context transforms, tools,
+approvals, model selection, child execution, interruption, and payload erasure.
+Message and payload IDs reference their original records; neither content
+hashes nor a hash chain define their identity. Batch commitments distinguish
+idempotent retries and are not a tamper-detection policy.
+
+Unknown event tags and future body codecs remain readable with their original
+type and raw JSON fields. New writers accept only the body version they can
+validate. Payload availability distinguishes present, erasure pending, and
+redacted content without deleting event identity. Authentication observations
+record attribution only: current principal authorization remains authoritative,
+and persisted audit fields never grant access or retain tokens or claims.
+
+The published UUID `SessionStreamId` and `EventCursor` wire shape remains
+unchanged: zero is the empty prefix, one is the first event, and a cursor rejects
+gaps, repeats, wraparound, or a different stream. A logical session can contain
+separate root and child ordering domains; source protocols do not form IDs.
+
+Shared historical validation lives beside the contract: `HistoryIndex` checks
+lifecycle and reference coordinates, `PayloadIndex` checks codec reachability
+and erasure, and frozen lineage selects an ancestor prefix for a branch. These
+are disposable projections of committed facts, with transaction-local deltas
+that publish only after a backend commit. They do not own live authorization,
+scheduling, or another durable copy of session state. Both backend implementations
+must use these same rules. Unknown codecs stay readable but cannot authorize
+reference mutation or erasure. A previously observed tool start makes a turn
+ineligible for automatic requeue, even if its final outcome is unavailable.
+
+The shared read model is `catalog::Session`; `SessionDetail` adds a context
+reference without another metadata owner. `SessionReducer` resolves the latest
+metadata observations and derives running/message state. `HistoryProjection`
+tracks turns, invocations, content supersession, and unknown-event coverage
+over a contiguous prefix. A rejected page does not publish its partial state.
+Neither projection executes tools or grants access from historical attribution.
+
+`SessionIndexRecord` defines the disposable discovery row: session and stream
+IDs, owner, creation source, title, timestamps, first-user message ID/preview,
+cwd/Git information, provider/model, category/project, parent stream/agent,
+owning agent, lifecycle state, head sequence, message count, and extension
+metadata. Protocol source is metadata only. The record is a read model of
+events, not an independently writable session identity. The catalog rebuilds this disposable read model from committed events and synchronizes it to the configured backend. It is not an independently writable session identity and does not replace the legacy entry points until the wiring layer is switched.
+Backend-independent lifecycle and authorized-window search ports let callers
+use this model without choosing concrete files or databases.
+
+`zeroclaw-infra::session_events::search::FullTextSearch` implements the search
+port over a caller-supplied message window. The caller must authorize and
+resolve erased content before supplying that window. Each query builds a
+temporary in-memory SQLite FTS5 index and returns matching positions in input
+order. Queries use case-insensitive literal substring semantics, including a
+scan for terms shorter than three characters. This adds no retained search
+database or independent history writer. Building the index costs time and
+memory proportional to the supplied window; it is not an incremental index
+over the entire installation. The search port remains an explicit caller capability; it builds a temporary index over an authorized window and is not a second history store.
+
+The coordinator below supplies recovery capabilities; live caller wiring and
+final legacy-writer removal remain follow-up layers. Native capture and migration must
+preserve current session isolation and erasure contracts and remain subject to
+the #10526 plaintext-first amendment and Core boundary decisions tracked in
+issue #12712. This contract alone does not establish crash recovery or enable replay.
+
+## Session coordinator (entrance wiring pending)
+
+`zeroclaw-kernel::session::SessionCoordinator` owns admission, per-stream
+serialization, effect handles, and recovery decisions. It depends on the API
+event port; physical SQLite/JSONL implementations remain in infra. Provider,
+channel, and tool implementations are supplied through API capabilities rather
+than linked into the coordinator. Its additional support dependencies provide
+canonical logging, blocking-task scheduling, and tool-call parsing; the consumer
+dependency contract continues to reject concrete implementation crates.
+Existing runtime entrances are switched by
+the dependent host/wiring layer, so these capabilities alone do not enable
+native capture in every entrance.
+
+Current authorization is resolved at admission and dispatch. Long-lived handles
+carry identity and resolver capabilities, not copied live configuration or
+historical permission grants. Config revisions can be serialized as evidence,
+but cannot be deserialized into a new live authority. Approval responses may
+carry the exact captured reply event ID; it correlates the response and cannot
+authorize an effect by itself. The kernel approval gate accepts terminal input
+through a callback; terminal I/O and Fluent rendering remain in runtime.
+The API owns the cooperative turn-cancellation marker, with its original runtime
+path re-exported. It proves local cooperation, not remote effect cancellation.
+
+The coordinator captures provider attempts and cancellations, tool preparation
+and outcomes, approval decisions, delivery, child executions, model selection,
+context transforms, erasure, and interruption through the shared event contract.
+Committed history drives queries and recovery. A previously started tool or an
+unknown effect outcome prevents automatic requeue; reading or reconstructing
+history does not execute effects. Context maintenance freezes its source
+projection before requesting a summary and commits the resulting projection
+before it becomes the continuation context. The caller supplies model-request
+execution through an API callback; retention and context policy stay in the
+coordinator.
+
+## Native application composition (entrance switch pending)
+
+`zeroclaw-session-host::NativeSessionHub` combines the API execution source,
+kernel coordinator, and infra installation/catalog/store implementations.
+Application entrances supply live authority; the host neither imports a concrete
+protocol/provider implementation nor caches a permission decision. Its shared
+owner slots and store pool retain execution resources, not another transcript
+or writable session list. Backend selection resolves from the current config
+and canonical installation manifest.
+
+The host prepares the configured native installation before discovery or
+execution, binds scoped ownership leases, and settles only executions whose
+physical owner has disappeared. A live or escaped writer keeps its lease and
+is not recovered by another reader. Backend changes require drained owners.
+Common discovery and history use the catalog; creation source remains metadata,
+independent of the logical session ID and stream-scoped cursor.
+
+This package is not selected by existing runtime entrances yet. Direct host
+consumers must stop the installation's legacy writers before native upgrade;
+they must not run the old and new writers concurrently against one data root.
+The dependent entrance switch establishes that startup ownership boundary and
+then removes the old normal-operation writers.
+
+## Structured message contract (consumer transition pending)
+
+`ChatMessage` keeps its literal text in `content`. Explicit fields hold the
+observed `timestamp`, attachment references, assistant tool calls, tool-result
+identity and outcome, and opaque `reasoning_content`. A tool result owns its text
+and attachments once; its metadata refers to the call rather than duplicating
+the body. `ConversationMessage::chat_messages()` and
+`ChatMessage::into_conversation()` project those typed fields without parsing
+JSON or media markers out of text. The message timestamp remains a number; a
+provider adapter can render it at the request boundary.
+
+Missing optional fields default to empty values, and serializing a plain message
+still emits only `role` and `content`. Rust struct-literal callers must initialize
+the new fields or use the message constructors. Existing flat tool-carrier and
+media-marker consumers still run in this layer; the dependent integration
+replaces those consumers and removes their compatibility paths. These field
+declarations alone do not enable full-trace persistence or native attachments.
+
+## Native SQLite and JSONL implementations
+
+`zeroclaw-infra::session_events::SqliteEventStore` implements the event port in
+`<data-dir>/sessions/session-events.db`. The installation manifest selects one backend and generation under an installation lock. The existing runtime factory is still switched in a later wiring layer; native handles do not contain protocol-specific adapters or permissions. JSONL, catalog/index projections, installation ownership, and master-to-native migration share the same event contract.
+
+The native database has three canonical tables: `session_events` stores ordered
+envelopes, `event_payloads` stores codec-tagged bytes and erasure state, and
+`session_append_receipts` stores idempotent commit ranges. Expression indexes
+on outer event kind, branch, and turn support latest-event lookup. SQLite assigns
+sequence/commit time and commits events, payload updates, and receipts in one
+transaction under WAL with full synchronization. Shared historical validators
+stage deltas before commit. Physical erasure clears payload bytes and checkpoints
+the WAL; a pinned reader can make acknowledgement uncertain, so the caller must
+retry the same receipt. Reopening resumes checkpoint cleanup from canonical state.
+
+Readers use contiguous, stream-scoped pages with a bounded event count per page;
+payload reads have no total byte limit. There is no content hash or hash chain.
+Unknown event types retain raw envelope bytes. Opaque IDs use the same validation
+when encoded and decoded, including IDs nested inside semantic bodies.
+
+Fresh empty databases initialize schema version one. Nonempty unversioned native
+databases and future versions are rejected without attempting an intermediate
+format migration. Legacy master databases have separate paths and are not read
+or modified by this implementation. Process-exit tests cover the boundaries
+immediately before and after transaction commit; they do not simulate machine
+power loss.
+
+## Native installation, catalog, and migration
+
+`SessionCatalog` resolves metadata and lifecycle from committed events. The
+SQLite `session_index` table and JSONL index file are disposable discovery
+projections; metadata changes append events before updating the projection.
+Session IDs are independent of the creation protocol. Shared query and command
+surfaces support renaming, ownership observations, and lifecycle changes.
+`SessionRepository` exposes the same catalog to protocol consumers without
+creating a second protocol database. Callers still authorize operations against
+current policy; stored owner observations are not access grants.
+
+`session-format.json` records the selected backend, installation generation, and
+upgrade/switch/ready phase. An installation lock fences native mutations and
+cutover. Scoped handles resolve the active format on use and reject obsolete
+generations rather than recreate an archived store. Execution and temporary
+session leases are local resources, not another persisted session identity.
+Copies retain a frozen ancestor coordinate; temporary sessions remain hidden
+and are removed after their owner exits. Session history stays canonical.
+
+The native upgrade API imports master SQLite, JSONL, and ACP history into the
+configured backend. It preserves available message times, metadata, tool
+exchanges, retained context, and cost rows. Legacy media markers are interpreted
+only in migration. It does not infer or strip timestamp-like text from legacy
+bodies. Completed imports retain the old files as renamed backups; an
+interrupted import resumes from committed receipts. There is no per-session
+locator and no upgrade path between unpublished intermediate PR schemas.
+Backend transfer preserves committed events, payload availability, receipts,
+and lineage before publishing the new generation.
+
+The raw cost ledger uses a table in native SQLite or a JSONL file in the native
+backend directory. Installation migration owns transfer and backup ordering.
+The existing `CostTracker` is connected in the later consumer-switch layer.
+
+These APIs must be invoked with exclusive ownership of the installation's
+legacy writers. Existing runtime entry points have not yet adopted that
+startup boundary in this layer, so selecting the old factory still follows
+the legacy migration below. End-to-end recovery and native entrance behavior
+are validated after the host/coordinator switch.
+
+## Legacy session backend migration (until entrance switch)
 
 Selecting the SQLite session backend imports legacy `data/sessions/*.jsonl` files when a backend handle is constructed. The importer moves each source to a private `.jsonl.importing` generation while holding the process-local JSONL mutation lock, writes the messages, metadata, and a source-bound import receipt in one SQLite transaction, then retains the source as `.jsonl.migrated` for rollback.
 

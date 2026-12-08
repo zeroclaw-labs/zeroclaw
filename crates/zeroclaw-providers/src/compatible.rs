@@ -6,7 +6,6 @@ use crate::auth::AuthService;
 use crate::multimodal;
 use crate::openai::{NativeToolFunctionSpec, NativeToolSpec};
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
-use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelProvider, StreamChunk, StreamError, StreamEvent, StreamOptions, StreamResult,
@@ -161,7 +160,7 @@ pub enum AuthStyle {
 /// - valid JSON → returned unchanged
 /// - invalid JSON → WARN-logged with **safe metadata only** (function name,
 ///   payload length, stable error key), then `"{}"`. The raw arguments
-///   string is **never** recorded, because tool-call arguments can contain
+///   string is **never** recorded in WARN events, because arguments can contain
 ///   commands, URLs, credentials, file paths, or user content and WARN
 ///   events enter the broadcast and rolling-persistence path regardless of
 ///   the tool/LLM content-capture policy.
@@ -359,6 +358,23 @@ fn structured_api_error_message(value: &serde_json::Value) -> Option<String> {
 }
 
 fn streaming_api_error(status: reqwest::StatusCode, body: &str) -> StreamError {
+    // Preserve the protocol envelope when it supplies a code. Message-only
+    // envelopes keep the established bounded display representation.
+    if serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|value| {
+            value
+                .pointer("/error/code")
+                .or_else(|| value.pointer("/error/type"))
+                .or_else(|| value.get("code"))
+                .is_some()
+        })
+    {
+        return StreamError::HttpStatus {
+            status: status.as_u16(),
+            message: super::sanitize_api_error(body),
+        };
+    }
     let message = serde_json::from_str(body)
         .ok()
         .and_then(|value| structured_api_error_message(&value));
@@ -367,14 +383,6 @@ fn streaming_api_error(status: reqwest::StatusCode, body: &str) -> StreamError {
         status: status.as_u16(),
         message: sanitized,
     }
-}
-
-fn provider_http_error(name: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let error = super::api_error_from_parts(name, status, body);
-    anyhow::Error::new(crate::reliable::ProviderHttpError::new(
-        status,
-        error.to_string(),
-    ))
 }
 
 /// Upper bound on a `/models` catalog response buffered before parsing. Real
@@ -1584,7 +1592,7 @@ impl OpenAiCompatibleModelProvider {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await?;
-            return Err(provider_http_error(&self.name, status, &body));
+            return Err(super::api_error_from_parts(&self.name, status, &body).into());
         }
 
         let body = response.text().await?;
@@ -1595,7 +1603,7 @@ impl OpenAiCompatibleModelProvider {
             .choices
             .into_iter()
             .next()
-            .map(|choice| (choice.message, usage))
+            .map(|choice| (choice.into_message(), usage))
             .ok_or_else(|| {
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -1931,10 +1939,34 @@ struct ImageUrlPart {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(from = "RawApiChatResponse")]
 struct ApiChatResponse {
     choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<UsageInfo>,
+}
+#[derive(Debug, Deserialize)]
+struct RawApiChatResponse {
+    choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<UsageInfo>,
+    #[serde(default)]
+    model: Option<String>,
+}
+impl From<RawApiChatResponse> for ApiChatResponse {
+    fn from(mut raw: RawApiChatResponse) -> Self {
+        if let Some(model) = raw.model {
+            for choice in &mut raw.choices {
+                choice.message.output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                    metadata: serde_json::json!({"kind":"served_attribution", "protocol":"chat_completions", "model":model, "source":"provider_response"}),
+                });
+            }
+        }
+        Self {
+            choices: raw.choices,
+            usage: raw.usage,
+        }
+    }
 }
 
 /// OpenAI-compatible chat response, either in the standard top-level shape or
@@ -1986,9 +2018,12 @@ struct UsageInfo {
 struct PromptTokensDetails {
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cached_tokens: Option<u64>,
-    /// Cache-write tokens reported by translating gateways that forward
-    /// Anthropic usage (`prompt_tokens_details.cache_creation_input_tokens`).
-    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    /// Cache writes reported by translating gateways or OpenRouter.
+    #[serde(
+        default,
+        alias = "cache_write_tokens",
+        deserialize_with = "deserialize_optional_token_count"
+    )]
     cache_creation_input_tokens: Option<u64>,
 }
 
@@ -2085,6 +2120,18 @@ fn normalize_token_count_float(value: f64) -> Option<u64> {
 #[derive(Debug, Deserialize)]
 struct Choice {
     message: ResponseMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+impl Choice {
+    fn into_message(mut self) -> ResponseMessage {
+        if let Some(reason) = self.finish_reason {
+            self.message.output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"finish", "protocol":"chat_completions", "finish_reason":reason}),
+            });
+        }
+        self.message
+    }
 }
 
 /// OpenAI Chat Completions may return assistant `message.content` as a string,
@@ -2103,16 +2150,20 @@ fn openai_assistant_content_plaintext(content: Option<OpenAiAssistantContent>) -
         OpenAiAssistantContent::Parts(parts) => {
             let mut text = String::new();
             for part in parts {
-                if part.kind.as_deref() != Some("text") {
+                if part.get("type").and_then(serde_json::Value::as_str) != Some("text") {
                     continue;
                 }
-                let Some(part_text) = part.text.filter(|text| !text.is_empty()) else {
+                let Some(part_text) = part
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.is_empty())
+                else {
                     continue;
                 };
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(&part_text);
+                text.push_str(part_text);
             }
 
             if text.is_empty() { None } else { Some(text) }
@@ -2124,19 +2175,14 @@ fn openai_assistant_content_plaintext(content: Option<OpenAiAssistantContent>) -
 #[serde(untagged)]
 enum OpenAiAssistantContent {
     Text(String),
-    Parts(Vec<OpenAiAssistantContentPart>),
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiAssistantContentPart {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    text: Option<String>,
+    Parts(Vec<serde_json::Value>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(from = "RawResponseMessage")]
 struct ResponseMessage {
+    #[serde(skip_serializing)]
+    output_blocks: Vec<zeroclaw_api::model_provider::ProviderOutputBlock>,
     content: Option<String>,
     reasoning_content: Option<String>,
     tool_calls: Option<Vec<ToolCall>>,
@@ -2162,16 +2208,44 @@ struct RawResponseMessage {
     /// (e.g. `thinking_blocks` on LiteLLM / passthrough responses).
     #[serde(default)]
     thinking_blocks: Option<Vec<serde_json::Value>>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 impl From<RawResponseMessage> for ResponseMessage {
     fn from(raw: RawResponseMessage) -> Self {
-        // Canonical field wins when both are present; the alias fills in only
-        // when the canonical name is absent or null.
-        let reasoning_content = raw.reasoning_content.or(raw.reasoning);
+        let mut output_blocks = match &raw.content {
+            Some(OpenAiAssistantContent::Text(text)) => {
+                vec![zeroclaw_api::model_provider::ProviderOutputBlock::Text { text: text.clone() }]
+            }
+            Some(OpenAiAssistantContent::Parts(parts)) => crate::output::content_parts(parts),
+            None => Vec::new(),
+        };
+        if let Some(blocks) = &raw.thinking_blocks {
+            output_blocks.splice(0..0, blocks.iter().flat_map(crate::output::content_blocks));
+        }
+        drop(output_blocks.splice(
+            0..0,
+            crate::output::chat_reasoning_fields(
+                raw.reasoning_content.as_deref(),
+                raw.reasoning.as_deref(),
+            ),
+        ));
+        if let Some(calls) = &raw.tool_calls {
+            for call in calls {
+                output_blocks.extend(crate::output::chat_tool_metadata(
+                    call.id.as_deref(),
+                    &call.extensions,
+                    call.function.as_ref().map(|function| &function.extensions),
+                ));
+            }
+        }
+        output_blocks.extend(crate::output::chat_assistant_extensions(raw.extensions));
         ResponseMessage {
+            output_blocks,
             content: openai_assistant_content_plaintext(raw.content),
-            reasoning_content,
+            // Display/replay precedence does not discard the other raw fields.
+            reasoning_content: raw.reasoning_content.or(raw.reasoning),
             tool_calls: raw.tool_calls,
             thinking_blocks: raw.thinking_blocks,
         }
@@ -2251,6 +2325,8 @@ struct ToolCall {
     /// See [`zeroclaw_api::ToolCall::extra_content`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extra_content: Option<serde_json::Value>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ToolCall {
@@ -2292,6 +2368,8 @@ struct Function {
     name: Option<String>,
     #[serde(default)]
     arguments: Option<String>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2408,6 +2486,8 @@ struct NativeMessage {
 #[derive(Debug, Deserialize)]
 struct StreamChunkResponse {
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     choices: Vec<StreamChoice>,
     /// Final-chunk usage counts. Populated only when the request includes
     /// `stream_options.include_usage: true` and the provider supports it.
@@ -2418,6 +2498,8 @@ struct StreamChunkResponse {
 #[derive(Debug, Deserialize)]
 struct StreamChoice {
     #[serde(default)]
+    index: Option<u64>,
+    #[serde(default)]
     delta: StreamDelta,
     #[serde(default)]
     finish_reason: Option<String>,
@@ -2425,22 +2507,25 @@ struct StreamChoice {
 
 #[derive(Debug, Default)]
 struct StreamDelta {
-    content: Option<String>,
+    content: Option<serde_json::Value>,
     reasoning_content: Option<String>,
     /// Native tool-calling deltas in OpenAI chat-completions streaming format.
     tool_calls: Option<Vec<StreamToolCallDelta>>,
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct RawStreamDelta {
     #[serde(default)]
-    content: Option<String>,
+    content: Option<serde_json::Value>,
     #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<StreamToolCallDelta>>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for StreamDelta {
@@ -2449,15 +2534,24 @@ impl<'de> Deserialize<'de> for StreamDelta {
         D: serde::Deserializer<'de>,
     {
         let raw = RawStreamDelta::deserialize(deserializer)?;
+        let mut extensions = raw.extensions;
+        // The preferred field still drives the visible stream. Preserve a
+        // simultaneous alias as received content, not a second visible delta.
+        if raw.reasoning_content.is_some()
+            && let Some(reasoning) = &raw.reasoning
+        {
+            extensions.insert("reasoning".into(), reasoning.clone().into());
+        }
         Ok(StreamDelta {
             content: raw.content,
             reasoning_content: raw.reasoning_content.or(raw.reasoning),
             tool_calls: raw.tool_calls,
+            extensions,
         })
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct StreamToolCallDelta {
     #[serde(default)]
     index: Option<usize>,
@@ -2472,14 +2566,18 @@ struct StreamToolCallDelta {
     arguments: Option<String>,
     #[serde(default)]
     extra_content: Option<serde_json::Value>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct StreamFunctionDelta {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     arguments: Option<String>,
+    #[serde(flatten)]
+    extensions: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default)]
@@ -2613,7 +2711,13 @@ fn parse_sse_chunk(line: &str) -> StreamResult<Option<StreamChunkResponse>> {
         return Ok(None);
     }
 
-    serde_json::from_str(data)
+    let value: serde_json::Value = serde_json::from_str(data).map_err(StreamError::Json)?;
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(StreamError::ProtocolFailure(Box::new(
+            crate::dispatch::ProviderProtocolFailure::new(value),
+        )));
+    }
+    serde_json::from_value(value)
         .map(Some)
         .map_err(StreamError::Json)
 }
@@ -2640,7 +2744,15 @@ fn parse_proxy_tool_event(line: &str) -> Option<StreamEvent> {
             .and_then(|v| v.as_str())
             .unwrap_or("{}")
             .to_string();
-        return Some(StreamEvent::PreExecutedToolCall { name, args });
+        return Some(StreamEvent::PreExecutedToolCall {
+            provider_call_id: ts
+                .get("call_id")
+                .or_else(|| ts.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            name,
+            args,
+        });
     }
 
     if let Some(tr) = obj.get("x_tool_result") {
@@ -2654,20 +2766,203 @@ fn parse_proxy_tool_event(line: &str) -> Option<StreamEvent> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        return Some(StreamEvent::PreExecutedToolResult { name, output });
+        return Some(StreamEvent::PreExecutedToolResult {
+            provider_call_id: tr
+                .get("call_id")
+                .or_else(|| tr.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            name,
+            output,
+        });
     }
 
+    // Proxies can expose progress, cancellation, failure and future activity
+    // fields. Preserve that classified protocol evidence without dispatching
+    // a local tool or inventing a terminal result.
+    let activities: serde_json::Map<String, serde_json::Value> = obj
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| key.starts_with("x_tool_"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if !activities.is_empty() {
+        return Some(StreamEvent::ProtocolMetadata(serde_json::json!({
+            "kind":"provider_tool_activity", "protocol":"proxy", "activity":activities,
+            "provider_call_id": activities.values().find_map(|activity| activity.get("call_id").or_else(|| activity.get("id")).and_then(serde_json::Value::as_str)),
+        })));
+    }
     None
 }
 
 fn extract_sse_text_delta(choice: &StreamChoice) -> Option<String> {
-    if let Some(content) = &choice.delta.content
-        && !content.is_empty()
-    {
-        return Some(content.clone());
-    }
+    crate::output::assistant_content(choice.delta.content.as_ref()).0
+}
 
-    None
+fn sse_choice_content_events(
+    choice: &StreamChoice,
+    choice_index: usize,
+    count_tokens: bool,
+) -> Vec<StreamEvent> {
+    use zeroclaw_api::model_provider::{ProviderContentPosition, ProviderOutputBlock};
+
+    let output_index = choice.index.unwrap_or(choice_index as u64);
+    let mut events = Vec::new();
+    if let Some(calls) = &choice.delta.tool_calls {
+        for call in calls {
+            events.push(StreamEvent::ContentPosition(ProviderContentPosition {
+                output_index,
+                content_index: call.index.map(|index| index as u64),
+            }));
+            events.push(StreamEvent::ProtocolMetadata(serde_json::json!({
+                "kind":"partial_content", "protocol":"chat_completions",
+                "type_name":"chat_completions.tool_call_delta", "component":"tool_call",
+                "activity":call,
+            })));
+            if let Some(metadata) = crate::output::chat_tool_metadata(
+                call.id.as_deref(),
+                &call.extensions,
+                call.function.as_ref().map(|function| &function.extensions),
+            ) {
+                events.push(StreamEvent::ContentPosition(ProviderContentPosition {
+                    output_index,
+                    content_index: call.index.map(|index| index as u64),
+                }));
+                events.push(StreamEvent::OutputBlock(metadata));
+            }
+        }
+    }
+    let mut emit = |block, content_index| {
+        events.push(StreamEvent::ContentPosition(ProviderContentPosition {
+            output_index,
+            content_index,
+        }));
+        events.push(match block {
+            ProviderOutputBlock::Text { text } => {
+                let chunk = StreamChunk::delta(text);
+                StreamEvent::TextDelta(if count_tokens {
+                    chunk.with_token_estimate()
+                } else {
+                    chunk
+                })
+            }
+            ProviderOutputBlock::ProtocolMetadata { metadata } => {
+                StreamEvent::ProtocolMetadata(metadata)
+            }
+            ProviderOutputBlock::Other { type_name, content } => {
+                StreamEvent::OutputBlock(ProviderOutputBlock::Other { type_name, content })
+            }
+            block => StreamEvent::OutputBlock(block),
+        });
+    };
+    match &choice.delta.content {
+        Some(serde_json::Value::String(text)) if !text.is_empty() => {
+            emit(ProviderOutputBlock::Text { text: text.clone() }, None);
+        }
+        Some(serde_json::Value::Array(parts)) => {
+            for (index, part) in parts.iter().enumerate() {
+                let content_index = part
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(index as u64);
+                for block in crate::output::content_blocks(part) {
+                    emit(block, Some(content_index));
+                }
+            }
+        }
+        Some(value) if !value.is_null() && !value.is_string() => {
+            emit(
+                ProviderOutputBlock::Other {
+                    type_name: "assistant.content".into(),
+                    content: value.clone(),
+                },
+                None,
+            );
+        }
+        _ => {}
+    }
+    for (name, value) in &choice.delta.extensions {
+        if name == "role" {
+            continue;
+        }
+        if name == "thinking_blocks"
+            && let Some(blocks) = value.as_array()
+        {
+            for (index, block) in blocks.iter().enumerate() {
+                let content_index = block
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(index as u64);
+                emit(
+                    ProviderOutputBlock::ProtocolMetadata {
+                        metadata: serde_json::json!({
+                            "kind":"partial_content", "protocol":"chat_completions",
+                            "type_name":"chat_completions.thinking_blocks", "component":"reasoning",
+                            "content":block,
+                        }),
+                    },
+                    Some(content_index),
+                );
+            }
+        } else if name == "reasoning" || (name == "reasoning_details" && value.is_array()) {
+            emit(
+                ProviderOutputBlock::ProtocolMetadata {
+                    metadata: serde_json::json!({
+                        "kind":"partial_content", "protocol":"chat_completions",
+                        "type_name":format!("chat_completions.{name}"), "component":"reasoning",
+                        "content":value,
+                    }),
+                },
+                None,
+            );
+        } else if name == "images"
+            && let Some(images) = value.as_array()
+        {
+            for (index, image) in images.iter().enumerate() {
+                let content_index = image
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(index as u64);
+                for block in crate::output::chat_image_blocks(image) {
+                    emit(block, Some(content_index));
+                }
+            }
+        } else if name == "audio" {
+            let block =
+                crate::output::content_block(&serde_json::json!({"type":"audio", "source":value}));
+            let media = matches!(&block, ProviderOutputBlock::Media { .. });
+            emit(block, None);
+            let mut metadata = if media {
+                value.as_object().cloned().unwrap_or_default()
+            } else {
+                serde_json::Map::new()
+            };
+            if media {
+                for field in ["data", "url", "format", "media_type"] {
+                    metadata.remove(field);
+                }
+            }
+            emit(
+                ProviderOutputBlock::ProtocolMetadata {
+                    metadata: serde_json::json!({
+                        "kind":"partial_content", "protocol":"chat_completions",
+                        "type_name":"chat_completions.audio_delta", "component":"media",
+                        "metadata":metadata,
+                    }),
+                },
+                None,
+            );
+        } else {
+            emit(
+                ProviderOutputBlock::Other {
+                    type_name: format!("assistant.{name}"),
+                    content: value.clone(),
+                },
+                None,
+            );
+        }
+    }
+    events
 }
 
 fn extract_sse_reasoning_delta(choice: &StreamChoice) -> Option<String> {
@@ -2765,10 +3060,8 @@ fn parse_sse_line(line: &str) -> StreamResult<Option<StreamChunk>> {
     };
 
     if let Some(choice) = chunk.choices.first() {
-        if let Some(content) = &choice.delta.content
-            && !content.is_empty()
-        {
-            return Ok(Some(StreamChunk::delta(content.clone())));
+        if let Some(content) = extract_sse_text_delta(choice) {
+            return Ok(Some(StreamChunk::delta(content)));
         }
         if let Some(reasoning) = &choice.delta.reasoning_content
             && !reasoning.is_empty()
@@ -2812,7 +3105,7 @@ fn sse_bytes_to_chunks(
 ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
-    let handle = ::zeroclaw_spawn::spawn!(async move {
+    let parser = async move {
         let mut partial_line = Vec::new();
 
         match response.error_for_status_ref() {
@@ -2860,10 +3153,7 @@ fn sse_bytes_to_chunks(
                 }
                 Err(e) => {
                     let _ = tx
-                        .send(Err(StreamError::Http(super::stream_idle_error_message(
-                            &e,
-                            idle_timeout,
-                        ))))
+                        .send(Err(super::stream_read_error(&e, idle_timeout)))
                         .await;
                     return;
                 }
@@ -2871,13 +3161,9 @@ fn sse_bytes_to_chunks(
         }
 
         let _ = tx.send(Ok(StreamChunk::final_chunk())).await;
-    });
+    };
 
-    let guard = AbortOnDrop::new(handle.abort_handle());
-    stream::unfold((rx, guard), |(mut rx, guard)| async {
-        rx.recv().await.map(|chunk| (chunk, (rx, guard)))
-    })
-    .boxed()
+    crate::stream_guard::parser_stream(parser, rx)
 }
 
 /// Convert SSE byte stream to structured streaming events.
@@ -2901,12 +3187,14 @@ fn sse_bytes_to_events_for_contract(
 ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
-    let handle = ::zeroclaw_spawn::spawn!(async move {
+    let parser = async move {
         let mut partial_line = Vec::new();
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let mut used_tool_call_ids = std::collections::HashSet::new();
         let mut emitted_tool_calls = false;
         let mut saw_completion = false;
+        let mut saw_done = false;
+        let mut frame_open = false;
 
         match response.error_for_status_ref() {
             Ok(_) => {}
@@ -2926,6 +3214,14 @@ fn sse_bytes_to_events_for_contract(
                         let Some(line) = decode_sse_line(&mut partial_line, segment) else {
                             continue;
                         };
+                        if line.trim().is_empty() {
+                            frame_open = false;
+                        } else if !line.starts_with(':') {
+                            frame_open = true;
+                        }
+                        if saw_done {
+                            continue;
+                        }
 
                         // Custom proxy events for pre-executed tool calls
                         // (e.g. claude-max-api-proxy streaming x_tool_start/x_tool_result)
@@ -2943,7 +3239,7 @@ fn sse_bytes_to_events_for_contract(
                                     == Some("[DONE]")
                                 {
                                     saw_completion = true;
-                                    break 'stream;
+                                    saw_done = true;
                                 }
                                 continue;
                             }
@@ -2953,12 +3249,28 @@ fn sse_bytes_to_events_for_contract(
                             }
                         };
 
+                        if let Some(model) = &chunk.model
+                            && tx.send(Ok(StreamEvent::ProtocolMetadata(serde_json::json!({"kind":"served_attribution","protocol":"openai_chat","model":model})))).await.is_err()
+                        {
+                            return;
+                        }
                         let mut should_emit_tool_calls = false;
-                        for choice in &chunk.choices {
-                            if choice.finish_reason.is_some() {
-                                saw_completion = true;
-                            }
+                        for (choice_index, choice) in chunk.choices.iter().enumerate() {
                             if let Some(reasoning_delta) = extract_sse_reasoning_delta(choice) {
+                                if tx
+                                    .send(Ok(StreamEvent::ContentPosition(
+                                        zeroclaw_api::model_provider::ProviderContentPosition {
+                                            output_index: choice
+                                                .index
+                                                .unwrap_or(choice_index as u64),
+                                            content_index: None,
+                                        },
+                                    )))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                                 let reasoning_chunk = StreamChunk::reasoning(reasoning_delta);
                                 if tx
                                     .send(Ok(StreamEvent::TextDelta(reasoning_chunk)))
@@ -2968,16 +3280,10 @@ fn sse_bytes_to_events_for_contract(
                                     return;
                                 }
                             }
-                            if let Some(text_delta) = extract_sse_text_delta(choice) {
-                                let mut text_chunk = StreamChunk::delta(text_delta);
-                                if count_tokens {
-                                    text_chunk = text_chunk.with_token_estimate();
-                                }
-                                if tx
-                                    .send(Ok(StreamEvent::TextDelta(text_chunk)))
-                                    .await
-                                    .is_err()
-                                {
+                            for event in
+                                sse_choice_content_events(choice, choice_index, count_tokens)
+                            {
+                                if tx.send(Ok(event)).await.is_err() {
                                     return;
                                 }
                             }
@@ -2994,6 +3300,12 @@ fn sse_bytes_to_events_for_contract(
                                 }
                             }
 
+                            if let Some(reason) = &choice.finish_reason {
+                                saw_completion = true;
+                                if tx.send(Ok(StreamEvent::ProtocolMetadata(serde_json::json!({
+                                    "kind":"finish", "protocol":"chat_completions", "finish_reason":reason
+                                })))).await.is_err() { return; }
+                            }
                             if choice.finish_reason.as_deref() == Some("tool_calls") {
                                 should_emit_tool_calls = true;
                             }
@@ -3020,13 +3332,13 @@ fn sse_bytes_to_events_for_contract(
                             }
                         }
                     }
+                    if saw_done && !frame_open && partial_line.is_empty() {
+                        break 'stream;
+                    }
                 }
                 Err(e) => {
                     let _ = tx
-                        .send(Err(StreamError::Http(super::stream_idle_error_message(
-                            &e,
-                            idle_timeout,
-                        ))))
+                        .send(Err(super::stream_read_error(&e, idle_timeout)))
                         .await;
                     return;
                 }
@@ -3043,6 +3355,23 @@ fn sse_bytes_to_events_for_contract(
             == Some("[DONE]")
         {
             saw_completion = true;
+        } else {
+            if std::str::from_utf8(&partial_line).is_err() {
+                let _ = tx
+                    .send(Err(StreamError::InvalidSse(
+                        "Incomplete UTF-8 sequence at end of compatible SSE stream".into(),
+                    )))
+                    .await;
+                return;
+            }
+            if frame_open || !partial_line.is_empty() {
+                let _ = tx
+                    .send(Err(StreamError::InvalidSse(
+                        "Unterminated SSE frame at end of compatible SSE stream".into(),
+                    )))
+                    .await;
+                return;
+            }
         }
 
         if !emitted_tool_calls {
@@ -3060,19 +3389,24 @@ fn sse_bytes_to_events_for_contract(
 
         crate::stream_guard::finish_sse_stream(&tx, saw_completion, "[DONE] or finish_reason")
             .await;
-    });
+    };
 
-    let guard = AbortOnDrop::new(handle.abort_handle());
-    stream::unfold((rx, guard), |(mut rx, guard)| async move {
-        rx.recv().await.map(|event| (event, (rx, guard)))
-    })
-    .boxed()
+    crate::stream_guard::parser_stream(parser, rx)
 }
 
 fn parse_chat_response_body(name: &str, body: &str) -> anyhow::Result<ApiChatResponse> {
-    serde_json::from_str::<ApiChatResponseEnvelope>(body)
+    let decoded = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) if value.get("error").is_some_and(|error| !error.is_null()) => {
+            return Err(anyhow::Error::new(
+                crate::dispatch::ProviderProtocolFailure::new(value),
+            ));
+        }
+        Ok(value) => serde_json::from_value::<ApiChatResponseEnvelope>(value),
+        Err(error) => Err(error),
+    };
+    decoded
         .map(ApiChatResponseEnvelope::into_response)
-        .map_err(|_| {
+        .map_err(|error| {
             let sanitized = super::sanitize_api_error(body);
             ::zeroclaw_log::record!(
                 ERROR,
@@ -3084,7 +3418,7 @@ fn parse_chat_response_body(name: &str, body: &str) -> anyhow::Result<ApiChatRes
                     })),
                 "compatible: unexpected chat-completions payload"
             );
-            anyhow::Error::msg(format!(
+            anyhow::Error::new(error).context(format!(
                 "{name} API returned an unexpected chat-completions payload; body={sanitized}"
             ))
         })
@@ -3366,8 +3700,8 @@ impl OpenAiCompatibleModelProvider {
                 .map(|message| {
                     if message.role == "tool" {
                         ChatMessage {
-                            role: message.role.clone(),
                             content: Self::sanitize_tool_result_message(&message.content),
+                            ..message.clone()
                         }
                     } else {
                         message.clone()
@@ -3567,6 +3901,7 @@ impl OpenAiCompatibleModelProvider {
                             let tc_name = tc.name.clone();
                             tool_name_map.insert(tc_id, tc_name);
                             ToolCall {
+                                extensions: Default::default(),
                                 id: Some({
                                     let normalized_id = reserve_tool_call_id_for_contract(
                                         targets_mistral_tool_call_contract,
@@ -3578,6 +3913,7 @@ impl OpenAiCompatibleModelProvider {
                                 }),
                                 kind: Some("function".to_string()),
                                 function: Some(Function {
+                                    extensions: Default::default(),
                                     name: Some(tc.name),
                                     arguments: Some(tc.arguments),
                                 }),
@@ -4069,6 +4405,7 @@ impl OpenAiCompatibleModelProvider {
         let text = message.effective_content_optional();
         let reasoning_content = self.capture_reasoning_content(&message);
         let mut used_tool_call_ids = std::collections::HashSet::new();
+        let mut output_blocks = message.output_blocks;
         let tool_calls = message
             .tool_calls
             .unwrap_or_default()
@@ -4077,8 +4414,23 @@ impl OpenAiCompatibleModelProvider {
                 let name = tc.function_name()?;
                 let arguments = tc.function_arguments().unwrap_or_else(|| "{}".to_string());
                 let normalized_arguments = sanitize_tool_arguments(&name, &arguments);
+                let original_id = tc.id.clone();
+                let id = self.reserve_tool_call_id(tc.id, &mut used_tool_call_ids);
+                if original_id.as_deref() != Some(id.as_str()) {
+                    output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                        metadata: serde_json::json!({"kind":"content_metadata","type_name":"tool_call_identity","fields":{"call_id":id,"provider_call_id":original_id}}),
+                    });
+                }
+                output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ToolCall {
+                    call: ProviderToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments,
+                        extra_content: tc.extra_content.clone(),
+                    },
+                });
                 Some(ProviderToolCall {
-                    id: self.reserve_tool_call_id(tc.id, &mut used_tool_call_ids),
+                    id,
                     name,
                     arguments: normalized_arguments,
                     extra_content: tc.extra_content,
@@ -4087,6 +4439,7 @@ impl OpenAiCompatibleModelProvider {
             .collect::<Vec<_>>();
 
         ProviderChatResponse {
+            output_blocks,
             text,
             tool_calls,
             usage: None,
@@ -4458,10 +4811,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Normalize image markers (e.g. local file paths from channel
         // attachments) into base64 data URIs before this message reaches the
         // upstream provider.
-        let user_msg = ChatMessage {
-            role: "user".to_string(),
-            content: message.to_string(),
-        };
+        let user_msg = ChatMessage::user(message.to_string());
         let normalized_user = self
             .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
             .await?
@@ -4537,29 +4887,17 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         if !response.status().is_success() {
             let status = response.status();
             let error = response.text().await?;
-            return Err(provider_http_error(&self.name, status, &error));
+            return Err(super::api_error_from_parts(&self.name, status, &error).into());
         }
 
         let body = response.text().await?;
         let chat_response = parse_chat_response_body(&self.name, &body)?;
 
-        chat_response
+        let message = chat_response
             .choices
             .into_iter()
             .next()
-            .map(|c| {
-                if c.message.tool_calls.is_some()
-                    && c.message
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|t: &Vec<_>| !t.is_empty())
-                {
-                    serde_json::to_string(&c.message)
-                        .unwrap_or_else(|_| c.message.effective_content())
-                } else {
-                    c.message.effective_content()
-                }
-            })
+            .map(Choice::into_message)
             .ok_or_else(|| {
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -4569,7 +4907,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     "compatible: empty choices in response"
                 );
                 anyhow::Error::msg(format!("No response from {}", self.name))
-            })
+            })?;
+        Ok(legacy_history_text(&message))
     }
 
     async fn chat_with_history(
@@ -4647,6 +4986,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     });
                 }
             };
@@ -4682,7 +5022,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 continue;
             }
 
-            return Err(provider_http_error(&self.name, status, &error));
+            return Err(super::api_error_from_parts(&self.name, status, &error).into());
         };
 
         let body = response.text().await?;
@@ -4699,7 +5039,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             anyhow::Error::msg(format!("No response from {}", self.name))
         })?;
 
-        let mut result = self.parse_native_response(choice.message);
+        let mut result = self.parse_native_response(choice.into_message());
         result.usage = usage;
         Ok(result)
     }
@@ -4829,7 +5169,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 return Ok(response);
             }
 
-            return Err(provider_http_error(&self.name, status, &error));
+            return Err(super::api_error_from_parts(&self.name, status, &error).into());
         };
 
         let body = response.text().await?;
@@ -4839,7 +5179,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             .choices
             .into_iter()
             .next()
-            .map(|choice| choice.message)
+            .map(Choice::into_message)
             .ok_or_else(|| {
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -4905,7 +5245,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
-        let handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = async move {
             let normalized = match provider
                 .normalize_messages_for_upstream(&messages_owned)
                 .await
@@ -5064,10 +5404,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                                     idle_timeout,
                                 ))
                             } else {
-                                StreamError::Http(super::stream_idle_error_message(
-                                    &e,
-                                    idle_timeout,
-                                ))
+                                super::stream_read_error(&e, idle_timeout)
                             }))
                             .await;
                         return;
@@ -5123,13 +5460,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     break;
                 }
             }
-        });
+        };
 
-        let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 
     fn stream_chat_with_system(
@@ -5154,14 +5487,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Use a channel to bridge the async HTTP response to the stream
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
-        let handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = async move {
             // Normalize image markers in the user-supplied message before
             // forwarding upstream — seefor the OpenAI-compatible
             // remote-vs-local file path problem.
-            let user_msg = ChatMessage {
-                role: "user".to_string(),
-                content: message_owned,
-            };
+            let user_msg = ChatMessage::user(message_owned);
             let normalized_user = match provider
                 .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
                 .await
@@ -5276,7 +5606,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                                 idle_timeout,
                             ))
                         } else {
-                            StreamError::Http(super::stream_idle_error_message(&e, idle_timeout))
+                            super::stream_read_error(&e, idle_timeout)
                         }))
                         .await;
                     return;
@@ -5301,14 +5631,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     break; // Receiver dropped
                 }
             }
-        });
+        };
 
-        // Convert channel receiver to stream
-        let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|chunk| (chunk, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 
     fn stream_chat_with_history(
@@ -5330,7 +5655,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
-        let handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = async move {
             let normalized = match provider
                 .normalize_messages_for_upstream(&messages_owned)
                 .await
@@ -5423,7 +5748,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                                 idle_timeout,
                             ))
                         } else {
-                            StreamError::Http(super::stream_idle_error_message(&e, idle_timeout))
+                            super::stream_read_error(&e, idle_timeout)
                         }))
                         .await;
                     return;
@@ -5446,13 +5771,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     break;
                 }
             }
-        });
+        };
 
-        let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|chunk| (chunk, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
@@ -10344,7 +10665,7 @@ mod tests {
             "incomplete UTF-8 must not emit Final: {events:?}"
         );
         assert!(
-            matches!(events.last(), Some(Err(StreamError::Http(message))) if message.contains("truncated")),
+            matches!(events.last(), Some(Err(StreamError::InvalidSse(message))) if message.contains("Incomplete UTF-8 sequence")),
             "expected truncation error: {events:?}"
         );
     }
@@ -10385,7 +10706,7 @@ mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(StreamError::Http(msg))) if msg.contains("truncated")
+                Some(Err(StreamError::MissingFinal(signal))) if signal == "[DONE] or finish_reason"
             ),
             "expected truncation error, got: {events:?}"
         );
@@ -10465,6 +10786,33 @@ mod tests {
             value.get("stream_options").is_none(),
             "non-streaming NativeChatRequest must not emit a stream_options key"
         );
+    }
+
+    #[test]
+    fn known_content_and_tool_extensions_survive_chat_normalization() {
+        let message: ResponseMessage = serde_json::from_value(serde_json::json!({
+            "role":"assistant","content":[{"type":"text","text":"answer","annotations":[{"url":"https://fixture.invalid"}],"future":true}],
+            "tool_calls":[{"id":"call_fixture","type":"function","namespace":"search","function":{"name":"lookup","arguments":"{}","future_function":7}}]
+        })).unwrap();
+        let metadata: Vec<_> = message
+            .output_blocks
+            .iter()
+            .filter_map(|block| match block {
+                zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                    metadata,
+                } => Some(metadata),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metadata.len(), 2);
+        assert_eq!(metadata[0]["fields"]["future"], true);
+        assert_eq!(metadata[1]["call_id"], "call_fixture");
+        assert_eq!(metadata[1]["fields"]["namespace"], "search");
+        assert_eq!(metadata[1]["fields"]["function"]["future_function"], 7);
+        assert!(metadata[1]["fields"]["function"].get("arguments").is_none());
+        let choice: StreamChoice = serde_json::from_value(serde_json::json!({"index":1,"delta":{"tool_calls":[{"index":0,"id":"call_fixture","namespace":"search","function":{"name":"lookup","arguments":"{}","future":true}}]}})).unwrap();
+        let events = sse_choice_content_events(&choice, 0, false);
+        assert!(events.iter().any(|event| matches!(event, StreamEvent::OutputBlock(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {metadata}) if metadata["fields"]["namespace"]=="search" && metadata["fields"]["function"]["future"]==true)));
     }
 
     #[test]
@@ -11529,11 +11877,14 @@ mod tests {
     fn parse_native_response_preserves_tool_call_id() {
         let provider = make_model_provider("test", "https://example.com", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             tool_calls: Some(vec![ToolCall {
+                extensions: Default::default(),
                 id: Some("call_123".to_string()),
                 kind: Some("function".to_string()),
                 function: Some(Function {
+                    extensions: Default::default(),
                     name: Some("shell".to_string()),
                     arguments: Some(r#"{"command":"pwd"}"#.to_string()),
                 }),
@@ -11556,11 +11907,14 @@ mod tests {
     fn parse_native_response_rejects_non_object_tool_arguments() {
         let provider = make_model_provider("test", "https://example.com", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             tool_calls: Some(vec![ToolCall {
+                extensions: Default::default(),
                 id: Some("call_123".to_string()),
                 kind: Some("function".to_string()),
                 function: Some(Function {
+                    extensions: Default::default(),
                     name: Some("shell".to_string()),
                     arguments: Some(r#"["not", "an", "object"]"#.to_string()),
                 }),
@@ -11645,11 +11999,14 @@ mod tests {
     fn parse_native_response_mistral_normalizes_invalid_tool_call_id() {
         let provider = make_model_provider("Mistral", "https://api.mistral.ai/v1", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             tool_calls: Some(vec![ToolCall {
+                extensions: Default::default(),
                 id: Some("xvL0p9bZ41j2X0O3Q1y9vL0p9bZ41j2X".to_string()),
                 kind: Some("function".to_string()),
                 function: Some(Function {
+                    extensions: Default::default(),
                     name: Some("shell".to_string()),
                     arguments: Some(r#"{"command":"pwd"}"#.to_string()),
                 }),
@@ -11673,11 +12030,14 @@ mod tests {
     fn parse_native_response_mistral_generates_valid_id_when_missing() {
         let provider = make_model_provider("Mistral", "https://api.mistral.ai/v1", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             tool_calls: Some(vec![ToolCall {
+                extensions: Default::default(),
                 id: None,
                 kind: Some("function".to_string()),
                 function: Some(Function {
+                    extensions: Default::default(),
                     name: Some("shell".to_string()),
                     arguments: Some(r#"{"command":"pwd"}"#.to_string()),
                 }),
@@ -11701,11 +12061,14 @@ mod tests {
     fn parse_native_response_custom_mistral_endpoint_normalizes_tool_call_id() {
         let provider = make_model_provider("Custom", "https://api.mistral.ai/v1", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             tool_calls: Some(vec![ToolCall {
+                extensions: Default::default(),
                 id: Some("xvL0p9bZ41j2X0O3Q1y9vL0p9bZ41j2X".to_string()),
                 kind: Some("function".to_string()),
                 function: Some(Function {
+                    extensions: Default::default(),
                     name: Some("shell".to_string()),
                     arguments: Some(r#"{"command":"pwd"}"#.to_string()),
                 }),
@@ -11729,12 +12092,15 @@ mod tests {
     fn parse_native_response_mistral_avoids_id_collision_after_normalization() {
         let provider = make_model_provider("Mistral", "https://api.mistral.ai/v1", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             tool_calls: Some(vec![
                 ToolCall {
+                    extensions: Default::default(),
                     id: Some("ABCDEFGHI123".to_string()),
                     kind: Some("function".to_string()),
                     function: Some(Function {
+                        extensions: Default::default(),
                         name: Some("shell".to_string()),
                         arguments: Some(r#"{"command":"pwd"}"#.to_string()),
                     }),
@@ -11744,9 +12110,11 @@ mod tests {
                     extra_content: None,
                 },
                 ToolCall {
+                    extensions: Default::default(),
                     id: Some("ABCDEFGHIxyz".to_string()),
                     kind: Some("function".to_string()),
                     function: Some(Function {
+                        extensions: Default::default(),
                         name: Some("echo".to_string()),
                         arguments: Some(r#"{"text":"ok"}"#.to_string()),
                     }),
@@ -13675,10 +14043,7 @@ mod tests {
         std::fs::write(&path, png).expect("write pixel.png");
         let path_str = path.to_string_lossy().into_owned();
 
-        let msg = ChatMessage {
-            role: "user".into(),
-            content: format!("Caption please [IMAGE:{}]", path_str),
-        };
+        let msg = ChatMessage::user(format!("Caption please [IMAGE:{}]", path_str));
 
         // Omit-policy tool-result stripping must not touch user-message
         // normalization: this user image still rewrites to a data URI with
@@ -13732,10 +14097,7 @@ mod tests {
             std::fs::write(&path, boundary_test_png()).expect("write fixture");
             markers.push_str(&format!(" [IMAGE:{}]", path.display()));
         }
-        let msg = ChatMessage {
-            role: "user".into(),
-            content: markers,
-        };
+        let msg = ChatMessage::user(markers);
 
         let configured = zeroclaw_config::schema::MultimodalConfig {
             max_images: 8,
@@ -14040,10 +14402,7 @@ mod tests {
     #[tokio::test]
     async fn chat_with_tools_without_key_attempts_request() {
         let p = make_model_provider("TestProvider", "http://127.0.0.1:1", None);
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "hello".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("hello".to_string())];
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -14527,9 +14886,11 @@ mod tests {
     fn stream_tool_call_accumulator_combines_deltas() {
         let mut acc = StreamToolCallAccumulator::default();
         acc.apply_delta(&StreamToolCallDelta {
+            extensions: Default::default(),
             index: Some(0),
             id: Some("call_1".to_string()),
             function: Some(StreamFunctionDelta {
+                extensions: Default::default(),
                 name: Some("shell".to_string()),
                 arguments: Some("{\"command\":\"".to_string()),
             }),
@@ -14538,9 +14899,11 @@ mod tests {
             extra_content: None,
         });
         acc.apply_delta(&StreamToolCallDelta {
+            extensions: Default::default(),
             index: Some(0),
             id: None,
             function: Some(StreamFunctionDelta {
+                extensions: Default::default(),
                 name: None,
                 arguments: Some("date\"}".to_string()),
             }),
@@ -14568,9 +14931,11 @@ mod tests {
             extra_content: None,
         }];
         let arg_only = StreamToolCallDelta {
+            extensions: Default::default(),
             index: None,
             id: None,
             function: Some(StreamFunctionDelta {
+                extensions: Default::default(),
                 name: None,
                 arguments: Some(r#""key":"x"}"#.to_string()),
             }),
@@ -14583,6 +14948,7 @@ mod tests {
         assert_eq!(
             stream_tool_call_delta_slot(
                 &StreamToolCallDelta {
+                    extensions: Default::default(),
                     index: Some(1),
                     id: None,
                     function: None,
@@ -14606,9 +14972,11 @@ mod tests {
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let deltas = [
             StreamToolCallDelta {
+ extensions: Default::default(),
                 index: None,
                 id: Some("call_mem".to_string()),
                 function: Some(StreamFunctionDelta {
+ extensions: Default::default(),
                     name: Some("memory_store".to_string()),
                     arguments: Some("{".to_string()),
                 }),
@@ -14617,9 +14985,11 @@ mod tests {
                 extra_content: None,
             },
             StreamToolCallDelta {
+ extensions: Default::default(),
                 index: None,
                 id: None,
                 function: Some(StreamFunctionDelta {
+ extensions: Default::default(),
                     name: None,
                     arguments: Some(
                         r#""key":"dog_name","content":"My dog is named Biscuit.","category":"core"}"#
@@ -14662,9 +15032,11 @@ mod tests {
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let deltas = [
             StreamToolCallDelta {
+                extensions: Default::default(),
                 index: None,
                 id: Some("call_a".to_string()),
                 function: Some(StreamFunctionDelta {
+                    extensions: Default::default(),
                     name: Some("memory_store".to_string()),
                     arguments: Some(r#"{"key":"a"}"#.to_string()),
                 }),
@@ -14673,9 +15045,11 @@ mod tests {
                 extra_content: None,
             },
             StreamToolCallDelta {
+                extensions: Default::default(),
                 index: None,
                 id: Some("call_b".to_string()),
                 function: Some(StreamFunctionDelta {
+                    extensions: Default::default(),
                     name: Some("shell".to_string()),
                     arguments: Some(r#"{"command":"date"}"#.to_string()),
                 }),
@@ -14717,9 +15091,11 @@ mod tests {
     fn stream_tool_call_accumulator_mistral_normalizes_invalid_id() {
         let mut acc = StreamToolCallAccumulator::default();
         acc.apply_delta(&StreamToolCallDelta {
+            extensions: Default::default(),
             index: Some(0),
             id: Some("chatcmpl-tool-abc".to_string()),
             function: Some(StreamFunctionDelta {
+                extensions: Default::default(),
                 name: Some("shell".to_string()),
                 arguments: Some(r#"{"command":"date"}"#.to_string()),
             }),
@@ -15475,12 +15851,15 @@ mod tests {
     fn parse_native_response_captures_reasoning_content() {
         let provider = make_model_provider("test", "https://example.com", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("answer".to_string()),
             reasoning_content: Some("thinking step".to_string()),
             tool_calls: Some(vec![ToolCall {
+                extensions: Default::default(),
                 id: Some("call_1".to_string()),
                 kind: Some("function".to_string()),
                 function: Some(Function {
+                    extensions: Default::default(),
                     name: Some("shell".to_string()),
                     arguments: Some(r#"{"cmd":"ls"}"#.to_string()),
                 }),
@@ -15502,6 +15881,7 @@ mod tests {
     fn parse_native_response_none_reasoning_content_for_normal_model() {
         let provider = make_model_provider("test", "https://example.com", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("hello".to_string()),
             reasoning_content: None,
             tool_calls: None,
@@ -15519,6 +15899,7 @@ mod tests {
         // untouched and gateway `thinking_blocks` are ignored entirely.
         let provider = make_model_provider("test", "https://example.com", None);
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             reasoning_content: Some("raw chain of thought".to_string()),
             tool_calls: None,
@@ -15547,6 +15928,7 @@ mod tests {
             .with_thinking_passthrough()
             .build();
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             reasoning_content: None,
             tool_calls: None,
@@ -15585,6 +15967,7 @@ mod tests {
             .with_thinking_passthrough()
             .build();
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             reasoning_content: Some("plain reasoning".to_string()),
             tool_calls: None,
@@ -15612,6 +15995,7 @@ mod tests {
             .with_thinking_passthrough()
             .build();
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             reasoning_content: Some("unsigned duplicate".to_string()),
             tool_calls: None,
@@ -15642,6 +16026,7 @@ mod tests {
             .with_thinking_passthrough()
             .build();
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: None,
             reasoning_content: Some("fallback thought".to_string()),
             tool_calls: None,
@@ -15878,6 +16263,7 @@ mod tests {
             "data": "ErUBCkEIRAP...opaque"
         });
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("answer".to_string()),
             reasoning_content: None,
             tool_calls: None,
@@ -15933,6 +16319,7 @@ mod tests {
             .build();
 
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("answer".to_string()),
             reasoning_content: None,
             tool_calls: None,
@@ -15965,6 +16352,7 @@ mod tests {
             .with_thinking_passthrough()
             .build();
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("answer".to_string()),
             reasoning_content: None,
             tool_calls: None,
@@ -16013,6 +16401,7 @@ mod tests {
             .with_thinking_passthrough()
             .build();
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("answer".to_string()),
             reasoning_content: None,
             tool_calls: None,
@@ -16142,6 +16531,7 @@ mod tests {
             .with_thinking_passthrough()
             .build();
         let message = ResponseMessage {
+            output_blocks: Vec::new(),
             content: Some("answer".to_string()),
             reasoning_content: None,
             tool_calls: None,
@@ -16709,8 +17099,8 @@ mod tests {
             .expect("stalled chunk stream must yield an item");
         server.abort();
         let message = match item {
-            Err(StreamError::Http(message)) => message,
-            Err(other) => panic!("expected an HTTP stream error, got {other:?}"),
+            Err(StreamError::ResponseTimeout(message)) => message,
+            Err(other) => panic!("expected a response timeout, got {other:?}"),
             Ok(_) => panic!("expected an error after the stalled body"),
         };
         assert!(
@@ -16814,9 +17204,11 @@ mod tests {
         // Ensures model_providers like Mistral that reject extra fields (e.g. "name": null)
         // don't receive them when the ToolCall compat fields are None.
         let tc = ToolCall {
+            extensions: Default::default(),
             id: Some("call_1".to_string()),
             kind: Some("function".to_string()),
             function: Some(Function {
+                extensions: Default::default(),
                 name: Some("shell".to_string()),
                 arguments: Some("{\"command\":\"ls\"}".to_string()),
             }),
@@ -16839,6 +17231,7 @@ mod tests {
     fn tool_call_with_compat_fields_serializes_them() {
         // When compat fields are Some, they should appear in the output.
         let tc = ToolCall {
+            extensions: Default::default(),
             id: None,
             kind: None,
             function: None,
@@ -16865,7 +17258,7 @@ mod tests {
         let event = parse_proxy_tool_event(line);
         assert!(matches!(
             event,
-            Some(StreamEvent::PreExecutedToolCall { ref name, ref args })
+            Some(StreamEvent::PreExecutedToolCall { ref name, ref args, .. })
             if name == "bash" && args == r#"{"cmd":"ls"}"#
         ));
     }
@@ -16882,7 +17275,7 @@ mod tests {
         let event = parse_proxy_tool_event(line);
         assert!(matches!(
             event,
-            Some(StreamEvent::PreExecutedToolCall { ref name, ref args })
+            Some(StreamEvent::PreExecutedToolCall { ref name, ref args, .. })
             if name == "read" && args == "{}"
         ));
     }
@@ -16893,7 +17286,7 @@ mod tests {
         let event = parse_proxy_tool_event(line);
         assert!(matches!(
             event,
-            Some(StreamEvent::PreExecutedToolResult { ref name, ref output })
+            Some(StreamEvent::PreExecutedToolResult { ref name, ref output, .. })
             if name == "bash" && output == "hello world"
         ));
     }
@@ -16904,7 +17297,7 @@ mod tests {
         let event = parse_proxy_tool_event(line);
         assert!(matches!(
             event,
-            Some(StreamEvent::PreExecutedToolResult { ref name, ref output })
+            Some(StreamEvent::PreExecutedToolResult { ref name, ref output, .. })
             if name == "unknown" && output.is_empty()
         ));
     }
@@ -16999,10 +17392,7 @@ mod tests {
     #[test]
     fn strip_native_tool_messages_drops_internal_pruning_markers_before_coalescing() {
         let messages = vec![
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: ChatMessage::pruned_tool_exchange_summary(1),
-            },
+            ChatMessage::assistant(ChatMessage::pruned_tool_exchange_summary(1)),
             ChatMessage::pruned_context_separator(),
             ChatMessage::assistant(
                 r#"{"content":"","tool_calls":[{"id":"t1","name":"shell","arguments":"{}"}]}"#,
@@ -17911,11 +18301,12 @@ mod tests {
 
     #[test]
     fn message_only_bad_request_preserves_http_status_without_prose_classification() {
-        let error = provider_http_error(
+        let error: anyhow::Error = crate::api_error_from_parts(
             "test",
             reqwest::StatusCode::BAD_REQUEST,
             r#"{"error":{"message":"request could not be processed"}}"#,
-        );
+        )
+        .into();
 
         assert_eq!(
             error
@@ -18319,9 +18710,16 @@ mod tests {
                     .try_collect()
                     .await
                     .unwrap();
+                let text_events: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        StreamEvent::TextDelta(chunk) => Some(chunk.delta.as_str()),
+                        _ => None,
+                    })
+                    .collect();
                 assert!(
-                    matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
-                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),
+                    text_events == ["a\u{FFFD}é\u{FFFD}z", "tail"]
+                        && matches!(events.last(), Some(StreamEvent::Final)),
                     "width {width}: {events:?}"
                 );
             }

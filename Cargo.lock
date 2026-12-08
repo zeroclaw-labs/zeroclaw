@@ -13968,6 +13968,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -13975,6 +13976,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "strum",
  "strum_macros",
  "thiserror 2.0.21",
@@ -14335,6 +14337,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-kernel"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+ "zeroclaw-tool-call-parser",
+]
+
+[[package]]
 name = "zeroclaw-log"
 version = "0.9.0"
 dependencies = [
@@ -14500,6 +14525,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-config",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-spawn",
 ]
@@ -14612,6 +14638,7 @@ dependencies = [
  "zeroclaw-config",
  "zeroclaw-i18n",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",
@@ -14627,6 +14654,22 @@ dependencies = [
  "zeroize",
  "zerorelay",
 ]
+
+[[package]]
+name = "zeroclaw-session-host"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-kernel",
+]
+
 
 [[package]]
 name = "zeroclaw-sop-graph"
