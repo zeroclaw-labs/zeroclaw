@@ -42,7 +42,7 @@ cron_jobs = ["morning-digest"]
 | Field | Default | Effect |
 |---|---|---|
 | `job_type` | `"shell"` | `"shell"` runs `command`; `"agent"` runs `prompt`. |
-| `schedule` | (required) | `{ kind = "cron", expr = "...", tz = "..." }` for a five-field cron expression with an optional IANA timezone, `{ kind = "every", every_ms = 3600000 }` for a fixed interval, or `{ kind = "at", at = "2026-12-01T09:00:00Z" }` for one run at an RFC 3339 time. |
+| `schedule` | (required) | `{ kind = "cron", expr = "...", tz = "..." }` for a five-field cron expression with an optional IANA timezone, `{ kind = "every", every_ms = 3600000 }` for a fixed interval, or `{ kind = "at", at = "2030-01-01T09:00:00Z" }` for one run at an RFC 3339 time. |
 | `command` | | Shell command. Required for a shell job. |
 | `prompt` | | Agent prompt. Required for an agent job. |
 | `name` | | Human-readable name shown in listings and in the agent prompt prefix. |
@@ -78,7 +78,7 @@ Without `--prompt`, the job argument is a shell command:
 zeroclaw cron add '0 9 * * 1-5' 'Summarize open issues' --agent digest --prompt --tz America/New_York
 zeroclaw cron add-every 3600000 'df -h /' --agent ops
 zeroclaw cron once 30m 'Check the deploy finished' --agent ops --prompt
-zeroclaw cron add-at 2026-12-01T09:00:00Z 'Send the monthly report' --agent digest --prompt
+zeroclaw cron add-at 2030-01-01T09:00:00Z 'Send the monthly report' --agent digest --prompt
 zeroclaw cron list
 zeroclaw cron update <id> --agent digest --expression '0 8 * * 1-5'
 zeroclaw cron pause <id>
@@ -118,11 +118,12 @@ that provider and make it the job's owner.
 
 ### Tools
 
-When `allowed_tools` is unset, the job gets the agent's usual tools except the
-scheduler's own (`cron_add`, `cron_update`, `cron_remove`, `cron_run`, and
-`schedule`), so a job cannot reschedule itself. Setting `allowed_tools`
-restricts the run to the listed tools and replaces that default exclusion, so
-list a scheduler tool only when the job should manage jobs.
+An agent job gets the agent's usual tools except the scheduler's own
+(`cron_add`, `cron_update`, `cron_remove`, `cron_run`, and `schedule`), so a
+job cannot reschedule itself. Setting `allowed_tools` restricts the run to the
+listed tools. A scheduler tool is available only when `allowed_tools` names it
+and the owning agent's own tool policy allows it, so list one only when the job
+should manage jobs.
 
 ### Memory and sessions
 
