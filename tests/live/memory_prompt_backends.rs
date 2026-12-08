@@ -330,7 +330,7 @@ async fn postgres_autosaves_do_not_crowd_out_prompt_facts() {
 struct RankedEmbedding;
 
 #[async_trait::async_trait]
-impl zeroclaw_memory::embeddings::EmbeddingProvider for RankedEmbedding {
+impl zeroclaw_api::embedding::EmbeddingProvider for RankedEmbedding {
     fn name(&self) -> &str {
         "prompt-test"
     }
