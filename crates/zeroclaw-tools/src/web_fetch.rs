@@ -184,14 +184,39 @@ impl WebFetchTool {
         first: ResolvedWebFetchTarget,
         timeout_secs: u64,
     ) -> RedirectedFetch {
+        self.fetch_following_redirects_with(first, timeout_secs, |url| async move {
+            self.resolve_target(&url).await
+        })
+        .await
+    }
+
+    /// `fetch_following_redirects` with the per-hop check passed in, so tests
+    /// can stand in a slow resolver. The check of each `Location` gets only
+    /// the time left on the chain. When that runs out the fetch ends as a
+    /// timeout and the next hop is never contacted. A blocking lookup cannot
+    /// be cancelled, so its thread finishes on its own and the answer is
+    /// dropped.
+    async fn fetch_following_redirects_with<R, F>(
+        &self,
+        first: ResolvedWebFetchTarget,
+        timeout_secs: u64,
+        resolve: R,
+    ) -> RedirectedFetch
+    where
+        R: Fn(String) -> F,
+        F: std::future::Future<Output = anyhow::Result<ResolvedWebFetchTarget>>,
+    {
+        let timed_out = || {
+            RedirectedFetch::failed(format!(
+                "HTTP request failed: timed out after {timeout_secs}s while following redirects"
+            ))
+        };
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
         let mut target = first;
         for hop in 0..=MAX_REDIRECTS {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                return RedirectedFetch::failed(format!(
-                    "HTTP request failed: timed out after {timeout_secs}s while following redirects"
-                ));
+                return timed_out();
             }
             let client = match self.build_pinned_client(&target, remaining) {
                 Ok(client) => client,
@@ -228,9 +253,12 @@ impl WebFetchTool {
                     ));
                 }
             };
-            target = match self.resolve_target(next.as_str()).await {
-                Ok(next_target) => next_target,
-                Err(e) => {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let checked = tokio::time::timeout(remaining, resolve(next.to_string())).await;
+            target = match checked {
+                Err(_elapsed) => return timed_out(),
+                Ok(Ok(next_target)) => next_target,
+                Ok(Err(e)) => {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -2310,6 +2338,57 @@ mod tests {
             Some("Too many redirects (max 10)")
         );
         assert_eq!(server.hits(), MAX_REDIRECTS + 1);
+    }
+
+    /// A slow lookup for a redirect target is cut off at the chain deadline:
+    /// the fetch returns as a timeout and the next hop is never contacted.
+    /// The resolver blocks a thread, as the system lookup does.
+    #[tokio::test]
+    async fn a_slow_redirect_lookup_ends_at_the_chain_deadline() {
+        let server_b = spawn_counting_server(plain_body("late".to_string())).await;
+        let server_a = spawn_counting_server(redirect_to(format!(
+            "http://127.0.0.1:{}/page",
+            server_b.addr.port()
+        )))
+        .await;
+        let next_port = server_b.addr.port();
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let tool = redirect_test_tool(vec!["127.0.0.1"]);
+        let started = std::time::Instant::now();
+        let fetch = tool
+            .fetch_following_redirects_with(pinned_target(&server_a), 1, |url| {
+                let lookups = Arc::clone(&lookups);
+                async move {
+                    lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::task::spawn_blocking(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        ResolvedWebFetchTarget {
+                            url,
+                            host: "127.0.0.1".to_string(),
+                            resolved_addrs: vec![std::net::SocketAddr::from((
+                                [127, 0, 0, 1],
+                                next_port,
+                            ))],
+                        }
+                    })
+                    .await
+                    .map_err(|e| anyhow::Error::msg(e.to_string()))
+                }
+            })
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(!fetch.result.success);
+        assert!(!fetch.redirect_refused);
+        assert_eq!(
+            fetch.result.error.as_deref(),
+            Some("HTTP request failed: timed out after 1s while following redirects")
+        );
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server_a.hits(), 1);
+        assert_eq!(server_b.hits(), 0);
     }
 
     /// The timeout bounds the whole chain: with no time left, no hop is sent.
