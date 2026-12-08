@@ -160,6 +160,33 @@ where they may be retained and used to train Parallel's models under its
 links and excerpts. Anonymous access is rate limited and requires no API key or
 MCP bundle. The built-in tool calls only `web_search`.
 
+### Keenable provider
+
+Keenable is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "keenable"
+# Optional; omit to use Keenable's keyless endpoint, rate limited per IP address.
+keenable_api_key = "..."
+```
+
+Search queries, the configured result limit and a fixed
+`X-Keenable-Title: zeroclaw` header are sent to
+`https://api.keenable.ai/v1/search/public`. When `keenable_api_key` is
+configured, ZeroClaw sends them to `https://api.keenable.ai/v1/search` instead,
+with the key in an `X-API-Key` header. Keenable
+[logs every request](https://docs.keenable.ai/data-privacy), with or without a
+key, including the query, the results, and the caller's IP address and user
+agent, and sets no fixed retention period. Queries may be retained and used to
+improve Keenable's service and train its models under its
+[Terms of Service](https://keenable.ai/terms) and
+[Privacy Policy](https://keenable.ai/privacy). Keenable's zero data retention
+option is an Enterprise agreement tied to an API key, so keyless requests are
+never covered by it. Selecting this provider sends search queries to a
+third-party service. It does not change the default provider and is not used as
+an automatic fallback.
+
 ### AnySearch provider
 
 AnySearch is an explicit, opt-in backend for `web_search_tool`:
