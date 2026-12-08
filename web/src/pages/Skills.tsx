@@ -7,7 +7,7 @@ import {
   RefreshCw,
   Search
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 export default function Skills() {
   const [agents, setAgents] = useState<string[]>([]);
@@ -15,11 +15,35 @@ export default function Skills() {
   const [skills, setSkills] = useState<AgentSkillEntry[]>([]);
   const [dropped, setDropped] = useState<DroppedSkillEntry[]>([]);
   const [search, setSearch] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [reloading, setReloading] = useState(false);
+  const [loading, setLoading] = useState<'selection' | 'reload' | null>('selection');
   const [error, setError] = useState<string | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [detailMap, setDetailMap] = useState<Record<string, SkillDocument>>({});
+  const skillsRequest = useRef(0);
+
+  const loadSkills = useCallback(async (alias: string, mode: 'selection' | 'reload') => {
+    if (!alias) return;
+    const request = ++skillsRequest.current;
+    setLoading(mode);
+    setError(null);
+    if (mode === 'selection') {
+      setSelectedAlias(alias);
+      setExpandedKey(null);
+    }
+
+    // A reload may settle after the user has chosen another agent.
+    try {
+      const { skills: ss, dropped: dd } = await listAgentSkills(alias);
+      if (request !== skillsRequest.current) return;
+      setSkills(ss);
+      setDropped(dd ?? []);
+    } catch (err: unknown) {
+      if (request !== skillsRequest.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (request === skillsRequest.current) setLoading(null);
+    }
+  }, []);
 
   // Load the agent list once; default to the first agent.
   useEffect(() => {
@@ -28,44 +52,20 @@ export default function Skills() {
       .then(({ agents: as }) => {
         if (cancelled) return;
         setAgents(as);
-        setSelectedAlias((prev) => prev || as[0] || '');
-        if (as.length === 0) setLoading(false);
+        const [first] = as;
+        if (first) void loadSkills(first, 'selection');
+        else setLoading(null);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
         setError(err instanceof Error ? err.message : String(err));
-        setLoading(false);
+        setLoading(null);
       });
     return () => {
       cancelled = true;
+      skillsRequest.current += 1;
     };
-  }, []);
-
-  const loadSkills = useCallback((alias: string) => {
-    return listAgentSkills(alias).then(({ skills: ss, dropped: dd }) => {
-      setSkills(ss);
-      setDropped(dd ?? []);
-    });
-  }, []);
-
-  // Re-fetch whenever the selected agent changes.
-  useEffect(() => {
-    if (!selectedAlias) return;
-    setLoading(true);
-    setError(null);
-    setExpandedKey(null);
-    loadSkills(selectedAlias)
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setLoading(false));
-  }, [selectedAlias, loadSkills]);
-
-  const handleReload = () => {
-    if (!selectedAlias) return;
-    setReloading(true);
-    loadSkills(selectedAlias)
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setReloading(false));
-  };
+  }, [loadSkills]);
 
   // Only bundle skills can be expanded — detail comes from the bundle endpoint.
   const handleExpand = (skill: AgentSkillEntry) => {
@@ -116,7 +116,7 @@ export default function Skills() {
     );
   }
 
-  if (loading) {
+  if (loading === 'selection') {
     return (
       <div className="flex items-center justify-center h-64">
         <div
@@ -127,14 +127,14 @@ export default function Skills() {
     );
   }
 
+  const reloading = loading === 'reload';
   return (
     <div className="p-6 space-y-6 animate-fade-in">
-      {/* Header row */}
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-3 flex-1 flex-wrap">
           <select
             value={selectedAlias}
-            onChange={(e) => setSelectedAlias(e.target.value)}
+            onChange={(e) => void loadSkills(e.target.value, 'selection')}
             className="input-electric px-3 py-2.5 text-sm"
             aria-label={t('skills.agent')}
             title={t('skills.agent')}
@@ -162,7 +162,7 @@ export default function Skills() {
         </div>
 
         <button
-          onClick={handleReload}
+          onClick={() => void loadSkills(selectedAlias, 'reload')}
           disabled={reloading}
           className="btn-electric flex items-center gap-2 px-4 py-2 text-sm"
           style={{ opacity: reloading ? 0.6 : 1 }}
@@ -173,7 +173,6 @@ export default function Skills() {
         </button>
       </div>
 
-      {/* Section header */}
       <div className="flex items-center gap-2">
         <BookOpen className="h-5 w-5" style={{ color: 'var(--pc-accent)' }} />
         <span
@@ -218,7 +217,6 @@ export default function Skills() {
         </p>
       )}
 
-      {/* Skill cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 stagger-children">
         {filtered.map((skill) => {
           const key = skillKey(skill);

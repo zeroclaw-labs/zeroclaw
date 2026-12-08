@@ -12,7 +12,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 // Re-export for external use (used by main.rs)
-#[allow(unused_imports)]
 pub use crate::auth::oauth_common::{PkceState, generate_pkce_state};
 
 pub const OPENAI_OAUTH_ISSUER: &str = "https://auth.openai.com";
@@ -87,9 +86,6 @@ struct DeviceTokenPollRequest<'a> {
 struct DeviceAuthCodeSuccess {
     authorization_code: String,
     code_verifier: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    code_challenge: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -530,13 +526,22 @@ pub fn parse_code_from_redirect(input: &str, expected_state: Option<&str>) -> Re
     }
 }
 
-pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
+/// Strict variant of [`extract_account_id_from_jwt`]: only the explicit
+/// `chatgpt_account_id` claims, with none of the generic `sub`/`acct`
+/// fallbacks, so it can be compared against a stored account id.
+pub fn extract_chatgpt_account_id_from_jwt(token: &str) -> Option<String> {
+    explicit_chatgpt_account_id(&decode_jwt_claims(token)?)
+}
+
+fn decode_jwt_claims(token: &str) -> Option<serde_json::Value> {
     let payload = token.split('.').nth(1)?;
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
 
+fn explicit_chatgpt_account_id(claims: &serde_json::Value) -> Option<String> {
     // Prefer the flat chatgpt_account_id claim when present.
     if let Some(value) = claims.get("chatgpt_account_id").and_then(|v| v.as_str())
         && !value.trim().is_empty()
@@ -546,13 +551,18 @@ pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
 
     // Real OpenAI OAuth tokens namespace custom claims under
     // https://api.openai.com/auth as a JSON object, not a flat dotted key.
-    if let Some(value) = claims
+    claims
         .get("https://api.openai.com/auth")
         .and_then(|auth| auth.get("chatgpt_account_id"))
         .and_then(|v| v.as_str())
-        && !value.trim().is_empty()
-    {
-        return Some(value.to_string());
+        .filter(|value| !value.trim().is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
+    let claims = decode_jwt_claims(token)?;
+    if let Some(value) = explicit_chatgpt_account_id(&claims) {
+        return Some(value);
     }
 
     for key in [
@@ -582,14 +592,41 @@ pub fn extract_expiry_from_jwt(token: &str) -> Option<chrono::DateTime<Utc>> {
     chrono::DateTime::<Utc>::from_timestamp(exp, 0)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "OpenAI OAuth token request failed ({status}): {}",
+    crate::sanitize_api_error(.body)
+)]
+pub(super) struct TokenRequestError {
+    status: reqwest::StatusCode,
+    body: String,
+}
+
+impl TokenRequestError {
+    pub(super) fn refresh_token_reused(&self) -> bool {
+        if self.status != reqwest::StatusCode::UNAUTHORIZED {
+            return false;
+        }
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(&self.body) else {
+            return false;
+        };
+        let error = &body["error"];
+        match error["code"].as_str() {
+            Some(code) => code == "refresh_token_reused",
+            None => {
+                error["type"] == "invalid_request_error"
+                    && error["message"]
+                        == "Your refresh token has already been used to generate a new access token. Please try signing in again."
+            }
+        }
+    }
+}
+
 async fn parse_token_response(response: reqwest::Response) -> Result<TokenSet> {
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        anyhow::bail!(
-            "OpenAI OAuth token request failed ({status}): {}",
-            crate::sanitize_api_error(&body)
-        );
+        return Err(TokenRequestError { status, body }.into());
     }
 
     let token: TokenResponse = response
@@ -657,18 +694,10 @@ async fn import_codex_auth_profile_inner(
         tokens: CodexAuthTokens,
     }
 
-    let raw = std::fs::read_to_string(import_path).with_context(|| {
-        format!(
-            "Failed to read import file {}",
-            import_path.display().to_string()
-        )
-    })?;
-    let imported: CodexAuthFile = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "Failed to parse import file {}",
-            import_path.display().to_string()
-        )
-    })?;
+    let raw = std::fs::read_to_string(import_path)
+        .with_context(|| format!("Failed to read import file {}", import_path.display()))?;
+    let imported: CodexAuthFile = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse import file {}", import_path.display()))?;
     let expires_at = extract_expiry_from_jwt(&imported.tokens.access_token);
 
     let token_set = crate::auth::profiles::TokenSet {
@@ -704,6 +733,34 @@ async fn import_codex_auth_profile_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_refresh_reimport_hint_only_for_a_consumed_token() {
+        const USED: &str = "Your refresh token has already been used to generate a new access token. Please try signing in again.";
+        for (status, body, expected_hint) in [
+            (401, r#"{"error":{"code":"refresh_token_reused"}}"#.to_owned(), true),
+            (401, serde_json::json!({"error":{"type":"invalid_request_error","message":USED}}).to_string(), true),
+            (401, serde_json::json!({"error":{"type":"invalid_request_error","message":USED,"code":"refresh_token_revoked"}}).to_string(), false),
+            (401, r#"{"error":"invalid_grant"}"#.into(), false),
+            (401, "malformed response".into(), false),
+            (429, r#"{"error":{"code":"refresh_token_reused"}}"#.into(), false),
+        ] {
+            let response = axum::http::Response::builder().status(status).body(body).unwrap();
+            let error = parse_token_response(response.into()).await.unwrap_err();
+            let original = error.to_string();
+            assert_eq!(super::super::is_non_retryable_oauth_refresh_error(&error), status == 401);
+            let error = super::super::codex_refresh_cli_error(error, &|key, args, _| {
+                assert_eq!(key, "cli-auth-codex-refresh-reused");
+                assert_eq!(args[0].0, "command");
+                args[0].1.to_owned()
+            });
+            if expected_hint {
+                assert_eq!(error.to_string(), "zeroclaw auth login --model-provider openai-codex --import ~/.codex/auth.json");
+            } else {
+                assert_eq!(error.to_string(), original);
+            }
+        }
+    }
 
     #[test]
     fn pkce_generation_is_valid() {
