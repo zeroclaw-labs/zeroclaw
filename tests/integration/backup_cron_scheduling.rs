@@ -1,7 +1,9 @@
 use tempfile::TempDir;
 use zeroclaw::config::Config;
-use zeroclaw::config::schema::AliasedAgentConfig;
+use zeroclaw::config::schema::{AliasedAgentConfig, CronJobDecl, CronScheduleDecl};
 use zeroclaw::cron::{JobType, Schedule, get_job, list_jobs};
+
+const CONTROL_JOB: &str = "control-job";
 
 fn test_config(tmp: &TempDir, schedule_cron: Option<String>) -> Config {
     let mut config = Config {
@@ -11,11 +13,23 @@ fn test_config(tmp: &TempDir, schedule_cron: Option<String>) -> Config {
     };
     config.scheduler.catch_up_on_startup = false;
     config.backup.schedule_cron = schedule_cron;
+    config.cron.insert(
+        CONTROL_JOB.into(),
+        CronJobDecl {
+            schedule: CronScheduleDecl::Cron {
+                expr: "0 12 * * *".into(),
+                tz: None,
+            },
+            command: Some("echo control".into()),
+            enabled: false,
+            ..Default::default()
+        },
+    );
     config.agents.insert(
         "backup-agent".to_string(),
         AliasedAgentConfig {
             enabled: true,
-            cron_jobs: vec!["__builtin_backup".to_string()],
+            cron_jobs: vec!["__builtin_backup".to_string(), CONTROL_JOB.into()],
             ..Default::default()
         },
     );
@@ -30,6 +44,19 @@ async fn start_scheduler(config: &Config) {
     zeroclaw_runtime::cron::scheduler::run(config.clone(), None, cancel)
         .await
         .unwrap();
+}
+
+fn assert_backup_absent(config: &Config) {
+    let jobs = list_jobs(config).expect("scheduler job store must be readable");
+    // A missing store can yield an empty list. The control proves this is the initialized store.
+    assert!(
+        jobs.iter().any(|job| job.id == CONTROL_JOB),
+        "control job missing"
+    );
+    assert!(
+        jobs.iter().all(|job| job.id != "__builtin_backup"),
+        "backup job still present"
+    );
 }
 
 #[tokio::test]
@@ -53,11 +80,7 @@ async fn backup_cron_job_not_synced_when_schedule_none() {
 
     start_scheduler(&config).await;
 
-    let result = get_job(&config, "__builtin_backup");
-    assert!(
-        result.is_err(),
-        "builtin backup job should not exist when schedule_cron is None"
-    );
+    assert_backup_absent(&config);
 }
 
 #[tokio::test]
@@ -71,11 +94,7 @@ async fn backup_cron_job_removed_when_schedule_cleared() {
     let config_without_schedule = test_config(&tmp, None);
     start_scheduler(&config_without_schedule).await;
 
-    let result = get_job(&config_without_schedule, "__builtin_backup");
-    assert!(
-        result.is_err(),
-        "builtin backup job should be removed when schedule_cron is cleared"
-    );
+    assert_backup_absent(&config_without_schedule);
 }
 
 #[tokio::test]
