@@ -169,6 +169,10 @@ Downstream literals of the runtime's `ThinkingParams` also need its new
 the existing opt-in and selected level; use `None` for a context without an
 explicit native level.
 
+The future returned by `zeroclaw_runtime::agent::loop_::run_tool_call_loop`
+now explicitly guarantees `Send`. It still borrows the supplied turn data
+for the same lifetime.
+
 ## Implementing a new `ModelProvider` trait
 
 If the endpoint isn't OpenAI-compatible and isn't one of the local-server slots, you need code.
