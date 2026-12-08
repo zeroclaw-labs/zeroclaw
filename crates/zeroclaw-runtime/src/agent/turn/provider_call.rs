@@ -627,14 +627,18 @@ pub(crate) async fn call_provider(
         // Both attempts belong to one inference step: recovery must not
         // outlive cancellation or receive a fresh timeout allowance.
         let chat_future = async {
+            // A cancel signalled after the iteration-start check (for example
+            // by a before_llm_call hook) must still stop this dispatch. Staging
+            // drops pending mail when the turn is cancelled, so this check
+            // cannot be gated on mail_context being present.
+            if ctx
+                .cancellation_token
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                return Err(ToolLoopCancelled.into());
+            }
             #[cfg(feature = "session-messages")]
             if mail_context.is_some() {
-                if ctx
-                    .cancellation_token
-                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-                {
-                    return Err(ToolLoopCancelled.into());
-                }
                 crate::rpc::dispatch::session_mail::admit()?;
             }
             // No await or cancellation selection between the receipt and the

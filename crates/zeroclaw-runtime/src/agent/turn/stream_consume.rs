@@ -134,11 +134,13 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     guard_tools: Option<&[crate::tools::ToolSpec]>,
     #[cfg(feature = "session-messages")] mail_attached: bool,
 ) -> Result<StreamedChatOutcome> {
+    // Same boundary as the non-streaming path: cancellation observed after
+    // preparation stops provider dispatch even when staging omitted the mail.
+    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
+        return Err(super::outcome::ToolLoopCancelled.into());
+    }
     #[cfg(feature = "session-messages")]
     if mail_attached {
-        if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
-            return Err(super::outcome::ToolLoopCancelled.into());
-        }
         crate::rpc::dispatch::session_mail::admit()?;
     }
     let request_tools = request.tools;
