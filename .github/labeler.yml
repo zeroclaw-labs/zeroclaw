@@ -560,6 +560,7 @@
       - any-glob-to-any-file:
           - "crates/zeroclaw-tools/src/web_fetch.rs"
           - "crates/zeroclaw-tools/src/web_search_tool.rs"
+          - "crates/zeroclaw-tools/src/web_search_tool/**"
           - "crates/zeroclaw-tools/src/web_search_provider_routing.rs"
           - "crates/zeroclaw-tools/src/http_request.rs"
 
