@@ -1513,6 +1513,7 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         Ok(Box::new(
             crate::gemini::GeminiModelProvider::builder(alias)
                 .api_key(key)
+                .max_tokens(opts.provider_max_tokens)
                 .managed_auth(auth_service, opts.auth_profile_override.clone())
                 .oauth_project_seed(self.oauth_project.clone())
                 .oauth_client(
@@ -1536,11 +1537,12 @@ impl FamilyProviderFactory for TelnyxModelProviderConfig {
         alias: &str,
         key: Option<&str>,
         _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
         Ok(Box::new(
             crate::telnyx::TelnyxModelProvider::builder(alias)
                 .api_key(key)
+                .max_tokens(opts.provider_max_tokens)
                 .build(),
         ))
     }
@@ -1601,6 +1603,7 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
                 .credential(key)
                 .api_version(api_version)
                 .reasoning_effort(opts.reasoning_effort.clone())
+                .max_tokens(opts.provider_max_tokens)
                 .build(),
         ))
     }
