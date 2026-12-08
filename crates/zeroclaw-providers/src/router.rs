@@ -346,6 +346,10 @@ impl CostOptimizedStrategy {
 
 #[async_trait]
 impl ModelProvider for RouterModelProvider {
+    fn is_dispatch_composite(&self) -> bool {
+        true
+    }
+
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
         let (provider_idx, resolved_model) = self.resolve(model);
         self.model_providers
@@ -1282,10 +1286,7 @@ mod tests {
             "model".into(),
         );
 
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "use tools".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("use tools".to_string())];
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -1313,10 +1314,7 @@ mod tests {
             vec![("reasoning", "smart", "claude-opus")],
         );
 
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "reason about this".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("reason about this".to_string())];
         let tools = vec![serde_json::json!({"type": "function", "function": {"name": "test"}})];
 
         let result = router
@@ -1693,6 +1691,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: Some(self.reasoning_line.to_string()),
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1785,6 +1784,7 @@ mod tests {
                     cache_creation_input_tokens: None,
                 }),
                 reasoning_content: Some(r#"{"thinking":"t","signature":"sig"}"#.to_string()),
+                output_blocks: Vec::new(),
             })
         }
 

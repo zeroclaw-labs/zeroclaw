@@ -16,7 +16,7 @@ use uuid::Uuid;
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
 };
-use zeroclaw_api::media::{MarkerKind, MediaAttachment, RenderedMarker};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaAttachment};
 
 const GROUP_TARGET_PREFIX: &str = "group:";
 
@@ -781,7 +781,7 @@ impl SignalChannel {
                     );
                 })
                 .ok()
-                .map(|path| RenderedMarker {
+                .map(|path| AttachmentReference {
                     target: path.display().to_string(),
                     kind,
                 }),
@@ -987,29 +987,29 @@ impl SignalMarkerError {
 /// payload is only an image when the provider loader accepts it; otherwise it
 /// renders as a document so the shared pipeline never re-inlines bytes the
 /// provider rejects (the same rule as Discord's `marker_kind_for`).
-fn inbound_marker_kind(content_type: &str, file_name: &str, data: &[u8]) -> MarkerKind {
+fn inbound_marker_kind(content_type: &str, file_name: &str, data: &[u8]) -> AttachmentKind {
     if content_type.starts_with("image/") {
         if zeroclaw_api::media::provider_loadable_image_mime_for(file_name, data).is_some() {
-            MarkerKind::Image
+            AttachmentKind::Image
         } else {
-            MarkerKind::Document
+            AttachmentKind::Document
         }
     } else if content_type.starts_with("audio/") {
-        MarkerKind::Audio
+        AttachmentKind::Audio
     } else if content_type.starts_with("video/") {
-        MarkerKind::Video
+        AttachmentKind::Video
     } else {
-        MarkerKind::Document
+        AttachmentKind::Document
     }
 }
 
 /// The `[KIND:target]` label rendered for a disposition.
-fn marker_label(kind: MarkerKind) -> &'static str {
+fn marker_label(kind: AttachmentKind) -> &'static str {
     match kind {
-        MarkerKind::Image => "IMAGE",
-        MarkerKind::Audio => "AUDIO",
-        MarkerKind::Video => "VIDEO",
-        MarkerKind::Document => "DOCUMENT",
+        AttachmentKind::Image => "IMAGE",
+        AttachmentKind::Audio => "AUDIO",
+        AttachmentKind::Video => "VIDEO",
+        AttachmentKind::Document => "DOCUMENT",
     }
 }
 
@@ -3292,7 +3292,7 @@ mod tests {
         let attachment = &msg.attachments[0];
         assert_eq!(attachment.data, PNG_BYTES);
         let marker = attachment.marker.as_ref().expect("rendered marker");
-        assert_eq!(marker.kind, MarkerKind::Image);
+        assert_eq!(marker.kind, AttachmentKind::Image);
         let saved = Path::new(&marker.target);
         assert!(saved.starts_with(workspace.path().join(SIGNAL_ATTACHMENT_SAVE_SUBDIR)));
         assert_eq!(std::fs::read(saved).unwrap(), PNG_BYTES);
@@ -3322,7 +3322,7 @@ mod tests {
         let msg = receive(&ch, &env).await.expect("delivered");
 
         let marker = msg.attachments[0].marker.as_ref().expect("rendered marker");
-        assert_eq!(marker.kind, MarkerKind::Document);
+        assert_eq!(marker.kind, AttachmentKind::Document);
         assert_eq!(msg.content, format!("[DOCUMENT:{}]", marker.target));
         let saved = Path::new(&marker.target);
         let save_dir = workspace.path().join(SIGNAL_ATTACHMENT_SAVE_SUBDIR);

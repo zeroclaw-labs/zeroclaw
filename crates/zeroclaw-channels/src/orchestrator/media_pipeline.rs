@@ -7,7 +7,7 @@ use zeroclaw_config::schema::MediaPipelineConfig;
 use zeroclaw_providers::transcription::TranscriptionManager;
 
 // Re-export media types from zeroclaw-types for backwards compatibility.
-pub use zeroclaw_api::media::{MarkerKind, MediaAttachment, MediaKind, RenderedMarker};
+pub use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaAttachment, MediaKind};
 
 /// The media understanding pipeline.
 /// Consumes a message's text and attachments, returning enriched text with
@@ -432,9 +432,9 @@ mod tests {
             file_name: file_name.to_string(),
             data: vec![0xFF, 0xD8, 0xFF, 0xE0],
             mime_type: Some(mime.to_string()),
-            marker: Some(RenderedMarker {
+            marker: Some(AttachmentReference {
                 target: marker_target.to_string(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             }),
         }
     }
@@ -448,9 +448,9 @@ mod tests {
             file_name: file_name.to_string(),
             data: vec![0xFF, 0xD8, 0xFF, 0xE0],
             mime_type: Some(mime.to_string()),
-            marker: Some(RenderedMarker {
+            marker: Some(AttachmentReference {
                 target: marker_target.to_string(),
-                kind: MarkerKind::Document,
+                kind: AttachmentKind::Document,
             }),
         }
     }
@@ -510,9 +510,9 @@ mod tests {
             file_name: "photo.jpg".to_string(),
             data: vec![0xFF, 0xD8, 0xFF, 0xE0],
             mime_type: Some("image/jpeg".to_string()),
-            marker: Some(RenderedMarker {
+            marker: Some(AttachmentReference {
                 target: url.to_string(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             }),
         };
         let original = format!("caption\n\n[IMAGE:{url}]");
@@ -574,9 +574,9 @@ mod tests {
             file_name: "photo.jpg".to_string(),
             data: vec![0xFF, 0xD8, 0xFF, 0xE0],
             mime_type: Some("video/mp4".to_string()),
-            marker: Some(RenderedMarker {
+            marker: Some(AttachmentReference {
                 target: "/ws/telegram_files/photo.jpg".to_string(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             }),
         };
         assert_eq!(

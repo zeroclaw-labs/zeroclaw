@@ -7967,6 +7967,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(ChatResponse {
@@ -7979,6 +7980,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8024,6 +8026,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(ChatResponse {
@@ -8036,6 +8039,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -8098,6 +8102,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
 
@@ -8121,6 +8126,7 @@ mod tests {
                 ],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8181,6 +8187,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(ChatResponse {
@@ -8193,6 +8200,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -8238,6 +8246,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8284,6 +8293,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8596,6 +8606,7 @@ mod tests {
                     .collect(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -10148,6 +10159,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }),
                 1 => Ok(ChatResponse {
                     text: None,
@@ -10163,6 +10175,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }),
                 _ => {
                     if let Some(observed) = &self.observed_recall {
@@ -10178,6 +10191,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 }
             }
@@ -10723,6 +10737,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -11707,6 +11722,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             let call = |id: &str| ToolCall {
@@ -11718,6 +11734,7 @@ mod tests {
             Ok(ChatResponse {
                 text: None,
                 tool_calls: vec![call("call_echo_1"), call("call_echo_2")],
+                output_blocks: Vec::new(),
                 usage: None,
                 reasoning_content: None,
             })
@@ -14961,6 +14978,7 @@ target = "memory_recall"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(ChatResponse {
@@ -14973,6 +14991,7 @@ target = "memory_recall"
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -15019,6 +15038,7 @@ target = "memory_recall"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15058,6 +15078,7 @@ target = "memory_recall"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: Some("reasoning only".to_string()),
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15107,6 +15128,7 @@ target = "memory_recall"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: Some("reasoning only".to_string()),
+                    output_blocks: Vec::new(),
                 });
             }
 
@@ -15120,6 +15142,7 @@ target = "memory_recall"
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15173,6 +15196,7 @@ target = "memory_recall"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15249,6 +15273,7 @@ target = "memory_recall"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -18701,6 +18726,7 @@ target = "memory_recall"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(ChatResponse {
@@ -18718,6 +18744,7 @@ target = "memory_recall"
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -18922,6 +18949,7 @@ target = "memory_recall"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             let arguments = match self.transport {
@@ -18956,6 +18984,7 @@ target = "memory_recall"
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -21432,6 +21461,7 @@ target = "sessions_history"
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             self.tool_messages.lock().unwrap().extend(tool_messages);
@@ -21440,6 +21470,7 @@ target = "sessions_history"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -23189,6 +23220,7 @@ command = "rm independent-delegate-marker"
                             tool_calls: Vec::new(),
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         });
                     }
                 }
@@ -23198,6 +23230,7 @@ command = "rm independent-delegate-marker"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
         fn supports_native_tools(&self) -> bool {
@@ -25669,6 +25702,7 @@ command = "rm independent-delegate-marker"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(ChatResponse {
@@ -25686,6 +25720,7 @@ command = "rm independent-delegate-marker"
                     output_tokens: Some(200),
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -25788,6 +25823,7 @@ command = "rm independent-delegate-marker"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(ChatResponse {
@@ -25805,6 +25841,7 @@ command = "rm independent-delegate-marker"
                     output_tokens: Some(200),
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

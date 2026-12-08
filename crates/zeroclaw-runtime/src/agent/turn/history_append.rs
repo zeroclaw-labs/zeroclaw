@@ -68,6 +68,8 @@ pub(crate) fn append_tool_round_to_history(
 fn native_tool_carrier(tool_call_id: Option<&str>, result: &ToolRoundResult) -> String {
     let tool_msg = serde_json::json!({
         "tool_call_id": tool_call_id,
+        "name": result.tool_name,
+        "success": result.success,
         "content": result.output,
         "attachments": render_native_attachments(&result.attachments),
     });
@@ -77,19 +79,25 @@ fn native_tool_carrier(tool_call_id: Option<&str>, result: &ToolRoundResult) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+    use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 
-    fn image(target: &str) -> RenderedMarker {
-        RenderedMarker {
+    fn image(target: &str) -> AttachmentReference {
+        AttachmentReference {
             target: target.to_string(),
-            kind: MarkerKind::Image,
+            kind: AttachmentKind::Image,
         }
     }
 
-    fn result(id: Option<&str>, output: &str, attachments: Vec<RenderedMarker>) -> ToolRoundResult {
+    fn result(
+        id: Option<&str>,
+        output: &str,
+        attachments: Vec<AttachmentReference>,
+    ) -> ToolRoundResult {
         ToolRoundResult {
             tool_call_id: id.map(str::to_string),
+            tool_name: "fixture".into(),
             output: output.to_string(),
+            success: true,
             attachments,
         }
     }
@@ -114,6 +122,8 @@ mod tests {
         assert_eq!(history[1].role, "tool");
         let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
         assert_eq!(value["tool_call_id"], "call-1");
+        assert_eq!(value["name"], "fixture");
+        assert_eq!(value["success"], true);
         assert_eq!(value["content"], "File: /tmp/shot.png");
         assert_eq!(
             value["attachments"],

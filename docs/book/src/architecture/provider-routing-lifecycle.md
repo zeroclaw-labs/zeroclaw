@@ -6,6 +6,215 @@ Use this page when a change touches `model_routes`, session or in-turn model sel
 
 ## Ownership map
 
+The provider API distinguishes configured dispatch identity from logging
+attribution. `ModelProvider::dispatch_reference()` borrows the canonical provider
+alias; a reliability decorator returns its own configured route alias while its
+logging attribution may continue to describe the inner provider. No second
+identity registry is introduced. Dispatch accounting uses this explicit reference.
+
+Routers, reliability wrappers, model pins, and vision decorators report
+`is_dispatch_composite()`: they delegate physical work through child dispatch
+boundaries. This classification lets the dependent capture layer admit only
+physical leaves rather than record each wrapper as another model invocation.
+`Arc<dyn ModelProvider>` forwards both properties. Existing dynamic accounting
+settlement, retry behavior, grants, and route selection remain in their owners.
+
+Structured `ChatMessage.timestamp` remains part of the canonical history. At
+physical dispatch, `message_time` renders user timestamps on a temporary request
+copy using the existing current-date text format. Composite adapters pass the
+structured value to their leaf; the temporary copy consumes it so nested dispatch
+cannot render it twice. Owned and borrowed dispatch apply this projection to chat,
+tools, history, and streaming calls. Untimestamped text is unchanged, and existing
+body text is never parsed or stripped. Channel-side timestamp producers remain on
+their existing path until the dependent entrance cutover.
+
+Streaming parsers share `stream_guard::parser_stream`: constructing or dropping
+an unpolled stream starts no parser task. The first poll starts the task, and
+dropping the returned stream aborts it through the existing guard. Anthropic,
+OpenAI Responses/Codex, OpenRouter and compatible streaming paths use this one
+lifetime boundary. This lets durable dispatch commit admission before a parser
+can send its request; the helper itself owns no session state, storage,
+permission or retry policy. SSE decoding remains with each provider.
+
+## Provider capture boundary
+
+An admitted session injects `ProviderAdmissionPort`; `ProviderDispatch` then
+freezes the original structured request and records the physical attempt before
+polling transport work. The provider adapter receives only an observation port,
+never a session writer, storage handle, actor override, or permission grant.
+Composite dispatches delegate admission to their physical leaves. Retry links
+come from the existing per-call accounting scope and refer to canonical events.
+
+`dispatch::capture` freezes ordered content, reasoning, tool activity, usage and
+finish observations before forwarding them. Typed HTTP and protocol rejections
+remain distinct from incomplete streams, timeouts, adapter panics and uncertain
+outcomes. A capture failure or unresolved outcome stops automatic retries and
+fallback; public string projections happen after structured capture. Limits
+produce a diagnostic and retain already committed partials, rather than publish
+an apparently complete response.
+
+The plain Kilo CLI transport drains stdout and stderr concurrently, checkpoints
+valid UTF-8 segments, and reaps its owned child after failure or timeout. A
+deadline cannot cancel an in-flight checkpoint. It reports absent token usage
+when the process supplies none. Command construction, environment allowlists and
+prompt construction retain their existing owners. Native entrance activation
+arrives in dependent layers; current entrances do not inject admission yet and
+continue their existing storage path.
+
+OpenAI Chat Completions and Responses/Codex decode ordered output blocks at the
+provider boundary. Text, reasoning and opaque continuation, tools, media, unknown
+content types, and item metadata retain their observed content. Supplemental
+metadata does not duplicate normalized text, tool arguments or media bytes.
+Responses streaming preserves item/content positions and partial observations
+before completion; buffered Codex calls checkpoint those same observations while
+waiting for the terminal response. UTF-8 and SSE frame boundaries are checked
+without requiring transport EOF after a complete terminal frame. Other adapters'
+wire observations and the typed input pipeline remain dependent work; this layer
+does not remove the existing input marker producers or their edge rendering.
+
+Anthropic likewise preserves native content extensions, opaque redacted thinking,
+signed continuation, item identity, served model and finish evidence. Buffered
+responses synthesized into streams keep content order. Signed blocks remain
+separate from readable thinking; the existing `ReasoningFinalized` projection
+continues to serve current input consumers without creating a second canonical
+copy in capture. Request conversion replays signed thinking and opaque redacted
+blocks from explicit reasoning metadata, preserving their string contents and
+placing them before tool-use blocks. The remaining typed media and runtime
+producer cutover remains dependent work.
+
+Anthropic tool results derive the native `is_error` flag from explicit execution
+outcomes. Missing outcome metadata remains unspecified. Duplicate results for
+one call retain all their content within a single tool-result block; a known
+failure survives folding in either order. No result body is parsed to infer its
+outcome.
+
+Gemini decodes a single complete response for structured and text-returning
+entrypoints. Capture observes its ordered parts before text projection, including
+thought signatures, opaque future parts, media, served model and finish reason.
+The existing thinking-only display fallback happens after capture; it does not
+create an answer-text observation. Media-only output remains valid. Nested OAuth
+responses inherit outer usage and model version when the inner response omits
+them. HTTP and protocol errors retain their existing typed evidence boundaries.
+
+Gemini input usage includes prompt and tool-use prompt tokens; output includes
+candidate and thinking tokens. Cached content is reported as cache reads already
+included in the prompt count, never added twice. Generation usage does not report
+cache creation, so that count remains absent. Authentication, request construction
+and input marker rendering retain their existing owners.
+
+OpenAI-compatible output decoding preserves structured content parts, thinking
+blocks, tool extensions, unknown fields, served model and finish observations.
+Streaming checkpoints include received tool argument fragments, so interruption
+does not erase an in-progress provider proposal. Buffered output blocks retain
+original tool arguments while the existing execution projection keeps its strict
+argument normalization; rewritten call identities retain their original provider
+identity in supplemental metadata. Native text-returning dispatch already uses
+the structured response path before projection, so this adapter adds no second
+capture owner. Input marker and tool-result rendering remain unchanged here.
+
+OpenAI, Responses, OpenRouter and compatible native request builders prefer
+`ChatMessage.tool_calls`, `tool_result`, `reasoning_content` and explicit
+attachments through the crate-private `request_payload` projection. A structured
+tool result's content stays literal, including JSON that resembles a tool
+envelope. The projection exists only for request construction, not persistence.
+The still-active flat runtime producers retain their existing provider-edge
+reader until their coordinated cutover; media normalization and text-only tool
+rendering have not yet switched to the structured pipeline.
+
+OpenRouter uses the same streaming decoder and one buffered response projection
+for both native tool entrypoints. Buffered observations retain structured content,
+opaque tool continuation data, served model, finish reason and unknown response
+fields. Cached prompt reads and cache writes remain distinct usage counters;
+reasoning-token breakdowns do not increase the reported completion total. Extra
+buffered usage facts, including provider-reported cost, remain protocol metadata
+rather than replacing the application's cost accounting. HTTP-success error
+envelopes retain their typed service failure and original body.
+
+Chat Completions response shapes and their output projection live in
+`zeroclaw-providers/src/output/chat_completions.rs`, independent of transport and credentials.
+OpenRouter, Azure OpenAI and Copilot consume this crate-private wire schema; adapters continue to own
+their request policy. The module retains one received representation and
+projects it into the public response DTO without creating another recorder.
+Azure keeps its empty-visible-text projection and request capability fallback
+in the adapter. Its buffered replies retain supplied cached-prompt usage and
+opaque continuation fields without advertising a new prompt-caching capability.
+Copilot retains both reasoning field representations when supplied. Its single
+request path observes the full response through the existing dispatch recorder
+before legacy text projection, including the default text-only tool entrypoint.
+OAuth refresh and token-cache ownership remain unchanged.
+The shared schema also recognizes separate generated-image arrays and opaque
+`reasoning_details`. Inline image data retains its declared data-URI media type;
+opaque reasoning details retain their data and signatures as reasoning content.
+
+The compatible adapter preserves both buffered `reasoning_content` and
+`reasoning`, even when a signed `thinking_blocks` array takes precedence in its
+existing replay projection. Shared field and image projection helpers retain
+the original received values independently of that public preference.
+For streaming replies, a simultaneous reasoning alias is recorded without
+adding a second visible thinking delta. `thinking_blocks` and `reasoning_details`
+arriving in deltas remain partial, display-only observations; an overall stream
+completion does not establish a complete signed reasoning block. Separate image
+arrays use the same received-media projection as buffered replies and retain
+their stream coordinates. Unknown fields remain opaque content; URLs are never
+fetched by this projection.
+
+Bedrock's Converse adapter retains signed and redacted reasoning as complete
+wire blocks, alongside typed text, tool calls, received media and unknown union
+variants. Visible text keeps its existing trimming; stored text retains the
+original whitespace. Cache reads and cache writes are separate usage counters;
+additional usage, response, output and message fields remain protocol evidence.
+The actual stop reason is recorded when supplied. Converse does not supply a
+served model, so the adapter does not invent one from the requested model.
+The single request path observes the response before text projection using the
+existing dispatch recorder. AWS credential resolution and SigV4 signing remain
+adapter-owned.
+
+Bedrock request conversion accepts both native reasoning union variants: signed
+`reasoningText` and opaque `redactedContent`. Replay continuations retain the
+whole received wire blocks, including extension fields; outgoing requests select
+the supported union variant without changing its text, signature or data.
+The existing flat text/signature history projection is also accepted. These
+continuations are replay metadata, separate from readable thinking updates.
+
+ACP CLI adapters capture matching-session updates before their visible-reply
+projection: text, thought chunks, media, provider-native tools, usage updates
+and future update kinds. Native tool activity is protocol evidence, not a
+local tool proposal. Permission requests and selected/sent responses remain
+separate observations under the existing permission policy. Authentication
+frames and wrong-session content are excluded. Context-size/cost reports stay
+in their original protocol shape instead of being guessed into token counters.
+The existing dispatch recorder owns the trace and avoids appending the final
+display projection a second time. Protocol I/O shares one request deadline;
+an in-flight durable observation settles before another read or write checks
+that deadline. The process owner still tears down the child tree. Public ACP
+remote errors retain their phase-only display and opaque source-chain policy.
+
+Ollama and Hailo-Ollama require `done: true` for a complete buffered response.
+Valid received content and usage are observed before a missing/false completion
+marker is reported as `MissingFinal`; the durable attempt remains unresolved.
+Hailo's worker quarantines an incomplete device generation before releasing its
+permit, then returns the received response to the parent for capture. Capture
+does not run inside the worker. Malformed responses retain their JSON decoder
+cause and existing Hailo quarantine policy. Both adapters use the canonical HTTP
+failure type with selected response IDs and retry metadata, while retaining
+their existing public-error sanitizers and diagnostic guidance.
+
+Ollama and Hailo-Ollama share a stateless decoder for observed output. Native
+thinking and inline think-tag representations remain reasoning blocks; inline
+bytes include their delimiters, so an unclosed tag remains distinguishable.
+Display fallbacks do not become invented answer blocks in history. The Ollama
+wire DTO retains original argument strings; existing execution normalization
+happens at use time, and generated identities or normalized names keep their
+original provider identity in supplemental metadata. Input marker conversion,
+Hailo endpoint gating and transport-completion policy retain their existing
+owners in this layer.
+
+The shared SSE completion guard reports `MissingFinal` when its adapter's
+required completion signal is absent. Anthropic read deadlines report
+`ResponseTimeout`; other reader errors keep their original I/O cause. These
+classifications retain already-observed partial content and do not change which
+protocol signals each adapter accepts as completion.
+
 | Concern | Current owner | Contract |
 | --- | --- | --- |
 | Provider profiles and fallback graph | `zeroclaw-config` provider schema and validation | A dotted `<family>.<alias>` identifies the endpoint, credentials, optional primary model, capabilities, and ordered fallback declarations for one profile. |
@@ -20,6 +229,19 @@ Use this page when a change touches `model_routes`, session or in-turn model sel
 | User-facing recovery notices | Runtime and channel consumers | Render the successful recovery record for their own output surface. Notice rules are not uniform across consumers. |
 
 ## Construction and selection
+
+Telnyx and the Kilo CLI bridge project explicit assistant calls and
+tool results through a shared request-only text renderer. Adjacent results form one
+user-role protocol message with their declared attachments and outcomes; normal
+user messages remain separate. The Kilo bridge selects the final user message
+after this projection, so the complete result round reaches the subprocess.
+Native adapters keep their own protocol builders;
+Hailo keeps its dedicated tool-result classification. History remains typed and
+literal. Multimodal prompt adapters join this projection only when their typed
+attachment boundary replaces body-marker scanning, including the optional vision
+paths in the Grok and Antigravity CLI bridges, so a result's literal marker
+syntax cannot become an unintended attachment. Active flat producer handling
+remains transitional until the coordinated runtime and media cutover.
 
 The runtime starts with an active provider reference and model from the selected agent, a session override, or an in-turn `model_switch`. Provider construction then composes two wrappers:
 
@@ -42,6 +264,28 @@ The operator-facing schema and examples live in [Provider configuration](../prov
 
 ## Non-streaming attempt order
 
+The shared failed-HTTP-response boundary returns a typed `ProviderHttpFailure`.
+Its canonical status remains the original HTTP status, preserving the existing
+status reason in displayed errors. Existing error sanitization and log content
+are unchanged. The value also retains only a selected request ID (`x-request-id`,
+`request-id`, or `x-goog-request-id`, in that order) and `Retry-After`; it does not
+retain arbitrary response headers or request authentication headers. These are
+observed diagnostics, not a new retry policy. The dependent capture layer can
+read them without extracting structured facts from a formatted error string.
+`reliable::ProviderHttpError` re-exports that same type for existing runtime
+status consumers. Anthropic and compatible adapters propagate it directly rather
+than converting it to a display string and allocating a second error wrapper.
+Shared HTTP failures now expose their real status to existing status-aware
+consumers; no new retry or model-selection policy is introduced here.
+
+ACP CLI peer rejections retain the classified error object in one
+`ProviderProtocolFailure`. Original codes, messages and extra fields remain
+available to the dependent capture layer. The ACP public error and its source
+chain keep the existing phase text and allowlisted integer-code suffix; raw peer
+details are not added to that display chain. Protocol codes are derived from the
+error object, including its error type when a code is absent or null, rather than
+from the outer envelope's event type or formatted prose.
+
 For a production alias, the factory flattens the configured graph depth-first. The effective order is:
 
 1. The profile's effective primary model, or one unpinned entry when no effective primary model exists.
@@ -59,6 +303,13 @@ Empty completions receive the same bounded retry treatment instead of immediatel
 Invalid fallback declarations have two different boundaries. Dangling references, cycles, over-depth edges, blank model IDs, and duplicate primary models are reported and pruned as described in [Provider configuration](../providers/configuration.md#misconfiguration). A fallback profile that resolves but cannot supply its required credential or cannot be constructed fails provider initialization rather than silently changing the route.
 
 ## Streaming and replay boundary
+
+The runtime's optional response cache keys the literal message roles and bodies,
+explicit tool calls and results, reasoning metadata, and attachment references.
+Message timestamps are deliberately excluded so otherwise identical requests
+can reuse a cached response. Explicit attachments bypass caching because their
+contents can change behind a reference. Existing image-marker bypass remains
+until the active marker producers are replaced in the typed media cutover.
 
 Streaming deliberately has a narrower retry contract than non-streaming calls:
 
