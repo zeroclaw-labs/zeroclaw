@@ -2648,16 +2648,14 @@ impl AnthropicModelProvider {
 
     /// Streaming requests have no whole-request deadline. Header acquisition
     /// and buffered error bodies are bounded separately, while successful SSE
-    /// bodies use the shared byte-idle timeout.
-    fn streaming_http_client(&self) -> Result<Client, reqwest::Error> {
-        let builder = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(STREAM_IDLE_TIMEOUT);
-        let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
-            builder,
+    /// bodies use the shared byte-idle timeout via the cached runtime proxy
+    /// client pool.
+    fn streaming_http_client(&self) -> Client {
+        zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
             "model_provider.anthropic",
-        );
-        builder.build()
+            STREAM_IDLE_TIMEOUT.as_secs(),
+            10,
+        )
     }
 
     /// Build a streaming request body from a `NativeChatRequest`.
@@ -3711,16 +3709,7 @@ impl ModelProvider for AnthropicModelProvider {
                     .boxed();
             }
         };
-        let client = match self.streaming_http_client() {
-            Ok(client) => client,
-            Err(error) => {
-                let message = format!(
-                    "Failed to build Anthropic streaming client: {}",
-                    super::format_error_chain(&error)
-                );
-                return stream::once(async move { Err(StreamError::Http(message)) }).boxed();
-            }
-        };
+        let client = self.streaming_http_client();
         let url = format!("{}/v1/messages", self.base_url);
         let is_oauth = Self::is_setup_token(&credential);
         let phase_timeout = std::time::Duration::from_secs(self.timeout_secs);
@@ -12205,5 +12194,72 @@ data: {\"type\":\"message_stop\"}\n\n";
         server.abort();
         let err = result.expect_err("a refusal must surface as an error");
         assert!(err.downcast_ref::<AnthropicRefusalError>().is_some());
+    }
+
+    #[tokio::test]
+    async fn streaming_http_client_reuses_keepalive_connection_across_requests() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = AnthropicModelProvider::builder("anthropic.pool")
+            .credential(Some("sk-ant-test"))
+            .build();
+        let url = format!("http://{addr}/v1/messages");
+
+        // Under plain `cargo test`, parallel tests running on their own Tokio
+        // runtimes share the process-global proxy client cache and may evict
+        // this runtime's entry mid-loop. Repeat a few short trials and require
+        // at least one single-connection trial — a per-call client can never
+        // achieve 1 connection across 3 requests.
+        let mut reused_single_conn = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .streaming_http_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                reused_single_conn = true;
+                break;
+            }
+        }
+        server.abort();
+        assert!(
+            reused_single_conn,
+            "consecutive streaming_http_client() calls must reuse a pooled TCP connection"
+        );
     }
 }

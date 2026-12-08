@@ -447,7 +447,7 @@ impl Tool for SpawnSubagentTool {
         let run_result =
             run_with_subagent_timeout(run_future, &self.parent_alias, timeout_secs).await;
 
-        // EPIC-A supervision: mirror the subagent's terminal state into the control-plane.
+        // Supervision: mirror the subagent's terminal state into the control-plane.
         if let Some(cp) = crate::control_plane::control_plane() {
             let (status, output, error) = match &run_result {
                 Ok(resp) => (
