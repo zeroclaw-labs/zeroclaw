@@ -16,14 +16,14 @@ use std::time::Instant;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_providers::{ChatMessage, ChatResponse, ToolCall};
 use zeroclaw_tool_call_parser::{
-    ParsedToolCall, build_native_assistant_history_from_parsed_calls,
-    looks_like_tool_protocol_example, parse_tool_calls, strip_think_tags,
+    ParsedToolCall, looks_like_tool_protocol_example, parse_tool_calls, strip_think_tags,
     strip_trailing_terminal_markers,
 };
 
-/// Build assistant history entry in JSON format for native tool-call APIs.
-/// `convert_messages` in the OpenRouter model_provider parses this JSON to reconstruct
-/// the proper `NativeMessage` with structured `tool_calls`.
+/// Historical envelope fixture for pre-cutover context/media regressions.
+/// Runtime production constructs typed messages below. These remaining
+/// fixtures move to typed history with the transitional reader cleanup.
+#[cfg(test)]
 pub(crate) fn build_native_assistant_history(
     text: &str,
     tool_calls: &[ToolCall],
@@ -115,7 +115,7 @@ pub(crate) struct InterpretedResponse {
     pub(crate) response_text: String,
     pub(crate) parsed_text: String,
     pub(crate) tool_calls: Vec<ParsedToolCall>,
-    pub(crate) assistant_history_content: String,
+    pub(crate) assistant_history: ChatMessage,
     pub(crate) native_tool_calls: Vec<ToolCall>,
     pub(crate) parse_issue_detected: bool,
     pub(crate) input_tokens: Option<u64>,
@@ -192,7 +192,7 @@ pub(crate) async fn interpret_chat_response(
     ctx: &TurnCtx<'_>,
     _served_provider: &str,
     model: &str,
-    resp: ChatResponse,
+    mut resp: ChatResponse,
     _history: &[ChatMessage],
     specs: &IterationToolSpecs,
     streamed_protocol_suppressed: bool,
@@ -200,6 +200,14 @@ pub(crate) async fn interpret_chat_response(
     detect_protocol_without_tools: bool,
 ) -> InterpretedResponse {
     let resp_input_tokens = resp.usage.as_ref().and_then(|u| u.input_tokens);
+
+    // Provider capture already retained the original response. Assign missing
+    // execution identities once, before parsing, history or event dispatch.
+    for call in &mut resp.tool_calls {
+        if call.id.trim().is_empty() {
+            call.id = uuid::Uuid::new_v4().to_string();
+        }
+    }
 
     let response_text = strip_think_tags(resp.text_or_empty());
     // Strip trailing terminal markers (`<eom>`, `<|eom|>`) from non-streaming responses.
@@ -245,6 +253,13 @@ pub(crate) async fn interpret_chat_response(
     }
 
     for call in &mut calls {
+        if call
+            .tool_call_id
+            .as_ref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            call.tool_call_id = Some(uuid::Uuid::new_v4().to_string());
+        }
         if let Some(spec) = specs.tool_specs.iter().find(|spec| spec.name == call.name) {
             recover_structured_arguments(&mut call.arguments, &spec.parameters, 0);
         }
@@ -297,34 +312,39 @@ pub(crate) async fn interpret_chat_response(
         );
     }
 
-    // Preserve native tool call IDs in assistant history so role=tool
-    // follow-up messages can reference the exact call id.
-    let reasoning_content = resp.reasoning_content.clone();
-    let assistant_history_content = if resp.tool_calls.is_empty() {
-        if specs.use_native_tools {
-            build_native_assistant_history_from_parsed_calls(
-                &response_text,
-                &calls,
-                reasoning_content.as_deref(),
-            )
-            .unwrap_or_else(|| response_text.clone())
-        } else {
-            response_text.clone()
-        }
+    // Protocol syntax belongs to provider edges. Native observations keep
+    // their original argument bytes; text calls use the already-admitted
+    // execution identities and parsed arguments, in either provider mode.
+    let history_calls = if resp.tool_calls.is_empty() {
+        calls
+            .iter()
+            .map(|call| ToolCall {
+                id: super::events::resolve_tool_call_id(call),
+                name: call.name.clone(),
+                arguments: call.arguments.to_string(),
+                extra_content: None,
+            })
+            .collect()
     } else {
-        build_native_assistant_history(
-            &response_text,
-            &resp.tool_calls,
-            reasoning_content.as_deref(),
-        )
+        resp.tool_calls.clone()
     };
+    let history_text = if resp.tool_calls.is_empty() && !calls.is_empty() {
+        parsed_text.clone()
+    } else {
+        response_text.clone()
+    };
+    let assistant_history = ChatMessage::assistant_tool_calls(
+        history_text,
+        history_calls,
+        resp.reasoning_content.clone(),
+    );
 
     let native_calls = resp.tool_calls;
     InterpretedResponse {
         response_text,
         parsed_text,
         tool_calls: calls,
-        assistant_history_content,
+        assistant_history,
         native_tool_calls: native_calls,
         parse_issue_detected: parse_issue.is_some(),
         input_tokens: resp_input_tokens,
@@ -629,23 +649,25 @@ mod argument_preservation_tests {
             ChatResponse {
                 text: None,
                 tool_calls: vec![ToolCall {
-                    id: "call-test".into(),
+                    id: String::new(),
                     name,
                     arguments: arguments.to_string(),
                     extra_content: None,
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }
         } else {
             ChatResponse {
                 text: Some(format!(
                     "<tool_call>{}</tool_call>",
-                    json!({"id": "call-test", "name": name, "arguments": arguments})
+                    json!({"name": name, "arguments": arguments})
                 )),
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }
         };
         interpret_chat_response(
@@ -660,6 +682,51 @@ mod argument_preservation_tests {
             false,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn missing_call_identity_is_shared_by_parsing_events_and_history() {
+        let spec = || ToolSpec::new("test_tool", "test", json!({"type":"object"}));
+        let interpreted = interpret(spec(), json!({}), false, true).await;
+        let next = interpret(spec(), json!({}), false, true).await;
+        let call = &interpreted.tool_calls[0];
+        let id = call.tool_call_id.as_deref().expect("admitted identity");
+        assert!(!id.is_empty());
+        assert_ne!(Some(id), next.tool_calls[0].tool_call_id.as_deref());
+        assert_eq!(crate::agent::turn::events::resolve_tool_call_id(call), id);
+        assert_eq!(crate::agent::turn::events::resolve_tool_call_id(call), id);
+        assert_eq!(interpreted.assistant_history.tool_calls[0].id, id);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        crate::agent::turn::events::emit_tool_call_pair(
+            &tx,
+            call,
+            &crate::agent::tool_execution::ToolExecutionOutcome {
+                output: "result".into(),
+                attachments: Vec::new(),
+                success: true,
+                error_reason: None,
+                duration: std::time::Duration::ZERO,
+                receipt: None,
+                output_data: None,
+            },
+        )
+        .await;
+        for _ in 0..2 {
+            match rx.recv().await.expect("tool event") {
+                zeroclaw_api::agent::TurnEvent::ToolCall { id: observed, .. }
+                | zeroclaw_api::agent::TurnEvent::ToolResult { id: observed, .. } => {
+                    assert_eq!(observed, id);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let native = interpret(spec(), json!({}), true, true).await;
+        let id = &native.native_tool_calls[0].id;
+        assert!(!id.is_empty());
+        assert_eq!(native.tool_calls[0].tool_call_id.as_ref(), Some(id));
+        assert_eq!(native.assistant_history.tool_calls[0].id, *id);
     }
 
     #[tokio::test]
@@ -742,17 +809,10 @@ mod argument_preservation_tests {
             assert_eq!(recovered["params"], json!({"maxResults":3}));
             assert_eq!(recovered["items"], json!(["{\"id\":1}"]));
             assert_eq!(recovered["content"], "[1,2]");
-            if use_native_tools {
-                let history: Value =
-                    serde_json::from_str(&fallback.assistant_history_content).unwrap();
-                let history_args: Value =
-                    serde_json::from_str(history["tool_calls"][0]["arguments"].as_str().unwrap())
-                        .unwrap();
-                assert_eq!(&history_args, recovered);
-            } else {
-                // Prompt-guided providers retain their original textual transcript.
-                assert_eq!(fallback.assistant_history_content, fallback.response_text);
-            }
+            let history_args: Value =
+                serde_json::from_str(&fallback.assistant_history.tool_calls[0].arguments).unwrap();
+            assert_eq!(&history_args, recovered);
+            assert!(fallback.assistant_history.content.is_empty());
         }
         let native = interpret(
             ToolSpec::new("test_tool", "test", schema),
@@ -765,6 +825,12 @@ mod argument_preservation_tests {
         assert_eq!(recovered["params"], json!({"maxResults":3}));
         assert_eq!(recovered["items"], json!(["{\"id\":1}"]));
         assert_eq!(recovered["content"], "[1,2]");
+        let observed: Value =
+            serde_json::from_str(&native.assistant_history.tool_calls[0].arguments).unwrap();
+        assert_eq!(
+            observed, args,
+            "native history retains provider arguments before execution recovery"
+        );
     }
 
     #[tokio::test]
@@ -1026,6 +1092,7 @@ mod cost_usd_regression_tests {
                 cache_creation_input_tokens: None,
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         // Capture the `llm_response` broadcast record. Hold the public
@@ -1182,6 +1249,7 @@ mod cost_usd_regression_tests {
                 tool_calls: vec![],
                 usage: Some(usage.clone()),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             &[],
             &specs,
