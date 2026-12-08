@@ -2040,16 +2040,21 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
 
     fn tool_structure_runs_to_end(inner: &str) -> bool {
         let mut rest = inner.trim_start();
+        // Consume a run of `<...>` tags (and whitespace between them).
         while rest.starts_with('<') {
             match rest.find('>') {
                 Some(gt) => rest = rest[gt + 1..].trim_start(),
+                // Cut off mid-tag (no closing '>') — a classic truncation.
                 None => return true,
             }
         }
         let tail = rest.trim();
         if tail.is_empty() {
+            // Tags ran cleanly to the end → truncation.
             return true;
         }
+        // Non-empty tail: prose ⇒ inline example (keep); otherwise it's a
+        // truncated tag/param value (drop).
         !looks_like_prose(tail)
     }
 
