@@ -6598,6 +6598,10 @@ impl SopEngine {
                 sop_name,
                 reason: reason.unwrap_or_default(),
             },
+            SopRunStatus::Cancelled => SopRunAction::Cancelled {
+                run_id: run_id_owned,
+                sop_name,
+            },
             _ => SopRunAction::Completed {
                 run_id: run_id_owned,
                 sop_name,
@@ -13448,7 +13452,11 @@ mod tests {
 
         let actions = engine.check_approval_timeouts();
         assert_eq!(actions.len(), 1);
-        assert!(matches!(actions[0], SopRunAction::Completed { .. }));
+        assert!(
+            matches!(actions[0], SopRunAction::Cancelled { .. }),
+            "the action must report the cancellation it stored, got {:?}",
+            actions[0]
+        );
         assert_eq!(
             engine.get_run(&run_id).unwrap().status,
             SopRunStatus::Cancelled,
