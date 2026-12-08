@@ -209,8 +209,11 @@ No persisted grant can restore an override after a restart.
 
 ZeroCode requires **Ctrl+O** to override, or a click on Override. Enter and
 Esc select Stop; the ordinary tool-approval `a` shortcut has no effect.
-ACP and chat prompts offer one-time approval and rejection only. Denial,
-an unavailable channel, or no answer stops only the waiting turn with a
+ACP and chat prompts offer approval, Always, and rejection. Always grants the
+same in-memory override for the current UTC day or month; it does not persist
+an approval rule or authorize a future period. Matrix accepts the 🔁 reaction
+for Always and records the responding Matrix user ID. Denial, an unavailable
+channel, or no answer stops only the waiting turn with a
 budget error. The maximum wait is 10 minutes. ACP uses the shorter of that
 and `acp.session_timeout_secs`. Chat channels other than Telegram use the
 shorter of that and their `approval_timeout_secs` (300 seconds by default).
@@ -320,8 +323,11 @@ The dashboard's **Cost** tab shows three panels plus a Window picker
 
 ### Gateway
 
-- `GET /api/cost`: current `CostSummary` (matches the dashboard's
-  Cost overview shape). Add `?agent=<alias>` for a single-agent view.
+- `GET /api/cost`: `{cost: CostSummary, budget: {tracking,
+  daily_limit_usd, monthly_limit_usd, warn_at_percent}}`. `budget` holds
+  the limits the dashboard's Cost overview bars are drawn against; without
+  tracking or a limit, the card shows the amount alone. Add
+  `?agent=<alias>` for a single-agent view.
 - `GET /api/config/templates`: every map-keyed section the schema
   registers, used by the Rates tab's category × provider-type
   dropdowns.
@@ -335,8 +341,9 @@ The dashboard's **Cost** tab shows three panels plus a Window picker
 **Dashboard shows $0.0000 for all agents after configuring rates.**
 Old records are immutable, they were recorded with `cost_usd = 0`
 because no rate was set when they happened. Make a new chat request
-after the daemon reload and check **Cost overview > Session** plus
-**Spend by model**; both should populate for the new request.
+after the daemon reload and check **Spend by model** on the Cost tab (or
+the Cost overview's Daily amount); both should populate for the new
+request.
 
 **`zeroclaw status` says pricing is unavailable even though some rates are configured.**
 Pricing is resolved per token-bearing dimension. For example, an input rate

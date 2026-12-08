@@ -109,8 +109,9 @@ pub struct ApprovalPosition {
 /// `ChannelApprovalRequest::tool_name` of the runtime's budget-override
 /// prompt. Not a real tool: the runtime sends it when a turn would exceed a
 /// shared cost limit and `cost.allow_override` is on, and clients match it to
-/// show the prompt as a cost-limit notice instead of a tool card. Approve
-/// lifts the limit for the rest of the period; anything else stops the turn.
+/// show the prompt as a cost-limit notice instead of a tool card. Approve or
+/// Always lifts the limit for the rest of the period, in memory only; other
+/// responses stop the turn.
 pub const COST_LIMIT_OVERRIDE_APPROVAL: &str = "cost_limit_override";
 
 /// Compact description of a tool call presented to the user for approval.
@@ -1552,8 +1553,12 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
 
     /// Whether this channel can answer free-form (no-choices) `ask_user`
     /// questions via the standard `send` + `listen` flow. Channels that only
-    /// handle structured choices return `false` so callers fail fast with a
-    /// useful error instead of timing out on `listen`.
+    /// handle structured choices return `false`: callers then fail fast with a
+    /// useful error on a free-form question instead of timing out on `listen`,
+    /// and treat `Ok(None)` from [`Self::request_choice`] as the prompt being
+    /// closed without a choice rather than as a cue to fall back. Such a
+    /// channel must therefore return `Err` from `request_choice` when it cannot
+    /// show a choice prompt at all.
     fn supports_free_form_ask(&self) -> bool {
         true
     }

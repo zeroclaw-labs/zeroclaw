@@ -1,4 +1,4 @@
-//! Approval broker (EPIC G, Phase 5).
+//! Approval broker.
 //!
 //! A thin authorization layer that WRAPS the single gate-clearing chokepoint
 //! ([`SopEngine::resolve_gate`]) - it never opens a second gate-clearing path. It
@@ -9,8 +9,8 @@
 //!   * a route-adapter seam ([`ApprovalRouteAdapter`]) for delivering approval
 //!     notices to a route (and, on timeout, a distinct second route).
 //!
-//! When a step names no policy (or the config has none) the broker is a pass-through
-//! to `resolve_gate` - unchanged behavior. The chokepoint keeps its audit-first,
+//! On a waiting approval gate whose step names no policy, approve and deny go
+//! straight to `resolve_gate`. The chokepoint keeps its audit-first,
 //! fail-closed contract; the broker only gates who may reach it and how many times.
 
 use std::sync::Arc;
@@ -216,9 +216,7 @@ impl ApprovalBroker {
         Self::new(Arc::new(LocalConfigApprovalIdentityResolver), route)
     }
 
-    /// A broker with the local resolver and a no-op route. With no `[sop.approval]`
-    /// policy in the engine config `resolve` behaves exactly like `resolve_gate`
-    /// (the engine default, so behavior is unchanged until a policy is configured).
+    /// A broker with the local resolver and a no-op route.
     pub fn disabled() -> Self {
         Self::with_route(Arc::new(NoopRouteAdapter))
     }

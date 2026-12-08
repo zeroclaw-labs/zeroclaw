@@ -23,7 +23,7 @@ pub struct AcpChannel {
     rpc: Arc<RpcOutbound>,
     /// How long to wait for a `session/request_permission` response before
     /// giving up and returning an error. Callers that never respond (crash,
-    /// network drop, user closes IDE) would otherwise park `execute_tool_call`
+    /// network drop, user closes IDE) would otherwise park `request_approval_attributed`
     /// forever and hold the session slot against `max_sessions`.
     approval_timeout: Duration,
     client_caps: ElicitationCapabilities,
@@ -428,18 +428,18 @@ impl Channel for AcpChannel {
         let is_cost_limit =
             request.tool_name == zeroclaw_api::channel::COST_LIMIT_OVERRIDE_APPROVAL;
         let is_edit_tool = matches!(request.tool_name.as_str(), "file_edit" | "file_write");
-        let mut options = vec![json!({
-            "optionId": "allow-once",
-            "name": i18n::get_required_cli_string("channel-approval-opt-allow-once"),
-            "kind": "allow_once",
-        })];
-        if !is_cost_limit {
-            options.push(json!({
+        let mut options = vec![
+            json!({
+                "optionId": "allow-once",
+                "name": i18n::get_required_cli_string("channel-approval-opt-allow-once"),
+                "kind": "allow_once",
+            }),
+            json!({
                 "optionId": "allow-always",
                 "name": i18n::get_required_cli_string("channel-approval-opt-allow-always"),
                 "kind": "allow_always",
-            }));
-        }
+            }),
+        ];
         if is_edit_tool {
             options.push(json!({
                 "optionId": "reject-with-edit",
@@ -513,7 +513,9 @@ impl Channel for AcpChannel {
                     .and_then(|o| o.get("optionId"))
                     .and_then(|s| s.as_str())
                     .unwrap_or("");
-                if is_cost_limit && !matches!(option_id, "allow-once" | "reject-once") {
+                if is_cost_limit
+                    && !matches!(option_id, "allow-once" | "allow-always" | "reject-once")
+                {
                     anyhow::bail!("ACP returned an unoffered cost override optionId: {option_id}");
                 }
                 // "selected" means the operator picked one of the options we
@@ -753,7 +755,7 @@ mod tests {
         assert!(msg.contains("timed out"), "unexpected error: {msg}");
     }
 
-    // -- Elicitation-path tests (Task 5) ---------------------------------
+    // -- Elicitation-path tests ---------------------------------
 
     fn form_caps() -> ElicitationCapabilities {
         ElicitationCapabilities {
@@ -1042,8 +1044,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cost_override_offers_only_once_and_rejects_remembered_allow() {
-        for selected in ["allow-once", "reject-once", "allow-always"] {
+    async fn cost_override_offers_always_and_rejects_unoffered_edits() {
+        for selected in [
+            "allow-once",
+            "reject-once",
+            "allow-always",
+            "reject-with-edit",
+        ] {
             let (rpc, mut rx) = make_rpc();
             let rpc_for_resp = Arc::clone(&rpc);
             let ch = AcpChannel::new(
@@ -1063,9 +1070,10 @@ mod tests {
                 zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
             let req: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
             let options = req["params"]["options"].as_array().unwrap();
-            assert_eq!(options.len(), 2);
+            assert_eq!(options.len(), 3);
             assert_eq!(options[0]["kind"], "allow_once");
-            assert_eq!(options[1]["kind"], "reject_once");
+            assert_eq!(options[1]["kind"], "allow_always");
+            assert_eq!(options[2]["kind"], "reject_once");
             rpc_for_resp.dispatch_response(
                 req["id"].as_str().unwrap(),
                 Some(json!({"outcome": {"outcome": "selected", "optionId": selected}})),
@@ -1075,10 +1083,11 @@ mod tests {
             match selected {
                 "allow-once" => assert_eq!(result.unwrap(), Some(ChannelApprovalResponse::Approve)),
                 "reject-once" => assert_eq!(result.unwrap(), Some(ChannelApprovalResponse::Deny)),
-                _ => assert!(
-                    result.is_err(),
-                    "an unoffered remembered allow must fail closed"
+                "allow-always" => assert_eq!(
+                    result.unwrap(),
+                    Some(ChannelApprovalResponse::AlwaysApprove)
                 ),
+                _ => assert!(result.is_err(), "an unoffered edit must fail closed"),
             }
         }
     }

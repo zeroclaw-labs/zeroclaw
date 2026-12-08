@@ -275,7 +275,7 @@ fn build_approval_card(
         })
     };
 
-    let mut card = serde_json::json!({
+    serde_json::json!({
         "schema": "2.0",
         "config": { "wide_screen_mode": true },
         "header": {
@@ -308,13 +308,7 @@ fn build_approval_card(
                 }
             ]
         }
-    });
-    if tool_name == zeroclaw_api::channel::COST_LIMIT_OVERRIDE_APPROVAL
-        && let Some(columns) = card["body"]["elements"][1]["columns"].as_array_mut()
-    {
-        columns.truncate(2);
-    }
-    card
+    })
 }
 
 fn build_resolved_approval_card(
@@ -739,7 +733,7 @@ pub struct LarkChannel {
     /// blocks are folded into `[channels.lark]` with `use_feishu = true`.)
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Bot open_id resolved at runtime via `/bot/v3/info`.
     resolved_bot_open_id: Arc<StdRwLock<Option<String>>>,
@@ -758,7 +752,7 @@ pub struct LarkChannel {
     /// the orchestrator from `Config::channel_workspace_dir("lark.<alias>")`.
     workspace_dir: Option<PathBuf>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// In-flight approval requests keyed by `approval_id` (UUID v4).
     /// Populated by `request_approval`, drained by `handle_card_action_event`.
     pending_approvals: Arc<tokio::sync::Mutex<std::collections::HashMap<String, PendingApproval>>>,
@@ -1259,7 +1253,7 @@ impl LarkChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -1269,7 +1263,7 @@ impl LarkChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -2284,7 +2278,7 @@ impl LarkChannel {
         &self,
         message_id: &str,
         content: &str,
-        manager: &super::transcription::TranscriptionManager,
+        manager: &zeroclaw_providers::transcription::TranscriptionManager,
     ) -> Option<String> {
         let file_key = serde_json::from_str::<serde_json::Value>(content)
             .ok()
@@ -6036,6 +6030,7 @@ mod tests {
         let tc = zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: "http://localhost:0/v1/transcribe".to_string(),
                 bearer_token: Some("unused".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -6120,6 +6115,7 @@ mod tests {
         let config = zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: format!("{}/v1/transcribe", whisper_server.uri()),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -6207,7 +6203,7 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────
 
     #[test]
-    fn cost_override_card_has_no_always_button() {
+    fn cost_override_card_offers_always() {
         let card = build_approval_card(
             "test-id",
             zeroclaw_api::channel::COST_LIMIT_OVERRIDE_APPROVAL,
@@ -6215,7 +6211,7 @@ mod tests {
             None,
         );
         let columns = card["body"]["elements"][1]["columns"].as_array().unwrap();
-        assert_eq!(columns.len(), 2);
+        assert_eq!(columns.len(), 3);
         assert_eq!(
             columns[0]["elements"][0]["behaviors"][0]["value"]["decision"],
             "approve"
@@ -6223,6 +6219,10 @@ mod tests {
         assert_eq!(
             columns[1]["elements"][0]["behaviors"][0]["value"]["decision"],
             "deny"
+        );
+        assert_eq!(
+            columns[2]["elements"][0]["behaviors"][0]["value"]["decision"],
+            "always"
         );
     }
 

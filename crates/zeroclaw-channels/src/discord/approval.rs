@@ -134,7 +134,13 @@ pub(crate) fn build_approval_row(
     let bindings: Vec<(CustomId, ApprovalDecision)> = APPROVAL_BUTTONS
         .iter()
         .filter(|d| {
-            !cost_override || matches!(**d, ApprovalDecision::AllowOnce | ApprovalDecision::Deny)
+            !cost_override
+                || matches!(
+                    **d,
+                    ApprovalDecision::AllowOnce
+                        | ApprovalDecision::AllowAlways
+                        | ApprovalDecision::Deny
+                )
         })
         .map(|d| approval_button_binding(token, *d))
         .collect();
@@ -153,11 +159,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cost_override_row_registers_only_once_and_deny() {
+    fn cost_override_row_registers_always() {
         let (_, bindings) = build_approval_row("abc123", true);
-        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings.len(), 3);
         assert_eq!(bindings[0].1, ApprovalDecision::AllowOnce);
-        assert_eq!(bindings[1].1, ApprovalDecision::Deny);
+        assert_eq!(bindings[1].1, ApprovalDecision::AllowAlways);
+        assert_eq!(bindings[2].1, ApprovalDecision::Deny);
     }
 
     #[test]

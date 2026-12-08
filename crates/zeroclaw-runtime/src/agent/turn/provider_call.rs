@@ -320,7 +320,7 @@ pub(crate) async fn gate_tool_loop_budget(ctx: &TurnCtx<'_>) -> Result<()> {
 }
 
 /// Ask the operator whether to override the exceeded `period` limit.
-/// Preserve attribution for an operator's one-time approval and distinguish
+/// Preserve attribution for an operator's approval and distinguish
 /// waiters released by another session. Every other answer stops the turn.
 /// Cancelling the turn while the prompt is open returns `ToolLoopCancelled`.
 enum BudgetOverrideAnswer {
@@ -375,8 +375,11 @@ async fn ask_budget_override(
     Ok(match answer {
         Ok(Some(attributed))
             if attributed.source == zeroclaw_api::channel::ApprovalSource::Operator
-                && attributed.response
-                    == zeroclaw_api::channel::ChannelApprovalResponse::Approve =>
+                && matches!(
+                    attributed.response,
+                    zeroclaw_api::channel::ChannelApprovalResponse::Approve
+                        | zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove
+                ) =>
         {
             BudgetOverrideAnswer::Approved(attributed)
         }
@@ -4543,12 +4546,37 @@ mod budget_override_tests {
     }
 
     #[tokio::test]
+    async fn always_approval_grants_in_memory_override_and_turn_continues() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tracker = over_limit_tracker(&tmp, true);
+        let channel = ScriptedChannel::answering(AttributedApprovalResponse::operator(
+            ChannelApprovalResponse::AlwaysApprove,
+        ));
+        let (observer, pacing) = (NoopObserver, PacingConfig::default());
+        let result = gate(&tracker, &ctx(&observer, &pacing, Some(&channel))).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(channel.asked.lock().len(), 1);
+        let again = gate(&tracker, &ctx(&observer, &pacing, Some(&channel))).await;
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(channel.asked.lock().len(), 1);
+
+        // A new tracker has no grant even though the recorded spend remains.
+        let restarted = over_limit_tracker(&tmp, true);
+        assert!(is_budget_stop(
+            &gate(&restarted, &ctx(&observer, &pacing, None)).await
+        ));
+    }
+
+    #[tokio::test]
     async fn deny_or_timeout_stops_the_turn() {
         for answer in [
             AttributedApprovalResponse::operator(ChannelApprovalResponse::Deny),
-            AttributedApprovalResponse::operator(ChannelApprovalResponse::AlwaysApprove),
             AttributedApprovalResponse::from_runtime(
                 ChannelApprovalResponse::Approve,
+                ApprovalSource::TimedOut,
+            ),
+            AttributedApprovalResponse::from_runtime(
+                ChannelApprovalResponse::AlwaysApprove,
                 ApprovalSource::TimedOut,
             ),
         ] {

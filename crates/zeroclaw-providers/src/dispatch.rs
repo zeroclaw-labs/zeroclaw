@@ -361,7 +361,10 @@ impl AccountedChatScope {
     /// Start the only lifecycle scope allowed by the providers/runtime
     /// accounting contract. `Default` is intentionally not implemented: it
     /// would add an unaudited second public construction capability.
-    #[allow(clippy::new_without_default)]
+    #[expect(
+        clippy::new_without_default,
+        reason = "a Default impl would add a second, unaudited public constructor"
+    )]
     #[must_use]
     pub fn new() -> Self {
         Self {
