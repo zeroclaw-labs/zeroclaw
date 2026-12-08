@@ -960,6 +960,7 @@ cli-config-retired-reason-node-transport = 旧版 HMAC 节点传输已移除
 cli-config-retired-reason-wati = WATI 支持已移除；请使用 Cloud API 或 WhatsApp Web 迁移到 `[channels.whatsapp.<alias>]`，然后吊销不再使用的 WATI API 令牌
 cli-config-retired-reason-irc = 内置 IRC 频道已迁移为 `irc` 插件；请运行 `zeroclaw plugin install irc` 和 `zeroclaw plugin bind irc --channel-alias <alias>`，重新设置其配置和密码，并在智能体频道和对等组中将 `irc.<alias>` 替换为 `plugin.<alias>`
 cli-config-retired-reason-twitch = 内置 Twitch 频道已迁移为 `twitch` 插件；请运行 `zeroclaw plugin install twitch` 和 `zeroclaw plugin bind twitch --channel-alias <alias> --egress declared`，重新设置其配置和 OAuth 令牌，并在智能体频道和对等组中将 `twitch.<alias>` 替换为 `plugin.<alias>`
+cli-config-retired-reason-voice-duplex = 实验性的语音双工 WebSocket 协议已移除；所有已发布的版本都未处理过其事件
 cli-config-retired-reason-twitter = 不会读取顶层的 `[twitter]` 配置段；请将 Twitter 渠道配置为 `[channels.twitter.<alias>]`
 cli-config-retired-reason-reddit = 不会读取顶层的 `[reddit]` 配置段；请将 Reddit 渠道配置为 `[channels.reddit.<alias>]`
 cli-config-retired-reason-notion = 不会读取 `[channels.notion]` 表；Notion 在顶层的 `[notion]` 配置段中配置，其数据库轮询器即 `notion` 渠道
