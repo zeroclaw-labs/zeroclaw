@@ -9800,7 +9800,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -9868,7 +9868,9 @@ pub struct WebSearchConfig {
 }
 
 fn default_web_search_provider() -> String {
-    "duckduckgo".into()
+    crate::web_search_providers::WebSearchProvider::DEFAULT
+        .canonical_name()
+        .into()
 }
 
 fn default_web_search_max_results() -> usize {
@@ -25712,6 +25714,26 @@ impl Config {
             }
         }
 
+        // Web search: an unknown provider name used to fall back to DuckDuckGo
+        // at search time, so a typo quietly changed which service saw every
+        // query. Checked only when the tool can run, like other opt-in tools.
+        if crate::opt_in_tools::OptInTool::WebSearch.runs_in(self)
+            && crate::web_search_providers::WebSearchProvider::from_config_name(
+                &self.web_search.search_provider,
+            )
+            .is_none()
+        {
+            let known = crate::web_search_providers::WebSearchProvider::ALL
+                .map(|provider| provider.canonical_name())
+                .join(", ");
+            validation_bail!(
+                InvalidEnumVariant,
+                "web_search.search_provider",
+                "web_search.search_provider = {:?} is not a known provider; use one of: {known}",
+                self.web_search.search_provider
+            );
+        }
+
         for name in self.http_request.secrets.keys() {
             if name.is_empty()
                 || name.len() > 64
@@ -34182,6 +34204,40 @@ enabled = true
             msg.contains("channels.telegram.default.reply_min_interval_secs"),
             "error must name the offending path; got: {msg}"
         );
+    }
+
+    #[test]
+    async fn validate_rejects_unknown_web_search_provider_while_enabled() {
+        let mut config = Config::default();
+        for name in ["keenable", "Keenable", " ddg ", "default", ""] {
+            config.web_search.search_provider = name.into();
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{name:?} must be accepted: {err}"));
+        }
+
+        config.web_search.search_provider = "kenable".into();
+        if cfg!(feature = "tools-external") {
+            let err = config
+                .validate()
+                .expect_err("an unknown provider must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("web_search.search_provider"), "{msg}");
+            assert!(msg.contains("\"kenable\""), "{msg}");
+            assert!(
+                msg.contains("keenable"),
+                "error must list the known names: {msg}"
+            );
+        } else {
+            config
+                .validate()
+                .expect("a compiled-out tool's settings are not checked");
+        }
+
+        config.web_search.enabled = false;
+        config
+            .validate()
+            .expect("a disabled section's provider is not checked");
     }
 
     #[test]

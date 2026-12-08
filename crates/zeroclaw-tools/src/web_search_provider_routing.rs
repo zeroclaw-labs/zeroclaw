@@ -1,17 +1,6 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebSearchProviderRoute {
-    DuckDuckGo,
-    Brave,
-    SearXNG,
-    Tavily,
-    Jina,
-    Bocha,
-    AnySearch,
-    Serply,
-    Keenable,
-    Parallel,
-    Firecrawl,
-}
+/// The provider a search is dispatched to. Names and aliases are owned by
+/// `zeroclaw_config::web_search_providers`, which config validation also uses.
+pub use zeroclaw_config::web_search_providers::WebSearchProvider as WebSearchProviderRoute;
 
 /// Provider HTTP-failure status surfaced to the agent via the error message's
 /// `search_status=` tag. Only the classes `classify_http_status` actually
@@ -43,85 +32,21 @@ pub struct WebSearchProviderResolution {
     pub used_fallback: bool,
 }
 
-pub const DEFAULT_WEB_SEARCH_PROVIDER: &str = "duckduckgo";
-const BRAVE_PROVIDER: &str = "brave";
-const SEARXNG_PROVIDER: &str = "searxng";
-const TAVILY_PROVIDER: &str = "tavily";
-const JINA_PROVIDER: &str = "jina";
-const BOCHA_PROVIDER: &str = "bocha";
-const ANYSEARCH_PROVIDER: &str = "anysearch";
-const SERPLY_PROVIDER: &str = "serply";
-const KEENABLE_PROVIDER: &str = "keenable";
-const FIRECRAWL_PROVIDER: &str = "firecrawl";
+pub const DEFAULT_WEB_SEARCH_PROVIDER: &str = WebSearchProviderRoute::DEFAULT.canonical_name();
 
+/// Resolve a configured provider name. Config validation refuses unknown names
+/// while `[web_search]` is enabled, so the fallback only covers a tool built
+/// from an unvalidated name; it still routes to the default provider and says
+/// so through `used_fallback`.
 pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProviderResolution {
-    let normalized = raw_model_provider.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "" | "default" | "duckduckgo" | "ddg" | "duck-duck-go" | "duck_duck_go" => {
-            WebSearchProviderResolution {
-                route: WebSearchProviderRoute::DuckDuckGo,
-                canonical_provider: DEFAULT_WEB_SEARCH_PROVIDER,
-                used_fallback: false,
-            }
-        }
-        "brave" | "brave-search" | "brave_search" => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::Brave,
-            canonical_provider: BRAVE_PROVIDER,
+    match WebSearchProviderRoute::from_config_name(raw_model_provider) {
+        Some(route) => WebSearchProviderResolution {
+            route,
+            canonical_provider: route.canonical_name(),
             used_fallback: false,
         },
-        "searxng" | "searx" | "searx-ng" | "searx_ng" => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::SearXNG,
-            canonical_provider: SEARXNG_PROVIDER,
-            used_fallback: false,
-        },
-        "tavily" | "tavily-search" | "tavily_search" => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::Tavily,
-            canonical_provider: TAVILY_PROVIDER,
-            used_fallback: false,
-        },
-        "jina" | "jina-ai" | "jina_ai" => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::Jina,
-            canonical_provider: JINA_PROVIDER,
-            used_fallback: false,
-        },
-        "bocha" | "bochaai" | "bocha-ai" | "bocha_ai" | "bocha-search" | "bocha_search" => {
-            WebSearchProviderResolution {
-                route: WebSearchProviderRoute::Bocha,
-                canonical_provider: BOCHA_PROVIDER,
-                used_fallback: false,
-            }
-        }
-        "anysearch" | "any-search" | "any_search" => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::AnySearch,
-            canonical_provider: ANYSEARCH_PROVIDER,
-            used_fallback: false,
-        },
-        "serply" | "serply-search" | "serply_search" | "serply-io" | "serply_io" => {
-            WebSearchProviderResolution {
-                route: WebSearchProviderRoute::Serply,
-                canonical_provider: SERPLY_PROVIDER,
-                used_fallback: false,
-            }
-        }
-        "keenable" | "keenable-search" | "keenable_search" => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::Keenable,
-            canonical_provider: KEENABLE_PROVIDER,
-            used_fallback: false,
-        },
-        "parallel" => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::Parallel,
-            canonical_provider: "parallel",
-            used_fallback: false,
-        },
-        "firecrawl" | "firecrawl-search" | "firecrawl_search" => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::Firecrawl,
-            canonical_provider: FIRECRAWL_PROVIDER,
-            used_fallback: false,
-        },
-        // Warns for unknown model_providers, falls back to default.
-        // Known non-default model_providers are matched above.
-        _ => WebSearchProviderResolution {
-            route: WebSearchProviderRoute::DuckDuckGo,
+        None => WebSearchProviderResolution {
+            route: WebSearchProviderRoute::DEFAULT,
             canonical_provider: DEFAULT_WEB_SEARCH_PROVIDER,
             used_fallback: true,
         },
@@ -131,6 +56,16 @@ pub fn resolve_web_search_provider(raw_model_provider: &str) -> WebSearchProvide
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BRAVE_PROVIDER: &str = "brave";
+    const SEARXNG_PROVIDER: &str = "searxng";
+    const TAVILY_PROVIDER: &str = "tavily";
+    const JINA_PROVIDER: &str = "jina";
+    const BOCHA_PROVIDER: &str = "bocha";
+    const ANYSEARCH_PROVIDER: &str = "anysearch";
+    const SERPLY_PROVIDER: &str = "serply";
+    const KEENABLE_PROVIDER: &str = "keenable";
+    const FIRECRAWL_PROVIDER: &str = "firecrawl";
 
     #[test]
     fn resolve_aliases_to_duckduckgo() {
