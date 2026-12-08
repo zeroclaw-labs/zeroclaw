@@ -9,29 +9,18 @@ use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 use zeroclaw_api::model_provider::ModelInfo;
 
-/// Transparent decorator that applies an optional `vision` capability override
-/// and delegates everything else to the wrapped provider.
+/// Transparent decorator that overrides a provider's `vision` capability and
+/// delegates everything else to the wrapped provider.
 ///
-/// The provider factory wraps every leaf it builds with
-/// `VisionOverrideProvider::factory_leaf`; with no override set, the wrapper
-/// passes the inner provider's capability through unchanged.
+/// The provider factory applies it only when the configuration sets `vision`;
+/// otherwise it returns the provider it built unwrapped.
 pub struct VisionOverrideProvider {
-    supports_vision: Option<bool>,
+    supports_vision: bool,
     inner: Box<dyn ModelProvider>,
 }
 
 impl VisionOverrideProvider {
     pub fn new(inner: Box<dyn ModelProvider>, supports_vision: bool) -> Self {
-        Self {
-            supports_vision: Some(supports_vision),
-            inner,
-        }
-    }
-
-    pub(crate) fn factory_leaf(
-        inner: Box<dyn ModelProvider>,
-        supports_vision: Option<bool>,
-    ) -> Self {
         Self {
             supports_vision,
             inner,
@@ -54,31 +43,23 @@ impl ModelProvider for VisionOverrideProvider {
         // `supports_vision()` reads this, and so does anything that inspects
         // capabilities directly, keeping the two consistent.
         let mut capabilities = self.inner.capabilities();
-        if let Some(supports_vision) = self.supports_vision {
-            capabilities.vision = supports_vision;
-        }
+        capabilities.vision = self.supports_vision;
         capabilities
     }
 
     fn capabilities_for_model(&self, model: &str) -> super::traits::ProviderCapabilities {
         let mut capabilities = self.inner.capabilities_for_model(model);
-        if let Some(supports_vision) = self.supports_vision {
-            capabilities.vision = supports_vision;
-        }
+        capabilities.vision = self.supports_vision;
         capabilities
     }
 
-    fn vision_limited_by(&self, model: &str) -> Option<String> {
-        // When this decorator patches `vision` itself, that patch - not
-        // whatever the wrapped provider reports - is authoritative for the
-        // capability seen above, so the inner offender (if any) no longer
-        // applies. There is no dotted entry name for the override itself,
-        // so the honest answer is `None` rather than a stale one. Only a
-        // pass-through (`None` override) forwards to the inner lookup.
-        match self.supports_vision {
-            Some(_) => None,
-            None => self.inner.vision_limited_by(model),
-        }
+    fn vision_limited_by(&self, _model: &str) -> Option<String> {
+        // The override - not whatever the wrapped provider reports - is
+        // authoritative for the capability seen above, so the inner offender
+        // (if any) no longer applies. There is no dotted entry name for the
+        // override itself, so the honest answer is `None` rather than a stale
+        // one.
+        None
     }
 
     fn has_mixed_native_tool_support_for_model(&self, model: &str) -> bool {
@@ -115,7 +96,6 @@ impl ModelProvider for VisionOverrideProvider {
 
     fn supports_vision(&self) -> bool {
         self.supports_vision
-            .unwrap_or_else(|| self.inner.supports_vision())
     }
 
     fn supports_streaming(&self) -> bool {
@@ -442,9 +422,8 @@ mod tests {
             tools: None,
             thinking: None,
         };
-        for vision in [None, Some(false), Some(true)] {
-            let wrapped =
-                VisionOverrideProvider::factory_leaf(Box::new(ModelAwareCapabilityFake), vision);
+        for vision in [false, true] {
+            let wrapped = VisionOverrideProvider::new(Box::new(ModelAwareCapabilityFake), vision);
             assert!(wrapped.supports_exact_request_replay(request, "routed-model"));
             assert!(!wrapped.supports_exact_request_replay(request, "other-model"));
             assert!(!wrapped.supports_exact_request_replay(
@@ -458,20 +437,14 @@ mod tests {
     }
 
     #[test]
-    fn vision_limited_by_hides_inner_offender_when_overridden_but_forwards_on_pass_through() {
+    fn vision_limited_by_hides_inner_offender_when_overridden() {
         // An active override (force-on or force-off) is itself authoritative
         // for the capability it patches, so the inner offender must not leak
         // through and mislead a caller about what actually limits vision here.
-        let overridden = VisionOverrideProvider::new(Box::new(PricedVisionFake), false);
-        assert_eq!(overridden.vision_limited_by("model"), None);
-
-        // With no override set, the wrapper is a transparent pass-through and
-        // must forward the inner provider's answer unchanged.
-        let pass_through = VisionOverrideProvider::factory_leaf(Box::new(PricedVisionFake), None);
-        assert_eq!(
-            pass_through.vision_limited_by("model"),
-            Some("inner-fallback".to_string())
-        );
+        for vision in [false, true] {
+            let overridden = VisionOverrideProvider::new(Box::new(PricedVisionFake), vision);
+            assert_eq!(overridden.vision_limited_by("model"), None);
+        }
     }
 
     struct AccountedVisionLeaf;
