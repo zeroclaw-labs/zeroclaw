@@ -8,6 +8,7 @@ pub mod decision;
 pub mod dispatch;
 pub mod engine;
 pub mod executor;
+pub mod external_content;
 pub mod graph;
 pub mod metrics;
 pub mod procedural_memory;

@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use super::audit::SopAuditLogger;
 use super::engine::{SopEngine, now_iso8601};
+use super::external_content::{ScreenVerdict, SopContentSafetyExt};
 use super::types::{
     SopAdmission, SopEvent, SopExecutionMode, SopRun, SopRunAction, SopRunStatus, SopTriggerSource,
 };
-use crate::security::{ContentSafety, ScanOutcome, ScreenVerdict};
+use crate::security::{ContentSafety, ScanOutcome};
 
 /// Public request bound for semantic work-item identifiers. Git message IDs are
 /// short; the cap prevents an API caller from retaining unbounded key material.
