@@ -20618,6 +20618,303 @@ fn bound_load_drops_a_breadcrumb_only_when_record_and_text_agree() {
     );
 }
 
+/// The cached breadcrumb record for `key` next to what the cached history
+/// actually leads with: `(record, Some(first row is the trim marker), first
+/// row)`. The record documents that `true` means the first row is the marker,
+/// so the first two values must agree whenever a record exists.
+#[cfg(test)]
+fn cached_crumb_record_and_head(
+    ctx: &ChannelRuntimeContext,
+    key: &str,
+) -> (Option<bool>, Option<bool>, String) {
+    let record = ctx
+        .history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(key)
+        .copied();
+    let head = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(key)
+        .and_then(|turns| turns.first().cloned());
+    let leads_with_marker = head.as_ref().map(|first| {
+        first.role == "user"
+            && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+    });
+    let head_text = head
+        .map(|first| format!("{}: {}", first.role, first.content))
+        .unwrap_or_default();
+    (record, leads_with_marker, head_text)
+}
+
+/// A cached history of exactly `len` rows that leads with the trim marker,
+/// followed by alternating user and assistant rows `q1`, `a2`, `q3`, ...
+#[cfg(test)]
+fn crumb_led_history(len: usize) -> Vec<zeroclaw_providers::ChatMessage> {
+    use zeroclaw_providers::ChatMessage;
+    let mut turns = vec![zeroclaw_runtime::agent::history_trim::breadcrumb()];
+    for i in 1..len {
+        turns.push(if i % 2 == 1 {
+            ChatMessage::user(format!("q{i}"))
+        } else {
+            ChatMessage::assistant(format!("a{i}"))
+        });
+    }
+    turns
+}
+
+/// The breadcrumb record must keep describing the first cached row when the
+/// row cap evicts from the front of a history that leads with the marker.
+#[cfg(test)]
+#[test]
+fn crumb_record_follows_the_marker_when_the_row_cap_evicts_it() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_record_row_cap_key";
+    let cap = channel_history_cap(ctx.as_ref());
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), crumb_led_history(cap));
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), true);
+    assert_eq!(
+        cached_crumb_record_and_head(ctx.as_ref(), key).1,
+        Some(true),
+        "fixture precondition: the history leads with the trim marker"
+    );
+
+    let returned = append_sender_turn(ctx.as_ref(), key, ChatMessage::user("q-new"))
+        .expect("a cached history appends");
+    assert_eq!(returned.len(), cap);
+
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(
+        record, leads_with_marker,
+        "the breadcrumb record must match the first cached row (first row: {head})"
+    );
+}
+
+/// Control for the row-cap case: below the cap, or without a marker, the
+/// record and the first row stay in agreement.
+#[cfg(test)]
+#[test]
+fn crumb_record_matches_the_head_when_the_row_cap_does_not_evict_the_marker() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let cap = channel_history_cap(ctx.as_ref());
+
+    // Below the cap: the marker stays in front.
+    let below = "crumb_record_below_cap_key";
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(below.to_string(), crumb_led_history(cap - 1));
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(below.to_string(), true);
+    append_sender_turn(ctx.as_ref(), below, ChatMessage::user("q-new"))
+        .expect("a cached history appends");
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), below);
+    assert_eq!(record, Some(true));
+    assert_eq!(record, leads_with_marker, "first row: {head}");
+
+    // At the cap without a marker: nothing is recorded as one.
+    let unmarked = "crumb_record_unmarked_key";
+    let mut turns = crumb_led_history(cap);
+    turns[0] = ChatMessage::user("q0");
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(unmarked.to_string(), turns);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(unmarked.to_string(), false);
+    append_sender_turn(ctx.as_ref(), unmarked, ChatMessage::user("q-new"))
+        .expect("a cached history appends");
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), unmarked);
+    assert_eq!(record, Some(false));
+    assert_eq!(record, leads_with_marker, "first row: {head}");
+}
+
+/// The same requirement for a bound exchange appended at the row cap.
+#[cfg(test)]
+#[test]
+fn crumb_record_follows_the_marker_when_a_bound_exchange_reaches_the_row_cap() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_record_bound_cap_key";
+    let cap = channel_history_cap(ctx.as_ref());
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), crumb_led_history(cap));
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), true);
+
+    append_bound_exchange(
+        ctx.as_ref(),
+        key,
+        &[
+            ChatMessage::user("[cron:job-1 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    )
+    .expect("bound exchange persists");
+
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(
+        record, leads_with_marker,
+        "the breadcrumb record must match the first cached row (first row: {head})"
+    );
+}
+
+/// Control for the bound exchange: without a marker the record stays false
+/// and matches the first row after the cap evicts.
+#[cfg(test)]
+#[test]
+fn crumb_record_matches_the_head_after_a_bound_exchange_without_a_marker() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_record_bound_unmarked_key";
+    let cap = channel_history_cap(ctx.as_ref());
+    let mut turns = crumb_led_history(cap);
+    turns[0] = ChatMessage::user("q0");
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), turns);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), false);
+
+    append_bound_exchange(
+        ctx.as_ref(),
+        key,
+        &[
+            ChatMessage::user("[cron:job-1 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    )
+    .expect("bound exchange persists");
+
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(record, Some(false));
+    assert_eq!(record, leads_with_marker, "first row: {head}");
+}
+
+/// Compaction keeps recent rows, normalizes and truncates them. The
+/// breadcrumb record must still describe the first row afterward, both when
+/// the marker is merged with the next user row and when it is not kept.
+#[cfg(test)]
+#[test]
+fn crumb_record_follows_the_marker_through_compaction() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+
+    for (key, len) in [
+        ("crumb_compact_merge_key", 3),
+        ("crumb_compact_drop_key", 20),
+    ] {
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_string(), crumb_led_history(len));
+        ctx.history_crumb_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_string(), true);
+    }
+
+    let mut observed = Vec::new();
+    for key in ["crumb_compact_merge_key", "crumb_compact_drop_key"] {
+        assert!(compact_sender_history(ctx.as_ref(), key));
+        observed.push((key, cached_crumb_record_and_head(ctx.as_ref(), key)));
+    }
+    for (key, (record, leads_with_marker, head)) in &observed {
+        assert_eq!(
+            record, leads_with_marker,
+            "{key}: the breadcrumb record must match the first row after compaction \
+             (first row: {head}); all: {observed:?}"
+        );
+    }
+}
+
+/// Control for compaction: an unmarked history keeps a false record that
+/// matches its first row.
+#[cfg(test)]
+#[test]
+fn crumb_record_matches_the_head_after_compacting_an_unmarked_history() {
+    use tempfile::TempDir;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_infra::session_store::SessionStore;
+    use zeroclaw_providers::ChatMessage;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let backend: Arc<dyn SessionBackend> =
+        Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+    let ctx = test_channel_ctx_with_backend(backend);
+    let key = "crumb_compact_unmarked_key";
+    let mut turns = crumb_led_history(20);
+    turns[0] = ChatMessage::user("q0");
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), turns);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(key.to_string(), false);
+
+    assert!(compact_sender_history(ctx.as_ref(), key));
+    let (record, leads_with_marker, head) = cached_crumb_record_and_head(ctx.as_ref(), key);
+    assert_eq!(record, Some(false));
+    assert_eq!(record, leads_with_marker, "first row: {head}");
+}
+
 /// A history that exists on disk but cannot be verified is an error to the
 /// reader, never an empty conversation.
 #[cfg(test)]
@@ -29184,6 +29481,304 @@ runtime_profile = "hinted"
             "the failed resync must have evicted the cache entry, and the \
              error path must not have recreated it"
         );
+    }
+
+    /// The durable breadcrumb record for `key` next to what the durable
+    /// transcript actually leads with, in the shape of
+    /// `cached_crumb_record_and_head`.
+    fn durable_crumb_record_and_head(
+        store: &dyn zeroclaw_infra::session_backend::SessionBackend,
+        key: &str,
+    ) -> (Option<bool>, Option<bool>, String) {
+        let record = store
+            .get_session_trim_breadcrumb(key)
+            .expect("the durable breadcrumb record is readable");
+        let head = store.load(key).into_iter().next();
+        let leads_with_marker = head.as_ref().map(|first| {
+            first.role == "user"
+                && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        let head_text = head
+            .map(|first| format!("{}: {}", first.role, first.content))
+            .unwrap_or_default();
+        (record, leads_with_marker, head_text)
+    }
+
+    /// Runs one channel turn whose one-token context budget makes the tool
+    /// loop drop whole turns before dispatch. `seed` is written to `backend`
+    /// with `record` as its durable breadcrumb record and, when `cached`, also
+    /// installed in the cache with the same record. A nonzero
+    /// `max_history_messages` sets the cache's row cap.
+    async fn run_budget_trimmed_channel_turn(
+        backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+        seed: &[ChatMessage],
+        record: bool,
+        cached: bool,
+        max_history_messages: usize,
+    ) -> (Arc<ChannelRuntimeContext>, String) {
+        let msg = message_sent_hook_test_message();
+        let history_key = conversation_history_key(&msg);
+        for turn in seed {
+            backend
+                .append(&history_key, turn)
+                .expect("seed durable turn");
+        }
+        backend
+            .set_session_trim_breadcrumb(&history_key, record)
+            .expect("seed durable breadcrumb record");
+
+        let channel: Arc<dyn Channel> = Arc::new(RecordingChannel::default());
+        let mut runtime_ctx = test_channel_ctx_with_backend_channel_and_provider(
+            backend,
+            channel,
+            Arc::new(DummyModelProvider),
+            1,
+        );
+        if max_history_messages > 0 {
+            Arc::get_mut(&mut runtime_ctx)
+                .expect("sole owner right after construction")
+                .agent_cfg = Arc::new({
+                let mut cfg = zeroclaw_config::schema::AliasedAgentConfig::default();
+                cfg.resolved.max_history_messages = max_history_messages;
+                cfg
+            });
+        }
+        if cached {
+            runtime_ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(history_key.clone(), seed.to_vec());
+            runtime_ctx
+                .history_crumb_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(history_key.clone(), record);
+        }
+
+        process_channel_message(runtime_ctx.clone(), msg, CancellationToken::new()).await;
+        (runtime_ctx, history_key)
+    }
+
+    fn cached_history(ctx: &ChannelRuntimeContext, key: &str) -> Vec<(String, String)> {
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.role, m.content))
+            .collect()
+    }
+
+    /// A history already led by the trim marker is trimmed again by a channel
+    /// turn. What the turn publishes, to the cache and to the durable store,
+    /// must keep the breadcrumb record true to the first row.
+    #[tokio::test]
+    async fn channel_turn_trim_keeps_the_crumb_record_true_to_the_first_row() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_store::SessionStore;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let seed = [
+            zeroclaw_runtime::agent::history_trim::breadcrumb(),
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+
+        let (ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, true, true, 0).await;
+
+        let history = cached_history(ctx.as_ref(), &key);
+        assert!(
+            !history.iter().any(|(_, content)| content == "q2"),
+            "fixture precondition: the budget must have dropped a whole turn: {history:?}"
+        );
+        let cached = cached_crumb_record_and_head(ctx.as_ref(), &key);
+        let durable = durable_crumb_record_and_head(backend.as_ref(), &key);
+        assert_eq!(
+            (cached.0, durable.0),
+            (cached.1, durable.1),
+            "the breadcrumb record must match the first row; cached first row: {}; \
+             durable first row: {}; cached history: {history:?}",
+            cached.2,
+            durable.2
+        );
+    }
+
+    /// Control: the first trim of an unmarked history inserts the marker and
+    /// publishes a record that matches it.
+    #[tokio::test]
+    async fn channel_turn_first_trim_publishes_a_matching_crumb_record() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_store::SessionStore;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let seed = [
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+
+        let (ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, false, true, 0).await;
+
+        let history = cached_history(ctx.as_ref(), &key);
+        let cached = cached_crumb_record_and_head(ctx.as_ref(), &key);
+        let durable = durable_crumb_record_and_head(backend.as_ref(), &key);
+        assert_eq!(
+            (cached.0, durable.0),
+            (Some(true), Some(true)),
+            "the trim must have inserted and recorded the marker: {history:?}"
+        );
+        assert_eq!(
+            (cached.0, durable.0),
+            (cached.1, durable.1),
+            "cached first row: {}; durable first row: {}; cached history: {history:?}",
+            cached.2,
+            durable.2
+        );
+    }
+
+    /// The record a channel turn publishes is what a restart trusts: after a
+    /// trim over a marker-led durable history, hydrating that transcript again
+    /// must not report a marker the first row no longer is.
+    async fn assert_restart_keeps_the_crumb_record_true_to_the_first_row(
+        backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+    ) {
+        let seed = [
+            zeroclaw_runtime::agent::history_trim::breadcrumb(),
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+        let (_ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, true, false, 0).await;
+
+        let hydrated = hydrate_session_transcript(backend.as_ref(), &key)
+            .expect("reconciliation must succeed")
+            .expect("session must hydrate");
+        let rows: Vec<(String, String)> = hydrated
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        assert!(
+            !rows.iter().any(|(_, content)| content == "q2"),
+            "fixture precondition: the budget must have dropped a whole turn: {rows:?}"
+        );
+        let leads_with_marker = hydrated.messages.first().is_some_and(|first| {
+            first.role == "user"
+                && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        assert_eq!(
+            hydrated.crumb_present, leads_with_marker,
+            "a restart must not report a marker the first row is not: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_after_channel_trim_keeps_the_crumb_record_true_jsonl() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        assert_restart_keeps_the_crumb_record_true_to_the_first_row(Arc::new(
+            zeroclaw_infra::session_store::SessionStore::new(tmp.path()).expect("session store"),
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn restart_after_channel_trim_keeps_the_crumb_record_true_sqlite() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        assert_restart_keeps_the_crumb_record_true_to_the_first_row(Arc::new(
+            SqliteSessionBackend::new(tmp.path()).expect("sqlite session backend"),
+        ))
+        .await;
+    }
+
+    /// The row cap and a budget trim compose: the cap evicts the marker, the
+    /// trim then keeps the first real row in the marker's place, and that pair
+    /// is what a restart reloads.
+    #[tokio::test]
+    async fn restart_after_row_cap_and_trim_keeps_the_crumb_record_true() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_store::SessionStore;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let seed = [
+            zeroclaw_runtime::agent::history_trim::breadcrumb(),
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+        let (_ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, true, true, seed.len()).await;
+
+        let hydrated = hydrate_session_transcript(backend.as_ref(), &key)
+            .expect("reconciliation must succeed")
+            .expect("session must hydrate");
+        let rows: Vec<(String, String)> = hydrated
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        let leads_with_marker = hydrated.messages.first().is_some_and(|first| {
+            first.role == "user"
+                && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        assert_eq!(
+            hydrated.crumb_present, leads_with_marker,
+            "a restart must not report a marker the first row is not: {rows:?}"
+        );
+    }
+
+    /// Control for the restart cases: an unmarked durable history trimmed by
+    /// a channel turn reloads with the inserted marker and a matching record.
+    #[tokio::test]
+    async fn restart_after_a_first_channel_trim_reloads_a_matching_crumb_record() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_store::SessionStore;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SessionStore::new(tmp.path()).expect("session store"));
+        let seed = [
+            ChatMessage::user("q1"),
+            ChatMessage::assistant("a1"),
+            ChatMessage::user("q2"),
+            ChatMessage::assistant("a2"),
+        ];
+        let (_ctx, key) =
+            run_budget_trimmed_channel_turn(backend.clone(), &seed, false, false, 0).await;
+
+        let hydrated = hydrate_session_transcript(backend.as_ref(), &key)
+            .expect("reconciliation must succeed")
+            .expect("session must hydrate");
+        let rows: Vec<(String, String)> = hydrated
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        let leads_with_marker = hydrated.messages.first().is_some_and(|first| {
+            first.role == "user"
+                && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        assert!(
+            hydrated.crumb_present,
+            "the trim must have inserted the marker: {rows:?}"
+        );
+        assert_eq!(hydrated.crumb_present, leads_with_marker, "{rows:?}");
     }
 
     #[tokio::test]
