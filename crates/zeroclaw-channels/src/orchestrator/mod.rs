@@ -130,6 +130,7 @@ use zeroclaw_runtime::agent::loop_::{
     scope_session_key, scope_thread_id, scrub_credentials,
 };
 use zeroclaw_runtime::agent::system_prompt::build_skills_prompt_with_effective_tools;
+use zeroclaw_runtime::agent::thinking::ThinkingJudge;
 use zeroclaw_runtime::approval::ApprovalManager;
 use zeroclaw_runtime::observability::traits::{ObserverEvent, ObserverMetric};
 use zeroclaw_runtime::observability::{self, Observer};
@@ -2807,28 +2808,34 @@ fn parse_thinking_command_arg(raw: Option<&str>) -> Result<Option<ThinkingLevel>
 }
 
 struct ChannelThinkingResolution {
-    effective_content: String,
-    level: ThinkingLevel,
     params: zeroclaw_runtime::agent::thinking::ThinkingParams,
     effective_temperature: Option<f64>,
 }
 
-fn resolve_channel_thinking(
-    content: &str,
+/// Remove a leading `/think:<level>` from `content` so routing, enrichment
+/// and the model see only the request, returning the level it named.
+fn take_thinking_directive(content: &mut String) -> Option<ThinkingLevel> {
+    let (level, remaining) = zeroclaw_runtime::agent::thinking::parse_thinking_directive(content)?;
+    *content = remaining;
+    Some(level)
+}
+
+async fn resolve_channel_thinking(
+    directive: Option<ThinkingLevel>,
     session_override: Option<ThinkingLevel>,
+    content: &str,
     config: &ThinkingConfig,
     base_temperature: Option<f64>,
+    judge: Option<ThinkingJudge<'_>>,
 ) -> ChannelThinkingResolution {
-    let (directive, effective_content) =
-        match zeroclaw_runtime::agent::thinking::parse_thinking_directive(content) {
-            Some((level, remaining)) => (Some(level), remaining),
-            None => (None, content.to_string()),
-        };
     let level = zeroclaw_runtime::agent::thinking::resolve_thinking_level(
         directive,
         session_override,
         config,
-    );
+        content,
+        judge,
+    )
+    .await;
     let params = zeroclaw_runtime::agent::thinking::apply_thinking_level_with_config(level, config);
     let effective_temperature = base_temperature.map(|temperature| {
         zeroclaw_runtime::agent::thinking::clamp_temperature(
@@ -2837,8 +2844,6 @@ fn resolve_channel_thinking(
     });
 
     ChannelThinkingResolution {
-        effective_content,
-        level,
         params,
         effective_temperature,
     }
@@ -9606,20 +9611,14 @@ async fn process_channel_message_body(
         .unwrap_or_else(|e| e.into_inner())
         .get(&history_key)
         .copied();
-    let thinking = resolve_channel_thinking(
-        &msg.content,
-        thinking_override,
-        &ctx.agent_cfg.resolved.thinking,
-        runtime_defaults_snapshot(ctx.as_ref()).defaults.temperature,
-    );
-    if thinking.effective_content != msg.content {
+    let thinking_directive = take_thinking_directive(&mut msg.content);
+    if let Some(level) = thinking_directive {
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_attrs(::serde_json::json!({"thinking_level": thinking.level})),
+                .with_attrs(::serde_json::json!({"thinking_level": level})),
             "Thinking directive parsed from channel message"
         );
-        msg.content = thinking.effective_content.clone();
     }
 
     // Classify only the user's text. Media markers and later enrichment are
@@ -10001,6 +10000,37 @@ async fn process_channel_message_body(
     // here — it carries per-turn data that would invalidate the provider-side
     // prompt cache The preamble below carries it into the outgoing
     // user turn instead, matching the CLI shape.
+    let thinking_config = &ctx.agent_cfg.resolved.thinking;
+    // Effort routing keeps request text on the route it selected, so auto
+    // rates the request locally there.
+    let auto_judge = if thinking_config.auto
+        && thinking_directive.or(thinking_override).is_none()
+        && effort_policy.is_none()
+    {
+        resolve_classifier_route(
+            ctx.as_ref(),
+            &ctx.agent_cfg.classifier_provider,
+            &runtime_defaults,
+        )
+        .await
+    } else {
+        None
+    };
+    let thinking = resolve_channel_thinking(
+        thinking_directive,
+        thinking_override,
+        &effort_routing_content,
+        thinking_config,
+        runtime_defaults.defaults.temperature,
+        auto_judge
+            .as_ref()
+            .map(|(provider, model, temperature)| ThinkingJudge {
+                provider: provider.as_ref(),
+                model,
+                temperature: *temperature,
+            }),
+    )
+    .await;
     if let Some(ref prefix) = thinking.params.system_prompt_prefix {
         system_prompt = format!("{prefix}\n\n{system_prompt}");
     }
@@ -48249,57 +48279,91 @@ api_key = "other-key"
         );
     }
 
-    #[test]
-    fn resolve_channel_thinking_uses_session_override_without_inline_directive() {
+    #[tokio::test]
+    async fn resolve_channel_thinking_uses_session_override_without_inline_directive() {
         let config = ThinkingConfig {
             default_level: ThinkingLevel::Low,
             ..ThinkingConfig::default()
         };
         let resolved = resolve_channel_thinking(
-            "explain the tradeoff",
+            None,
             Some(ThinkingLevel::High),
+            "explain the tradeoff",
             &config,
             Some(0.5),
-        );
+            None,
+        )
+        .await;
 
-        assert_eq!(resolved.effective_content, "explain the tradeoff");
-        assert_eq!(resolved.level, ThinkingLevel::High);
+        assert_eq!(
+            resolved.params,
+            zeroclaw_runtime::agent::thinking::apply_thinking_level_with_config(
+                ThinkingLevel::High,
+                &config
+            )
+        );
         assert!(resolved.effective_temperature.unwrap() > 0.5);
     }
 
-    #[test]
-    fn resolve_channel_thinking_inline_directive_beats_session_override() {
+    #[tokio::test]
+    async fn resolve_channel_thinking_inline_directive_beats_session_override() {
         let config = ThinkingConfig {
             default_level: ThinkingLevel::Low,
             ..ThinkingConfig::default()
         };
         let resolved = resolve_channel_thinking(
-            "/think:off explain briefly",
+            Some(ThinkingLevel::Off),
             Some(ThinkingLevel::Max),
+            "explain briefly",
             &config,
             Some(0.5),
-        );
+            None,
+        )
+        .await;
 
-        assert_eq!(resolved.effective_content, "explain briefly");
-        assert_eq!(resolved.level, ThinkingLevel::Off);
+        assert_eq!(
+            resolved.params,
+            zeroclaw_runtime::agent::thinking::apply_thinking_level_with_config(
+                ThinkingLevel::Off,
+                &config
+            )
+        );
+        assert!(resolved.effective_temperature.unwrap() < 0.5);
+    }
+
+    #[tokio::test]
+    async fn resolve_channel_thinking_auto_rates_requests_without_an_explicit_level() {
+        let config = ThinkingConfig {
+            default_level: ThinkingLevel::Max,
+            auto: true,
+            ..ThinkingConfig::default()
+        };
+        let resolved =
+            resolve_channel_thinking(None, None, "thanks!", &config, Some(0.5), None).await;
+
+        assert_eq!(
+            resolved.params,
+            zeroclaw_runtime::agent::thinking::apply_thinking_level_with_config(
+                ThinkingLevel::Low,
+                &config
+            )
+        );
         assert!(resolved.effective_temperature.unwrap() < 0.5);
     }
 
     #[test]
-    fn resolve_channel_thinking_strips_directive_before_url_enrichment() {
-        let config = ThinkingConfig {
-            default_level: ThinkingLevel::Low,
-            ..ThinkingConfig::default()
-        };
-        let resolved = resolve_channel_thinking(
-            "/think:max summarize https://example.com",
-            None,
-            &config,
-            Some(0.5),
-        );
+    fn take_thinking_directive_strips_directive_before_url_enrichment() {
+        let mut content = "/think:max summarize https://example.com".to_string();
 
-        assert_eq!(resolved.effective_content, "summarize https://example.com");
-        assert_eq!(resolved.level, ThinkingLevel::Max);
+        assert_eq!(
+            take_thinking_directive(&mut content),
+            Some(ThinkingLevel::Max)
+        );
+        assert_eq!(content, "summarize https://example.com");
+
+        let mut plain = "summarize /think:max".to_string();
+        assert_eq!(take_thinking_directive(&mut plain), None);
+        assert_eq!(plain, "summarize /think:max");
     }
 
     #[test]
