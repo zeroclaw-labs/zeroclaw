@@ -394,11 +394,12 @@ pub struct RetiredValue {
 pub const RETIRED_VALUES: &[RetiredValue] = &[
     // `memory.backend` is a string the memory factory classifies, and it
     // falls back to Markdown for a kind it does not know, so a `lucid` left
-    // there would hide every memory behind an empty store.
+    // there would quietly move the operator to a different store. Turning
+    // memory off instead leaves the choice of a new backend to them.
     RetiredValue {
         path: &["memory", "backend"],
         retired: RETIRED_MEMORY_BACKENDS,
-        replacement: "sqlite",
+        replacement: "none",
         reason: RETIRED_LUCID_BACKEND,
         reason_id: "cli-config-retired-reason-lucid-backend",
     },
@@ -408,7 +409,7 @@ pub const RETIRED_VALUES: &[RetiredValue] = &[
     RetiredValue {
         path: &["agents", ANY_KEY, "memory", "backend"],
         retired: RETIRED_MEMORY_BACKENDS,
-        replacement: "sqlite",
+        replacement: "none",
         reason: RETIRED_LUCID_BACKEND,
         reason_id: "cli-config-retired-reason-lucid-backend",
     },
@@ -419,9 +420,9 @@ pub const RETIRED_VALUES: &[RetiredValue] = &[
 /// load is refused (see [`is_retired_memory_backend`]).
 pub const RETIRED_MEMORY_BACKENDS: &[&str] = &["lucid"];
 
-const RETIRED_LUCID_BACKEND: &str = "the Lucid memory backend was removed; it stored every \
-     memory in the SQLite store that `sqlite` reads, so they are all kept, and only recall \
-     results that came from the external Lucid index stop appearing";
+const RETIRED_LUCID_BACKEND: &str = "the Lucid memory backend was removed, so long-term \
+     memory is off; the memories Lucid stored are still in the SQLite store, and selecting \
+     `sqlite` brings them back";
 
 /// Whether `value` selects one of `kinds`: its kind, the part before the
 /// first `.`, trimmed, equals one of them in any ASCII case.
@@ -9368,22 +9369,22 @@ summary_model = "opus"
 
     const LUCID_REPLACED: [&str; 2] = ["agents.alpha.memory.backend", "memory.backend"];
 
-    /// A Lucid config keeps loading, on SQLite, through the strict load and
-    /// the daemon's resilient load, at V3 and V4: the values that selected
-    /// Lucid say `sqlite`, the CLI table is gone, every change is reported,
-    /// and nothing is dropped, so the agent keeps its settings.
+    /// A Lucid config keeps loading, with memory off, through the strict
+    /// load and the daemon's resilient load, at V3 and V4: the values that
+    /// selected Lucid say `none`, the CLI table is gone, every change is
+    /// reported, and nothing is dropped, so the agent keeps its settings.
     #[test]
-    fn a_lucid_config_loads_on_sqlite_through_the_strict_and_resilient_paths() {
+    fn a_lucid_config_loads_with_memory_off_through_the_strict_and_resilient_paths() {
         for version in [3, CURRENT_SCHEMA_VERSION] {
             let raw = format!("schema_version = {version}\n{LUCID_BODY}");
 
             let strict = migrate_to_current(&raw)
                 .unwrap_or_else(|err| panic!("V{version}: the strict load failed: {err:#}"));
-            assert_eq!(strict.memory.backend, "sqlite", "V{version}");
+            assert_eq!(strict.memory.backend, "none", "V{version}");
             assert_eq!(
                 strict.agents.get("alpha").map(|agent| agent.memory.backend),
-                Some(crate::multi_agent::MemoryBackendKind::Sqlite),
-                "V{version}: the agent must load on SQLite"
+                Some(crate::multi_agent::MemoryBackendKind::None),
+                "V{version}: the agent must load with memory off"
             );
 
             let load = migrate_to_current_salvaged(&raw);
@@ -9393,14 +9394,14 @@ summary_model = "opus"
                 "V{version}: {:?}",
                 load.dropped_security
             );
-            assert_eq!(load.config.memory.backend, "sqlite", "V{version}");
+            assert_eq!(load.config.memory.backend, "none", "V{version}");
             assert_eq!(
                 load.config
                     .agents
                     .get("alpha")
                     .map(|agent| agent.memory.backend),
-                Some(crate::multi_agent::MemoryBackendKind::Sqlite),
-                "V{version}: the agent must survive the load on SQLite"
+                Some(crate::multi_agent::MemoryBackendKind::None),
+                "V{version}: the agent must survive the load with memory off"
             );
             assert_eq!(load.notices.len(), 3, "V{version}: {:?}", load.notices);
             assert_eq!(
@@ -9436,7 +9437,7 @@ summary_model = "opus"
                  [tools]\noptional = [\"*\"]\n"
             );
             let load = migrate_to_current_salvaged(&raw);
-            assert_eq!(load.config.memory.backend, "sqlite", "{stored:?}");
+            assert_eq!(load.config.memory.backend, "none", "{stored:?}");
             assert_eq!(
                 replaced_paths(&load.notices),
                 ["memory.backend"],
@@ -9448,7 +9449,7 @@ summary_model = "opus"
             assert_eq!(replaced_paths(&notices), ["memory.backend"], "{stored:?}");
             assert_eq!(
                 migrated,
-                raw.replace(&format!("{stored:?}"), "\"sqlite\""),
+                raw.replace(&format!("{stored:?}"), "\"none\""),
                 "{stored:?}: only the value changes"
             );
         }
@@ -9494,8 +9495,8 @@ summary_model = "opus"
             assert_eq!(replaced_paths(&notices), LUCID_REPLACED, "V{version}");
             for kept in [
                 "locale = \"en\" # operator locale\n",
-                "[memory]\nbackend = \"sqlite\" # chosen at quickstart\n",
-                "[agents.alpha.memory]\nbackend = \"sqlite\" # alpha's store\n",
+                "[memory]\nbackend = \"none\" # chosen at quickstart\n",
+                "[agents.alpha.memory]\nbackend = \"none\" # alpha's store\n",
             ] {
                 assert!(
                     migrated.contains(kept),
@@ -9523,12 +9524,12 @@ summary_model = "opus"
         let (migrated, notices) = migrate_file_with_notices(&raw).unwrap().unwrap();
         assert_eq!(replaced_paths(&notices), LUCID_REPLACED);
         assert_eq!(notices.len(), 2, "{notices:?}");
-        assert_eq!(migrated, raw.replace("\"lucid\"", "\"sqlite\""));
+        assert_eq!(migrated, raw.replace("\"lucid\"", "\"none\""));
 
         let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
         let notices = replace_retired_values_in_doc(doc.as_table_mut());
         assert_eq!(replaced_paths(&notices), LUCID_REPLACED);
-        assert_eq!(doc.to_string(), raw.replace("\"lucid\"", "\"sqlite\""));
+        assert_eq!(doc.to_string(), raw.replace("\"lucid\"", "\"none\""));
     }
 
     /// An inline-table spelling is rewritten too, and the notice never
@@ -9549,7 +9550,7 @@ summary_model = "opus"
                 .unwrap_or_else(|| panic!("{body}: the file must be rewritten"));
             assert_eq!(
                 migrated,
-                raw.replace("\"Lucid.private-alias\"", "\"sqlite\""),
+                raw.replace("\"Lucid.private-alias\"", "\"none\""),
                 "{body}"
             );
             assert_eq!(replaced_paths(&notices), ["memory.backend"], "{body}");
@@ -9561,7 +9562,7 @@ summary_model = "opus"
                 );
                 assert!(!rendered.contains("private-alias"), "{rendered}");
                 assert!(rendered.contains("memory.backend"), "{rendered}");
-                assert!(rendered.contains("sqlite"), "{rendered}");
+                assert!(rendered.contains("\"replacement\":\"none\""), "{rendered}");
                 assert!(rendered.contains("\"kind\":\"replaced\""), "{rendered}");
             }
         }
