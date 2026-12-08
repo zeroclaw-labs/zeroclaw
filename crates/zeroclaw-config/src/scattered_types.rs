@@ -104,8 +104,8 @@ pub struct ThinkingConfig {
     #[serde(default)]
     pub default_level: ThinkingLevel,
     /// Enables provider-native thinking parameters: a thinking budget when
-    /// the selected level has one, and for OpenAI-style providers a per-turn
-    /// `reasoning_effort` when the level differs from `default_level`.
+    /// the selected level has a budget, and for OpenAI-style providers a
+    /// per-turn `reasoning_effort` when the level differs from `default_level`.
     #[serde(default)]
     pub native_thinking: bool,
     #[serde(default)]
