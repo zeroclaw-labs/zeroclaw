@@ -17,6 +17,7 @@ zeroclaw-spawn.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-i18n.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
@@ -32,6 +33,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-grac
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.6", default-features = false, features = ["limit", "timeout", "fs"] }
 http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # TLS
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
@@ -126,7 +128,6 @@ channel-nostr = ["zeroclaw-channels/channel-nostr"]
 channel-wechat = ["zeroclaw-channels/channel-wechat"]
 channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web"]
-gateway-voice-duplex = []
 # Serves the Claude Code runner's progress hooks at `/hooks/claude-code`.
 tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
 # Enables OPTIONS /api/config* responses with the schemars-generated

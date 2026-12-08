@@ -1,6 +1,7 @@
 import type { components } from "../lib/api-generated";
 
 export type StatusResponse = components["schemas"]["StatusResponse"];
+export type OpenRouterCredits = components["schemas"]["OpenRouterCreditsResponse"];
 
 export interface ProcessStats {
   rss_bytes: number;
@@ -128,6 +129,16 @@ export interface MemoryEntry {
   agent_alias: string | null;
 }
 
+/** The spending limits `GET /api/cost` reports as `budget`: the config the
+ * budget check reads. A limit is `null` when there is none to draw a bar
+ * against. */
+export interface CostBudget {
+  tracking: boolean;
+  daily_limit_usd: number | null;
+  monthly_limit_usd: number | null;
+  warn_at_percent: number;
+}
+
 export interface CostSummary {
   session_cost_usd: number;
   daily_cost_usd: number;
@@ -198,7 +209,7 @@ export interface ChannelReadiness {
 }
 
 export interface ChannelDetail {
-  /** Composite `<type>.<alias>` identifier (v0.8.0). */
+  /** Composite `<type>.<alias>` identifier. */
   name: string;
   /** Channel type as the schema emits it (kebab; e.g. `"discord"`). */
   type: string;
@@ -266,7 +277,7 @@ export interface WsMessage {
   // the authoritative "unsatisfiable" signal. Absent for ordinary trims and
   // older daemons.
   unsatisfiable_floor?: boolean;
-  // Supervised-mode tool approval (server → client). See #6522.
+  // Supervised-mode tool approval (server → client).
   request_id?: string;
   tool?: string;
   arguments_summary?: string;
@@ -278,12 +289,11 @@ export interface WsMessage {
   // Safety-safeguard fallback notice (server → client), present only on
   // "safeguard_fallback" frames. Display-only: the gateway sends just the
   // model names and which layer switched (`server`/`client`) — never the
-  // classifier category or refusal explanation. See #9262-#9268 (provider
-  // plumbing) plus the gateway/web surfacing built on top of it.
+  // classifier category or refusal explanation.
   requested_model?: string;
   served_model?: string;
   fallback_kind?: "server" | "client" | "client_server";
-  // Context window info (present on "done" frames). See #7311.
+  // Context window info (present on "done" frames).
   // `max_context_tokens` is the preemptive-trim budget the bar fills toward;
   // `model_context_window` is the model's full capacity (bar denominator when present).
   max_context_tokens?: number;
@@ -322,6 +332,16 @@ export interface SessionMessagesResponse {
   session_id: string;
   messages: SessionMessageRow[];
   session_persistence: boolean;
+}
+
+/** `GET /api/sessions/{id}/state`. The gateway records `running` when a turn
+ * starts and moves to `idle` (or `error`) only after it has stored that turn's
+ * transcript. Answers 404 when session persistence is disabled. */
+export interface SessionStateResponse {
+  session_id: string;
+  state: string;
+  turn_id?: string;
+  turn_started_at?: string;
 }
 
 export interface TuiEntry {

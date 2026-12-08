@@ -258,6 +258,35 @@ allowed_users = ["@u:matrix.org"]
 }
 
 #[test]
+fn empty_unversioned_channel_table_produces_no_default_alias() {
+    let raw = "[channels.matrix]\n";
+
+    let (migrated, _) = migrate_file_with_notices(raw)
+        .expect("empty channel table migrates")
+        .expect("unversioned input is migrated");
+    assert!(
+        !migrated.contains("[channels.matrix.default]"),
+        "migration must not write an empty default alias:\n{migrated}"
+    );
+
+    let cfg = migrate_to_current(raw).expect("migrated config loads strictly");
+    assert!(
+        !cfg.channels.matrix.contains_key("default"),
+        "empty matrix table must not synthesize a default alias"
+    );
+
+    let load = migrate_to_current_salvaged(raw);
+    assert!(
+        !load
+            .dropped
+            .iter()
+            .any(|path| path == "channels.matrix.default"),
+        "the migrated config must not need malformed-alias salvage: {:?}",
+        load.dropped
+    );
+}
+
+#[test]
 fn t2_slack_channel_id_folds_into_channel_ids() {
     let raw = r#"
 default_provider = "openai"
@@ -1856,22 +1885,6 @@ allowed_rooms = ["!ops:matrix.org"]
 }
 
 #[test]
-fn v2_channels_voice_duplex_block_alias_wraps() {
-    let raw = r#"
-default_provider = "openai"
-default_model = "gpt-4o-mini"
-
-[channels_config.voice_duplex]
-enabled = false
-"#;
-    let cfg = migrate_to_current(raw)
-        .expect("voice_duplex flat V2 block must alias-wrap, not deserialize as flat struct");
-    // enabled = false drops the block entirely (T7 enabled-keep filter),
-    // so we just assert the migration succeeded.
-    assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
-}
-
-#[test]
 fn v2_channels_voice_wake_block_alias_wraps() {
     let raw = r#"
 default_provider = "openai"
@@ -2472,7 +2485,6 @@ fn generate_v3_channel_breadth_lower_bound() {
         + cfg.channels.linq.len()
         + cfg.channels.nextcloud_talk.len()
         + cfg.channels.mqtt.len()
-        + cfg.channels.irc.len()
         + cfg.channels.lark.len()
         + cfg.channels.line.len()
         + cfg.channels.dingtalk.len()
