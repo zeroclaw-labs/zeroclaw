@@ -2749,13 +2749,20 @@ impl Tool for WebSearchTool {
             anyhow::bail!("Search query cannot be empty");
         }
 
+        let resolution = resolve_web_search_provider(&self.model_provider);
+        // The query is tool input, which the operator's tool I/O logging
+        // policy and denylist govern, so this record carries its length and
+        // never its text.
         ::zeroclaw_log::record!(
             INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            &format!("Searching web for: {}", query)
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "search_provider": resolution.canonical_provider,
+                    "query_chars": query.chars().count(),
+                })
+            ),
+            "web_search: searching"
         );
-
-        let resolution = resolve_web_search_provider(&self.model_provider);
         if resolution.used_fallback {
             ::zeroclaw_log::record!(
                 WARN,
@@ -5487,6 +5494,49 @@ mod tests {
         assert!(msg.contains("keenable search failed"), "{msg}");
         assert!(msg.contains("search_status=unavailable"), "{msg}");
         assert!(msg.contains("http=429"), "{msg}");
+    }
+
+    /// The search record names the provider and the query length, never the
+    /// query text.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn search_record_carries_query_length_not_text() {
+        const QUERY: &str = "private DISTINCTIVE query 多字节";
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        // No SearXNG instance is configured, so the search fails before any
+        // request is sent; the record is written before dispatch.
+        let tool = WebSearchTool::new("searxng".to_string(), None, None, 5, 15);
+        let _ = tool.execute(serde_json::json!({"query": QUERY})).await;
+
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(event) = rx.recv().await
+                    && event.get("message").and_then(|value| value.as_str())
+                        == Some("web_search: searching")
+                {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("expected the search record before timeout");
+        let serialized = event.to_string();
+        assert!(!serialized.contains("DISTINCTIVE"), "{serialized}");
+        assert_eq!(event["attributes"]["search_provider"], "searxng");
+        assert_eq!(
+            event["attributes"]["query_chars"],
+            QUERY.chars().count() as u64
+        );
+        while let Ok(other) = rx.try_recv() {
+            let other = other.to_string();
+            assert!(!other.contains("DISTINCTIVE"), "query text logged: {other}");
+        }
     }
 
     /// A malformed `keenable_api_key` line must not surface the line itself:
