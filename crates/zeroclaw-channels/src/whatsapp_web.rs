@@ -19,10 +19,8 @@ use zeroclaw_runtime::i18n;
 
 /// What a pending approval token is bound to.
 ///
-/// The Cloud transport's map stores only `token -> sender`, which is why a
-/// token is answerable by anyone who can see it. On Web the token is delivered
-/// into a chat that may have other members, so the binding travels with the
-/// token and is re-checked when a reply arrives.
+/// A token identifies an outstanding request. The issuing alias, destination
+/// and live peer policy determine who may answer it, independently of storage.
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ApprovalBinding {
@@ -48,14 +46,16 @@ struct ApprovalBinding {
 #[cfg(feature = "whatsapp-web")]
 struct PendingApproval {
     registration_id: uuid::Uuid,
-    responder: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
+    responder: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
+
     binding: ApprovalBinding,
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
 }
 
 #[cfg(feature = "whatsapp-web")]
 struct PendingApprovalRegistration {
     token: String,
-    receiver: tokio::sync::oneshot::Receiver<ChannelApprovalResponse>,
+    receiver: tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult>,
     binding: ApprovalBinding,
     guard: PendingApprovalGuard,
 }
@@ -156,6 +156,7 @@ async fn register_pending_approval(binding: ApprovalBinding) -> PendingApprovalR
                 registration_id,
                 responder,
                 binding: binding.clone(),
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
             });
             drop(pending);
 
@@ -204,110 +205,32 @@ enum ApprovalRefusal {
     DmNoLongerAllowed,
 }
 
-/// Decide whether an approval reply may resolve `token`, and resolve it if so.
-///
-/// Returns `Ok(())` when the decision was delivered, or the refusal reason.
-///
-/// AUTHORIZATION, and the reason this is not a mirror of the Cloud path: a
-/// 6-character token is a correlator, not a credential. It is delivered in
-/// plaintext into a chat, so in a group every member can read it and reply with
-/// it. Treating possession of the token as authority makes the approval
-/// answerable by any group member, which is the shape confirmed on slack,
-/// telegram and matrix. Discord already gates the equivalent decision on the
-/// clicking user, so the gate is required rather than novel; this applies the
-/// same rule to a text reply.
+/// Live authorization and transport evidence for one reply. This view is
+/// borrowed for the callback; no peer policy is retained in the registration.
 #[cfg(feature = "whatsapp-web")]
-async fn resolve_approval_reply(
-    token: &str,
-    response: ChannelApprovalResponse,
-    from_alias: &str,
-    from_chat: &str,
-    responder_is_allowlisted: bool,
-) -> std::result::Result<(), ApprovalRefusal> {
-    let mut map = PENDING_APPROVALS.lock().await;
-    let Some(pending) = map.get(token) else {
-        return Err(ApprovalRefusal::UnknownToken);
-    };
-    // The issuing alias is checked FIRST, before the chat and before the
-    // allowlist. `responder_is_allowlisted` is computed by whichever instance
-    // received the reply, so evaluating it against another alias's request is
-    // the bypass itself: alias B's allowlist would decide alias A's approval.
-    // Two aliases can legitimately share a contact or a group, which is what
-    // makes the chat check alone insufficient here.
-    if pending.binding.alias != from_alias {
-        return Err(ApprovalRefusal::ForeignAlias);
-    }
-    if pending.binding.chat != from_chat {
-        return Err(ApprovalRefusal::ForeignChat);
-    }
-    if !responder_is_allowlisted {
-        return Err(ApprovalRefusal::UnauthorizedResponder);
-    }
-    // Only remove once the reply has cleared every gate. A refused reply must
-    // leave the request pending so the real operator can still answer it,
-    // otherwise anyone who can see the token can cancel the approval by
-    // replying to it badly.
-    let pending = map
-        .remove(token)
-        .expect("token was present under this same lock");
-    // Report acceptance ONLY when the decision reached a live receiver.
-    //
-    // `send` fails when the oneshot receiver is already gone, which happens
-    // when the requesting future was cancelled or dropped. Discarding that
-    // error would log the reply as accepted while no tool call can ever act on
-    // it, so the record would say the operator approved and the system would
-    // disagree. A stale token is a refusal, not an approval, and the caller
-    // logs each refusal distinctly.
-    pending
-        .responder
-        .send(response)
-        .map_err(|_| ApprovalRefusal::ReceiverGone)?;
-    Ok(())
+struct ApprovalReplyContext<'a> {
+    alias: &'a str,
+    chat: &'a str,
+    responder: &'a str,
+    is_group: bool,
+    responder_allowed: &'a (dyn Fn() -> bool + Send + Sync),
+    allowed_groups: &'a (dyn Fn() -> Vec<String> + Send + Sync),
+    group_policy: &'a zeroclaw_config::schema::WhatsAppChatPolicy,
+    dm_policy: &'a zeroclaw_config::schema::WhatsAppChatPolicy,
+    self_chat: SelfChatVerdict,
 }
 
-/// Re-check live group admission before resolving a pending approval reply.
 #[cfg(feature = "whatsapp-web")]
-async fn resolve_approval_reply_with_group_admission(
-    token: &str,
-    response: ChannelApprovalResponse,
-    from_alias: &str,
-    from_chat: &str,
-    is_group: bool,
-    responder_is_allowlisted: bool,
-    allowed_groups_resolver: &(dyn Fn() -> Vec<String> + Send + Sync),
-    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy,
-    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy,
-    self_chat: SelfChatVerdict,
-) -> std::result::Result<(), ApprovalRefusal> {
-    // The policies are re-read here, not captured when the approval was issued:
-    // an operator who closes access while a prompt is outstanding must not have
-    // that reply honoured.
-    //
-    // A reply executes the pending tool, so it clears the same two gates an
-    // ordinary message clears. The chat-type gate decides whether this KIND of
-    // chat is answered at all; the identity gate decides whether THIS group is
-    // listed. `is_group_chat_allowed` is only the second, and a non-empty list
-    // matching this chat satisfies it under every policy, `ignore` included, so
-    // the identity gate alone would honour a reply in a chat the operator told
-    // this channel to ignore.
-    //
-    // Only the two ignore verdicts are consulted. Responder authorization stays
-    // with `resolve_approval_reply`, which reports it as `UnauthorizedResponder`
-    // rather than collapsing it into a chat refusal.
-    match self_chat {
-        // The channel ignores this thread entirely, so a reply in it cannot
-        // resolve a pending tool either.
-        SelfChatVerdict::Disabled => return Err(ApprovalRefusal::DmNoLongerAllowed),
-        // The documented personal-mode exception: the operator's own thread is
-        // admitted whatever `dm_policy` says, and a reply must be admitted on
-        // the same terms or the prompt it answers can never be answered.
-        SelfChatVerdict::Admitted => {}
-        SelfChatVerdict::NotSelfChat => {
-            match chat_type_policy_decision(
-                is_group,
-                group_policy,
-                dm_policy,
-                responder_is_allowlisted,
+impl ApprovalReplyContext<'_> {
+    fn admission(&self) -> std::result::Result<(), ApprovalRefusal> {
+        match self.self_chat {
+            SelfChatVerdict::Disabled => return Err(ApprovalRefusal::DmNoLongerAllowed),
+            SelfChatVerdict::Admitted => {}
+            SelfChatVerdict::NotSelfChat => match chat_type_policy_decision(
+                self.is_group,
+                self.group_policy,
+                self.dm_policy,
+                (self.responder_allowed)(),
             ) {
                 ChatPolicyDecision::DropGroupIgnored => {
                     return Err(ApprovalRefusal::GroupNoLongerAllowed);
@@ -316,21 +239,115 @@ async fn resolve_approval_reply_with_group_admission(
                     return Err(ApprovalRefusal::DmNoLongerAllowed);
                 }
                 ChatPolicyDecision::Admit | ChatPolicyDecision::DropUnrecognizedSender => {}
-            }
+            },
         }
+        if self.is_group
+            && !is_group_chat_allowed(self.chat, &(self.allowed_groups)(), self.group_policy)
+        {
+            return Err(ApprovalRefusal::GroupNoLongerAllowed);
+        }
+        if !(self.responder_allowed)() {
+            return Err(ApprovalRefusal::UnauthorizedResponder);
+        }
+        Ok(())
     }
-    if is_group && !is_group_chat_allowed(from_chat, &allowed_groups_resolver(), group_policy) {
-        return Err(ApprovalRefusal::GroupNoLongerAllowed);
-    }
+}
 
-    resolve_approval_reply(
+/// Resolve only the original registration, persist the reply, then re-check
+/// live peers and chat admission before waking the waiting tool. Protocol
+/// refusals remain distinct from sourceful capture errors.
+#[cfg(feature = "whatsapp-web")]
+async fn resolve_approval_reply(
+    token: &str,
+    response: ChannelApprovalResponse,
+    context: &ApprovalReplyContext<'_>,
+) -> anyhow::Result<std::result::Result<(), ApprovalRefusal>> {
+    use crate::approval::{ApprovalReplySink, PendingApprovalReply, PendingApprovalResolution};
+    use zeroclaw_api::attribution::{ChannelKind, Role};
+    let reply = PendingApprovalReply {
         token,
+        registration_id: None,
         response,
-        from_alias,
-        from_chat,
-        responder_is_allowlisted,
+        destination: context.chat,
+        actor: zeroclaw_api::session_events::EventActor::ChannelResponder {
+            channel: format!(
+                "{}.{}",
+                Role::Channel(ChannelKind::WhatsappWeb)
+                    .composite_type()
+                    .unwrap_or("channel"),
+                context.alias
+            ),
+            responder_id: context.responder.into(),
+        },
+    };
+    let mut map = PENDING_APPROVALS.lock().await;
+    let Some(pending) = map.get(token) else {
+        return Ok(Err(ApprovalRefusal::UnknownToken));
+    };
+    let refusal = if pending.binding.alias != context.alias {
+        Some(ApprovalRefusal::ForeignAlias)
+    } else if pending.binding.chat != context.chat {
+        Some(ApprovalRefusal::ForeignChat)
+    } else {
+        context.admission().err()
+    };
+    if let Some(refusal) = refusal {
+        let audit = pending.audit.clone();
+        let registration_id = pending.registration_id;
+        drop(map);
+        if let Some(audit) = audit
+            && let Err(error) = audit
+                .record_approval_reply_rejected(
+                    match refusal {
+                        ApprovalRefusal::ForeignAlias => "foreign_alias",
+                        ApprovalRefusal::ForeignChat => "foreign_chat",
+                        ApprovalRefusal::GroupNoLongerAllowed => "group_no_longer_allowed",
+                        ApprovalRefusal::DmNoLongerAllowed => "dm_no_longer_allowed",
+                        ApprovalRefusal::UnauthorizedResponder => "unauthorized_responder",
+                        ApprovalRefusal::UnknownToken => "unknown_token",
+                        ApprovalRefusal::ReceiverGone => "receiver_closed",
+                    }
+                    .into(),
+                    reply.rejection_evidence(),
+                )
+                .await
+        {
+            let (handler_error, waiter_error) =
+                zeroclaw_api::session_events::capture::share_capture_failure(error);
+            let mut map = PENDING_APPROVALS.lock().await;
+            if map
+                .get(token)
+                .is_some_and(|entry| entry.registration_id == registration_id)
+                && let Some(entry) = map.remove(token)
+            {
+                let _ = entry.responder.send(Err(waiter_error));
+            }
+            return Err(handler_error);
+        }
+        return Ok(Err(refusal));
+    }
+    let Some(pending) = map.remove(token) else {
+        return Ok(Err(ApprovalRefusal::UnknownToken));
+    };
+    drop(map);
+    let outcome = crate::approval::deliver_approval_reply(
+        ApprovalReplySink {
+            sender: pending.responder,
+            audit: pending.audit,
+        },
+        reply,
+        || context.admission().is_ok(),
     )
-    .await
+    .await?;
+    Ok(match outcome {
+        PendingApprovalResolution::Resolved => Ok(()),
+        PendingApprovalResolution::ReceiverClosed => Err(ApprovalRefusal::ReceiverGone),
+        PendingApprovalResolution::Rejected => Err(context
+            .admission()
+            .err()
+            .unwrap_or(ApprovalRefusal::UnauthorizedResponder)),
+        PendingApprovalResolution::NotFound => Err(ApprovalRefusal::UnknownToken),
+    })
 }
 
 /// Test-only interception point for the approval prompt's send.
@@ -855,15 +872,16 @@ impl WhatsAppWebChannel {
         event: &wacore::types::events::Event,
         client: &whatsapp_rust::Client,
         context: &WhatsAppInboundContext,
-    ) {
+    ) -> Result<()> {
         let wacore::types::events::Event::Messages(batch) = event else {
-            return;
+            return Ok(());
         };
 
         for inbound in batch.messages.iter() {
             Self::handle_one_inbound_message(&inbound.message, &inbound.info, client, context)
-                .await;
+                .await?;
         }
+        Ok(())
     }
 
     #[cfg(feature = "whatsapp-web")]
@@ -872,7 +890,7 @@ impl WhatsAppWebChannel {
         info: &wacore::types::message::MessageInfo,
         client: &whatsapp_rust::Client,
         context: &WhatsAppInboundContext,
-    ) {
+    ) -> Result<()> {
         use wacore::proto_helpers::MessageExt;
         use wacore_binary::jid::JidExt as _;
 
@@ -921,7 +939,7 @@ impl WhatsAppWebChannel {
                     .with_attrs(::serde_json::json!({"chat": chat, "sender": sender})),
                 "ignoring fromMe delivery mirror in business mode"
             );
-            return;
+            return Ok(());
         }
 
         // ── Approval-reply interception ──
@@ -938,49 +956,51 @@ impl WhatsAppWebChannel {
             .text_content()
             .and_then(crate::util::parse_approval_reply)
         {
-            // `normalized` is Some only when a sender candidate matched
-            // an authorized peer, so it IS the authorization signal, already
-            // computed above for the message path.
-            match resolve_approval_reply_with_group_admission(
-                &token,
-                response,
-                &context.alias,
-                &reply_target,
+            let responder_allowed = || {
+                let refs: Vec<&str> = sender_candidates.iter().map(String::as_str).collect();
+                Self::are_numbers_allowed_for_list(&(context.peer_resolver)(), &refs)
+            };
+            let reply_context = ApprovalReplyContext {
+                alias: &context.alias,
+                chat: &reply_target,
+                responder: &sender_jid.to_string(),
                 is_group,
-                normalized.is_some(),
-                context.allowed_groups_resolver.as_ref(),
-                &context.group_policy,
-                &context.dm_policy,
+                responder_allowed: &responder_allowed,
+                allowed_groups: context.allowed_groups_resolver.as_ref(),
+                group_policy: &context.group_policy,
+                dm_policy: &context.dm_policy,
                 self_chat,
-            )
-            .await
-            {
-                Ok(()) => {
+            };
+            match resolve_approval_reply(&token, response, &reply_context).await {
+                Ok(Ok(())) => {
                     ::zeroclaw_log::record!(
                         INFO,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                             .with_attrs(::serde_json::json!({"chat": reply_target})),
                         "approval reply accepted"
                     );
-                    return;
+                    return Ok(());
                 }
-                Err(ApprovalRefusal::UnknownToken) => {
-                    // Not ours, already answered, or timed out. Fall through:
-                    // a bare 6-char word plus "yes" is plausible conversation.
-                }
-                Err(refusal) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                Ok(Err(ApprovalRefusal::UnknownToken)) => {}
+                Ok(Err(refusal)) => {
+                    ::zeroclaw_log::record!(WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "denial": format!("{:?}", refusal),
-                                "chat": reply_target,
-                                "is_group": is_group,
-                            })),
+                            .with_attrs(::serde_json::json!({"denial": format!("{:?}", refusal), "chat": reply_target, "is_group": is_group})),
                         "rejecting unauthorized approval reply"
                     );
-                    return;
+                    return Ok(());
+                }
+                Err(error) => {
+                    // The original waiter also receives this sourceful error.
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                        "WhatsApp Web approval reply capture failed"
+                    );
+                    return Err(error);
                 }
             }
         }
@@ -993,7 +1013,7 @@ impl WhatsAppWebChannel {
                     .with_attrs(::serde_json::json!({ "chat": chat })),
                 "dropping group message: chat not in allowed_groups"
             );
-            return;
+            return Ok(());
         }
 
         // ── Personal-mode sender semantics ──
@@ -1010,7 +1030,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "ignoring self-chat message (self_chat_mode=false)"
                 );
-                return;
+                return Ok(());
             }
             if self_chat == SelfChatVerdict::NotSelfChat
                 && info.source.is_from_me
@@ -1027,7 +1047,7 @@ impl WhatsAppWebChannel {
                         .with_attrs(::serde_json::json!({"chat": chat, "sender": sender})),
                     "ignoring fromMe message outside self-chat thread (chat=, sender=)"
                 );
-                return;
+                return Ok(());
             }
         }
 
@@ -1051,7 +1071,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "ignoring group message (group_policy=ignore)"
                 );
-                return;
+                return Ok(());
             }
             ChatPolicyDecision::DropDmIgnored => {
                 ::zeroclaw_log::record!(
@@ -1059,7 +1079,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "ignoring DM (dm_policy=ignore)"
                 );
-                return;
+                return Ok(());
             }
             ChatPolicyDecision::DropUnrecognizedSender => {
                 let lid_diag = Self::lid_rejection_diagnostic(&sender_jid, mapped_phone.as_deref());
@@ -1073,7 +1093,7 @@ impl WhatsAppWebChannel {
                         lid_diag
                     )
                 );
-                return;
+                return Ok(());
             }
         }
 
@@ -1083,7 +1103,7 @@ impl WhatsAppWebChannel {
         // below. It is answered here, against the poll this channel posted.
         if let Some(update) = msg.poll_update_message.as_option() {
             Self::handle_poll_vote(update, info, client, context, &normalized, &reply_target).await;
-            return;
+            return Ok(());
         }
 
         let conversation_scope = Self::group_context_scope(context.passive_group_context, is_group);
@@ -1126,7 +1146,7 @@ impl WhatsAppWebChannel {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                         "ignoring group message not addressed to bot"
                     );
-                    return;
+                    return Ok(());
                 }
             } else {
                 ::zeroclaw_log::record!(
@@ -1134,7 +1154,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "mention_only active but bot identity unknown, skipping group msg"
                 );
-                return;
+                return Ok(());
             }
         }
 
@@ -1162,7 +1182,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     &format!("ignoring empty passive group context from {}", normalized)
                 );
-                return;
+                return Ok(());
             }
             Self::send_inbound_channel_message(
                 &context.tx,
@@ -1175,7 +1195,7 @@ impl WhatsAppWebChannel {
                 conversation_scope,
             )
             .await;
-            return;
+            return Ok(());
         }
 
         let voice_text = if let Some(audio) = msg.audio_message.as_option() {
@@ -1220,7 +1240,7 @@ impl WhatsAppWebChannel {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 &format!("ignoring empty or non-text message from {}", normalized)
             );
-            return;
+            return Ok(());
         }
 
         if !passive_from_mention_gating_possible {
@@ -1238,17 +1258,12 @@ impl WhatsAppWebChannel {
                             .with_attrs(::serde_json::json!({"normalized": normalized})),
                         "message from did not match mention patterns, dropping"
                     );
-                    return;
+                    return Ok(());
                 }
             };
         }
 
-        let mut attachments = Vec::new();
-        Self::collect_media_attachments(client, msg, "", false, &mut attachments).await;
-        if let Some(quoted) = Self::extract_quoted_message(msg) {
-            Self::collect_media_attachments(client, quoted, "quoted-", true, &mut attachments)
-                .await;
-        }
+        let attachments = Self::collect_inbound_attachments(client, msg, false).await;
 
         Self::send_inbound_channel_message(
             &context.tx,
@@ -1261,6 +1276,7 @@ impl WhatsAppWebChannel {
             conversation_scope,
         )
         .await;
+        Ok(())
     }
 
     #[cfg(feature = "whatsapp-web")]
@@ -1685,7 +1701,7 @@ impl WhatsAppWebChannel {
             file_name,
             data,
             mime_type,
-            marker: None,
+            reference: None,
         });
     }
 
@@ -1794,6 +1810,21 @@ impl WhatsAppWebChannel {
     }
 
     #[cfg(feature = "whatsapp-web")]
+    async fn collect_inbound_attachments(
+        client: &whatsapp_rust::Client,
+        msg: &waproto::whatsapp::Message,
+        include_audio: bool,
+    ) -> Vec<MediaAttachment> {
+        let mut attachments = Vec::new();
+        Self::collect_media_attachments(client, msg, "", include_audio, &mut attachments).await;
+        if let Some(quoted) = Self::extract_quoted_message(msg) {
+            Self::collect_media_attachments(client, quoted, "quoted-", true, &mut attachments)
+                .await;
+        }
+        attachments
+    }
+
+    #[cfg(feature = "whatsapp-web")]
     fn media_fallback_content(content: String, msg: &waproto::whatsapp::Message) -> String {
         if !content.is_empty() {
             return content;
@@ -1802,17 +1833,12 @@ impl WhatsAppWebChannel {
         use wacore::proto_helpers::MessageExt;
         let base = msg.get_base_message();
 
-        if base.sticker_message.is_set() {
-            return "[Sticker]".to_string();
-        }
-        if base.image_message.is_set() {
-            return "[Image]".to_string();
-        }
-        if base.video_message.is_set() {
-            return "[Video]".to_string();
-        }
-        if base.document_message.is_set() {
-            return "[Document]".to_string();
+        if base.sticker_message.is_set()
+            || base.image_message.is_set()
+            || base.video_message.is_set()
+            || base.document_message.is_set()
+        {
+            return String::new();
         }
         if let Some(loc) = base.location_message.as_option() {
             // Live locations are silently ignored — they stream
@@ -2137,10 +2163,10 @@ impl WhatsAppWebChannel {
     }
 
     #[cfg(feature = "whatsapp-web")]
-    async fn send_media_marker(
+    async fn send_media_attachment(
         client: &whatsapp_rust::Client,
         to: &wacore_binary::jid::Jid,
-        marker: &WhatsAppMediaMarker,
+        marker: &WhatsAppMediaAttachment,
         path: &Path,
         document_thumbnails: bool,
     ) -> Result<()> {
@@ -3101,17 +3127,6 @@ fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(feature = "whatsapp-web")]
 impl WhatsAppMediaKind {
-    fn from_marker(kind: &str) -> Option<Self> {
-        match kind {
-            "IMAGE" | "PHOTO" => Some(Self::Image),
-            "DOCUMENT" | "FILE" => Some(Self::Document),
-            "VIDEO" => Some(Self::Video),
-            "AUDIO" => Some(Self::Audio),
-            "VOICE" => Some(Self::Voice),
-            _ => None,
-        }
-    }
-
     fn media_type(self) -> wacore::download::MediaType {
         match self {
             Self::Image => wacore::download::MediaType::Image,
@@ -3163,7 +3178,7 @@ impl WhatsAppMediaKind {
 
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WhatsAppMediaMarker {
+struct WhatsAppMediaAttachment {
     kind: WhatsAppMediaKind,
     /// Path-like target resolved against the workspace before upload.
     target: String,
@@ -3174,21 +3189,13 @@ use crate::util::WhatsAppLocation;
 
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, PartialEq)]
-enum WhatsAppMarker {
-    Media(WhatsAppMediaMarker),
-    Location(String),
+enum WhatsAppOutboundAttachment {
+    Media(WhatsAppMediaAttachment),
+    Location(WhatsAppLocation),
 }
 
 #[cfg(feature = "whatsapp-web")]
-impl WhatsAppMarker {
-    fn from_shared_marker(kind: String, target: String) -> Option<Self> {
-        if kind.eq_ignore_ascii_case("LOCATION") {
-            return Some(Self::Location(target));
-        }
-        let kind = WhatsAppMediaKind::from_marker(&kind)?;
-        Some(Self::Media(WhatsAppMediaMarker { kind, target }))
-    }
-
+impl WhatsAppOutboundAttachment {
     /// Short label for structured logs.
     fn kind_label(&self) -> String {
         match self {
@@ -3200,20 +3207,20 @@ impl WhatsAppMarker {
 
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WhatsAppMarkerFailure {
+enum WhatsAppAttachmentFailure {
     Refused,
     Failed,
 }
 
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug)]
-enum WhatsAppMarkerError {
+enum WhatsAppAttachmentError {
     Refused(anyhow::Error),
     Failed(anyhow::Error),
 }
 
 #[cfg(feature = "whatsapp-web")]
-impl std::fmt::Display for WhatsAppMarkerError {
+impl std::fmt::Display for WhatsAppAttachmentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(err) | Self::Failed(err) => write!(f, "{err}"),
@@ -3222,23 +3229,23 @@ impl std::fmt::Display for WhatsAppMarkerError {
 }
 
 #[cfg(feature = "whatsapp-web")]
-impl WhatsAppMarkerError {
-    fn kind(&self) -> WhatsAppMarkerFailure {
+impl WhatsAppAttachmentError {
+    fn kind(&self) -> WhatsAppAttachmentFailure {
         match self {
-            Self::Refused(_) => WhatsAppMarkerFailure::Refused,
-            Self::Failed(_) => WhatsAppMarkerFailure::Failed,
+            Self::Refused(_) => WhatsAppAttachmentFailure::Refused,
+            Self::Failed(_) => WhatsAppAttachmentFailure::Failed,
         }
     }
 }
 
 #[cfg(feature = "whatsapp-web")]
-fn validate_whatsapp_marker_target(
+fn validate_whatsapp_attachment_target(
     target: &str,
     workspace_dir: Option<&Path>,
-) -> std::result::Result<PathBuf, WhatsAppMarkerError> {
+) -> std::result::Result<PathBuf, WhatsAppAttachmentError> {
     if target.starts_with("http://") || target.starts_with("https://") {
-        return Err(WhatsAppMarkerError::Refused(anyhow::Error::msg(
-            "WhatsApp Web media markers currently accept local workspace files only",
+        return Err(WhatsAppAttachmentError::Refused(anyhow::Error::msg(
+            "WhatsApp Web media references currently accept local workspace files only",
         )));
     }
     let disallowed_scheme = if target.starts_with("data:") {
@@ -3258,7 +3265,7 @@ fn validate_whatsapp_marker_target(
                 .with_attrs(::serde_json::json!({"scheme": scheme})),
             "whatsapp-web: marker target uses disallowed scheme"
         );
-        return Err(WhatsAppMarkerError::Refused(anyhow::Error::msg(
+        return Err(WhatsAppAttachmentError::Refused(anyhow::Error::msg(
             "WhatsApp Web marker target uses a disallowed scheme",
         )));
     }
@@ -3271,13 +3278,13 @@ fn validate_whatsapp_marker_target(
                 .with_attrs(::serde_json::json!({"reason": "no_workspace_dir"})),
             "whatsapp-web: local marker target has no workspace_dir"
         );
-        WhatsAppMarkerError::Refused(anyhow::Error::msg(
+        WhatsAppAttachmentError::Refused(anyhow::Error::msg(
             "WhatsApp Web channel was started without a workspace_dir",
         ))
     })?;
     let workspace_canon = std::fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))
-        .map_err(WhatsAppMarkerError::Refused)?;
+        .map_err(WhatsAppAttachmentError::Refused)?;
     let target_path = Path::new(target);
     let absolute = if target_path.is_absolute() {
         target_path.to_path_buf()
@@ -3294,12 +3301,12 @@ fn validate_whatsapp_marker_target(
                     .with_attrs(::serde_json::json!({"reason": "not_found"})),
                 "whatsapp-web: marker target not found on disk"
             );
-            return Err(WhatsAppMarkerError::Failed(anyhow::Error::msg(
+            return Err(WhatsAppAttachmentError::Failed(anyhow::Error::msg(
                 "WhatsApp Web marker target not found on disk",
             )));
         }
         Err(err) => {
-            return Err(WhatsAppMarkerError::Refused(
+            return Err(WhatsAppAttachmentError::Refused(
                 anyhow::Error::from(err).context("canonicalize WhatsApp marker target"),
             ));
         }
@@ -3313,7 +3320,7 @@ fn validate_whatsapp_marker_target(
                 .with_attrs(::serde_json::json!({"reason": "outside_workspace"})),
             "whatsapp-web: marker target escapes workspace_dir"
         );
-        return Err(WhatsAppMarkerError::Refused(anyhow::Error::msg(
+        return Err(WhatsAppAttachmentError::Refused(anyhow::Error::msg(
             "WhatsApp Web marker target resolves outside workspace_dir",
         )));
     }
@@ -3322,20 +3329,15 @@ fn validate_whatsapp_marker_target(
 
 #[cfg(feature = "whatsapp-web")]
 fn validate_whatsapp_location_target(
-    target: &str,
-) -> std::result::Result<WhatsAppLocation, WhatsAppMarkerError> {
-    WhatsAppLocation::parse(target).ok_or_else(|| {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"reason": "invalid_location"})),
-            "whatsapp-web: location marker target is malformed or outside WGS84 range"
-        );
-        WhatsAppMarkerError::Refused(anyhow::Error::msg(
-            "WhatsApp Web location marker must be `lat,lng[,name[,address]]` with in-range WGS84 coordinates",
-        ))
-    })
+    location: &WhatsAppLocation,
+) -> std::result::Result<WhatsAppLocation, WhatsAppAttachmentError> {
+    if location.is_valid() {
+        Ok(location.clone())
+    } else {
+        Err(WhatsAppAttachmentError::Refused(anyhow::Error::msg(
+            "invalid_location",
+        )))
+    }
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -3865,22 +3867,35 @@ impl Channel for WhatsAppWebChannel {
         } else {
             message.content.clone()
         };
-        let (mut text_content, raw_markers) = if raw_content.contains('[')
-            && raw_content.contains(':')
-            && raw_content.contains(']')
-        {
-            let (cleaned, raw_markers) = super::util::parse_attachment_markers(&raw_content);
-            if raw_markers.is_empty() {
-                (raw_content, raw_markers)
-            } else {
-                (cleaned, raw_markers)
-            }
-        } else {
-            (raw_content, Vec::new())
-        };
-        let markers = raw_markers
-            .into_iter()
-            .filter_map(|(kind, target)| WhatsAppMarker::from_shared_marker(kind, target))
+        let mut text_content = raw_content;
+        let markers = message
+            .attachments
+            .iter()
+            .filter_map(|attachment| {
+                let reference = attachment.reference.as_ref()?;
+                let kind = match reference.kind {
+                    zeroclaw_api::media::AttachmentKind::Image => WhatsAppMediaKind::Image,
+                    zeroclaw_api::media::AttachmentKind::Audio
+                        if message.force_voice && !message.suppress_voice =>
+                    {
+                        WhatsAppMediaKind::Voice
+                    }
+                    zeroclaw_api::media::AttachmentKind::Audio => WhatsAppMediaKind::Audio,
+                    zeroclaw_api::media::AttachmentKind::Video => WhatsAppMediaKind::Video,
+                    zeroclaw_api::media::AttachmentKind::Document => WhatsAppMediaKind::Document,
+                };
+                Some(WhatsAppOutboundAttachment::Media(WhatsAppMediaAttachment {
+                    kind,
+                    target: reference.target.clone(),
+                }))
+            })
+            .chain(
+                message
+                    .locations
+                    .iter()
+                    .cloned()
+                    .map(WhatsAppOutboundAttachment::Location),
+            )
             .collect::<Vec<_>>();
 
         // Voice chat mode: send text normally AND queue a voice note of the
@@ -3976,15 +3991,15 @@ impl Channel for WhatsAppWebChannel {
             // Fall through to send text normally (voice chat gets BOTH)
         }
 
-        let mut delivered_markers = 0usize;
-        let mut failed_marker_count = 0usize;
+        let mut delivered_attachments = 0usize;
+        let mut failed_attachment_count = 0usize;
         for marker in &markers {
             // Location markers carry inline data (lat,lng,...) and skip the
             // workspace file validator, but the coordinates must still parse
-            // and land in WGS84 range; media markers must resolve to a real
+            // and land in WGS84 range; media references must resolve to a real
             // file inside the workspace before upload.
             let result = match marker {
-                WhatsAppMarker::Location(target) => {
+                WhatsAppOutboundAttachment::Location(target) => {
                     match validate_whatsapp_location_target(target) {
                         Ok(loc) => Self::send_location(&client, &to, &loc).await,
                         Err(err) => {
@@ -4000,23 +4015,23 @@ impl Channel for WhatsAppWebChannel {
                                     "reason": "invalid coordinates",
                                     "error": err.to_string(),
                                 })),
-                                "whatsapp-web: dropping unresolved outbound attachment marker"
+                                "whatsapp-web: dropping unresolved outbound attachment reference"
                             );
-                            failed_marker_count += 1;
+                            failed_attachment_count += 1;
                             continue;
                         }
                     }
                 }
-                WhatsAppMarker::Media(media) => {
-                    let target = match validate_whatsapp_marker_target(
+                WhatsAppOutboundAttachment::Media(media) => {
+                    let target = match validate_whatsapp_attachment_target(
                         &media.target,
                         self.workspace_dir.as_deref(),
                     ) {
                         Ok(path) => path,
                         Err(err) => {
                             let reason = match err.kind() {
-                                WhatsAppMarkerFailure::Refused => "trust boundary",
-                                WhatsAppMarkerFailure::Failed => "not found",
+                                WhatsAppAttachmentFailure::Refused => "trust boundary",
+                                WhatsAppAttachmentFailure::Failed => "not found",
                             };
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -4030,18 +4045,24 @@ impl Channel for WhatsAppWebChannel {
                                     "reason": reason,
                                     "error": err.to_string(),
                                 })),
-                                "whatsapp-web: dropping unresolved outbound attachment marker"
+                                "whatsapp-web: dropping unresolved outbound attachment reference"
                             );
-                            failed_marker_count += 1;
+                            failed_attachment_count += 1;
                             continue;
                         }
                     };
-                    Self::send_media_marker(&client, &to, media, &target, self.document_thumbnails)
-                        .await
+                    Self::send_media_attachment(
+                        &client,
+                        &to,
+                        media,
+                        &target,
+                        self.document_thumbnails,
+                    )
+                    .await
                 }
             };
             match result {
-                Ok(()) => delivered_markers += 1,
+                Ok(()) => delivered_attachments += 1,
                 Err(err) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4053,12 +4074,12 @@ impl Channel for WhatsAppWebChannel {
                             })),
                         "whatsapp-web: marker delivery failed"
                     );
-                    failed_marker_count += 1;
+                    failed_attachment_count += 1;
                 }
             }
         }
 
-        if let Some(note) = whatsapp_delivery_failure_note(failed_marker_count) {
+        if let Some(note) = whatsapp_delivery_failure_note(failed_attachment_count) {
             if text_content.is_empty() {
                 text_content = note;
             } else {
@@ -4067,7 +4088,7 @@ impl Channel for WhatsAppWebChannel {
             }
         }
 
-        if !markers.is_empty() && text_content.is_empty() && delivered_markers > 0 {
+        if !markers.is_empty() && text_content.is_empty() && delivered_attachments > 0 {
             return Ok(());
         }
 
@@ -4178,6 +4199,7 @@ impl Channel for WhatsAppWebChannel {
 
             // Channel to signal logout from the event handler back to the listen loop.
             let (logout_tx, mut logout_rx) = tokio::sync::broadcast::channel::<()>(1);
+            let (inbound_error_tx, mut inbound_error_rx) = tokio::sync::mpsc::channel(1);
 
             // Tracks whether Event::LoggedOut actually fired (vs task crash).
             let session_revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4231,6 +4253,7 @@ impl Channel for WhatsAppWebChannel {
                     let alias = Arc::clone(&alias);
                     let inbound_context = inbound_context.clone();
                     move |event, client| {
+                    let inbound_error_tx = inbound_error_tx.clone();
                     let logout_tx = logout_tx_clone.clone();
                     let retry_count = retry_count_clone.clone();
                     let session_revoked = session_revoked_clone.clone();
@@ -4247,12 +4270,15 @@ impl Channel for WhatsAppWebChannel {
                         // by reference.
                         match &*event {
                             Event::Messages(_) => {
-                                Self::handle_inbound_message_event(
+                                if let Err(error) = Self::handle_inbound_message_event(
                                     event.as_ref(),
                                     &client,
                                     &inbound_context,
                                 )
-                                .await;
+                                .await {
+                                    // A closed receiver means the listener already exited.
+                                    let _ = inbound_error_tx.send(error).await;
+                                }
                             }
                             Event::Connected(_) => {
                                 crate::login_events::LoginEvent::Connected.emit(
@@ -4423,17 +4449,20 @@ impl Channel for WhatsAppWebChannel {
             // injected via set_cancel_token — a bridge task notifies
             // so the single SIGINT consumer in main.rs deterministically
             // reaches this listener.
-            let should_reconnect = select! {
+            let (should_reconnect, inbound_error) = select! {
+                biased;
+                Some(error) = inbound_error_rx.recv() => (false, Some(error)),
                 res = logout_rx.recv() => {
                     // Both Ok(()) and Err (sender dropped) mean the session ended.
                     let _ = res;
-                    true
+                    (true, None)
                 }
                 () = self.cancel_notify.notified() => {
                     ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "channel received shutdown signal");
-                    false
+                    (false, None)
                 }
             };
+            inbound_error_rx.close();
 
             // Stop admitting pairing writes before shutdown or reconnect awaits.
             drop(persistence_guard);
@@ -4460,6 +4489,10 @@ impl Channel for WhatsAppWebChannel {
             // Drop the separate device reference before removing SQLite
             // session files after a confirmed logout.
             drop(device);
+
+            if let Some(error) = inbound_error.or_else(|| inbound_error_rx.try_recv().ok()) {
+                return Err(error.context("WhatsApp inbound message handling failed"));
+            }
 
             if should_reconnect {
                 let (attempts, exceeded) = Self::record_retry(&retry_count);
@@ -4676,6 +4709,17 @@ impl Channel for WhatsAppWebChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> Result<Option<ChannelApprovalResponse>> {
+        Ok(self
+            .request_approval_attributed(recipient, request)
+            .await?
+            .map(|reply| reply.response))
+    }
+
+    async fn request_approval_attributed(
+        &self,
+        recipient: &str,
+        request: &ChannelApprovalRequest,
+    ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         // Bind the token to the issuing alias AND the chat it is about to be
         // posted into, so a reply from anywhere else cannot answer it. The
         // alias matters because the map is process-wide: without it, a second
@@ -4688,7 +4732,7 @@ impl Channel for WhatsAppWebChannel {
         };
         let PendingApprovalRegistration {
             token,
-            receiver,
+            mut receiver,
             binding,
             mut guard,
         } = register_pending_approval(binding).await;
@@ -4721,52 +4765,32 @@ impl Channel for WhatsAppWebChannel {
             ));
         }
 
-        if let Err(e) = self
-            .send_approval_prompt(&SendMessage::new(text, recipient))
-            .await
+        match zeroclaw_kernel::approval_gate::await_approval_prompt_send(
+            self.send_approval_prompt(&SendMessage::new(text, recipient)),
+            &mut receiver,
+        )
+        .await?
         {
-            // Never leave a token pending for a prompt that was never
-            // delivered; it would sit until the timeout and deny anyway, but
-            // with no operator ever having seen it.
-            //
-            // Removal is generation-checked rather than by token alone. A
-            // resolver can take this entry out while this branch is still in
-            // flight, and a later request can then reserve the same
-            // six-character code, at which point an unconditional remove here
-            // would delete that unrelated request instead of ours.
-            remove_pending_approval_if_matches(&token, guard.registration_id).await;
-            guard.disarm();
-            return Err(e);
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(()) => {}
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
+            }
         }
-
         let timeout = std::time::Duration::from_secs(self.approval_timeout_secs);
         let response = match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(response)) => response,
-            // Timed out, or the sender was dropped. Either way deny, and drop
-            // the token so a later reply cannot resolve a dead request.
-            _ => {
-                // Generation-checked for the same reason as the send-error
-                // branch above: by the time this fires, the entry may already
-                // belong to a different request that reused the code.
+            Ok(Ok(response)) => response?,
+            result => {
                 remove_pending_approval_if_matches(&token, guard.registration_id).await;
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({
-                            "tool": request.tool_name,
-                            "timeout_secs": self.approval_timeout_secs,
-                        })),
-                    "approval request denied: no reply before approval_timeout_secs"
-                );
-                ChannelApprovalResponse::Deny
+                zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    if result.is_err() {
+                        zeroclaw_api::channel::ApprovalSource::TimedOut
+                    } else {
+                        zeroclaw_api::channel::ApprovalSource::Unreachable
+                    },
+                )
             }
         };
-        // Both arms above reached a decision through a normal path and own their
-        // own removal, so the guard has nothing left to clean up. Disarming only
-        // HERE is deliberate: every path that skips this line is a path where
-        // the entry would otherwise be orphaned, which is exactly what the
-        // guard exists to cover.
         guard.disarm();
         Ok(Some(response))
     }
@@ -5646,63 +5670,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn media_markers_reuse_shared_parser_kinds() {
-        let (cleaned, raw) = super::super::util::parse_attachment_markers(
-            "send [IMAGE:photo.png] [DOCUMENT:report.pdf] [VOICE:voice.ogg]",
-        );
-        let markers = raw
-            .into_iter()
-            .filter_map(|(kind, target)| WhatsAppMarker::from_shared_marker(kind, target))
-            .collect::<Vec<_>>();
-
-        assert_eq!(cleaned, "send");
-        assert_eq!(
-            markers
-                .iter()
-                .map(|marker| match marker {
-                    WhatsAppMarker::Media(m) => m.kind,
-                    WhatsAppMarker::Location(_) => panic!("expected media markers"),
-                })
-                .collect::<Vec<_>>(),
-            vec![
-                WhatsAppMediaKind::Image,
-                WhatsAppMediaKind::Document,
-                WhatsAppMediaKind::Voice
-            ]
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn from_shared_marker_routes_location_kind() {
-        let marker = WhatsAppMarker::from_shared_marker(
-            "LOCATION".to_string(),
-            "40.7128,-74.0060".to_string(),
-        );
-        assert!(matches!(marker, Some(WhatsAppMarker::Location(_))));
-        // An invalid target still routes to the Location variant: validation
-        // is deferred to the send path so the marker counts as a failed
-        // delivery instead of being stripped silently.
-        assert_eq!(
-            WhatsAppMarker::from_shared_marker("LOCATION".to_string(), "999,999".to_string()),
-            Some(WhatsAppMarker::Location("999,999".to_string()))
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
-    fn validate_location_target_refuses_invalid_coordinates() {
-        // Out-of-range and malformed targets are refused — the send loop
-        // counts these as failed deliveries rather than sending a bogus pin.
-        for target in ["999,999", "not-a-number,0.0", "40.7128", ""] {
-            let err = validate_whatsapp_location_target(target)
-                .expect_err("out-of-range or malformed target must be refused");
-            assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused, "{target}");
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "whatsapp-web")]
     fn allowed_groups_empty_admits_only_under_policy_all() {
         // An empty list is NOT permission. It admits only when the operator
         // asked for open groups by name.
@@ -5785,8 +5752,8 @@ mod tests {
         let file = workspace.path().join("photo.png");
         std::fs::write(&file, b"png").expect("write fixture");
 
-        let resolved =
-            validate_whatsapp_marker_target("photo.png", Some(workspace.path())).expect("inside");
+        let resolved = validate_whatsapp_attachment_target("photo.png", Some(workspace.path()))
+            .expect("inside");
 
         assert_eq!(resolved, file.canonicalize().expect("canonical fixture"));
     }
@@ -5940,13 +5907,13 @@ mod tests {
         let workspace = tempfile::tempdir().expect("tempdir");
         let outside = tempfile::NamedTempFile::new().expect("outside file");
 
-        let err = validate_whatsapp_marker_target(
+        let err = validate_whatsapp_attachment_target(
             outside.path().to_str().expect("utf8 path"),
             Some(workspace.path()),
         )
         .expect_err("outside workspace must be refused");
 
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+        assert_eq!(err.kind(), WhatsAppAttachmentFailure::Refused);
     }
 
     #[test]
@@ -5963,10 +5930,10 @@ mod tests {
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn validate_marker_target_rejects_without_workspace() {
-        let err = validate_whatsapp_marker_target("photo.png", None)
+        let err = validate_whatsapp_attachment_target("photo.png", None)
             .expect_err("workspace is required for local marker reads");
 
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+        assert_eq!(err.kind(), WhatsAppAttachmentFailure::Refused);
     }
 
     #[test]
@@ -6003,10 +5970,10 @@ mod tests {
     fn validate_marker_target_marks_missing_as_failed() {
         let workspace = tempfile::tempdir().expect("tempdir");
 
-        let err = validate_whatsapp_marker_target("missing.png", Some(workspace.path()))
+        let err = validate_whatsapp_attachment_target("missing.png", Some(workspace.path()))
             .expect_err("missing file should fail delivery");
 
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Failed);
+        assert_eq!(err.kind(), WhatsAppAttachmentFailure::Failed);
     }
 
     #[test]
@@ -6033,7 +6000,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn voice_marker_uses_opus_mime_for_ogg_family() {
+    fn voice_attachment_uses_opus_mime_for_ogg_family() {
         assert_eq!(
             WhatsAppMediaKind::Voice.mime_for_path(Path::new("voice.ogg")),
             "audio/ogg; codecs=opus"
@@ -6791,7 +6758,9 @@ mod tests {
         };
 
         let accepted_event = message_event(ALLOWED_LID);
-        WhatsAppWebChannel::handle_inbound_message_event(&accepted_event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&accepted_event, &client, &context)
+            .await
+            .unwrap();
         let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .expect("allowed mapped sender must reach shared dispatch")
@@ -6801,7 +6770,9 @@ mod tests {
         assert!(cache.contains(LID_NAMESPACE, ALLOWED_LID).await);
 
         let wrong_event = message_event(WRONG_LID);
-        WhatsAppWebChannel::handle_inbound_message_event(&wrong_event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&wrong_event, &client, &context)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
@@ -6810,7 +6781,9 @@ mod tests {
         );
 
         let missing_event = message_event(MISSING_LID);
-        WhatsAppWebChannel::handle_inbound_message_event(&missing_event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&missing_event, &client, &context)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
@@ -6923,7 +6896,8 @@ mod tests {
 
                 let unlisted = event(UNKNOWN, is_group);
                 WhatsAppWebChannel::handle_inbound_message_event(&unlisted, &client, &context)
-                    .await;
+                    .await
+                    .unwrap();
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                         .await
@@ -6936,7 +6910,9 @@ mod tests {
                 // empty channel is a policy decision rather than a probe that
                 // could never have dispatched anything.
                 let listed = event(ALLOWED, is_group);
-                WhatsAppWebChannel::handle_inbound_message_event(&listed, &client, &context).await;
+                WhatsAppWebChannel::handle_inbound_message_event(&listed, &client, &context)
+                    .await
+                    .unwrap();
                 let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
                     .await
                     .unwrap_or_else(|_| {
@@ -6952,7 +6928,9 @@ mod tests {
                 let (tx, mut rx) = tokio::sync::mpsc::channel(4);
                 let context = context_for(&mode, &Policy::Ignore, tx);
                 let listed = event(ALLOWED, is_group);
-                WhatsAppWebChannel::handle_inbound_message_event(&listed, &client, &context).await;
+                WhatsAppWebChannel::handle_inbound_message_event(&listed, &client, &context)
+                    .await
+                    .unwrap();
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                         .await
@@ -6990,7 +6968,8 @@ mod tests {
                 WhatsAppWebChannel::handle_inbound_message_event(&captioned, &client, &context),
             )
             .await
-            .expect("caption handling must finish without a paired account");
+            .expect("caption handling must finish without a paired account")
+            .expect("inbound capture");
             let dispatched = rx
                 .try_recv()
                 .expect("allowed captioned group mention must reach dispatch");
@@ -7082,7 +7061,9 @@ mod tests {
             voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         };
 
-        WhatsAppWebChannel::handle_inbound_message_event(&batch, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&batch, &client, &context)
+            .await
+            .unwrap();
 
         let second = rx
             .recv()
@@ -7187,7 +7168,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = context_for(Mode::Personal, tx);
         let event = self_chat_event();
-        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context)
+            .await
+            .unwrap();
         let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .expect("personal self-chat must reach dispatch")
@@ -7199,7 +7182,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = context_for(Mode::Business, tx);
         let event = self_chat_event();
-        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
@@ -7279,7 +7264,9 @@ mod tests {
         };
 
         let outbound_echo = event(OPERATOR, true, "outbound delivery mirror");
-        WhatsAppWebChannel::handle_inbound_message_event(&outbound_echo, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&outbound_echo, &client, &context)
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
                 .await
@@ -7289,7 +7276,8 @@ mod tests {
 
         let customer_message = event(CUSTOMER, false, "genuine customer message");
         WhatsAppWebChannel::handle_inbound_message_event(&customer_message, &client, &context)
-            .await;
+            .await
+            .unwrap();
         let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .expect("a genuine business DM must reach channel dispatch")
@@ -7784,7 +7772,7 @@ mod tests {
         let msg = sticker_reply("200@lid", None);
         assert!(WhatsAppWebChannel::is_message_addressed_to_bot(
             &msg,
-            "[Sticker]",
+            "Sticker attachment",
             "100",
             Some("200"),
         ));
@@ -7809,11 +7797,11 @@ mod tests {
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn media_fallback_content_keeps_sticker_messages_addressable() {
+    fn media_fallback_content_does_not_encode_media_as_text() {
         let msg = sticker_reply("200@lid", None);
         assert_eq!(
             WhatsAppWebChannel::media_fallback_content(String::new(), &msg),
-            "[Sticker]"
+            ""
         );
         assert_eq!(
             WhatsAppWebChannel::media_fallback_content("hello".to_string(), &msg),
@@ -7960,7 +7948,7 @@ mod tests {
         };
         assert_eq!(
             WhatsAppWebChannel::media_fallback_content(String::new(), &msg),
-            "[Location: 40.712800, -74.006000 — NYC]"
+            "Location: 40.712800, -74.006000 — NYC"
         );
     }
 
@@ -8307,7 +8295,7 @@ mod tests {
         token: &str,
         chat: &str,
         is_group: bool,
-    ) -> tokio::sync::oneshot::Receiver<ChannelApprovalResponse> {
+    ) -> tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
         park_token_as("default", token, chat, is_group).await
     }
 
@@ -8318,11 +8306,12 @@ mod tests {
         token: &str,
         chat: &str,
         is_group: bool,
-    ) -> tokio::sync::oneshot::Receiver<ChannelApprovalResponse> {
+    ) -> tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult> {
         let (responder, rx) = tokio::sync::oneshot::channel();
         PENDING_APPROVALS.lock().await.insert(
             token.to_string(),
             PendingApproval {
+                audit: None,
                 registration_id: uuid::Uuid::new_v4(),
                 responder,
                 binding: ApprovalBinding {
@@ -8371,6 +8360,7 @@ mod tests {
         PENDING_APPROVALS.lock().await.insert(
             sentinel.to_string(),
             PendingApproval {
+                audit: None,
                 registration_id: sentinel_id,
                 responder,
                 binding: ApprovalBinding {
@@ -8712,12 +8702,16 @@ mod tests {
             }),
         );
 
-        WhatsAppWebChannel::handle_inbound_message_event(&reply_event, &client, &context).await;
+        WhatsAppWebChannel::handle_inbound_message_event(&reply_event, &client, &context)
+            .await
+            .unwrap();
 
         let decision = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
             .await
             .expect("the interception must resolve the pending approval")
-            .expect("the approval sender must still be live");
+            .expect("the approval sender must still be live")
+            .expect("reply capture")
+            .response;
         assert_eq!(
             decision,
             ChannelApprovalResponse::Approve,
@@ -8876,7 +8870,8 @@ mod tests {
                     }),
                 );
                 WhatsAppWebChannel::handle_inbound_message_event(&reply_event, &client, &context)
-                    .await;
+                    .await
+                    .expect("inbound capture");
                 token
             };
 
@@ -8964,6 +8959,7 @@ mod tests {
                 PENDING_APPROVALS.lock().await.insert(
                     token.clone(),
                     PendingApproval {
+                        audit: None,
                         registration_id: reuser_id,
                         responder,
                         binding: ApprovalBinding {
@@ -9049,11 +9045,20 @@ mod tests {
         let out = resolve_approval_reply(
             "aaa012",
             ChannelApprovalResponse::Approve,
-            "alias-a",
-            "1@s.whatsapp.net",
-            true,
+            &ApprovalReplyContext {
+                alias: "alias-a",
+                chat: "1@s.whatsapp.net",
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &Vec::new,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(out, Err(ApprovalRefusal::ReceiverGone));
         assert!(!PENDING_APPROVALS.lock().await.contains_key("aaa012"));
     }
@@ -9067,6 +9072,7 @@ mod tests {
         PENDING_APPROVALS.lock().await.insert(
             "aaa013".to_string(),
             PendingApproval {
+                audit: None,
                 registration_id: current_registration_id,
                 responder,
                 binding: ApprovalBinding {
@@ -9102,39 +9108,50 @@ mod tests {
         let resolver = move || live_groups.read().clone();
 
         *allowed_groups.write() = vec!["other@g.us".to_string()];
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa011",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(refused, Err(ApprovalRefusal::GroupNoLongerAllowed));
         assert!(receiver.try_recv().is_err());
         assert!(PENDING_APPROVALS.lock().await.contains_key("aaa011"));
 
         allowed_groups.write().push(GROUP.to_string());
-        let accepted = resolve_approval_reply_with_group_admission(
+        let accepted = resolve_approval_reply(
             "aaa011",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(accepted, Ok(()));
-        assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            receiver.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     /// Emptying `allowed_groups` entirely is a revocation too, not a reset to
@@ -9150,39 +9167,50 @@ mod tests {
         let resolver = move || live_groups.read().clone();
 
         allowed_groups.write().clear();
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa014",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(refused, Err(ApprovalRefusal::GroupNoLongerAllowed));
         assert!(receiver.try_recv().is_err());
 
         // CONTROL: the same cleared list under `all` still admits, so the refusal
         // above is the policy deciding rather than the clear() alone.
-        let accepted = resolve_approval_reply_with_group_admission(
+        let accepted = resolve_approval_reply(
             "aaa014",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            &zeroclaw_config::schema::WhatsAppChatPolicy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(accepted, Ok(()));
-        assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            receiver.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     /// An approval reply executes a pending tool, so it has to clear the same
@@ -9202,19 +9230,23 @@ mod tests {
 
         // The list MATCHES this group, so the identity gate admits and only the
         // chat-type policy can refuse.
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa015",
             ChannelApprovalResponse::Approve,
-            "default",
-            GROUP,
-            true,
-            true,
-            &resolver,
-            &Policy::Ignore,
-            &Policy::All,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: GROUP,
+                responder: "fixture_operator",
+                is_group: true,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::Ignore,
+                dm_policy: &Policy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             refused,
             Err(ApprovalRefusal::GroupNoLongerAllowed),
@@ -9227,25 +9259,32 @@ mod tests {
         // groups must still resolve, so the refusal above is policy selection
         // rather than a gate that now rejects every group approval.
         for policy in [Policy::Allowlist, Policy::All] {
-            let accepted = resolve_approval_reply_with_group_admission(
+            let accepted = resolve_approval_reply(
                 "aaa015",
                 ChannelApprovalResponse::Approve,
-                "default",
-                GROUP,
-                true,
-                true,
-                &resolver,
-                &policy,
-                &Policy::All,
-                SelfChatVerdict::NotSelfChat,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: GROUP,
+                    responder: "fixture_operator",
+                    is_group: true,
+                    responder_allowed: &|| true,
+                    allowed_groups: &resolver,
+                    group_policy: &policy,
+                    dm_policy: &Policy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat,
+                },
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
                 accepted,
                 Ok(()),
                 "{policy:?} answers groups and must resolve"
             );
-            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+            assert_eq!(
+                receiver.await.unwrap().unwrap().response,
+                ChannelApprovalResponse::Approve
+            );
             receiver = park_token("aaa015", GROUP, true).await;
         }
         PENDING_APPROVALS.lock().await.remove("aaa015");
@@ -9262,19 +9301,23 @@ mod tests {
         let mut receiver = park_token("aaa016", DM, false).await;
         let resolver = || Vec::new();
 
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa016",
             ChannelApprovalResponse::Approve,
-            "default",
-            DM,
-            false,
-            true,
-            &resolver,
-            &Policy::All,
-            &Policy::Ignore,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: DM,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::All,
+                dm_policy: &Policy::Ignore,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             refused,
             Err(ApprovalRefusal::DmNoLongerAllowed),
@@ -9287,21 +9330,28 @@ mod tests {
         // must still resolve, so the refusal above is policy selection rather
         // than a gate that now rejects every DM approval.
         for policy in [Policy::Allowlist, Policy::All] {
-            let accepted = resolve_approval_reply_with_group_admission(
+            let accepted = resolve_approval_reply(
                 "aaa016",
                 ChannelApprovalResponse::Approve,
-                "default",
-                DM,
-                false,
-                true,
-                &resolver,
-                &Policy::All,
-                &policy,
-                SelfChatVerdict::NotSelfChat,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: DM,
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &resolver,
+                    group_policy: &Policy::All,
+                    dm_policy: &policy,
+                    self_chat: SelfChatVerdict::NotSelfChat,
+                },
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(accepted, Ok(()), "{policy:?} answers DMs and must resolve");
-            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+            assert_eq!(
+                receiver.await.unwrap().unwrap().response,
+                ChannelApprovalResponse::Approve
+            );
             receiver = park_token("aaa016", DM, false).await;
         }
         PENDING_APPROVALS.lock().await.remove("aaa016");
@@ -9323,61 +9373,76 @@ mod tests {
         // `dm_policy = ignore` throughout: the ONLY difference between the two
         // calls below is the self-chat verdict, so it is the exception being
         // exercised rather than a permissive policy.
-        let accepted = resolve_approval_reply_with_group_admission(
+        let accepted = resolve_approval_reply(
             "aaa017",
             ChannelApprovalResponse::Approve,
-            "default",
-            SELF,
-            false,
-            true,
-            &resolver,
-            &Policy::All,
-            &Policy::Ignore,
-            SelfChatVerdict::Admitted,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: SELF,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::All,
+                dm_policy: &Policy::Ignore,
+                self_chat: SelfChatVerdict::Admitted,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             accepted,
             Ok(()),
             "an enabled personal self-chat must resolve its own approval"
         );
-        assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            receiver.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
 
         // CONTROL: the identical call, same policy, differing only in the
         // verdict, must still refuse. Without this the acceptance above would
         // also pass a gate that admitted every DM.
         let mut receiver = park_token("aaa017", SELF, false).await;
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa017",
             ChannelApprovalResponse::Approve,
-            "default",
-            SELF,
-            false,
-            true,
-            &resolver,
-            &Policy::All,
-            &Policy::Ignore,
-            SelfChatVerdict::NotSelfChat,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: SELF,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::All,
+                dm_policy: &Policy::Ignore,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(refused, Err(ApprovalRefusal::DmNoLongerAllowed));
         assert!(receiver.try_recv().is_err());
 
         // And a self-chat the operator has switched OFF is dropped by the
         // conversation path, so a reply in it must not resolve either.
-        let refused = resolve_approval_reply_with_group_admission(
+        let refused = resolve_approval_reply(
             "aaa017",
             ChannelApprovalResponse::Approve,
-            "default",
-            SELF,
-            false,
-            true,
-            &resolver,
-            &Policy::All,
-            &Policy::All,
-            SelfChatVerdict::Disabled,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: SELF,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &resolver,
+                group_policy: &Policy::All,
+                dm_policy: &Policy::All,
+                self_chat: SelfChatVerdict::Disabled,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             refused,
             Err(ApprovalRefusal::DmNoLongerAllowed),
@@ -9523,12 +9588,15 @@ mod tests {
             &client,
             &context,
         )
-        .await;
+        .await
+        .expect("inbound capture");
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+            .await
+            .expect("the self-chat approval must resolve, not time out")
+            .expect("the responder must still be open")
+            .expect("the approval reply must be captured");
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
-                .await
-                .expect("the self-chat approval must resolve, not time out")
-                .expect("the responder must still be open"),
+            response.response,
             ChannelApprovalResponse::Approve,
             "an enabled personal self-chat must resolve its own approval"
         );
@@ -9545,7 +9613,8 @@ mod tests {
             &client,
             &context,
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             receiver.try_recv().is_err(),
             "self_chat_mode=false is ignored by the channel, so the reply must not resolve"
@@ -9576,11 +9645,20 @@ mod tests {
         let out = resolve_approval_reply(
             "aaa010",
             ChannelApprovalResponse::Approve,
-            "alias-b",
-            SHARED_GROUP,
-            true,
+            &ApprovalReplyContext {
+                alias: "alias-b",
+                chat: SHARED_GROUP,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &Vec::new,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             out,
             Err(ApprovalRefusal::ForeignAlias),
@@ -9597,11 +9675,20 @@ mod tests {
         let out = resolve_approval_reply(
             "aaa010",
             ChannelApprovalResponse::Approve,
-            "alias-a",
-            SHARED_GROUP,
-            true,
+            &ApprovalReplyContext {
+                alias: "alias-a",
+                chat: SHARED_GROUP,
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &Vec::new,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
             out,
             Ok(()),
@@ -9617,13 +9704,25 @@ mod tests {
         let out = resolve_approval_reply(
             "aaa001",
             ChannelApprovalResponse::Approve,
-            "default",
-            "1234@s.whatsapp.net",
-            true,
+            &ApprovalReplyContext {
+                alias: "default",
+                chat: "1234@s.whatsapp.net",
+                responder: "fixture_operator",
+                is_group: false,
+                responder_allowed: &|| true,
+                allowed_groups: &Vec::new,
+                group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                self_chat: SelfChatVerdict::NotSelfChat,
+            },
         )
-        .await;
+        .await
+        .unwrap();
         assert!(out.is_ok());
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[tokio::test]
@@ -9634,14 +9733,26 @@ mod tests {
             resolve_approval_reply(
                 "aaa002",
                 ChannelApprovalResponse::Deny,
-                "default",
-                "1234@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "1234@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
             .await
+            .unwrap()
             .is_ok()
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Deny);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Deny
+        );
     }
 
     #[tokio::test]
@@ -9652,14 +9763,26 @@ mod tests {
             resolve_approval_reply(
                 "aaa003",
                 ChannelApprovalResponse::AlwaysApprove,
-                "default",
-                "1234@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "1234@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
             .await
+            .unwrap()
             .is_ok()
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
     }
 
     /// A reply carrying a VALID token, from the right chat, but from a number
@@ -9673,11 +9796,20 @@ mod tests {
             resolve_approval_reply(
                 "aaa004",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "999@g.us",
-                false,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "999@g.us",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| false,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
-            .await,
+            .await
+            .unwrap(),
             Err(ApprovalRefusal::UnauthorizedResponder)
         );
         // Nothing was decided.
@@ -9688,14 +9820,26 @@ mod tests {
             resolve_approval_reply(
                 "aaa004",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "999@g.us",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "999@g.us",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
             .await
+            .unwrap()
             .is_ok()
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     /// A valid token replayed from a DIFFERENT chat is not this request's
@@ -9708,11 +9852,20 @@ mod tests {
             resolve_approval_reply(
                 "aaa005",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "222@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "222@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
-            .await,
+            .await
+            .unwrap(),
             Err(ApprovalRefusal::ForeignChat)
         );
         assert!(rx.try_recv().is_err());
@@ -9726,11 +9879,20 @@ mod tests {
             resolve_approval_reply(
                 "zzz999",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "1@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "1@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
-            .await,
+            .await
+            .unwrap(),
             Err(ApprovalRefusal::UnknownToken)
         );
     }
@@ -10038,13 +10200,18 @@ mod tests {
         };
 
         let decision = channel
-            .request_approval("1@s.whatsapp.net", &request)
+            .request_approval_attributed("1@s.whatsapp.net", &request)
             .await
-            .expect("a timeout must resolve to a decision, not an error");
+            .expect("a timeout must resolve to a decision, not an error")
+            .expect("the channel supports approval prompts");
         assert_eq!(
-            decision,
-            Some(ChannelApprovalResponse::Deny),
+            decision.response,
+            ChannelApprovalResponse::Deny,
             "a request nobody answered must deny, never approve"
+        );
+        assert_eq!(
+            decision.source,
+            zeroclaw_api::channel::ApprovalSource::TimedOut
         );
 
         let token = seen_token
@@ -10057,6 +10224,81 @@ mod tests {
             "the timeout arm must remove its own token, or a late reply can \
              resolve a request whose receiver is already gone"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn dropped_approval_sender_is_unreachable_and_preserves_replacement() {
+        for replace in [false, true] {
+            let seen_token = Arc::new(Mutex::new(None::<String>));
+            let recorded_token = Arc::clone(&seen_token);
+            let replacement_id = uuid::Uuid::new_v4();
+            let (replacement_sender, _replacement_receiver) =
+                tokio::sync::oneshot::channel::<zeroclaw_api::channel::ApprovalReplyResult>();
+            let replacement_sender = Arc::new(Mutex::new(Some(replacement_sender)));
+            let channel = WhatsAppWebChannel::new(
+                &zeroclaw_config::schema::WhatsAppConfig::default(),
+                "approval-unreachable-test",
+                Arc::new(Vec::new),
+                Arc::new(Vec::new),
+            )
+            .with_approval_send_hook(Arc::new(move |message: SendMessage| {
+                let recorded_token = Arc::clone(&recorded_token);
+                let replacement_sender = Arc::clone(&replacement_sender);
+                Box::pin(async move {
+                    let token = message
+                        .content
+                        .split_once('[')
+                        .and_then(|(_, rest)| rest.split_once(']'))
+                        .map(|(token, _)| token.to_string())
+                        .expect("the approval prompt carries its registered token");
+                    *recorded_token.lock() = Some(token.clone());
+                    let mut pending = PENDING_APPROVALS.lock().await;
+                    let original = pending.remove(&token).expect("request was registered");
+                    let binding = original.binding.clone();
+                    drop(original);
+                    if replace {
+                        pending.insert(
+                            token,
+                            PendingApproval {
+                                registration_id: replacement_id,
+                                responder: replacement_sender.lock().take().unwrap(),
+                                binding,
+                                audit: None,
+                            },
+                        );
+                    }
+                    Ok(())
+                })
+            }));
+            let request = ChannelApprovalRequest {
+                tool_name: "shell".into(),
+                arguments_summary: "echo unreachable".into(),
+                raw_arguments: None,
+                position: None,
+            };
+            let decision = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                channel.request_approval_attributed("1@s.whatsapp.net", &request),
+            )
+            .await
+            .expect("a closed sender must resolve before the approval deadline")
+            .unwrap()
+            .expect("the channel supports approval prompts");
+            assert_eq!(decision.response, ChannelApprovalResponse::Deny);
+            assert_eq!(
+                decision.source,
+                zeroclaw_api::channel::ApprovalSource::Unreachable
+            );
+            let token = seen_token.lock().clone().expect("the prompt was sent");
+            let mut pending = PENDING_APPROVALS.lock().await;
+            if replace {
+                assert_eq!(pending.get(&token).unwrap().registration_id, replacement_id);
+                pending.remove(&token);
+            } else {
+                assert!(!pending.contains_key(&token));
+            }
+        }
     }
 
     /// A POSITIVE `approval_timeout_secs` is waited out in full, then denies.
@@ -10174,11 +10416,20 @@ mod tests {
             resolve_approval_reply(
                 "aaa006",
                 ChannelApprovalResponse::Approve,
-                "default",
-                "1@s.whatsapp.net",
-                true,
+                &ApprovalReplyContext {
+                    alias: "default",
+                    chat: "1@s.whatsapp.net",
+                    responder: "fixture_operator",
+                    is_group: false,
+                    responder_allowed: &|| true,
+                    allowed_groups: &Vec::new,
+                    group_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    dm_policy: &zeroclaw_config::schema::WhatsAppChatPolicy::All,
+                    self_chat: SelfChatVerdict::NotSelfChat
+                }
             )
-            .await,
+            .await
+            .unwrap(),
             Err(ApprovalRefusal::UnknownToken)
         );
     }

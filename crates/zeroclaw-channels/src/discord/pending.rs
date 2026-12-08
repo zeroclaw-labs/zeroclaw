@@ -23,6 +23,7 @@ pub(crate) enum ComponentIntent {
     },
     Approval {
         token: String,
+        registration_id: uuid::Uuid,
         decision: super::approval::ApprovalDecision,
     },
 }

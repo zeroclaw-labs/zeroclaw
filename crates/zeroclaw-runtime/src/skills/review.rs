@@ -49,9 +49,9 @@ pub async fn maybe_run_skill_review(
     // makes itself (the vision route for an image in the history) must ask
     // the same source.
     capability_binding: Option<&crate::composition::BoundCapabilities>,
-) {
+) -> anyhow::Result<String> {
     if !config.enabled {
-        return;
+        return Ok(String::new());
     }
     if SKILL_REVIEW_ACTIVE.try_with(|()| ()).is_ok() {
         ::zeroclaw_log::record!(
@@ -59,7 +59,7 @@ pub async fn maybe_run_skill_review(
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             "Skill review: recursion guard tripped, skipping nested review"
         );
-        return;
+        return Ok(String::new());
     }
     if !should_trigger(&history, config.nudge_interval_iterations) {
         ::zeroclaw_log::record!(
@@ -72,7 +72,7 @@ pub async fn maybe_run_skill_review(
             ),
             "Skill review: iteration budget not reached, skipping"
         );
-        return;
+        return Ok(String::new());
     }
 
     let review_tools = build_review_tools(workspace_dir.clone(), config.clone(), allow_scripts);
@@ -115,7 +115,8 @@ pub async fn maybe_run_skill_review(
     review_history.push(ChatMessage::user(&review_input));
 
     let receipts: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let turn_id = uuid::Uuid::new_v4().to_string();
+    let turn_id = zeroclaw_api::session_events::capture::current_engine_turn_id()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // The review fork owns a fresh transcript: no prior trim ran, so no
     // crumb exists and none can outlive this scoped loop.
     let mut fork_crumb_present = false;
@@ -221,6 +222,34 @@ pub async fn maybe_run_skill_review(
         })
         .await;
 
+    if let Some(capture) = zeroclaw_api::session_events::capture::current_provider_admission() {
+        use zeroclaw_api::session_events::capture::{ContextSnapshot, ContextTransformIntent};
+        let transform = capture
+            .begin_context_transform(ContextTransformIntent {
+                reason_key: "skill_review_context".into(),
+                algorithm_version: "skill-review/v1".into(),
+                budget: 0,
+            })
+            .await?
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
+                    "native_skill_review_context_capture_missing"
+                );
+                anyhow::Error::msg("native skill review context capture missing")
+            })?;
+        transform
+            .complete_snapshot(ContextSnapshot {
+                messages: review_history
+                    .into_iter()
+                    .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
+                    .collect(),
+                history_has_trim_breadcrumb: Some(fork_crumb_present),
+            })
+            .await?;
+    }
+
     match result {
         Ok(final_text) => {
             let summary = summarize_actions(&receipts, &fork_messages, &final_text);
@@ -233,8 +262,12 @@ pub async fn maybe_run_skill_review(
                     )
                 );
             }
+            Ok(final_text)
         }
         Err(e) => {
+            if zeroclaw_api::session_events::capture::current_provider_admission().is_some() {
+                return Err(e);
+            }
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -242,6 +275,7 @@ pub async fn maybe_run_skill_review(
                     .with_attrs(::serde_json::json!({"error": format!("{e}")})),
                 "Skill review fork failed"
             );
+            Ok(String::new())
         }
     }
 }
@@ -272,29 +306,19 @@ fn build_review_input(failed_slugs: &[String]) -> String {
 }
 
 /// `nudge_interval_iterations == 0` disables iteration-based triggering.
-/// Otherwise, count completed tool rounds in history and fire once the
+/// Otherwise, count completed tool calls in history and fire once the
 /// threshold is crossed.
-fn should_trigger(history: &[ChatMessage], threshold: u32) -> bool {
+pub(crate) fn should_trigger(history: &[ChatMessage], threshold: u32) -> bool {
     if threshold == 0 {
         return false;
     }
     count_tool_iterations(history) >= threshold as usize
 }
 
-/// Native tool delivery stores one `role == "tool"` message per completed
-/// call. Prompt-mode providers (XML `<tool_call>` text instead of native tool calls)
-/// have no tool role: a whole round comes back as one `user` message that
-/// starts with the `[Tool results]` carrier prefix. Count those too, or the
-/// review never fires for providers without native tool calling.
+/// Canonical history stores a tool message per completed call for every provider.
+/// Prompt-mode delivery is rendered only at the provider boundary.
 fn count_tool_iterations(history: &[ChatMessage]) -> usize {
-    history
-        .iter()
-        .filter(|m| {
-            m.role == "tool"
-                || (m.role == "user"
-                    && zeroclaw_api::tool_carrier::is_prompt_tool_carrier(&m.content))
-        })
-        .count()
+    history.iter().filter(|m| m.role == "tool").count()
 }
 
 fn summarize_actions(
@@ -367,8 +391,12 @@ mod tests {
 
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
+            timestamp: None,
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
             role: role.into(),
-            content: content.into(),
+            ..ChatMessage::user(content)
         }
     }
 
@@ -386,38 +414,16 @@ mod tests {
     }
 
     #[test]
-    fn count_tool_iterations_counts_prompt_mode_tool_result_carriers() {
-        let history = vec![
-            msg("system", "..."),
-            msg("user", "go"),
-            msg("assistant", "<tool_call>{}</tool_call>"),
-            msg(
-                "user",
-                "[Tool results]\n[Tool attachments: 0]\n<tool_result>a</tool_result>",
-            ),
-            msg("assistant", "<tool_call>{}</tool_call>"),
-            msg(
-                "user",
-                "[Tool results]\n[Tool attachments: 0]\n<tool_result>b</tool_result>",
-            ),
-            msg("user", "a plain follow-up question"),
-        ];
-        assert_eq!(count_tool_iterations(&history), 2);
-        assert!(should_trigger(&history, 2));
-        assert!(!should_trigger(&history, 3));
-    }
-
-    #[test]
-    fn count_ignores_assistant_messages_that_start_with_carrier_prefix() {
+    fn count_ignores_literal_carrier_text() {
         let history = vec![
             msg("assistant", "[Tool results]\nquoted by the model"),
             msg("user", "[Tool results]\nreal round"),
         ];
-        assert_eq!(count_tool_iterations(&history), 1);
+        assert_eq!(count_tool_iterations(&history), 0);
     }
 
     #[test]
-    fn count_mixes_native_and_prompt_mode_rounds() {
+    fn count_uses_tool_identity_without_inferencing_body_text() {
         let history = vec![
             msg("tool", "native result"),
             msg("assistant", "<tool_call>{}</tool_call>"),
@@ -425,9 +431,9 @@ mod tests {
             msg("tool", "native result"),
             msg("user", "plain user text"),
         ];
-        assert_eq!(count_tool_iterations(&history), 3);
-        assert!(should_trigger(&history, 3));
-        assert!(!should_trigger(&history, 4));
+        assert_eq!(count_tool_iterations(&history), 2);
+        assert!(should_trigger(&history, 2));
+        assert!(!should_trigger(&history, 3));
     }
 
     #[test]
@@ -576,6 +582,7 @@ mod tests {
             Ok(zeroclaw_providers::ChatResponse {
                 text: Some("Nothing to save.".into()),
                 tool_calls: Vec::new(),
+                output_blocks: Vec::new(),
                 usage: None,
                 reasoning_content: None,
             })
@@ -633,7 +640,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .expect("skill review fixture should complete");
         provider.temperatures.lock().unwrap().clone()
     }
 

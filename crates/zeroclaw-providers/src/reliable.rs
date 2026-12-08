@@ -1045,28 +1045,9 @@ fn compact_error_detail(err: &anyhow::Error) -> String {
         .join(" ")
 }
 
-/// Sanitized HTTP failure retained across provider wrappers so runtime policy
-/// can act on the status code without parsing provider prose.
-#[derive(Debug, thiserror::Error)]
-#[error("{message}")]
-pub struct ProviderHttpError {
-    status: u16,
-    message: String,
-}
-
-impl ProviderHttpError {
-    pub(crate) fn new(status: reqwest::StatusCode, message: impl Into<String>) -> Self {
-        Self {
-            status: status.as_u16(),
-            message: message.into(),
-        }
-    }
-
-    #[must_use]
-    pub fn status(&self) -> u16 {
-        self.status
-    }
-}
+/// Existing public path for the common classified HTTP failure. Runtime policy
+/// and dispatch capture downcast the same value, without another message wrapper.
+pub use crate::dispatch::ProviderHttpFailure as ProviderHttpError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderErrorDiagnostic {
@@ -1582,9 +1563,7 @@ fn provider_exhausted_attrs(
 }
 
 fn is_context_turn_boundary(message: &ChatMessage) -> bool {
-    message.role == "user"
-        && !zeroclaw_api::tool_carrier::is_tool_result_carrier(&message.role, &message.content)
-        && !message.is_pruned_context_separator()
+    message.role == "user" && !message.is_pruned_context_separator()
 }
 
 fn context_truncation_limit(messages: &[ChatMessage]) -> &'static str {
@@ -2494,6 +2473,14 @@ impl ReliableModelProvider {
 
 #[async_trait]
 impl ModelProvider for ReliableModelProvider {
+    fn dispatch_reference(&self) -> &str {
+        &self.alias
+    }
+
+    fn is_dispatch_composite(&self) -> bool {
+        true
+    }
+
     fn has_stable_request_identity(&self, model: &str) -> bool {
         if self.model_providers.len() != 1
             || self
@@ -2679,6 +2666,10 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                                return Err(e);
+                            }
+
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
@@ -2985,6 +2976,10 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                                return Err(e);
+                            }
+
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
@@ -3183,13 +3178,16 @@ impl ModelProvider for ReliableModelProvider {
     }
 
     fn supports_single_tool_rounds(&self, model: &str) -> bool {
-        !self.model_providers.is_empty()
+        self.eligible_provider_count() > 0
             && self.model_chain(model).iter().all(|model| {
-                self.model_providers.iter().all(|entry| {
-                    entry
-                        .provider()
-                        .supports_single_tool_rounds(entry.served_model(model))
-                })
+                self.model_providers
+                    .iter()
+                    .filter(|entry| Self::provider_allowed_for_turn(entry))
+                    .all(|entry| {
+                        entry
+                            .provider()
+                            .supports_single_tool_rounds(entry.served_model(model))
+                    })
             })
     }
 
@@ -3445,6 +3443,10 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                                return Err(e);
+                            }
+
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
@@ -3831,6 +3833,10 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                                return Err(e);
+                            }
+
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
@@ -4377,6 +4383,82 @@ mod tests {
     use futures_util::StreamExt;
     use std::sync::Arc;
     use zeroclaw_api::tool::ToolSpec;
+
+    #[tokio::test]
+    async fn capture_stop_prevents_retry_and_fallback_on_every_buffered_entrypoint() {
+        struct CaptureStopProvider(Arc<AtomicUsize>);
+
+        impl zeroclaw_api::attribution::Attributable for CaptureStopProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::System
+            }
+
+            fn alias(&self) -> &str {
+                "capture-stop-fixture"
+            }
+        }
+
+        #[async_trait]
+        impl ModelProvider for CaptureStopProvider {
+            async fn chat_with_system(
+                &self,
+                _system: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(zeroclaw_api::session_events::capture::capture_stopped(
+                    anyhow::Error::msg("429 transient fixture beneath an execution fence"),
+                ))
+            }
+        }
+
+        for entrypoint in 0..4 {
+            let primary_calls = Arc::new(AtomicUsize::new(0));
+            let fallback_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "fixture",
+                vec![
+                    (
+                        "primary".into(),
+                        Box::new(CaptureStopProvider(primary_calls.clone())),
+                    ),
+                    (
+                        "fallback".into(),
+                        Box::new(CaptureStopProvider(fallback_calls.clone())),
+                    ),
+                ],
+                2,
+                1,
+            );
+            let messages = [ChatMessage::user("fixture")];
+            let result = match entrypoint {
+                0 => provider
+                    .chat_with_system(None, "fixture", "model", None)
+                    .await
+                    .map(|_| ()),
+                1 => provider
+                    .chat_with_history(&messages, "model", None)
+                    .await
+                    .map(|_| ()),
+                2 => provider
+                    .chat_with_tools(&messages, &[], "model", None)
+                    .await
+                    .map(|_| ()),
+                _ => provider
+                    .chat(ChatRequest::new(&messages), "model", None)
+                    .await
+                    .map(|_| ()),
+            };
+            let error = result.expect_err("capture fence must propagate");
+            assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                &error
+            ));
+            assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        }
+    }
 
     struct PolicyProbeProvider {
         fail: bool,
@@ -4957,6 +5039,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(self.serve(model)),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -5818,6 +5901,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: (attempt > 0).then(|| "recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -5839,6 +5923,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: (attempt > 0).then(|| "recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -5886,6 +5971,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -5907,6 +5993,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -9854,6 +9941,7 @@ mod tests {
                 anyhow::bail!(self.error);
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(self.response_text.to_string()),
                 tool_calls: self.tool_calls.clone(),
                 usage: None,
@@ -10188,6 +10276,7 @@ mod tests {
                 anyhow::bail!("500 model {} unavailable", model);
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(self.response_text.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -10433,33 +10522,28 @@ mod tests {
     }
 
     fn native_tool_call(ids: &[&str]) -> ChatMessage {
-        let tool_calls = ids
-            .iter()
-            .map(|id| {
-                serde_json::json!({
-                    "id": id,
-                    "name": "shell",
-                    "arguments": "{}",
+        ChatMessage::assistant_tool_calls(
+            "",
+            ids.iter()
+                .map(|id| crate::ToolCall {
+                    id: (*id).into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
                 })
-            })
-            .collect::<Vec<_>>();
-        ChatMessage::assistant(
-            serde_json::json!({
-                "content": "",
-                "tool_calls": tool_calls,
-            })
-            .to_string(),
+                .collect(),
+            None,
         )
     }
 
     fn native_tool_result(id: &str) -> ChatMessage {
-        ChatMessage::tool(
-            serde_json::json!({
-                "tool_call_id": id,
-                "content": format!("result for {id}"),
-            })
-            .to_string(),
-        )
+        ChatMessage::tool_result(crate::ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "shell".into(),
+            success: Some(true),
+            content: format!("result for {id}"),
+            attachments: Vec::new(),
+        })
     }
 
     fn context_overflow_native_tool_history() -> Vec<ChatMessage> {
@@ -10543,7 +10627,13 @@ mod tests {
             ChatMessage::assistant("old response"),
             ChatMessage::user("run a prompt tool"),
             ChatMessage::assistant("<tool_call>...</tool_call>"),
-            ChatMessage::user("[Tool results]\n<tool_result>ok</tool_result>"),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: ("call-a").to_string(),
+                tool_name: ("shell").to_string(),
+                content: ("ok").to_string(),
+                success: None,
+                attachments: Vec::new(),
+            }),
             ChatMessage::assistant("tool summary"),
             ChatMessage::user("current question"),
         ];
@@ -10589,6 +10679,7 @@ mod tests {
                 anyhow::bail!("maximum context length exceeded");
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -10702,6 +10793,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             self.record_attempt(messages.len())?;
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("recovered after truncation".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -10717,6 +10809,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             self.record_attempt(request.messages.len())?;
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("recovered after truncation".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -11472,6 +11565,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             self.chat_calls.fetch_add(1, Ordering::SeqCst);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("must not replay".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -11540,6 +11634,7 @@ mod tests {
                 anyhow::bail!("ModelProvider error: overloaded_error: Overloaded");
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("must not replay".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -11612,6 +11707,7 @@ mod tests {
                 anyhow::bail!("ModelProvider error: overloaded_error: Overloaded");
             }
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("recovered after overload".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -11660,6 +11756,7 @@ mod tests {
         ) -> anyhow::Result<ChatResponse> {
             self.chat_calls.fetch_add(1, Ordering::SeqCst);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("must not replay".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -11718,12 +11815,14 @@ mod tests {
             self.chat_calls.fetch_add(1, Ordering::SeqCst);
             match self.chat_result {
                 SemanticRecoveryChatResult::Success => Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("recovered".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
                 }),
                 SemanticRecoveryChatResult::Empty => Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: None,
                     tool_calls: Vec::new(),
                     usage: None,
@@ -14227,6 +14326,7 @@ mod tests {
         struct CapabilityMock {
             vision: bool,
             native_tools: bool,
+            single_tool_rounds: bool,
             streaming: bool,
             streaming_tool_events: bool,
         }
@@ -14249,6 +14349,10 @@ mod tests {
 
             fn supports_native_tools(&self) -> bool {
                 self.native_tools
+            }
+
+            fn supports_single_tool_rounds(&self, _model: &str) -> bool {
+                self.single_tool_rounds
             }
 
             fn supports_streaming(&self) -> bool {
@@ -14282,6 +14386,7 @@ mod tests {
                     Box::new(CapabilityMock {
                         vision: true,
                         native_tools: true,
+                        single_tool_rounds: true,
                         streaming: false,
                         streaming_tool_events: false,
                     }) as Box<dyn ModelProvider>,
@@ -14291,6 +14396,7 @@ mod tests {
                     Box::new(CapabilityMock {
                         vision: false,
                         native_tools: false,
+                        single_tool_rounds: false,
                         streaming: true,
                         streaming_tool_events: true,
                     }) as Box<dyn ModelProvider>,
@@ -14304,11 +14410,17 @@ mod tests {
         scope_provider_attempt_allowlist(Some(allowed), async {
             assert!(provider.supports_vision());
             assert!(provider.supports_native_tools());
+            assert!(provider.supports_single_tool_rounds("model"));
             assert!(!provider.supports_streaming());
             assert!(!provider.supports_streaming_tool_events());
             assert!(provider.capabilities_for_model("model").vision);
             assert!(provider.capabilities_for_model("model").native_tool_calling);
             assert_eq!(provider.vision_limited_by("model"), None);
+        })
+        .await;
+        assert!(!provider.supports_single_tool_rounds("model"));
+        scope_provider_attempt_allowlist(Some(Arc::new(HashSet::new())), async {
+            assert!(!provider.supports_single_tool_rounds("model"));
         })
         .await;
     }

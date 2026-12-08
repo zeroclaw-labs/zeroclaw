@@ -531,28 +531,16 @@ enum LarkOutgoingMediaKind {
     File { file_type: &'static str },
 }
 
-impl LarkOutgoingMediaKind {
-    fn from_marker_kind(kind: &str) -> Option<Self> {
-        match kind.trim().to_ascii_uppercase().as_str() {
-            "IMAGE" | "PHOTO" => Some(Self::Image),
-            "DOCUMENT" | "FILE" => Some(Self::File {
-                file_type: "stream",
-            }),
-            "VIDEO" => Some(Self::File { file_type: "mp4" }),
-            "AUDIO" | "VOICE" => Some(Self::File { file_type: "opus" }),
-            _ => None,
-        }
-    }
-}
+impl LarkOutgoingMediaKind {}
 
 #[derive(Debug, Clone)]
-struct LarkOutgoingMediaMarker {
+struct LarkOutgoingAttachment {
     kind: LarkOutgoingMediaKind,
     target: String,
 }
 
 #[derive(Debug, Clone)]
-struct LarkResolvedMediaMarker {
+struct LarkResolvedAttachment {
     kind: LarkOutgoingMediaKind,
     path: PathBuf,
     file_name: String,
@@ -564,17 +552,7 @@ struct LarkPreparedMediaMessage {
     content: serde_json::Value,
 }
 
-fn lark_outgoing_media_from_marker(
-    kind: String,
-    target: String,
-) -> Option<LarkOutgoingMediaMarker> {
-    Some(LarkOutgoingMediaMarker {
-        kind: LarkOutgoingMediaKind::from_marker_kind(&kind)?,
-        target,
-    })
-}
-
-fn validate_lark_marker_target(
+fn validate_lark_attachment_target(
     target: &str,
     workspace_dir: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
@@ -650,11 +628,11 @@ fn validate_lark_marker_target(
     Ok(candidate)
 }
 
-fn resolve_lark_media_marker(
-    marker: &LarkOutgoingMediaMarker,
+fn resolve_lark_attachment(
+    marker: &LarkOutgoingAttachment,
     workspace_dir: Option<&Path>,
-) -> anyhow::Result<LarkResolvedMediaMarker> {
-    let path = validate_lark_marker_target(&marker.target, workspace_dir)?;
+) -> anyhow::Result<LarkResolvedAttachment> {
+    let path = validate_lark_attachment_target(&marker.target, workspace_dir)?;
     let metadata = std::fs::metadata(&path).map_err(|err| {
         anyhow::Error::msg(format!(
             "read Lark/Feishu marker target metadata failed: {err}"
@@ -672,14 +650,14 @@ fn resolve_lark_media_marker(
         .unwrap_or("attachment")
         .to_string();
 
-    Ok(LarkResolvedMediaMarker {
+    Ok(LarkResolvedAttachment {
         kind: marker.kind,
         path,
         file_name,
     })
 }
 
-async fn build_lark_image_upload_form(marker: &LarkResolvedMediaMarker) -> anyhow::Result<Form> {
+async fn build_lark_image_upload_form(marker: &LarkResolvedAttachment) -> anyhow::Result<Form> {
     let bytes = fs::read(&marker.path).await.map_err(|err| {
         anyhow::Error::msg(format!(
             "read Lark/Feishu image marker target failed: {err}"
@@ -692,7 +670,7 @@ async fn build_lark_image_upload_form(marker: &LarkResolvedMediaMarker) -> anyho
 }
 
 async fn build_lark_file_upload_form(
-    marker: &LarkResolvedMediaMarker,
+    marker: &LarkResolvedAttachment,
     file_type: &'static str,
 ) -> anyhow::Result<Form> {
     let bytes = fs::read(&marker.path).await.map_err(|err| {
@@ -711,7 +689,9 @@ async fn build_lark_file_upload_form(
 /// Used to (a) wake the awaiting future via `sender` and (b) re-render
 /// the card after the click so the buttons disappear.
 struct PendingApproval {
-    sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
+    registration_id: uuid::Uuid,
+    audit: Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>,
+    sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ApprovalReplyResult>,
     destination: String,
     /// `data.message_id` returned by the send-card POST. Empty string is a
     /// sentinel meaning "card was sent but message_id was missing from the
@@ -719,6 +699,12 @@ struct PendingApproval {
     message_id: String,
     tool_name: String,
     arguments_summary: String,
+}
+
+impl crate::approval::ApprovalRegistration for PendingApproval {
+    fn registration_id(&self) -> uuid::Uuid {
+        self.registration_id
+    }
 }
 
 #[derive(Clone)]
@@ -748,7 +734,7 @@ pub struct LarkChannel {
     ws_seen_ids: Arc<RwLock<HashMap<String, Instant>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
-    /// Workspace root that bounds outbound media marker reads. Resolved by
+    /// Workspace root that bounds outbound attachment reads. Resolved by
     /// the orchestrator from `Config::channel_workspace_dir("lark.<alias>")`.
     workspace_dir: Option<PathBuf>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
@@ -1022,12 +1008,23 @@ async fn handle_lark_http_event(
         .pointer("/header/event_type")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if state
+    match state
         .channel
         .handle_card_action_ingress(event_type, payload.get("event"))
         .await
     {
-        return (StatusCode::OK, "ok").into_response();
+        Ok(true) => return (StatusCode::OK, "ok").into_response(),
+        Ok(false) => {}
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(serde_json::json!({"error":format!("{error:#}")})),
+                "Lark approval capture failed"
+            );
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
 
     let messages = state.channel.parse_event_payload_async(&payload).await;
@@ -1589,7 +1586,7 @@ impl LarkChannel {
                     };
                     if self
                         .handle_card_action_ingress(&event.header.event_type, Some(&event.event))
-                        .await
+                        .await?
                     {
                         continue;
                     }
@@ -1628,6 +1625,7 @@ impl LarkChannel {
                     }
 
                     // Decode content by type (mirrors clawdbot-feishu parsing)
+                    let mut attachments = Vec::new();
                     let (text, post_mentioned_open_ids) = match lark_msg.message_type.as_str() {
                         "text" => {
                             let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
@@ -1652,11 +1650,11 @@ impl LarkChannel {
                                 Some(k) => k.to_string(),
                                 None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: image message missing image_key"); continue; }
                             };
-                            match self.download_image_as_marker(&lark_msg.message_id, &image_key).await {
+                            match self.download_image_attachment(&lark_msg.message_id, &image_key, &mut attachments).await {
                                 Some(marker) => (marker, Vec::new()),
                                 None => {
                                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"image_key": image_key})), "WS: failed to download image");
-                                    (format!("[IMAGE:{image_key} | download failed]"), Vec::new())
+                                    (format!("Image download failed: {image_key}"), Vec::new())
                                 }
                             }
                         }
@@ -1673,11 +1671,11 @@ impl LarkChannel {
                                 .and_then(|n| n.as_str())
                                 .unwrap_or("unknown_file")
                                 .to_string();
-                            match self.download_file_as_content(&lark_msg.message_id, &file_key, &file_name).await {
+                            match self.download_file_as_content(&lark_msg.message_id, &file_key, &file_name, &mut attachments).await {
                                 Some(content) => (content, Vec::new()),
                                 None => {
                                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"file_key": file_key})), "WS: failed to download file");
-                                    (format!("[ATTACHMENT:{file_name} | download failed]"), Vec::new())
+                                    (format!("Attachment download failed: {file_name}"), Vec::new())
                                 }
                             }
                         }
@@ -1702,7 +1700,7 @@ impl LarkChannel {
                     };
 
                     let text = text.trim().to_string();
-                    if text.is_empty() { continue; }
+                    if text.is_empty() && attachments.is_empty() { continue; }
 
                     // Group-chat: only respond when explicitly @-mentioned
                     let bot_open_id = self.resolved_bot_open_id();
@@ -1762,7 +1760,7 @@ impl LarkChannel {
                             .as_secs(),
                         thread_ts: None,
                         interruption_scope_id: None,
-                    attachments: vec![],
+                    attachments,
                         subject: None,
 
                         ..Default::default()};
@@ -1851,8 +1849,13 @@ impl LarkChannel {
         *cached = None;
     }
 
-    /// Download an image from the Lark API and return an `[IMAGE:data:...]` marker string.
-    async fn download_image_as_marker(&self, message_id: &str, image_key: &str) -> Option<String> {
+    /// Download an image from the Lark API and return a structured attachment.
+    async fn download_image_attachment(
+        &self,
+        message_id: &str,
+        image_key: &str,
+        attachments: &mut Vec<zeroclaw_api::media::MediaAttachment>,
+    ) -> Option<String> {
         let url = self.image_resource_url(message_id, image_key);
         let mut retried_token = false;
 
@@ -1981,7 +1984,14 @@ impl LarkChannel {
             }
 
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Some(format!("[IMAGE:data:{mime};base64,{encoded}]"));
+            attachments.push(zeroclaw_api::media::MediaAttachment {
+                reference: Some(zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: format!("data:{mime};base64,{encoded}"),
+                }),
+                ..Default::default()
+            });
+            return Some(String::new());
         }
     }
 
@@ -1992,6 +2002,7 @@ impl LarkChannel {
         message_id: &str,
         file_key: &str,
         file_name: &str,
+        attachments: &mut Vec<zeroclaw_api::media::MediaAttachment>,
     ) -> Option<String> {
         let token = match self.get_tenant_access_token().await {
             Ok(t) => t,
@@ -2054,7 +2065,7 @@ impl LarkChannel {
                 "file too large for : bytes exceeds limit"
             );
             return Some(format!(
-                "[ATTACHMENT:{file_name} | size={cl} bytes | too large to inline]"
+                "File unavailable: {file_name} ({cl} bytes, exceeds download limit)"
             ));
         }
 
@@ -2099,8 +2110,27 @@ impl LarkChannel {
             && LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str())
         {
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Some(format!("[IMAGE:data:{mime};base64,{encoded}]"));
+            attachments.push(zeroclaw_api::media::MediaAttachment {
+                reference: Some(zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: format!("data:{mime};base64,{encoded}"),
+                }),
+                ..Default::default()
+            });
+            return Some(String::new());
         }
+
+        attachments.push(zeroclaw_api::media::MediaAttachment {
+            file_name: file_name.to_string(),
+            reference: Some(zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Document,
+                target: format!(
+                    "data:{content_type};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                ),
+            }),
+            ..Default::default()
+        });
 
         // If the file looks like text, inline it
         if bytes.len() <= LARK_FILE_MAX_BYTES
@@ -2116,11 +2146,11 @@ impl LarkChannel {
             let text = String::from_utf8_lossy(&bytes);
             let truncated = lark_inline_text_file_preview(text);
             let ext = file_name.rsplit('.').next().unwrap_or("text");
-            return Some(format!("[FILE:{file_name}]\n```{ext}\n{truncated}\n```"));
+            return Some(format!("{file_name}\n```{ext}\n{truncated}\n```"));
         }
 
         Some(format!(
-            "[ATTACHMENT:{file_name} | mime={content_type} | size={} bytes]",
+            "File attached: {file_name} ({content_type}, {} bytes)",
             bytes.len()
         ))
     }
@@ -2517,7 +2547,7 @@ impl LarkChannel {
     async fn upload_lark_image(
         &self,
         token: &mut String,
-        marker: &LarkResolvedMediaMarker,
+        marker: &LarkResolvedAttachment,
     ) -> anyhow::Result<String> {
         let url = format!("{}/im/v1/images", self.api_base());
         let form = build_lark_image_upload_form(marker).await?;
@@ -2551,7 +2581,7 @@ impl LarkChannel {
     async fn upload_lark_file(
         &self,
         token: &mut String,
-        marker: &LarkResolvedMediaMarker,
+        marker: &LarkResolvedAttachment,
         file_type: &'static str,
     ) -> anyhow::Result<String> {
         let url = format!("{}/im/v1/files", self.api_base());
@@ -2583,10 +2613,10 @@ impl LarkChannel {
             .ok_or_else(|| anyhow::Error::msg("Lark/Feishu file upload returned no file_key"))
     }
 
-    async fn prepare_lark_media_marker(
+    async fn prepare_lark_attachment(
         &self,
         token: &mut String,
-        marker: &LarkResolvedMediaMarker,
+        marker: &LarkResolvedAttachment,
     ) -> anyhow::Result<LarkPreparedMediaMessage> {
         let (msg_type, content) = match marker.kind {
             LarkOutgoingMediaKind::Image => {
@@ -2688,6 +2718,7 @@ impl LarkChannel {
             .and_then(|m| m.as_str())
             .unwrap_or("");
 
+        let mut attachments = Vec::new();
         let (text, post_mentioned_open_ids): (String, Vec<String>) = match msg_type {
             "text" => {
                 let extracted = serde_json::from_str::<serde_json::Value>(content_str)
@@ -2717,7 +2748,9 @@ impl LarkChannel {
                     });
                 match image_key {
                     Some(key) => {
-                        let marker = match self.download_image_as_marker(evt_message_id, &key).await
+                        let marker = match self
+                            .download_image_attachment(evt_message_id, &key, &mut attachments)
+                            .await
                         {
                             Some(m) => m,
                             None => {
@@ -2731,7 +2764,7 @@ impl LarkChannel {
                                     .with_attrs(::serde_json::json!({"key": key})),
                                     "failed to download image"
                                 );
-                                format!("[IMAGE:{key} | download failed]")
+                                format!("Image download failed: {key}")
                             }
                         };
                         (marker, Vec::new())
@@ -2763,7 +2796,12 @@ impl LarkChannel {
                 match file_key {
                     Some(key) => {
                         let content = match self
-                            .download_file_as_content(evt_message_id, &key, &file_name)
+                            .download_file_as_content(
+                                evt_message_id,
+                                &key,
+                                &file_name,
+                                &mut attachments,
+                            )
                             .await
                         {
                             Some(c) => c,
@@ -2778,7 +2816,7 @@ impl LarkChannel {
                                     .with_attrs(::serde_json::json!({"key": key})),
                                     "failed to download file"
                                 );
-                                format!("[ATTACHMENT:{file_name} | download failed]")
+                                format!("Attachment download failed: {file_name}")
                             }
                         };
                         (content, Vec::new())
@@ -2858,7 +2896,7 @@ impl LarkChannel {
             timestamp,
             thread_ts: None,
             interruption_scope_id: None,
-            attachments: vec![],
+            attachments,
             subject: None,
 
             ..Default::default()
@@ -2886,18 +2924,37 @@ impl Channel for LarkChannel {
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let mut token = self.get_tenant_access_token().await?;
         let url = self.send_message_url(&message.recipient);
-        let (text_content, raw_markers) = super::util::parse_attachment_markers(&message.content);
-        let markers = raw_markers
-            .into_iter()
-            .filter_map(|(kind, target)| lark_outgoing_media_from_marker(kind, target))
+        let text_content = message.content.clone();
+        let markers = message
+            .attachments
+            .iter()
+            .filter_map(|attachment| {
+                let reference = attachment.reference.as_ref()?;
+                let kind = match reference.kind {
+                    zeroclaw_api::media::AttachmentKind::Image => LarkOutgoingMediaKind::Image,
+                    zeroclaw_api::media::AttachmentKind::Audio => {
+                        LarkOutgoingMediaKind::File { file_type: "opus" }
+                    }
+                    zeroclaw_api::media::AttachmentKind::Video => {
+                        LarkOutgoingMediaKind::File { file_type: "mp4" }
+                    }
+                    zeroclaw_api::media::AttachmentKind::Document => LarkOutgoingMediaKind::File {
+                        file_type: "stream",
+                    },
+                };
+                Some(LarkOutgoingAttachment {
+                    kind,
+                    target: reference.target.clone(),
+                })
+            })
             .collect::<Vec<_>>();
         let resolved_markers = markers
             .iter()
-            .map(|marker| resolve_lark_media_marker(marker, self.workspace_dir.as_deref()))
+            .map(|marker| resolve_lark_attachment(marker, self.workspace_dir.as_deref()))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut prepared_media = Vec::with_capacity(resolved_markers.len());
         for marker in &resolved_markers {
-            prepared_media.push(self.prepare_lark_media_marker(&mut token, marker).await?);
+            prepared_media.push(self.prepare_lark_attachment(&mut token, marker).await?);
         }
 
         if !text_content.is_empty() || markers.is_empty() {
@@ -3185,23 +3242,24 @@ impl Channel for LarkChannel {
             &request.arguments_summary,
             request.position_counter(),
         );
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending_approvals.lock().await.insert(
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut guard = crate::approval::PendingApprovalGuard::register(
+            Arc::clone(&self.pending_approvals),
             approval_id.clone(),
             PendingApproval {
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                registration_id: uuid::Uuid::new_v4(),
+
                 sender: tx,
                 destination: recipient.to_string(),
                 message_id: String::new(),
                 tool_name: request.tool_name.clone(),
                 arguments_summary: request.arguments_summary.clone(),
             },
-        );
-        let mut guard = crate::util::PendingApprovalGuard::new(
-            Arc::clone(&self.pending_approvals),
-            approval_id.clone(),
-        );
+        )
+        .await?;
 
-        let send_result = async {
+        let send_prompt = async {
             let token = self.get_tenant_access_token().await?;
             let url = self.send_message_url(recipient);
             let body = serde_json::json!({
@@ -3244,22 +3302,23 @@ impl Channel for LarkChannel {
                     String::new()
                 });
             anyhow::Ok(message_id)
-        }
-        .await;
-
-        match send_result {
-            Ok(message_id) => {
-                if let Some(pending) = self.pending_approvals.lock().await.get_mut(&approval_id) {
+        };
+        match zeroclaw_kernel::approval_gate::await_approval_prompt_send(send_prompt, &mut rx)
+            .await?
+        {
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Sent(message_id) => {
+                if let Some(pending) = self.pending_approvals.lock().await.get_mut(&approval_id)
+                    && pending.registration_id == guard.registration_id()
+                {
                     pending.message_id = message_id;
                 }
             }
-            Err(err) => {
-                guard.remove().await;
-                return Err(err);
+            zeroclaw_kernel::approval_gate::ApprovalPromptOutcome::Replied(reply) => {
+                return Ok(Some(reply));
             }
         }
 
-        Ok(Some(self.wait_for_decision(rx, &mut guard).await))
+        Ok(Some(self.wait_for_decision(rx, &mut guard).await?))
     }
 
     fn supports_draft_updates(&self) -> bool {
@@ -3373,20 +3432,7 @@ impl Channel for LarkChannel {
         self.last_draft_edit.lock().await.remove(message_id);
 
         let mut token = self.get_tenant_access_token().await?;
-        let (text_content, raw_markers) = super::util::parse_attachment_markers(text);
-        let markers = raw_markers
-            .into_iter()
-            .filter_map(|(kind, target)| lark_outgoing_media_from_marker(kind, target))
-            .collect::<Vec<_>>();
-        let resolved_markers = markers
-            .iter()
-            .map(|marker| resolve_lark_media_marker(marker, self.workspace_dir.as_deref()))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut prepared_media = Vec::with_capacity(resolved_markers.len());
-        for marker in &resolved_markers {
-            prepared_media.push(self.prepare_lark_media_marker(&mut token, marker).await?);
-        }
-
+        let text_content = text.to_string();
         let chunks = split_markdown_chunks(&text_content, LARK_CARD_MARKDOWN_MAX_BYTES);
         let first = chunks.first().copied().unwrap_or("");
         self.patch_card_content(message_id, first).await?;
@@ -3398,11 +3444,6 @@ impl Channel for LarkChannel {
                 self.send_json_with_token_refresh(&url, &mut token, &body, "finalize_draft chunk")
                     .await?;
             }
-        }
-
-        for media in &prepared_media {
-            self.send_lark_media_message(&mut token, recipient, media)
-                .await?;
         }
 
         Ok(())
@@ -3527,30 +3568,30 @@ impl LarkChannel {
     /// deny, so the caller does not report an operator refusal nobody made.
     async fn wait_for_decision(
         &self,
-        rx: tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ChannelApprovalResponse>,
-        guard: &mut crate::util::PendingApprovalGuard<PendingApproval>,
-    ) -> zeroclaw_api::channel::AttributedApprovalResponse {
+        rx: tokio::sync::oneshot::Receiver<zeroclaw_api::channel::ApprovalReplyResult>,
+        guard: &mut crate::approval::PendingApprovalGuard<PendingApproval>,
+    ) -> anyhow::Result<zeroclaw_api::channel::AttributedApprovalResponse> {
         use zeroclaw_api::channel::{
             ApprovalSource, AttributedApprovalResponse, ChannelApprovalResponse,
         };
         match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
             Ok(Ok(response)) => {
                 guard.disarm();
-                AttributedApprovalResponse::operator(response)
+                response
             }
             Ok(Err(_)) => {
                 guard.remove().await;
-                AttributedApprovalResponse::from_runtime(
+                Ok(AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     ApprovalSource::Unreachable,
-                )
+                ))
             }
             Err(_) => {
                 guard.remove().await;
-                AttributedApprovalResponse::from_runtime(
+                Ok(AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
                     ApprovalSource::TimedOut,
-                )
+                ))
             }
         }
     }
@@ -3714,9 +3755,9 @@ impl LarkChannel {
         &self,
         event_type: &str,
         event_payload: Option<&serde_json::Value>,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         if event_type != "card.action.trigger" {
-            return false;
+            return Ok(false);
         }
         let Some(event_payload) = event_payload else {
             ::zeroclaw_log::record!(
@@ -3725,9 +3766,12 @@ impl LarkChannel {
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure),
                 "Lark card action ingress: missing event payload"
             );
-            return true;
+            return Ok(true);
         };
         if let Err(e) = self.handle_card_action_event(event_payload).await {
+            if zeroclaw_api::session_events::capture::is_capture_stopped(&e) {
+                return Err(e);
+            }
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Dispatch)
@@ -3736,7 +3780,7 @@ impl LarkChannel {
                 "Lark card action ingress: callback rejected"
             );
         }
-        true
+        Ok(true)
     }
 
     async fn handle_card_action_event(
@@ -3815,6 +3859,14 @@ impl LarkChannel {
                         .with_attrs(::serde_json::json!({"decision_str": other})),
                     "Lark: unknown approval decision — rejecting the callback without resolving the approval"
                 );
+                self.record_pending_rejection(
+                    approval_id,
+                    "malformed_reply",
+                    serde_json::json!({"request_id":approval_id,"action":value,
+                        "operator":event_payload.get("operator"),
+                        "destination":event_payload.pointer("/context/open_chat_id")}),
+                )
+                .await?;
                 return Err(anyhow::Error::msg(
                     "card.action.trigger: unknown decision value",
                 ));
@@ -3830,69 +3882,126 @@ impl LarkChannel {
             .pointer("/context/open_chat_id")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        let pending = self
-            .take_pending_approval(approval_id, responder, destination)
-            .await;
-        let Some(pending) = pending else {
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({
-                        "approval_id": approval_id,
-                        "decision": format!("{decision:?}"),
-                    })),
-                "Lark: card action for unknown/expired approval_id"
-            );
-            return Ok(());
+        let reply = crate::approval::PendingApprovalReply {
+            token: approval_id,
+            registration_id: None,
+            response: decision.clone(),
+            actor: crate::approval::reply_actor(self, responder),
+            destination,
         };
-
-        ::zeroclaw_log::record!(
-            INFO,
+        let resolution =
+            if let Some(pending) = self.take_pending_approval(&reply, responder).await? {
+                let resolution = crate::approval::deliver_approval_reply(
+                    crate::approval::ApprovalReplySink {
+                        audit: pending.audit,
+                        sender: pending.sender,
+                    },
+                    reply,
+                    || !responder.is_empty() && self.is_user_allowed(responder),
+                )
+                .await?;
+                if resolution == crate::approval::PendingApprovalResolution::Resolved
+                    && !pending.message_id.is_empty()
+                {
+                    self.patch_approval_card_resolved(
+                        &pending.message_id,
+                        &pending.tool_name,
+                        &pending.arguments_summary,
+                        decision,
+                    )
+                    .await;
+                }
+                resolution
+            } else {
+                crate::approval::PendingApprovalResolution::NotFound
+            };
+        ::zeroclaw_log::record!(INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Receive)
-                .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                .with_attrs(::serde_json::json!({
-                    "approval_id": approval_id,
-                    "decision": format!("{decision:?}"),
-                    "message_id": pending.message_id,
-                    "has_message_id": !pending.message_id.is_empty(),
-                })),
-            "Lark: card action received"
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(serde_json::json!({"approval_id":approval_id,"resolution":format!("{resolution:?}")})),
+            "Lark approval callback processed"
         );
-
-        let _ = pending.sender.send(decision.clone());
-
-        if !pending.message_id.is_empty() {
-            self.patch_approval_card_resolved(
-                &pending.message_id,
-                &pending.tool_name,
-                &pending.arguments_summary,
-                decision,
-            )
-            .await;
-        }
-
         Ok(())
     }
 
     async fn take_pending_approval(
         &self,
-        approval_id: &str,
+        reply: &crate::approval::PendingApprovalReply<'_>,
         responder: &str,
-        destination: &str,
-    ) -> Option<PendingApproval> {
-        if responder.is_empty() || destination.is_empty() || !self.is_user_allowed(responder) {
-            return None;
+    ) -> anyhow::Result<Option<PendingApproval>> {
+        let allowed = !responder.is_empty() && self.is_user_allowed(responder);
+        let mut approvals = self.pending_approvals.lock().await;
+        let Some(entry) = approvals.get(reply.token) else {
+            return Ok(None);
+        };
+        if reply
+            .registration_id
+            .is_some_and(|id| id != entry.registration_id)
+        {
+            return Ok(None);
         }
+        if !allowed || reply.destination.is_empty() || entry.destination != reply.destination {
+            drop(approvals);
+            self.record_pending_rejection(
+                reply.token,
+                if allowed {
+                    "wrong_destination"
+                } else {
+                    "unauthorized_responder"
+                },
+                reply.rejection_evidence(),
+            )
+            .await?;
+            return Ok(None);
+        }
+        Ok(approvals.remove(reply.token))
+    }
 
-        let mut pending_approvals = self.pending_approvals.lock().await;
-        let destination_matches = pending_approvals
+    /// Keep a valid prompt available after a rejected callback. If observing
+    /// the rejection fails, fail only the waiter owning this registration.
+    async fn record_pending_rejection(
+        &self,
+        approval_id: &str,
+        classification: &str,
+        evidence: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let Some((registration, audit)) = self
+            .pending_approvals
+            .lock()
+            .await
             .get(approval_id)
-            .is_some_and(|pending| pending.destination == destination);
-        if !destination_matches {
-            return None;
+            .and_then(|entry| {
+                entry
+                    .audit
+                    .clone()
+                    .map(|audit| (entry.registration_id, audit))
+            })
+        else {
+            return Ok(());
+        };
+        if let Err(error) = audit
+            .record_approval_reply_rejected(classification.into(), evidence)
+            .await
+        {
+            let (handler_error, waiter_error) =
+                zeroclaw_api::session_events::capture::share_capture_failure(error);
+            let entry = {
+                let mut approvals = self.pending_approvals.lock().await;
+                if approvals
+                    .get(approval_id)
+                    .is_some_and(|entry| entry.registration_id == registration)
+                {
+                    approvals.remove(approval_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = entry {
+                let _ = entry.sender.send(Err(waiter_error));
+            }
+            return Err(handler_error);
         }
-        pending_approvals.remove(approval_id)
+        Ok(())
     }
 }
 
@@ -4304,6 +4413,263 @@ mod tests {
     use super::*;
     use axum::{body::to_bytes, extract::State, http::StatusCode};
 
+    struct ApprovalAudit {
+        arrived: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        fail_reply: bool,
+        fail_rejection: bool,
+        replies: parking_lot::Mutex<
+            Vec<(
+                zeroclaw_api::session_events::EventActor,
+                zeroclaw_api::channel::ChannelApprovalResponse,
+            )>,
+        >,
+        rejections: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl zeroclaw_api::session_events::capture::PreparedToolPort for ApprovalAudit {
+        async fn verify_action(&self, _: &str, _: &serde_json::Value) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn request_approval(
+            &self,
+            _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn resolve_approval(
+            &self,
+            _: zeroclaw_api::channel::ChannelApprovalResponse,
+            _: &str,
+            _: Option<zeroclaw_api::session_events::EventId>,
+            _: serde_json::Value,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn start(
+            &self,
+        ) -> anyhow::Result<Arc<dyn zeroclaw_api::session_events::capture::ToolObservationPort>>
+        {
+            unreachable!()
+        }
+        async fn record_approval_reply(
+            &self,
+            actor: zeroclaw_api::session_events::EventActor,
+            response: zeroclaw_api::channel::ChannelApprovalResponse,
+            _: serde_json::Value,
+        ) -> anyhow::Result<zeroclaw_api::session_events::EventId> {
+            self.arrived.notify_one();
+            self.release.notified().await;
+            if self.fail_reply {
+                return Err(std::io::Error::other("reply_observation_failed").into());
+            }
+            self.replies.lock().push((actor, response));
+            Ok(zeroclaw_api::session_events::EventId::parse(
+                "fixture-recorded-reply",
+            )?)
+        }
+        async fn record_approval_reply_rejected(
+            &self,
+            classification: String,
+            _: serde_json::Value,
+        ) -> anyhow::Result<()> {
+            if self.fail_rejection {
+                return Err(std::io::Error::other("rejection_observation_failed").into());
+            }
+            self.rejections.lock().push(classification);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn http_card_reply_records_before_delivery_and_rechecks_current_peers() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+        use zeroclaw_api::session_events::EventActor;
+        for case in ["delivered", "revoked", "append_failed", "receiver_closed"] {
+            let peers = Arc::new(parking_lot::RwLock::new(vec!["ou_testuser123".to_string()]));
+            let live_peers = peers.clone();
+            let mut channel = make_channel();
+            channel.peer_resolver = Arc::new(move || live_peers.read().clone());
+            let channel = Arc::new(channel);
+            let audit = Arc::new(ApprovalAudit {
+                arrived: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail_reply: case == "append_failed",
+                fail_rejection: false,
+                replies: parking_lot::Mutex::new(Vec::new()),
+                rejections: parking_lot::Mutex::new(Vec::new()),
+            });
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut rx = Some(rx);
+            channel.pending_approvals.lock().await.insert(
+                "fixture-approval".into(),
+                PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: Some(audit.clone()),
+                    sender: tx,
+                    destination: "oc_origin".into(),
+                    message_id: String::new(),
+                    tool_name: "tool".into(),
+                    arguments_summary: String::new(),
+                },
+            );
+            let event = serde_json::json!({
+                "header": {"event_type":"card.action.trigger", "token":"test_verification_token"},
+                "event": {
+                    "action": {"value": {"approval_id":"fixture-approval", "decision":"always"}},
+                    "context": {"open_chat_id":"oc_origin"}, "operator": {"open_id":"ou_testuser123"},
+                },
+            });
+            let (messages, mut inbound) = tokio::sync::mpsc::channel(1);
+            let callback = handle_lark_http_event(
+                State(LarkHttpAppState {
+                    verification_token: "test_verification_token".into(),
+                    channel: channel.clone(),
+                    tx: messages,
+                }),
+                axum::http::HeaderMap::new(),
+                axum::body::Bytes::from(serde_json::to_vec(&event).unwrap()),
+            );
+            tokio::pin!(callback);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    _ = &mut callback => panic!("HTTP callback completed before persistence"),
+                    _ = audit.arrived.notified() => {}
+                }
+            })
+            .await
+            .expect("append reached");
+            assert!(matches!(
+                rx.as_mut().unwrap().try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            if case == "revoked" {
+                peers.write().clear();
+            }
+            if case == "receiver_closed" {
+                drop(rx.take());
+            }
+            audit.release.notify_one();
+            let response = tokio::time::timeout(Duration::from_secs(5), callback)
+                .await
+                .expect("HTTP callback completes");
+            if case == "append_failed" {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let error = rx.take().unwrap().await.unwrap().unwrap_err();
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &error
+                ));
+                assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+                assert!(audit.replies.lock().is_empty());
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                if case == "revoked" {
+                    assert!(rx.take().unwrap().await.is_err());
+                    assert_eq!(*audit.rejections.lock(), vec!["unauthorized_responder"]);
+                } else if case == "receiver_closed" {
+                    assert_eq!(*audit.rejections.lock(), vec!["receiver_closed"]);
+                } else {
+                    let reply = rx.take().unwrap().await.unwrap().unwrap();
+                    assert_eq!(reply.response, ChannelApprovalResponse::AlwaysApprove);
+                    assert_eq!(
+                        reply.reply_event_id.as_ref().map(|id| id.as_str()),
+                        Some("fixture-recorded-reply")
+                    );
+                }
+                assert_eq!(
+                    *audit.replies.lock(),
+                    vec![(
+                        EventActor::ChannelResponder {
+                            channel: "lark.lark_test_alias".into(),
+                            responder_id: "ou_testuser123".into(),
+                        },
+                        ChannelApprovalResponse::AlwaysApprove
+                    )]
+                );
+            }
+            assert!(channel.pending_approvals.lock().await.is_empty());
+            assert!(
+                inbound.try_recv().is_err(),
+                "card callbacks never become agent messages"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_rejection_capture_failure_is_not_acknowledged_as_success() {
+        for case in ["unauthorized", "wrong_destination", "malformed", "closed"] {
+            let channel = Arc::new(make_channel());
+            let audit = Arc::new(ApprovalAudit {
+                arrived: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                fail_reply: false,
+                fail_rejection: true,
+                replies: parking_lot::Mutex::new(Vec::new()),
+                rejections: parking_lot::Mutex::new(Vec::new()),
+            });
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut rx = Some(rx);
+            if case == "closed" {
+                drop(rx.take());
+            }
+            channel.pending_approvals.lock().await.insert(
+                "fixture-approval".into(),
+                PendingApproval {
+                    registration_id: uuid::Uuid::new_v4(),
+                    audit: Some(audit.clone()),
+                    sender: tx,
+                    destination: "oc_origin".into(),
+                    message_id: String::new(),
+                    tool_name: "tool".into(),
+                    arguments_summary: String::new(),
+                },
+            );
+            let event = serde_json::json!({
+                "header": {"event_type":"card.action.trigger", "token":"test_verification_token"},
+                "event": {
+                    "action": {"value": {"approval_id":"fixture-approval", "decision":if case == "malformed" {"bogus"} else {"approve"}}},
+                    "context": {"open_chat_id":if case == "wrong_destination" {"oc_other"} else {"oc_origin"}},
+                    "operator": {"open_id":if case == "unauthorized" {"ou_other"} else {"ou_testuser123"}},
+                },
+            });
+            let (messages, mut inbound) = tokio::sync::mpsc::channel(1);
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                handle_lark_http_event(
+                    State(LarkHttpAppState {
+                        verification_token: "test_verification_token".into(),
+                        channel: channel.clone(),
+                        tx: messages,
+                    }),
+                    axum::http::HeaderMap::new(),
+                    axum::body::Bytes::from(serde_json::to_vec(&event).unwrap()),
+                ),
+            )
+            .await
+            .expect("HTTP callback completes");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            if let Some(rx) = rx {
+                let error = tokio::time::timeout(Duration::from_secs(5), rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err();
+                assert!(zeroclaw_api::session_events::capture::is_capture_stopped(
+                    &error
+                ));
+                assert!(error.chain().any(|source| source.is::<std::io::Error>()));
+            }
+            assert!(channel.pending_approvals.lock().await.is_empty());
+            assert!(audit.replies.lock().is_empty());
+            assert!(inbound.try_recv().is_err());
+        }
+    }
+
     fn with_bot_open_id(ch: LarkChannel, bot_open_id: &str) -> LarkChannel {
         ch.set_resolved_bot_open_id(Some(bot_open_id.to_string()));
         ch
@@ -4659,36 +5025,13 @@ mod tests {
     }
 
     #[test]
-    fn lark_outgoing_media_kind_maps_shared_marker_kinds() {
-        assert_eq!(
-            LarkOutgoingMediaKind::from_marker_kind("image"),
-            Some(LarkOutgoingMediaKind::Image)
-        );
-        assert_eq!(
-            LarkOutgoingMediaKind::from_marker_kind("document"),
-            Some(LarkOutgoingMediaKind::File {
-                file_type: "stream"
-            })
-        );
-        assert_eq!(
-            LarkOutgoingMediaKind::from_marker_kind("video"),
-            Some(LarkOutgoingMediaKind::File { file_type: "mp4" })
-        );
-        assert_eq!(
-            LarkOutgoingMediaKind::from_marker_kind("voice"),
-            Some(LarkOutgoingMediaKind::File { file_type: "opus" })
-        );
-        assert_eq!(LarkOutgoingMediaKind::from_marker_kind("embed"), None);
-    }
-
-    #[test]
     fn lark_marker_target_accepts_workspace_relative_file() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let file = workspace.path().join("image.png");
         std::fs::write(&file, b"png").expect("write file");
 
-        let resolved =
-            validate_lark_marker_target("image.png", Some(workspace.path())).expect("valid target");
+        let resolved = validate_lark_attachment_target("image.png", Some(workspace.path()))
+            .expect("valid target");
 
         assert_eq!(resolved, file.canonicalize().expect("canonical file"));
     }
@@ -4700,7 +5043,7 @@ mod tests {
         let file = outside.path().join("secret.txt");
         std::fs::write(&file, b"secret").expect("write outside file");
 
-        let err = validate_lark_marker_target(&file.to_string_lossy(), Some(workspace.path()))
+        let err = validate_lark_attachment_target(&file.to_string_lossy(), Some(workspace.path()))
             .expect_err("outside workspace must be refused");
 
         assert!(
@@ -4713,9 +5056,11 @@ mod tests {
     fn lark_marker_target_rejects_url_schemes() {
         let workspace = tempfile::tempdir().expect("workspace");
 
-        let err =
-            validate_lark_marker_target("https://example.com/image.png", Some(workspace.path()))
-                .expect_err("url target must be refused");
+        let err = validate_lark_attachment_target(
+            "https://example.com/image.png",
+            Some(workspace.path()),
+        )
+        .expect_err("url target must be refused");
 
         assert!(
             err.to_string().contains("disallowed scheme"),
@@ -6496,6 +6841,9 @@ mod tests {
             ch.pending_approvals.lock().await.insert(
                 approval_id.to_string(),
                 PendingApproval {
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                    registration_id: uuid::Uuid::new_v4(),
+
                     sender: tx,
                     destination: event
                         .pointer("/context/open_chat_id")
@@ -6515,7 +6863,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("receive {name} decision timed out"))
                 .unwrap_or_else(|e| panic!("receive {name} decision: {e}"));
-            assert_eq!(result, expected, "fixture {name}");
+            assert_eq!(result.unwrap().response, expected, "fixture {name}");
         }
     }
 
@@ -6532,6 +6880,9 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                registration_id: uuid::Uuid::new_v4(),
+
                 sender: tx,
                 destination: "oc_test_chat".to_string(),
                 message_id: String::new(),
@@ -6554,7 +6905,7 @@ mod tests {
         ch.handle_card_action_event(&event)
             .await
             .expect("handler ok");
-        let result = rx.await.expect("oneshot delivered");
+        let result = rx.await.expect("oneshot delivered").unwrap().response;
         assert_eq!(result, ChannelApprovalResponse::AlwaysApprove);
     }
 
@@ -6571,6 +6922,9 @@ mod tests {
             approvals.insert(
                 "AUTH0001".to_string(),
                 PendingApproval {
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                    registration_id: uuid::Uuid::new_v4(),
+
                     sender: approved_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6581,6 +6935,9 @@ mod tests {
             approvals.insert(
                 "WRONG001".to_string(),
                 PendingApproval {
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                    registration_id: uuid::Uuid::new_v4(),
+
                     sender: wrong_chat_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6591,6 +6948,9 @@ mod tests {
             approvals.insert(
                 "OTHER001".to_string(),
                 PendingApproval {
+                    audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                    registration_id: uuid::Uuid::new_v4(),
+
                     sender: unauthorized_tx,
                     destination: "oc_origin".to_string(),
                     message_id: String::new(),
@@ -6634,7 +6994,8 @@ mod tests {
                 .expect("outer card-action event type");
             assert!(
                 ch.handle_card_action_ingress(event_type, envelope.get("event"))
-                    .await,
+                    .await
+                    .unwrap(),
                 "card-action envelopes must be consumed before ordinary message dispatch"
             );
             assert!(
@@ -6647,7 +7008,9 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), approved_rx)
                 .await
                 .expect("authorized callback should resolve")
-                .expect("approval sender should stay open"),
+                .expect("approval sender should stay open")
+                .expect("approval observation should succeed")
+                .response,
             ChannelApprovalResponse::Approve
         );
         let approvals = ch.pending_approvals.lock().await;
@@ -6739,6 +7102,9 @@ mod tests {
                 approvals.insert(
                     approval_id.to_string(),
                     PendingApproval {
+                        audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                        registration_id: uuid::Uuid::new_v4(),
+
                         sender,
                         destination: destination.to_string(),
                         message_id: String::new(),
@@ -6792,7 +7158,10 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
         }
 
-        assert_eq!(approved_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            approved_rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             channel
                 .pending_approvals
@@ -6870,7 +7239,7 @@ mod tests {
         .await;
         assert_eq!(encrypted_response.status(), StatusCode::OK);
         assert_eq!(
-            encrypted_rx.await.unwrap(),
+            encrypted_rx.await.unwrap().unwrap().response,
             ChannelApprovalResponse::Approve
         );
     }
@@ -6891,6 +7260,9 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                registration_id: uuid::Uuid::new_v4(),
+
                 sender: tx,
                 destination: String::new(),
                 message_id: String::new(),
@@ -6951,6 +7323,9 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
+                audit: zeroclaw_api::session_events::capture::current_tool_preparation(),
+                registration_id: uuid::Uuid::new_v4(),
+
                 sender: tx,
                 destination: "oc_origin".to_string(),
                 message_id: String::new(),
@@ -6983,7 +7358,10 @@ mod tests {
             "operator": { "open_id": "ou_testuser123" }
         });
         ch.handle_card_action_event(&authorized).await.unwrap();
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(
+            rx.await.unwrap().unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
         assert!(ch.pending_approvals.lock().await.is_empty());
     }
     async fn mount_lark_token_and_send_mocks(
@@ -7045,7 +7423,6 @@ mod tests {
                         "data": { "message_id": "om_early_callback" }
                     })),
             )
-            .expect(1)
             .mount(&mock_server)
             .await;
 
@@ -7070,10 +7447,18 @@ mod tests {
         };
         let callback_fut = {
             let ch = Arc::clone(&ch);
+            let mock_server = &mock_server;
             async move {
                 let approval_id = tokio::time::timeout(Duration::from_secs(2), async {
                     loop {
-                        if let Some(id) = ch.pending_approvals.lock().await.keys().next().cloned() {
+                        let approval_id = ch.pending_approvals.lock().await.keys().next().cloned();
+                        let prompt_received = mock_server
+                            .received_requests()
+                            .await
+                            .unwrap()
+                            .iter()
+                            .any(|request| request.url.path() == "/im/v1/messages");
+                        if let Some(id) = approval_id.filter(|_| prompt_received) {
                             return id;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -7244,7 +7629,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lark_send_uploads_workspace_image_marker_after_text() {
+    async fn lark_send_uploads_workspace_image_attachment_after_text() {
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, ResponseTemplate};
 
@@ -7293,7 +7678,15 @@ mod tests {
             .with_workspace_dir(workspace.path().to_path_buf());
         ch.api_base_override = Some(mock_server.uri());
 
-        let message = SendMessage::new("caption [IMAGE:photo.png]", "oc_test_chat_id");
+        let message = SendMessage::new("caption", "oc_test_chat_id").with_attachments(vec![
+            zeroclaw_api::media::MediaAttachment {
+                reference: Some(zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "photo.png".into(),
+                }),
+                ..Default::default()
+            },
+        ]);
         Channel::send(&ch, &message)
             .await
             .expect("Channel::send should upload and send image marker");
@@ -7382,7 +7775,15 @@ mod tests {
             .with_workspace_dir(workspace.path().to_path_buf());
         ch.api_base_override = Some(mock_server.uri());
 
-        let message = SendMessage::new("see attached [DOCUMENT:brief.txt]", "oc_test_chat_id");
+        let message = SendMessage::new("see attached", "oc_test_chat_id").with_attachments(vec![
+            zeroclaw_api::media::MediaAttachment {
+                reference: Some(zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Document,
+                    target: "brief.txt".into(),
+                }),
+                ..Default::default()
+            },
+        ]);
         Channel::send(&ch, &message)
             .await
             .expect("Channel::send should upload and send document marker");
@@ -7414,94 +7815,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lark_finalize_draft_cleans_marker_text_and_sends_media() {
-        use wiremock::matchers::{method, path, path_regex, query_param};
+    async fn lark_finalize_draft_treats_media_markers_as_literal_text() {
+        use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
-
-        let mock_server = wiremock::MockServer::start().await;
+        let server = wiremock::MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/auth/v3/tenant_access_token/internal"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "code": 0,
-                "tenant_access_token": "test-tenant-token",
-                "expire": 7200
+                "code": 0, "tenant_access_token": "test-token", "expire": 7200
             })))
-            .mount(&mock_server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/im/v1/images"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "code": 0,
-                "data": { "image_key": "draft_img_key" }
-            })))
-            .expect(1)
-            .mount(&mock_server)
+            .mount(&server)
             .await;
         Mock::given(method("PATCH"))
-            .and(path_regex("/im/v1/messages/om_draft_media"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })),
+            .and(path("/im/v1/messages/om_draft_media"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"code":0})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut channel = make_channel().with_streaming(StreamMode::Partial, 500);
+        channel.api_base_override = Some(server.uri());
+        channel
+            .finalize_draft(
+                "oc_test_chat_id",
+                "om_draft_media",
+                "literal [IMAGE:draft.png]",
+                false,
             )
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/im/v1/messages"))
-            .and(query_param("receive_id_type", "chat_id"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "code": 0,
-                "data": { "message_id": "om_test_message_id" }
-            })))
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let workspace = tempfile::tempdir().expect("workspace");
-        std::fs::write(workspace.path().join("draft.png"), b"\x89PNG\r\n\x1a\n")
-            .expect("write image");
-        let mut ch = make_channel()
-            .with_streaming(StreamMode::Partial, 500)
-            .with_workspace_dir(workspace.path().to_path_buf());
-        ch.api_base_override = Some(mock_server.uri());
-
-        ch.finalize_draft(
-            "oc_test_chat_id",
-            "om_draft_media",
-            "final caption [IMAGE:draft.png]",
-            false,
-        )
-        .await
-        .expect("finalize_draft should clean text and send image");
-
-        let requests = mock_server
-            .received_requests()
             .await
-            .expect("mock server should record requests");
+            .expect("finalize literal draft");
+        let requests = server.received_requests().await.unwrap();
         let patch = requests
             .iter()
             .find(|request| request.method.as_str() == "PATCH")
-            .expect("expected draft PATCH");
-        let patch_body = String::from_utf8_lossy(&patch.body);
-        assert!(patch_body.contains("final caption"));
+            .unwrap();
+        assert!(String::from_utf8_lossy(&patch.body).contains("literal [IMAGE:draft.png]"));
         assert!(
-            !patch_body.contains("[IMAGE:"),
-            "final draft body must not leak marker text: {patch_body}"
+            !requests
+                .iter()
+                .any(|request| request.url.path() == "/im/v1/images")
         );
-        let image_send = requests
-            .iter()
-            .filter(|request| request.url.path() == "/im/v1/messages")
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body)
-                    .expect("send body should be valid JSON")
-            })
-            .find(|body| body["msg_type"].as_str() == Some("image"))
-            .expect("expected image send after draft finalization");
-        let content = image_send["content"]
-            .as_str()
-            .expect("image content should be a JSON string");
-        let content_json: serde_json::Value =
-            serde_json::from_str(content).expect("image content should parse as JSON");
-        assert_eq!(content_json["image_key"].as_str(), Some("draft_img_key"));
     }
 
     #[test]

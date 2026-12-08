@@ -1281,6 +1281,7 @@ mod tests {
                 let mut guard = self.responses.lock().unwrap();
                 if guard.is_empty() {
                     return Ok(ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("done".into()),
                         tool_calls: vec![],
                         usage: None,
@@ -1335,6 +1336,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, path)| ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: format!("read-{index}"),
@@ -1346,6 +1348,7 @@ mod tests {
                 reasoning_content: None,
             })
             .chain(std::iter::once(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("Recovered and read the notes.".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -1406,6 +1409,7 @@ mod tests {
 
         let (model_provider, recorded) = RecordingModelProvider::new(vec![
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(String::new()),
                 tool_calls: vec![ToolCall {
                     id: "tc1".into(),
@@ -1417,6 +1421,7 @@ mod tests {
                 reasoning_content: None,
             },
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("The file appears to be binary data.".into()),
                 tool_calls: vec![],
                 usage: None,

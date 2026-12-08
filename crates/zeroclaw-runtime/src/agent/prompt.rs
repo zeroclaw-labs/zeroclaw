@@ -4,7 +4,6 @@ use crate::security::AutonomyLevel;
 use crate::skills::Skill;
 use crate::tools::Tool;
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Local, TimeZone};
 use std::fmt::Write;
 use std::path::Path;
 use zeroclaw_config::schema::IdentityConfig;
@@ -104,20 +103,6 @@ pub(crate) fn append_timestamp_orientation(prompt: &mut String) {
     prompt.push_str(TIMESTAMP_ORIENTATION);
 }
 
-/// Prefixes a user message with a `[CURRENT DATE & TIME: ...]` line. This
-/// per-turn line, not the system prompt, is where the model gets the time of
-/// day; see `SystemPromptBuilder::with_defaults`.
-pub(crate) fn timestamp_user_message<Tz>(now: &DateTime<Tz>, message: &str) -> String
-where
-    Tz: TimeZone,
-    Tz::Offset: std::fmt::Display,
-{
-    format!(
-        "[CURRENT DATE & TIME: {}]\n\n{message}",
-        now.format("%Y-%m-%d %H:%M:%S %Z")
-    )
-}
-
 pub struct PromptContext<'a> {
     pub workspace_dir: &'a Path,
     pub agent_workspace_dir: &'a Path,
@@ -211,14 +196,8 @@ pub struct SystemPromptBuilder {
 }
 
 impl SystemPromptBuilder {
-    /// Sections every long-lived agent session shares. `DateTimeSection` is
-    /// deliberately absent: it renders `Local::now()`, so the system block's
-    /// content (and with it every provider prompt-cache entry hashed behind
-    /// it) would change once a day per session. The per-turn
-    /// `[CURRENT DATE & TIME]` user-message prefix is the authoritative
-    /// clock, so the cached system prefix stays byte-stable. Builders that
-    /// also want the date in the system prompt opt in by adding the section
-    /// explicitly.
+    /// Stable system sections. Message time is structured metadata, rendered
+    /// only by provider dispatch so cached system prefixes stay byte-stable.
     pub fn with_defaults() -> Self {
         Self {
             sections: vec![
@@ -275,12 +254,6 @@ pub struct SkillsSection;
 pub struct WorkspaceSection;
 pub struct RuntimeSection;
 pub struct ShellSection;
-/// Renders the current local date. Opt-in only: it re-reads the clock on
-/// every render, so including it in a cached system prompt invalidates the
-/// prompt-cache prefix for every session once a day. Long-lived sessions get
-/// the date from the per-turn user-message prefix instead; see
-/// `SystemPromptBuilder::with_defaults`.
-pub struct DateTimeSection;
 pub struct ChannelMediaSection;
 
 impl PromptSection for InteractionSection {
@@ -579,38 +552,17 @@ impl PromptSection for ShellSection {
     }
 }
 
-impl PromptSection for DateTimeSection {
-    fn name(&self) -> &str {
-        "datetime"
-    }
-
-    fn build(&self, _ctx: &PromptContext<'_>) -> Result<String> {
-        let now = Local::now();
-        // Force Gregorian year to avoid confusion with local calendars (e.g. Buddhist calendar).
-        let (year, month, day) = (now.year(), now.month(), now.day());
-
-        Ok(format!(
-            "## CRITICAL CONTEXT: CURRENT DATE\n\n\
-             The following is the ABSOLUTE TRUTH regarding the current date. \
-             Use this for all relative time calculations (e.g. \"last 7 days\").\n\n\
-             Date: {year:04}-{month:02}-{day:02}\n\
-             UTC offset: {}",
-            now.format("%:z")
-        ))
-    }
-}
-
 impl PromptSection for ChannelMediaSection {
     fn name(&self) -> &str {
         "channel_media"
     }
 
     fn build(&self, _ctx: &PromptContext<'_>) -> Result<String> {
-        Ok("## Channel Media Markers\n\n\
-            Messages from channels may contain media markers:\n\
-            - `[Voice] <text>` — The user sent a voice/audio message that has already been transcribed to text. Respond to the transcribed content directly.\n\
-            - `[IMAGE:<path>]` — An image attachment, processed by the vision pipeline.\n\
-            - `[Document: <name>] <path>` — A file attachment saved to the workspace."
+        Ok("## Channel Media Attachments\n\n\
+            Messages from channels may include typed media attachments:\n\
+            - Voice/audio transcripts appear as ordinary message text. Respond to the transcribed content directly.\n\
+            - Image attachments are processed by the vision pipeline.\n\
+            - Document attachments carry their path and name in structured fields."
             .into())
     }
 }
@@ -1351,58 +1303,6 @@ mod tests {
     }
 
     #[test]
-    fn datetime_section_includes_date_and_offset_without_wall_clock_time() {
-        let tools: Vec<Box<dyn Tool>> = vec![];
-        let ctx = PromptContext {
-            workspace_dir: Path::new("/tmp"),
-            agent_workspace_dir: Path::new("/tmp"),
-            model_name: "test-model",
-            tools: &tools,
-            skills: &[],
-            skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
-            identity_config: None,
-            interaction: None,
-            dispatcher_instructions: "instr",
-            hidden_builtin_names: None,
-            sends_native_tool_specs: false,
-
-            security_summary: None,
-            autonomy_level: AutonomyLevel::Supervised,
-            inject_memory: true,
-            shell_profile: None,
-        };
-
-        // The section is opt-in: it must still render when a builder adds it
-        // explicitly (the delegate sub-agent path does exactly that).
-        let rendered = SystemPromptBuilder::default()
-            .add_section(Box::new(DateTimeSection))
-            .build(&ctx)
-            .unwrap();
-        assert!(rendered.starts_with("## CRITICAL CONTEXT: CURRENT DATE\n\n"));
-        assert!(!rendered.contains("CURRENT DATE & TIME"));
-
-        let payload = rendered.trim_start_matches("## CRITICAL CONTEXT: CURRENT DATE\n\n");
-        assert!(payload.chars().any(|c| c.is_ascii_digit()));
-        assert!(payload.contains("Date:"));
-        assert!(payload.contains("UTC offset:"));
-        assert!(!payload.contains("Time:"));
-        assert!(!payload.contains("ISO 8601:"));
-    }
-
-    #[test]
-    fn timestamp_user_message_prefixes_time_of_day_and_utc_offset() {
-        let now = chrono::FixedOffset::west_opt(8 * 3600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 3, 14, 21, 38, 5)
-            .unwrap();
-
-        assert_eq!(
-            timestamp_user_message(&now, "What time is it?"),
-            "[CURRENT DATE & TIME: 2026-03-14 21:38:05 -08:00]\n\nWhat time is it?"
-        );
-    }
-
-    #[test]
     fn with_defaults_omits_current_date_for_prompt_cache_stability() {
         let tools: Vec<Box<dyn Tool>> = vec![];
         let ctx = PromptContext {
@@ -1424,10 +1324,8 @@ mod tests {
             shell_profile: None,
         };
 
-        // The system prompt is the cached prefix of every long-lived session,
-        // so it must not embed the wall-clock date: the per-turn
-        // `[CURRENT DATE & TIME]` user-message prefix carries it instead. A
-        // date here would invalidate every session's prompt cache once a day.
+        // The system prompt is the cached prefix of every long-lived session;
+        // generated message time is rendered only on the provider request.
         // `PromptContext` has no clock seam, so byte-identity across days
         // cannot be asserted directly; asserting the absence of today's
         // rendered date is the available equivalent, and it cannot flake at

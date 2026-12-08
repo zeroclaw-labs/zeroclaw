@@ -378,8 +378,15 @@ impl OllamaModelProvider {
         }
     }
 
-    fn convert_user_message_content(&self, content: &str) -> (Option<String>, Option<Vec<String>>) {
-        let (cleaned, image_refs) = multimodal::parse_user_message_image_refs(content);
+    fn convert_user_message_content(
+        &self,
+        message: &ChatMessage,
+    ) -> (Option<String>, Option<Vec<String>>) {
+        let content = message.content.as_str();
+        let (cleaned, image_refs) = (
+            message.content.clone(),
+            multimodal::message_image_refs(message),
+        );
         if image_refs.is_empty() {
             return (Some(content.to_string()), None);
         }
@@ -404,13 +411,15 @@ impl OllamaModelProvider {
     }
 
     fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<Message> {
+        let projected = crate::multimodal::project_attachment_metadata(messages);
+        let messages = projected.as_ref();
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
 
         messages
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::tool_protocol::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ToolCall>>(tool_calls_value.clone())
@@ -442,10 +451,11 @@ impl OllamaModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                    && let Some(value) = crate::tool_protocol::tool_message_value(message)
                 {
                     let tool_name = value
-                        .get("tool_name")
+                        .get("name")
+                        .or_else(|| value.get("tool_name"))
                         .and_then(serde_json::Value::as_str)
                         .map(ToString::to_string)
                         .or_else(|| {
@@ -473,7 +483,7 @@ impl OllamaModelProvider {
                 }
 
                 if message.role == "user" {
-                    let (content, images) = self.convert_user_message_content(&message.content);
+                    let (content, images) = self.convert_user_message_content(message);
                     return Message {
                         role: "user".to_string(),
                         content,
@@ -523,6 +533,7 @@ impl OllamaModelProvider {
     }
 
     fn response_to_chat_response(&self, response: ApiChatResponse, model: &str) -> ChatResponse {
+        let reasoning_content = response.message.thinking.clone();
         let usage = if response.prompt_eval_count.is_some() || response.eval_count.is_some() {
             Some(TokenUsage {
                 input_tokens: response.prompt_eval_count,
@@ -553,12 +564,14 @@ impl OllamaModelProvider {
                     }
                 })
                 .collect();
+            let output_blocks = response.output_blocks(&tool_calls);
             let text = Self::normalize_response_text(response.message.content);
             return ChatResponse {
+                output_blocks,
                 text,
                 tool_calls,
                 usage,
-                reasoning_content: None,
+                reasoning_content,
             };
         }
 
@@ -570,11 +583,13 @@ impl OllamaModelProvider {
             Self::fallback_text_for_empty_content(model, response.message.thinking.as_deref())
         });
 
+        let output_blocks = response.output_blocks(&[]);
         ChatResponse {
+            output_blocks,
             text: Some(text),
             tool_calls: vec![],
             usage,
-            reasoning_content: None,
+            reasoning_content,
         }
     }
 
@@ -615,6 +630,8 @@ impl OllamaModelProvider {
 
         let response = request_builder.send().await?;
         let status = response.status();
+        let http_failure = (!status.is_success())
+            .then(|| crate::dispatch::ProviderHttpFailure::from_response("Ollama", &response));
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -628,7 +645,7 @@ impl OllamaModelProvider {
             &format!("response body length: {} bytes", body.len())
         );
 
-        if !status.is_success() {
+        if let Some(mut http_failure) = http_failure {
             let raw = String::from_utf8_lossy(&body);
             let sanitized = super::sanitize_api_error(&raw);
             ::zeroclaw_log::record!(
@@ -640,11 +657,9 @@ impl OllamaModelProvider {
                     status, sanitized
                 )
             );
-            anyhow::bail!(
-                "Ollama API error ({}): {}. Is Ollama running? (brew install ollama && ollama serve)",
-                status,
-                sanitized
-            );
+            http_failure.detail =
+                format!("{sanitized}. Is Ollama running? (brew install ollama && ollama serve)");
+            return Err(http_failure.into());
         }
 
         let chat_response: ApiChatResponse = match serde_json::from_slice(&body) {
@@ -661,7 +676,8 @@ impl OllamaModelProvider {
                         sanitized
                     )
                 );
-                anyhow::bail!("Failed to parse Ollama response: {e}");
+                let message = format!("Failed to parse Ollama response: {e}");
+                return Err(anyhow::Error::new(e).context(message));
             }
         };
 
@@ -687,7 +703,7 @@ impl OllamaModelProvider {
             )
             .await;
 
-        match result {
+        let response = match result {
             Ok(resp) => Ok(resp),
             Err(first_err) if self.reasoning_enabled == Some(true) => {
                 ::zeroclaw_log::record!(
@@ -710,7 +726,17 @@ impl OllamaModelProvider {
                     })
             }
             Err(e) => Err(e),
+        }?;
+        if response.done != Some(true) {
+            let done = response.done;
+            let observed = self.response_to_chat_response(response, model);
+            crate::dispatch::capture::observe_adapter_response(&observed, false).await?;
+            return Err(crate::traits::StreamError::MissingFinal(format!(
+                "Ollama returned an incomplete non-streaming response (done={done:?})"
+            ))
+            .into());
         }
+        Ok(response)
     }
 
     fn format_tool_calls_for_loop(&self, tool_calls: &[OllamaToolCall]) -> String {
@@ -744,7 +770,15 @@ impl OllamaModelProvider {
     /// Extract the actual tool name and arguments from potentially nested structures
     fn extract_tool_name_and_args(&self, tc: &OllamaToolCall) -> (String, serde_json::Value) {
         let name = &tc.function.name;
-        let args = &tc.function.arguments;
+        // Decode the execution view at use time; the wire DTO keeps the
+        // original string (including invalid JSON) for durable observation.
+        let decoded;
+        let args = if let Some(encoded) = tc.function.arguments.as_str() {
+            decoded = serde_json::from_str(encoded).unwrap_or_else(|_| serde_json::json!({}));
+            &decoded
+        } else {
+            &tc.function.arguments
+        };
 
         // Pattern 1: Nested tool_call wrapper (various malformed versions)
         // {"name": "tool_call", "arguments": {"name": "shell", "arguments": {"command": "date"}}}
@@ -826,7 +860,8 @@ impl ModelProvider for OllamaModelProvider {
             });
         }
 
-        let (user_content, user_images) = self.convert_user_message_content(message);
+        let (user_content, user_images) =
+            self.convert_user_message_content(&ChatMessage::user(message));
         messages.push(Message {
             role: "user".to_string(),
             content: user_content,
@@ -874,7 +909,9 @@ impl ModelProvider for OllamaModelProvider {
     ) -> anyhow::Result<String> {
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
 
-        let api_messages = self.convert_messages(messages);
+        let mut messages = messages.to_vec();
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
+        let api_messages = self.convert_messages(&messages);
 
         let response = self
             .send_request(
@@ -922,7 +959,9 @@ impl ModelProvider for OllamaModelProvider {
     ) -> anyhow::Result<ChatResponse> {
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
 
-        let api_messages = self.convert_messages(messages);
+        let mut messages = messages.to_vec();
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
+        let api_messages = self.convert_messages(&messages);
 
         // Tools arrive pre-formatted in OpenAI/Ollama-compatible JSON from
         // tools_to_openai_format() in loop_.rs — pass them through directly.
@@ -953,8 +992,9 @@ impl ModelProvider for OllamaModelProvider {
     ) -> anyhow::Result<ChatResponse> {
         let temperature = temperature.unwrap_or(self.default_temperature());
         let (normalized_model, should_auth) = self.resolve_request_details(model)?;
-        let messages =
+        let mut messages =
             self.with_prompt_guided_tool_instructions(request.messages, request.tools)?;
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
         let api_messages = self.convert_messages(&messages);
         let response = self
             .send_request(
@@ -1185,6 +1225,7 @@ mod tests {
         ) -> Json<serde_json::Value> {
             *captured.lock().expect("capture mutex poisoned") = Some(body);
             Json(serde_json::json!({
+                "done": true,
                 "message": {
                     "role": "assistant",
                     "content": "done"
@@ -1240,8 +1281,6 @@ mod tests {
             .await
             .expect("ollama chat request should succeed");
 
-        server.abort();
-
         assert_eq!(response.text.as_deref(), Some("done"));
         assert_eq!(
             response.usage.as_ref().and_then(|usage| usage.input_tokens),
@@ -1281,6 +1320,81 @@ mod tests {
             }),
             "prompt-guided tool instructions should be generated from ToolSpec: {body}"
         );
+
+        for declared_image in [false, true] {
+            for history_api in [false, true] {
+                let mut history = messages.clone();
+                history.push(ChatMessage::assistant_tool_calls(
+                    r#"{"tool_calls":[{"id":"body-only"}]}"#,
+                    ["one", "two"]
+                        .into_iter()
+                        .map(|id| ToolCall {
+                            id: id.into(),
+                            name: "file_read".into(),
+                            arguments: "{}".into(),
+                            extra_content: None,
+                        })
+                        .collect(),
+                    Some("private continuation".into()),
+                ));
+                for id in ["one", "two"] {
+                    history.push(ChatMessage::tool_result(crate::ToolResultMessage {
+                        tool_call_id: id.into(),
+                        tool_name: "file_read".into(),
+                        content: format!("result-{id} [IMAGE:data:image/png;base64,Qk9EWQ==]"),
+                        success: Some(id == "two"),
+                        attachments: if declared_image && id == "one" {
+                            vec![zeroclaw_api::media::AttachmentReference {
+                                kind: zeroclaw_api::media::AttachmentKind::Image,
+                                target: "data:image/png;base64,cG5n".into(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    }));
+                }
+                let original = serde_json::to_value(&history).unwrap();
+                if history_api {
+                    provider
+                        .chat_with_history(&history, "llama3", None)
+                        .await
+                        .unwrap();
+                } else {
+                    provider
+                        .chat(
+                            ChatRequest {
+                                messages: &history,
+                                tools: Some(&tools),
+                                thinking: None,
+                            },
+                            "llama3",
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+                let wire = captured.lock().unwrap().take().unwrap();
+                let outgoing = wire["messages"].as_array().unwrap();
+                assert!(outgoing.iter().all(
+                    |message| message["role"] != "tool" && message.get("tool_calls").is_none()
+                ));
+                let result = outgoing.last().unwrap();
+                assert_eq!(result["role"], "user");
+                let text = result["content"].as_str().unwrap();
+                assert!(text.contains("result-one [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+                assert!(text.contains("result-two [IMAGE:data:image/png;base64,Qk9EWQ==]"));
+                assert!(text.contains("status=\"error\""));
+                assert!(text.contains("status=\"ok\""));
+                if declared_image {
+                    assert_eq!(result["images"], serde_json::json!(["cG5n"]));
+                } else {
+                    assert!(result.get("images").is_none());
+                }
+                assert!(!wire.to_string().contains("private continuation"));
+                assert_eq!(serde_json::to_value(history).unwrap(), original);
+            }
+        }
+        server.abort();
     }
 
     #[test]
@@ -1601,8 +1715,10 @@ mod tests {
     fn extract_tool_name_handles_nested_tool_call() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let tc = OllamaToolCall {
+            extensions: Default::default(),
             id: Some("call_123".into()),
             function: OllamaFunction {
+                extensions: Default::default(),
                 name: "tool_call".into(),
                 arguments: serde_json::json!({
                     "name": "shell",
@@ -1619,8 +1735,10 @@ mod tests {
     fn extract_tool_name_handles_prefixed_name() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let tc = OllamaToolCall {
+            extensions: Default::default(),
             id: Some("call_123".into()),
             function: OllamaFunction {
+                extensions: Default::default(),
                 name: "tool.shell".into(),
                 arguments: serde_json::json!({"command": "ls"}),
             },
@@ -1634,8 +1752,10 @@ mod tests {
     fn extract_tool_name_handles_normal_call() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let tc = OllamaToolCall {
+            extensions: Default::default(),
             id: Some("call_123".into()),
             function: OllamaFunction {
+                extensions: Default::default(),
                 name: "file_read".into(),
                 arguments: serde_json::json!({"path": "/tmp/test"}),
             },
@@ -1649,8 +1769,10 @@ mod tests {
     fn format_tool_calls_produces_valid_json() {
         let model_provider = OllamaModelProvider::builder("test").build();
         let tool_calls = vec![OllamaToolCall {
+            extensions: Default::default(),
             id: Some("call_abc".into()),
             function: OllamaFunction {
+                extensions: Default::default(),
                 name: "shell".into(),
                 arguments: serde_json::json!({"command": "date"}),
             },
@@ -1672,10 +1794,16 @@ mod tests {
     #[test]
     fn convert_messages_parses_native_assistant_tool_calls() {
         let model_provider = OllamaModelProvider::builder("test").build();
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"}]}"#.into(),
-        }];
+        let messages = vec![ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "shell".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+                extra_content: None,
+            }],
+            None,
+        )];
 
         let converted = model_provider.convert_messages(&messages);
 
@@ -1693,35 +1821,39 @@ mod tests {
     }
 
     #[test]
-    fn convert_messages_maps_tool_result_call_id_to_tool_name() {
+    fn convert_messages_preserves_structured_tool_name_and_literal_body() {
         let model_provider = OllamaModelProvider::builder("test").build();
-        let messages = vec![
-            ChatMessage {
-                role: "assistant".into(),
-                content: r#"{"content":null,"tool_calls":[{"id":"call_7","name":"file_read","arguments":"{\"path\":\"README.md\"}"}]}"#.into(),
+        let literal = r#"{"tool_call_id":"from-body","content":"literal"}"#;
+        let messages = vec![ChatMessage::tool_result(
+            zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call_7".into(),
+                tool_name: "file_read".into(),
+                content: literal.into(),
+                success: Some(true),
+                attachments: Vec::new(),
             },
-            ChatMessage {
-                role: "tool".into(),
-                content: r#"{"tool_call_id":"call_7","content":"ok"}"#.into(),
-            },
-        ];
+        )];
 
         let converted = model_provider.convert_messages(&messages);
 
-        assert_eq!(converted.len(), 2);
-        assert_eq!(converted[1].role, "tool");
-        assert_eq!(converted[1].tool_name.as_deref(), Some("file_read"));
-        assert_eq!(converted[1].content.as_deref(), Some("ok"));
-        assert!(converted[1].tool_calls.is_none());
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].role, "tool");
+        assert_eq!(converted[0].tool_name.as_deref(), Some("file_read"));
+        assert_eq!(converted[0].content.as_deref(), Some(literal));
+        assert!(converted[0].tool_calls.is_none());
     }
 
     #[test]
-    fn convert_messages_extracts_images_from_user_marker() {
+    fn convert_messages_extracts_images_from_user_attachment() {
         let model_provider = OllamaModelProvider::builder("test").build();
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "Inspect this screenshot [IMAGE:data:image/png;base64,abcd==]".into(),
-        }];
+        let messages = vec![
+            ChatMessage::user("Inspect this screenshot").with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                    target: "data:image/png;base64,QUJD".into(),
+                },
+            ]),
+        ];
 
         let converted = model_provider.convert_messages(&messages);
         assert_eq!(converted.len(), 1);
@@ -1734,7 +1866,7 @@ mod tests {
             .images
             .as_ref()
             .expect("images should be present");
-        assert_eq!(images, &vec!["abcd==".to_string()]);
+        assert_eq!(images, &vec!["QUJD".to_string()]);
     }
 
     #[test]

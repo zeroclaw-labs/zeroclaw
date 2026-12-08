@@ -878,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_args_for_export_scrubs_provider_tokens_and_image_markers() {
+    fn prepare_args_for_export_preserves_existing_export_redaction() {
         let provider_token = ["ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"].concat();
         let args = serde_json::json!({
             "request": {
