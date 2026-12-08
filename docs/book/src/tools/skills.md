@@ -27,7 +27,7 @@ allowed_tools = ["shell"]
 builtin_skills = false
 ```
 
-Workspace and bundle skills still load, including one named `zeroclaw-docs`. Agents without the setting keep the built-in skills.
+Workspace and bundle skills still load, including one named `zeroclaw-docs`. Agents without the setting keep the built-in skills. [Choosing a tool set](choosing-a-tool-set.md) compares the token cost of each setup.
 
 Use bundles for skills an agent should load during runtime. A bundle is configured under `[skill_bundles.<alias>]`; when its `directory` is omitted, ZeroClaw resolves it to `<install>/shared/skills/<alias>/`.
 
