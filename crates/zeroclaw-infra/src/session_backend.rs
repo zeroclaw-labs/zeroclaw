@@ -76,6 +76,17 @@ impl<T> SessionEffectGuard for T {}
 pub type SessionEffectAuthorization<'a> =
     dyn Fn(Option<&str>) -> std::io::Result<Box<dyn SessionEffectGuard + 'a>> + 'a;
 
+/// Outcome of a conditional stale-state settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleSettlement {
+    /// The observed `running` row was cleared.
+    Settled,
+    /// The row already moved to another turn; nothing was written.
+    Superseded,
+    /// The backend cannot settle conditionally, so nothing was written.
+    Unsupported,
+}
+
 /// Trait for session persistence backends shared across async tasks.
 pub trait SessionBackend: Send + Sync {
     /// Load all messages for a session. Returns empty vec if session doesn't exist.
@@ -480,6 +491,29 @@ pub trait SessionBackend: Send + Sync {
                 self.set_session_state(session_key, state, turn_id)
             }
         }
+    }
+
+    /// Clear a stored `running` row to `idle` only while it still belongs to the
+    /// observed turn.
+    ///
+    /// A turn writes its own id when it starts, so a row whose id no longer
+    /// matches the observed one belongs to a newer turn and must keep its
+    /// state. Matching on the turn identity — rather than writing `idle`
+    /// unconditionally — is what keeps a Stop request from closing a turn that
+    /// was admitted after the stale check. Implementations that cannot express
+    /// the condition fail closed rather than clearing an unverified row.
+    ///
+    /// Returns [`StaleSettlement::Settled`] when the observed row was cleared,
+    /// [`StaleSettlement::Superseded`] when it already belongs to another turn,
+    /// and [`StaleSettlement::Unsupported`] for backends that cannot express
+    /// the condition. A caller must not report a successful abort for anything
+    /// but `Settled`.
+    fn settle_stale_session_state(
+        &self,
+        _session_key: &str,
+        _observed_turn_id: Option<&str>,
+    ) -> std::io::Result<StaleSettlement> {
+        Ok(StaleSettlement::Unsupported)
     }
 
     /// Get the current session state. Returns `None` if the backend doesn't track state.

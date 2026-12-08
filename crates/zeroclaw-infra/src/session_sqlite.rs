@@ -1,7 +1,7 @@
 //! SQLite-backed session persistence with FTS5 search.
 
 use crate::session_backend::{
-    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState,
+    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState, StaleSettlement,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
@@ -1595,6 +1595,32 @@ impl SessionBackend for SqliteSessionBackend {
         )
         .map_err(std::io::Error::other)?;
         Ok(())
+    }
+
+    fn settle_stale_session_state(
+        &self,
+        session_key: &str,
+        observed_turn_id: Option<&str>,
+    ) -> std::io::Result<StaleSettlement> {
+        let conn = self.conn.lock();
+        // The predicate IS the ownership check: a row that now belongs to a
+        // newer turn keeps its state and `running` turn id, so settling one
+        // turn can never close another that was admitted after the caller's
+        // stale check.
+        let settled = conn
+            .execute(
+                "UPDATE session_metadata SET state = 'idle', turn_id = NULL, turn_started_at = NULL
+                 WHERE session_key = ?1 AND state = 'running' AND turn_id IS ?2",
+                params![session_key, observed_turn_id],
+            )
+            .map_err(std::io::Error::other)?;
+        if settled > 0 {
+            return Ok(StaleSettlement::Settled);
+        }
+        // The row either moved to another turn after the caller read it, or it
+        // is no longer `running` at all. Either way this request settled
+        // nothing, and answering "aborted" would claim a turn nobody stopped.
+        Ok(StaleSettlement::Superseded)
     }
 
     fn get_session_state(&self, session_key: &str) -> std::io::Result<Option<SessionState>> {
@@ -3455,6 +3481,48 @@ mod tests {
         let state = backend.get_session_state("s1").unwrap().unwrap();
         assert_eq!(state.state, "error");
         assert_eq!(state.turn_id.as_deref(), Some("turn-1"));
+    }
+
+    #[test]
+    fn stale_settlement_clears_only_the_observed_turn() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend
+            .set_session_state("s1", "running", Some("turn-1"))
+            .unwrap();
+
+        assert_eq!(
+            backend
+                .settle_stale_session_state("s1", Some("turn-1"))
+                .unwrap(),
+            StaleSettlement::Settled
+        );
+        let settled = backend.get_session_state("s1").unwrap().unwrap();
+        assert_eq!(settled.state, "idle");
+        assert!(settled.turn_id.is_none());
+        assert!(settled.turn_started_at.is_none());
+    }
+
+    #[test]
+    fn stale_settlement_leaves_a_newer_turn_running() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        // A newer turn took the row after the caller observed `turn-1`.
+        backend
+            .set_session_state("s1", "running", Some("turn-2"))
+            .unwrap();
+
+        assert_eq!(
+            backend
+                .settle_stale_session_state("s1", Some("turn-1"))
+                .unwrap(),
+            StaleSettlement::Superseded
+        );
+        let stored = backend.get_session_state("s1").unwrap().unwrap();
+        assert_eq!(stored.state, "running", "the newer turn keeps its row");
+        assert_eq!(stored.turn_id.as_deref(), Some("turn-2"));
     }
 
     #[test]
