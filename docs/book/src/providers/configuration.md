@@ -364,7 +364,11 @@ endpoint-override boolean, never the endpoint URL or request content.
 The level follows tool rounds, summaries, recovery and streaming requests.
 Independent delegates use their target profile, including its native opt-out;
 bounded delegates inherit the caller level, including background and parallel
-workers. Single-call delegates carry only the level through their existing
+workers. A live SOP step that switches agents uses the executing agent's profile
+level and native-thinking setting. A step on the same agent keeps the caller's
+level. Both keep the caller's native token budget.
+
+Single-call delegates carry only the level through their existing
 call path. They add no prompt, temperature or token-budget policy. Auxiliary
 one-shot calls do not inherit the turn's native level. Direct Agent response
 caching is bypassed for every explicit native override, including budgetless
