@@ -3390,32 +3390,34 @@ async fn run_tool_call_loop_impl<'a>(
 
             let msg = ChatMessage::assistant(response_text.clone());
             turn_state.push_dual(msg);
+            // Compaction runs whether or not the provider reported usage: its
+            // own estimate decides the trigger when the measurement is absent.
+            if let Some(settings) = knobs.summary_compaction {
+                Box::pin(summary_compaction::compact_after_turn(
+                    settings,
+                    &ResolvedModelAccess {
+                        model_provider,
+                        provider_name,
+                        model,
+                        dispatch_model,
+                        temperature,
+                    },
+                    turn_state.history,
+                    &mut turn_state.crumb_present,
+                    injected_memory_preamble,
+                    reported_input_tokens.map(|reported| reported as usize),
+                    tool_schema_tokens,
+                    ctx.context_limits,
+                    cancellation_token.as_ref(),
+                    on_delta.as_ref(),
+                    event_tx.as_ref(),
+                    observer,
+                    agent_alias,
+                    turn_id,
+                ))
+                .await;
+            }
             if let Some(reported) = reported_input_tokens {
-                if let Some(settings) = knobs.summary_compaction {
-                    Box::pin(summary_compaction::compact_after_turn(
-                        settings,
-                        &ResolvedModelAccess {
-                            model_provider,
-                            provider_name,
-                            model,
-                            dispatch_model,
-                            temperature,
-                        },
-                        turn_state.history,
-                        &mut turn_state.crumb_present,
-                        injected_memory_preamble,
-                        reported as usize,
-                        tool_schema_tokens,
-                        ctx.context_limits,
-                        cancellation_token.as_ref(),
-                        on_delta.as_ref(),
-                        event_tx.as_ref(),
-                        observer,
-                        agent_alias,
-                        turn_id,
-                    ))
-                    .await;
-                }
                 // Terminal response: no next request will be dispatched, so no
                 // hook reserve is carried — enforcement never executes a
                 // modifying `before_llm_call` hook merely to estimate a request

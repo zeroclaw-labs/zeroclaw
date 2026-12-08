@@ -321,7 +321,7 @@ pub(crate) async fn compact_after_turn(
     history: &mut Vec<ChatMessage>,
     crumb_present: &mut bool,
     injected_memory_preamble: &mut Option<MemoryPreamble>,
-    reported_input_tokens: usize,
+    reported_input_tokens: Option<usize>,
     tool_schema_tokens: usize,
     context_limits: ResolvedContextLimits,
     cancellation_token: Option<&CancellationToken>,
@@ -336,7 +336,7 @@ pub(crate) async fn compact_after_turn(
     };
     let tokens_before = estimate_history_tokens(history);
     let estimated = tokens_before + tool_schema_tokens;
-    let used = reported_input_tokens.max(estimated);
+    let used = reported_input_tokens.map_or(estimated, |reported| reported.max(estimated));
     if used < trigger {
         return CompactionOutcome::Skipped;
     }
@@ -692,7 +692,7 @@ mod tests {
             args.history,
             args.crumb,
             args.memory,
-            args.reported,
+            Some(args.reported),
             0,
             limits(args.budget),
             args.cancel,

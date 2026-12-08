@@ -129,8 +129,9 @@ and SOP callers.
 
 With `context_compression.enabled = true` in the runtime profile, the oldest
 turns are summarized instead of dropped. After a turn's final answer, if the
-provider-reported input tokens (or the estimate, whichever is larger) reach
-`threshold_ratio` of the token budget, the runtime:
+provider-reported input tokens (or the estimate, whichever is larger; the
+estimate alone when the response carries no usage) reach `threshold_ratio` of
+the token budget, the runtime:
 
 1. Keeps the newest turns that fit within 80% of that threshold, after reserving
    room for the system prompt, tool schemas and the summary. The newest turn is
