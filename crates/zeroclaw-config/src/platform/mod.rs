@@ -106,9 +106,6 @@ pub fn create_runtime_with_path(
                 docker_path,
             )))
         }
-        RuntimeKind::Cloudflare => anyhow::bail!(
-            "runtime.kind='cloudflare' is not implemented yet. Use runtime.kind='native' for now."
-        ),
     }
 }
 
@@ -478,21 +475,8 @@ mod tests {
     }
 
     #[test]
-    fn factory_cloudflare_errors() {
-        let cfg = RuntimeConfig {
-            kind: RuntimeKind::Cloudflare,
-            ..RuntimeConfig::default()
-        };
-        match create_runtime(&cfg) {
-            Err(err) => assert!(err.to_string().contains("not implemented")),
-            Ok(_) => panic!("cloudflare runtime should error"),
-        }
-    }
-
-    #[test]
-    fn unknown_runtime_kind_loads_as_native() {
-        let parsed: RuntimeConfig = toml::from_str("kind = \"wasm-edge-unknown\"").unwrap();
-        assert_eq!(parsed.kind, RuntimeKind::Native);
+    fn unknown_runtime_kind_does_not_load() {
+        assert!(toml::from_str::<RuntimeConfig>("kind = \"wasm-edge-unknown\"").is_err());
         let empty: RuntimeConfig = toml::from_str("kind = \"\"").unwrap();
         assert_eq!(empty.kind, RuntimeKind::Native);
     }

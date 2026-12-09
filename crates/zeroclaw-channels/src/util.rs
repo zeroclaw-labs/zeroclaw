@@ -293,9 +293,43 @@ pub(crate) fn read_workspace_attachment_limited(
     Ok(OpenedWorkspaceAttachment { file_name, bytes })
 }
 
+/// Pull at most `max_bytes` of the response body, returning what was read and
+/// whether the body continued past the limit.
+///
+/// The limit is applied while reading, so a server that keeps streaming cannot
+/// grow the buffer past `max_bytes`; callers that want the rest of the body
+/// rejected must use [`read_response_body_limited`].
+pub(crate) async fn read_response_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        let room = usize::try_from(remaining).unwrap_or(usize::MAX);
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((body, false))
+}
+
+/// Read at most `max_bytes` of the response body, dropping anything past the limit.
+pub(crate) async fn read_response_body_truncated(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let (body, _truncated) = read_response_body_capped(response, max_bytes).await?;
+    Ok(body)
+}
+
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(content_length) = response.content_length()
@@ -306,23 +340,15 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
-    let mut body = Vec::new();
-
-    while let Some(chunk) = response.chunk().await? {
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_len = u64::try_from(body.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(chunk_len);
-        if next_len > max_bytes {
-            anyhow::bail!("response body exceeds {max_bytes}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
+    let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
+    if truncated {
+        anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
     Ok(body)
 }
 
-#[cfg(all(test, any(feature = "channel-mattermost", feature = "channel-qq")))]
+#[cfg(test)]
 pub(crate) async fn spawn_raw_http_response(
     raw_response: Vec<u8>,
     hold_open: bool,
@@ -347,178 +373,10 @@ pub(crate) async fn spawn_raw_http_response(
 
 pub const BLOCK_KIT_PREFIX: &str = "__ZEROCLAW_BLOCK_KIT__";
 
+/// Strip tool-call envelopes (`<tool_call>`, `<function_calls>` and the other
+/// dialects the orchestrator recognises) from text before a channel delivers it.
 pub fn strip_tool_call_tags(message: &str) -> String {
-    const TOOL_CALL_OPEN_TAGS: [&str; 7] = [
-        "<function_calls>",
-        "<function_call>",
-        "<tool_call>",
-        "<toolcall>",
-        "<tool-call>",
-        "<tool>",
-        "<invoke>",
-    ];
-
-    fn find_first_tag<'a>(haystack: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
-        tags.iter()
-            .filter_map(|tag| haystack.find(tag).map(|idx| (idx, *tag)))
-            .min_by_key(|(idx, _)| *idx)
-    }
-
-    fn matching_close_tag(open_tag: &str) -> Option<&'static str> {
-        match open_tag {
-            "<function_calls>" => Some("</function_calls>"),
-            "<function_call>" => Some("</function_call>"),
-            "<tool_call>" => Some("</tool_call>"),
-            "<toolcall>" => Some("</toolcall>"),
-            "<tool-call>" => Some("</tool-call>"),
-            "<tool>" => Some("</tool>"),
-            "<invoke>" => Some("</invoke>"),
-            _ => None,
-        }
-    }
-
-    fn extract_first_json_end(input: &str) -> Option<usize> {
-        let trimmed = input.trim_start();
-        let trim_offset = input.len().saturating_sub(trimmed.len());
-
-        for (byte_idx, ch) in trimmed.char_indices() {
-            if ch != '{' && ch != '[' {
-                continue;
-            }
-
-            let slice = &trimmed[byte_idx..];
-            let mut stream =
-                serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
-            if let Some(Ok(_value)) = stream.next() {
-                let consumed = stream.byte_offset();
-                if consumed > 0 {
-                    return Some(trim_offset + byte_idx + consumed);
-                }
-            }
-        }
-
-        None
-    }
-
-    fn strip_leading_close_tags(mut input: &str) -> &str {
-        loop {
-            let trimmed = input.trim_start();
-            if !trimmed.starts_with("</") {
-                return trimmed;
-            }
-
-            let Some(close_end) = trimmed.find('>') else {
-                return "";
-            };
-            input = &trimmed[close_end + 1..];
-        }
-    }
-
-    fn tool_structure_runs_to_end(inner: &str) -> bool {
-        let mut rest = inner.trim_start();
-        // Consume a run of `<...>` tags (and whitespace between them).
-        while rest.starts_with('<') {
-            match rest.find('>') {
-                Some(gt) => rest = rest[gt + 1..].trim_start(),
-                // Cut off mid-tag (no closing '>') — a classic truncation.
-                None => return true,
-            }
-        }
-        let tail = rest.trim();
-        if tail.is_empty() {
-            // Tags ran cleanly to the end → truncation.
-            return true;
-        }
-        // Non-empty tail: prose ⇒ inline example (keep); otherwise it's a
-        // truncated tag/param value (drop).
-        !looks_like_prose(tail)
-    }
-
-    // Heuristic: does `text` read like resumed natural-language prose (as opposed
-    // to a cut-off parameter value)? True on an internal sentence boundary
-    // (". " / "! " / "? " + a letter) or a multi-word string that ends like a
-    // sentence. Deliberately lenient so ambiguous tails are kept, not dropped.
-    fn looks_like_prose(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        for i in 0..bytes.len().saturating_sub(1) {
-            if matches!(bytes[i], b'.' | b'!' | b'?')
-                && matches!(bytes[i + 1], b' ' | b'\n' | b'\t')
-                && text[i + 1..]
-                    .trim_start()
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphabetic())
-            {
-                return true;
-            }
-        }
-        let trimmed = text.trim_end();
-        let ends_like_sentence = trimmed
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, '.' | '!' | '?'))
-            && trimmed
-                .chars()
-                .rev()
-                .nth(1)
-                .is_some_and(|c| c.is_alphabetic());
-        ends_like_sentence && text.trim().contains(' ')
-    }
-
-    let mut kept_segments = Vec::new();
-    let mut remaining = message;
-
-    while let Some((start, open_tag)) = find_first_tag(remaining, &TOOL_CALL_OPEN_TAGS) {
-        let before = &remaining[..start];
-        if !before.is_empty() {
-            kept_segments.push(before.to_string());
-        }
-
-        let Some(close_tag) = matching_close_tag(open_tag) else {
-            break;
-        };
-        let after_open = &remaining[start + open_tag.len()..];
-
-        if let Some(close_idx) = after_open.find(close_tag) {
-            remaining = &after_open[close_idx + close_tag.len()..];
-            continue;
-        }
-
-        if let Some(consumed_end) = extract_first_json_end(after_open) {
-            remaining = strip_leading_close_tags(&after_open[consumed_end..]);
-            continue;
-        }
-
-        let inner = after_open.trim_start();
-        let inner_lower = inner.to_ascii_lowercase();
-        let looks_like_tool_structure = inner_lower.starts_with("<invoke")
-            || inner_lower.starts_with("<parameter")
-            || inner_lower.starts_with("<tool")
-            || inner_lower.starts_with("<function")
-            || inner.starts_with('{')
-            || inner.starts_with('[');
-        if looks_like_tool_structure && tool_structure_runs_to_end(inner) {
-            remaining = "";
-            break;
-        }
-
-        kept_segments.push(remaining[start..].to_string());
-        remaining = "";
-        break;
-    }
-
-    if !remaining.is_empty() {
-        kept_segments.push(remaining.to_string());
-    }
-
-    let mut result = kept_segments.concat();
-
-    // Clean up any resulting blank lines (but preserve paragraphs)
-    while result.contains("\n\n\n") {
-        result = result.replace("\n\n\n", "\n\n");
-    }
-
-    result.trim().to_string()
+    crate::orchestrator::strip_tool_call_tags(message)
 }
 
 /// Recognized attachment marker kinds (e.g. `[IMAGE:/path]`, `[DOCUMENT:url]`).
@@ -1097,7 +955,6 @@ mod tests {
         assert_eq!(floor_char_boundary(text, usize::MAX), text.len());
     }
 
-    #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
     async fn response_from_raw_http(
         raw_response: Vec<u8>,
         hold_open: bool,
@@ -1145,6 +1002,47 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn truncated_response_body_stops_at_the_limit_of_an_unterminated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_truncated(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn capped_response_body_reports_a_truncated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let (body, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_capped(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+        assert!(truncated);
     }
 
     #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
@@ -1238,6 +1136,24 @@ mod tests {
         // Cut off mid-tag (no closing '>') is also a truncation.
         let mid_tag = "Working on it <function_calls><invoke name=\"sh";
         assert_eq!(strip_tool_call_tags(mid_tag), "Working on it");
+    }
+
+    #[test]
+    fn strip_removes_every_tool_call_dialect() {
+        for name in [
+            "function_calls",
+            "function_call",
+            "tool_call",
+            "tool-call",
+            "toolcall",
+            "invoke",
+            "tool",
+        ] {
+            let closed = format!("A <{name}>{{\"name\":\"shell\"}}</{name}> B");
+            assert_eq!(strip_tool_call_tags(&closed), "A  B", "{name}");
+            let unclosed = format!("A <{name}>{{\"name\":\"shell\"}}");
+            assert_eq!(strip_tool_call_tags(&unclosed), "A", "{name}");
+        }
     }
 
     #[test]

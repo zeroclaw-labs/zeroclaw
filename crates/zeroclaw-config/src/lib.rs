@@ -40,6 +40,7 @@ pub mod skill_bundles;
 pub mod traits;
 pub mod typed_value;
 pub mod validation_warnings;
+pub mod web_search_providers;
 pub mod write_lock;
 
 /// Shim module so `Configurable` derive macro's generated `crate::config::*` paths resolve.
