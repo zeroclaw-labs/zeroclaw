@@ -2995,7 +2995,24 @@ mod tests {
         let official = config
             .create_provider("test", Some("test-key"), None, &opts)
             .unwrap();
-        assert!(official.supports_forced_tool_choice("claude-sonnet-4-6"));
+        for model in [
+            "claude-sonnet-4-6",
+            "claude-opus-5",
+            "claude-fable-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(official.supports_forced_tool_choice(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5-fast",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
+        ] {
+            assert!(!official.supports_forced_tool_choice(model), "{model}");
+        }
         let custom = config
             .create_provider(
                 "test",

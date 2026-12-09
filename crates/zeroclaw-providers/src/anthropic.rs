@@ -3237,7 +3237,16 @@ impl AnthropicModelProvider {
 #[async_trait]
 impl ModelProvider for AnthropicModelProvider {
     fn supports_forced_tool_choice(&self, model: &str) -> bool {
-        self.single_tool_rounds_supported && self.server_fallbacks_for(model, None).is_none()
+        // These Claude generations reject `any` and named tool choices even
+        // when the request omits native thinking.
+        let rejects_forcing = match claude_model_family_version(model) {
+            Some(("fable" | "mythos", version)) => version >= (5, 1),
+            Some(("opus" | "sonnet", version)) => version >= (5, 5),
+            _ => false,
+        };
+        self.single_tool_rounds_supported
+            && !rejects_forcing
+            && self.server_fallbacks_for(model, None).is_none()
     }
 
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
