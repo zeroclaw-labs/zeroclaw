@@ -2242,6 +2242,11 @@ pub struct TelegramChannel {
     voice_peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     pending_voice:
         Arc<std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>>,
+    /// Owner-chat notices coalesce while one delivery to that owner is still
+    /// in flight (including its inline flood-limit waits), so a server
+    /// penalty applies to every notice to that owner, not just the one that
+    /// received the 429.
+    owner_notice_gate: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
     #[cfg(test)]
@@ -3883,6 +3888,7 @@ impl TelegramChannel {
             voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             voice_peer_resolver: Arc::new(Vec::new) as Arc<dyn Fn() -> Vec<String> + Send + Sync>,
             pending_voice: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            owner_notice_gate: Arc::new(Mutex::new(std::collections::HashSet::new())),
             proxy_url: None,
             #[cfg(test)]
             fixture_http_client: None,
@@ -6387,8 +6393,16 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         // about unapproved callers only from the logs. Skipped when the
         // owner chat is the sender's own chat — the public notice already
         // went there, and echoing it back would just double every attempt.
+        //
+        // Notices to the same owner share one delivery slot: while a notice
+        // is still being delivered (including an inline flood-limit wait),
+        // later notices coalesce into it. A 429 penalty from Telegram is per
+        // chat, so a second notice launched into the same penalty window
+        // would add a request the server already refused — and, worse, the
+        // refused second launch extends the penalty for the next one.
         if let Some(owner_chat) = self.configured_owner_chat()
             && owner_chat != chat_id
+            && self.claim_owner_notice_slot(&owner_chat)
         {
             let owner_notice = Self::unauthorized_owner_notice(
                 &suggested_identity,
@@ -6397,13 +6411,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 &bind_command,
                 &self.alias,
             );
-            let delivery = Self::deliver_owner_notice(
-                self.http_client(),
-                self.api_url("sendMessage"),
-                self.alias.clone(),
-                owner_notice,
-                owner_chat,
-            );
+            let http = self.http_client();
+            let send_url = self.api_url("sendMessage");
+            let alias = self.alias.clone();
+            let gate = Arc::clone(&self.owner_notice_gate);
+            let release_chat = owner_chat.clone();
+            let delivery = async move {
+                Self::deliver_owner_notice(http, send_url, alias, owner_notice, owner_chat).await;
+                // Release the slot only after the delivery (and its inline
+                // flood-limit waits) actually finished.
+                gate.lock().remove(&release_chat);
+            };
             #[cfg(test)]
             {
                 // Tests drive the handler directly and assert against the
@@ -6413,6 +6431,13 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             #[cfg(not(test))]
             let _delivery_task = ::zeroclaw_spawn::spawn!(delivery);
         }
+    }
+
+    /// Try to claim the single in-flight delivery slot for one owner chat.
+    /// Returns `false` while another notice to that owner is still being
+    /// delivered — the caller coalesces (skips) the later notice.
+    fn claim_owner_notice_slot(&self, owner_chat: &str) -> bool {
+        self.owner_notice_gate.lock().insert(owner_chat.to_string())
     }
 
     /// Deliver the owner heads-up off the serial inbound loop.
@@ -19601,6 +19626,106 @@ mod tests {
             "no owner_chat_id configured means no owner notification, got: {sent:?}"
         );
         assert_eq!(sent[0].0, "3030");
+    }
+
+    #[tokio::test]
+    async fn owner_notice_coalesces_while_a_delivery_is_in_flight() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{body_string_contains, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        // Owner-chat sends: the first attempt is flood-limited with a short
+        // retry_after (waited out inline by the send path), the resend
+        // succeeds. A second notice fired into the same penalty would add a
+        // third request here.
+        let owner_sends = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&owner_sends);
+        Mock::given(method("POST"))
+            .and(body_string_contains("9001"))
+            .respond_with(move |_req: &wiremock::Request| {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    flood_limit_response(1)
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"ok": true, "result": {}}))
+                }
+            })
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {}})),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.telegram.insert(
+            "telegram_test_alias".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                owner_chat_id: Some("9001".to_string()),
+                ..Default::default()
+            },
+        );
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "test-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["zeroclaw_user".to_string()]),
+                false,
+            )
+            .with_api_base(mock_server.uri())
+            .with_persistence_authority(LiveConfigAuthority::new(config)),
+        );
+
+        // First notice: claims the owner slot, hits the flood limit and
+        // waits out the retry_after inline. A notice from another source
+        // chat arriving while that wait is active must coalesce instead of
+        // firing into the active penalty.
+        let first_update = telegram_text_update(
+            7_001,
+            51,
+            3_031,
+            "zeroclaw_unauthorized_one",
+            "from chat one",
+        );
+        let second_update = telegram_text_update(
+            7_002,
+            52,
+            3_032,
+            "zeroclaw_unauthorized_two",
+            "from chat two",
+        );
+        let first = {
+            let ch = Arc::clone(&ch);
+            tokio::spawn(async move {
+                ch.handle_unauthorized_message(&first_update).await;
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        ch.handle_unauthorized_message(&second_update).await;
+        first.await.unwrap();
+
+        assert_eq!(
+            owner_sends.load(Ordering::SeqCst),
+            2,
+            "owner chat must see exactly the flood-limited attempt and its resend; \
+             the coalesced notice must not add a third request"
+        );
+
+        // An authorized sender never reaches the notice path at all: the
+        // slot state must not change their processing.
+        let allowed = telegram_text_update(7_003, 53, 3_033, "zeroclaw_user", "authorized hello");
+        ch.handle_unauthorized_message(&allowed).await;
+        assert_eq!(
+            owner_sends.load(Ordering::SeqCst),
+            2,
+            "an authorized update must not touch the owner notice slot"
+        );
     }
 
     #[test]
