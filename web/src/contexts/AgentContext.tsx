@@ -143,6 +143,11 @@ export interface AgentContextValue {
   /** Persist the operator's explicit conversation name. */
   renameConversation: (sessionId: string, name: string) => Promise<void>;
   /**
+   * Bumped when the gateway reports that the active conversation's stored
+   * metadata changed (a generated title), so session lists read it again.
+   */
+  sessionListVersion: number;
+  /**
    * Append a locally-generated info/system message to the transcript without
    * sending anything to the gateway. Used by web slash-command handlers
    * (`/help`, `/model`, unknown-command notices) to surface feedback inline.
@@ -352,6 +357,7 @@ export function AgentProvider({
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [modelLoading, setModelLoading] = useState(false);
   const [modelInfoVersion, setModelInfoVersion] = useState(0);
+  const [sessionListVersion, setSessionListVersion] = useState(0);
   // Bumped to reload the transcript after a socket that closed mid-turn opens
   // again: the turn may have finished on the server while no socket listened.
   const [transcriptVersion, setTranscriptVersion] = useState(0);
@@ -1063,6 +1069,11 @@ export function AgentProvider({
         });
         break;
       }
+
+      case 'session_title':
+        // The title itself is read from the session list, its one source.
+        setSessionListVersion((v) => v + 1);
+        break;
 
       case 'aborted': {
         // Gateway sends this after a cancelled turn; the parked approval (if
@@ -1862,6 +1873,7 @@ export function AgentProvider({
     goToSession,
     removeSession,
     renameConversation,
+    sessionListVersion,
     addLocalMessage,
     abortSession: async () => {
       // Clear local approval state immediately — the in-flight request_id

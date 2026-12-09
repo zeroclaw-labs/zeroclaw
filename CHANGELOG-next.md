@@ -71,7 +71,8 @@ Plus the dashboard through ZeroRelay, a CLI-only server build, and tighter isola
   - a dropped question from the agent is answered and recorded instead of leaving the agent waiting (#11624, closes #11623).
 - **Web:**
   - a toolbar toggle keeps the live Thinking box collapsed (#11920, closes #11919);
-  - the chat header stays on screen in narrow layouts (#11933).
+  - the chat header stays on screen in narrow layouts (#11933);
+  - with `[gateway] session_titles = true`, the conversation picker names each conversation by a short generated topic title instead of `Conversation <id>`. It's off by default because it sends the user's opening messages to a model once per conversation, and a rename still wins (closes #12968).
 
 ### Channels
 

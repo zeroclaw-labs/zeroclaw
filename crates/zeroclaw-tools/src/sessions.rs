@@ -1211,6 +1211,7 @@ mod tests {
         SessionMetadata {
             key: key.to_string(),
             name: None,
+            title: None,
             created_at: Utc::now(),
             last_activity: Utc::now(),
             message_count,
@@ -2232,6 +2233,7 @@ mod tests {
         let old_chat = SessionMetadata {
             key: "telegram__old".into(),
             name: None,
+            title: None,
             created_at: Utc::now() - chrono::Duration::days(2),
             last_activity: Utc::now() - chrono::Duration::days(1),
             message_count: 1,

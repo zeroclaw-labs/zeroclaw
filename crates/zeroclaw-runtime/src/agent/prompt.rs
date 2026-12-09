@@ -104,6 +104,9 @@ pub(crate) fn append_timestamp_orientation(prompt: &mut String) {
     prompt.push_str(TIMESTAMP_ORIENTATION);
 }
 
+const USER_TIMESTAMP_OPEN: &str = "[CURRENT DATE & TIME: ";
+const USER_TIMESTAMP_CLOSE: &str = "]\n\n";
+
 /// Prefixes a user message with a `[CURRENT DATE & TIME: ...]` line. This
 /// per-turn line, not the system prompt, is where the model gets the time of
 /// day; see `SystemPromptBuilder::with_defaults`.
@@ -113,9 +116,22 @@ where
     Tz::Offset: std::fmt::Display,
 {
     format!(
-        "[CURRENT DATE & TIME: {}]\n\n{message}",
+        "{USER_TIMESTAMP_OPEN}{}{USER_TIMESTAMP_CLOSE}{message}",
         now.format("%Y-%m-%d %H:%M:%S %Z")
     )
+}
+
+/// The message a user typed, without the timestamp line
+/// [`timestamp_user_message`] put in front of it. Text that does not start
+/// with that line is returned unchanged.
+pub fn strip_user_message_timestamp(message: &str) -> &str {
+    message
+        .strip_prefix(USER_TIMESTAMP_OPEN)
+        .and_then(|rest| {
+            let (stamp, typed) = rest.split_once(USER_TIMESTAMP_CLOSE)?;
+            (!stamp.contains('\n')).then_some(typed)
+        })
+        .unwrap_or(message)
 }
 
 pub struct PromptContext<'a> {
@@ -1400,6 +1416,28 @@ mod tests {
             timestamp_user_message(&now, "What time is it?"),
             "[CURRENT DATE & TIME: 2026-03-14 21:38:05 -08:00]\n\nWhat time is it?"
         );
+    }
+
+    #[test]
+    fn strip_user_message_timestamp_undoes_only_the_runtime_prefix() {
+        let now = chrono::FixedOffset::west_opt(8 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 3, 14, 21, 38, 5)
+            .unwrap();
+        let typed = "Plan the Postgres migration\n\nwith two steps";
+        assert_eq!(
+            strip_user_message_timestamp(&timestamp_user_message(&now, typed)),
+            typed
+        );
+        // Text that merely mentions the label, or has no closing line, stays.
+        for untouched in [
+            "no prefix here",
+            "[CURRENT DATE & TIME: never closed",
+            "[CURRENT DATE & TIME: two\nlines]\n\nbody",
+            "quoted [CURRENT DATE & TIME: 2026-03-14 21:38:05 -08:00]\n\nlater",
+        ] {
+            assert_eq!(strip_user_message_timestamp(untouched), untouched);
+        }
     }
 
     #[test]
