@@ -7334,12 +7334,22 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .and_then(serde_json::Value::as_i64);
             let body = if let (Some(mid), Some(cid)) = (reply_mid, chat_id) {
                 let key = format!("{cid}:{mid}");
-                if let Some(path) = self.reply_file_paths.lock().get(&key) {
-                    let file_name = std::path::Path::new(path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("document");
-                    format!("[Document: {file_name}] {path}")
+                let cache = self.reply_file_paths.lock();
+                if let Some(path) = cache.get(&key) {
+                    if path.as_str() == TelegramChannel::REPLY_PREP_FAILED_MARKER {
+                        // Preparation exhausted its retries for an admitted,
+                        // document-dependent request: the quote must show an
+                        // explicit failure, not a bare "[Document]" the ack
+                        // would confirm as delivered.
+                        "[Document: download failed after retries, the file is unavailable]"
+                            .to_string()
+                    } else {
+                        let file_name = std::path::Path::new(path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("document");
+                        format!("[Document: {file_name}] {path}")
+                    }
                 } else {
                     "[Document]".to_string()
                 }
@@ -7390,10 +7400,73 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         out
     }
 
+    /// Cache sentinel: an admitted document reply whose preparation never
+    /// succeeded renders an explicit failure instead of a bare "[Document]"
+    /// marker.
+    const REPLY_PREP_FAILED_MARKER: &str = "\u{1}reply-prep-failed";
+
+    /// Whether an inbound parser would admit `message` at all. Reply
+    /// preparation consults this before fetching a quoted document: an
+    /// admission decision broader than the parsers spends a download on an
+    /// update that is dropped afterwards. Runs in every chat — DMs and
+    /// mention-free groups skip the mention gate, but a sticker, video or
+    /// location reply still reaches no parser.
+    ///
+    /// The decision mirrors the parser branches exactly:
+    /// - the text parser consumes any message with `text`; in a mention_only
+    ///   group it further requires a bot mention, a reply to the bot, or
+    ///   passive group context — otherwise unaddressed group text is dropped;
+    /// - the media parsers see photo/document and voice/audio messages and
+    ///   admit everything outside the mention_only group gate, where they
+    ///   require a caption that mentions the bot or answers it directly;
+    /// - anything neither parser can see admits nothing.
+    fn reply_prep_parser_admission(&self, message: &serde_json::Value) -> bool {
+        let is_group = Self::is_group_message(message);
+        if let Some(text) = message.get("text").and_then(serde_json::Value::as_str) {
+            if !is_group || !self.mention_only {
+                // DM text, or a group without the mention gate: the text
+                // parser consumes it as-is.
+                return true;
+            }
+            let bot_username_guard = self.bot_username.lock();
+            let Some(bot_username) = bot_username_guard.as_ref() else {
+                // Without the bot's username the text parser drops every
+                // group message in a mention_only chat.
+                return false;
+            };
+            if Self::contains_bot_mention(text, bot_username) {
+                return true;
+            }
+            drop(bot_username_guard);
+            if let Some(bot_id) = *self.bot_id.lock()
+                && Self::is_reply_to_bot(message, bot_id)
+            {
+                return true;
+            }
+            return Self::should_record_passive_group_context(
+                self.passive_group_context,
+                true,
+                false,
+            );
+        }
+        if Self::parse_attachment_metadata(message).is_none()
+            && Self::parse_voice_metadata(message).is_none()
+        {
+            // Sticker, video, location, …: no inbound parser sees these, so
+            // nothing will ever quote the prepared document.
+            return false;
+        }
+        let caption = message.get("caption").and_then(serde_json::Value::as_str);
+        self.check_media_mention_gate(message, caption).is_some()
+    }
+
     /// Pre-download a replied-to document message so `extract_reply_context`
     /// can reference it even when the original message was dropped by the
     /// mention-only gate. A quote of a document must hand the agent the
-    /// file, not a bare "[Document]" marker.
+    /// file, not a bare "[Document]" marker. Admission and the forum
+    /// topic-root shape are decided before any download: a preparation
+    /// broader than the parsers spends file-server work on updates the
+    /// parsers drop afterwards.
     async fn prepopulate_reply_attachment_context(
         &self,
         update: &serde_json::Value,
@@ -7414,6 +7487,28 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .iter()
                 .map(String::as_str),
         ) {
+            return ReplyPrepOutcome::SkipPermanent;
+        }
+
+        // Telegram injects the forum topic root as `reply_to_message` on the
+        // first message of a topic; `extract_reply_context` drops that shape
+        // (it is not a real reply), so preparation must not spend a download
+        // on it.
+        if let (Some(reply_mid), Some(thread_id)) = (
+            reply.get("message_id").and_then(serde_json::Value::as_i64),
+            message
+                .get("message_thread_id")
+                .and_then(serde_json::Value::as_i64),
+        ) && reply_mid == thread_id
+        {
+            return ReplyPrepOutcome::SkipPermanent;
+        }
+
+        // Admit only updates the inbound parsers themselves would process,
+        // in every chat: the mention gate is one input here, not the switch —
+        // a DM or mention-free group still drops sticker/video/location
+        // replies, and no parser means no consumer for the quoted document.
+        if !self.reply_prep_parser_admission(message) {
             return ReplyPrepOutcome::SkipPermanent;
         }
 
@@ -7591,6 +7686,40 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
         cache.insert(key, local_path.to_string_lossy().into_owned());
         ReplyPrepOutcome::Ready
+    }
+
+    /// Record an exhausted preparation for an admitted document reply: the
+    /// reply cache gets a failure sentinel so `extract_reply_context` renders
+    /// an explicit failure instead of a bare "[Document]" marker. Parsers
+    /// would discard the update (a gated group reply, a topic root): no
+    /// sentinel, the message is skipped as before.
+    fn record_exhausted_reply_prep(&self, update: &serde_json::Value) {
+        let Some(message) = update.get("message") else {
+            return;
+        };
+        let Some(reply) = message.get("reply_to_message") else {
+            return;
+        };
+        if reply.get("document").is_none() {
+            return;
+        }
+        if !self.reply_prep_parser_admission(message) {
+            return;
+        }
+        let (Some(reply_mid), Some(chat_id)) = (
+            reply.get("message_id").and_then(serde_json::Value::as_i64),
+            message
+                .get("chat")
+                .and_then(|c| c.get("id"))
+                .and_then(serde_json::Value::as_i64),
+        ) else {
+            return;
+        };
+        let key = format!("{chat_id}:{reply_mid}");
+        let mut cache = self.reply_file_paths.lock();
+        cache
+            .entry(key)
+            .or_insert_with(|| Self::REPLY_PREP_FAILED_MARKER.to_string());
     }
 
     /// Forum-topic thread id for history keying and reply routing, if this
@@ -9275,6 +9404,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             if held < Self::REPLY_PREP_MAX_ATTEMPTS {
                 return Self::pause_for_transient_update(uid, transient_retry).await;
             }
+            // Cap exhausted. If the parsers admit this update, the document
+            // is the task's input: record a visible failure so the quote
+            // renders an explicit failure marker instead of a bare
+            // "[Document]" that the ack would confirm as delivered.
+            self.record_exhausted_reply_prep(update);
         }
 
         // `parse_update_message` handles text messages and has no fallible
@@ -22652,16 +22786,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reply_prep_cap_stops_holding_offset_for_gated_message() {
+    async fn reply_prep_does_not_hold_offset_for_gated_message() {
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let workspace = tempfile::tempdir().unwrap();
         let mock_server = MockServer::start().await;
 
-        // The file server never recovers: every getFile call fails with a
-        // bare 5xx (transient classification, so prep keeps returning
-        // RetryTransient on every poll).
+        // The file server never recovers: any getFile call fails with a
+        // bare 5xx. Admission runs before preparation, so no call should
+        // ever be made for a message the parsers would discard.
         Mock::given(method("GET"))
             .and(path_regex(r"/bot[^/]+/getFile$"))
             .respond_with(ResponseTemplate::new(500))
@@ -22670,9 +22804,9 @@ mod tests {
 
         // mention_only group: this reply names no bot mention and quotes
         // another user's document, so the parsers would SkipPermanent it.
-        // Before the cap, a transient prep failure held the offset anyway
-        // (greptile P1, 17.11) and every later update waited behind a
-        // message that would never be delivered.
+        // Admission now runs before preparation: a message the parsers would
+        // discard never holds the offset behind a failing file server, so
+        // no cap interaction is possible at all.
         let ch = TelegramChannel::new(
             "fake-token".into(),
             "telegram_test_alias",
@@ -22701,29 +22835,166 @@ mod tests {
             }
         });
 
-        // Below the cap each prep failure still holds the offset.
+        // Admission rejects the update before preparation, so the offset
+        // advances on the first pass and the retry slot stays empty.
         let mut transient_retry = None;
         let outcome = ch.process_update(&update, &tx, &mut transient_retry).await;
         assert!(
-            matches!(outcome, UpdateOutcome::StopBatch),
-            "below the cap a transient prep failure holds the offset"
-        );
-        assert_eq!(transient_retry, Some((56, 1)));
-
-        // Reach the cap: seed the shared counter at REPLY_PREP_MAX_ATTEMPTS.
-        transient_retry = Some((56, TelegramChannel::REPLY_PREP_MAX_ATTEMPTS));
-        let outcome = ch.process_update(&update, &tx, &mut transient_retry).await;
-        assert!(
             matches!(outcome, UpdateOutcome::Advanced),
-            "past the cap a message the parsers skip must advance the offset"
+            "a message the parsers would skip must not hold the offset at all"
         );
         assert_eq!(
             transient_retry, None,
-            "skipped update clears the retry slot"
+            "a skipped update never opens the retry slot"
         );
         assert!(
             rx.try_recv().is_err(),
-            "a gated reply must not be delivered even after the cap"
+            "a gated reply must not be delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_prep_skips_topic_root_and_discarded_replies_without_download() {
+        let workspace = tempfile::tempdir().unwrap();
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        // Any getFile call is a regression: admission must run before download.
+        Mock::given(method("GET"))
+            .and(path("/bottoken/getFile"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "file_path": "documents/never.pdf" }
+            })))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri())
+        .with_workspace_dir(workspace.path().to_path_buf());
+
+        // Forum topic root injected as reply_to_message: not a real reply.
+        let topic_root_update = serde_json::json!({
+            "message": {
+                "message_id": 7,
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "from": { "username": "alice", "id": 99 },
+                "message_thread_id": 5,
+                "text": "first message in the topic",
+                "reply_to_message": {
+                    "message_id": 5,
+                    "from": { "username": "forum", "id": 1 },
+                    "document": { "file_id": "doc-file-id", "file_name": "topic.pdf" }
+                }
+            }
+        });
+        assert!(
+            matches!(
+                ch.prepopulate_reply_attachment_context(&topic_root_update)
+                    .await,
+                ReplyPrepOutcome::SkipPermanent
+            ),
+            "the injected forum topic root must not be prepared"
+        );
+
+        // A reply the parsers would discard (no parser sees a sticker-style
+        // message with neither text nor media): no download either.
+        let invisible_update = serde_json::json!({
+            "message": {
+                "message_id": 8,
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "from": { "username": "alice", "id": 99 },
+                "sticker": { "file_id": "sticker-id" },
+                "reply_to_message": {
+                    "message_id": 40,
+                    "from": { "username": "bob", "id": 77 },
+                    "document": { "file_id": "doc-file-id", "file_name": "report.pdf" }
+                }
+            }
+        });
+        assert!(
+            matches!(
+                ch.prepopulate_reply_attachment_context(&invisible_update)
+                    .await,
+                ReplyPrepOutcome::SkipPermanent
+            ),
+            "a reply no inbound parser admits must not be prepared"
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_prep_cap_marks_visible_failure_for_accepted_reply() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+
+        // The file server never recovers: preparation keeps failing
+        // transiently and the retry cap exhausts.
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock_server)
+            .await;
+
+        // No mention gate: the text parser admits this reply, so the
+        // document IS the task's input and an exhausted preparation must be
+        // visible in the delivered quote.
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri())
+        .with_workspace_dir(workspace.path().to_path_buf());
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChannelMessage>(4);
+        let update = serde_json::json!({
+            "update_id": 57,
+            "message": {
+                "message_id": 47,
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "from": { "username": "alice", "id": 99 },
+                "text": "summarize this document",
+                "reply_to_message": {
+                    "message_id": 40,
+                    "from": { "username": "bob", "id": 77 },
+                    "document": {
+                        "file_id": "doc-file-id",
+                        "file_name": "Q3 report final.pdf"
+                    }
+                }
+            }
+        });
+
+        let mut transient_retry = Some((57, TelegramChannel::REPLY_PREP_MAX_ATTEMPTS));
+        let outcome = ch.process_update(&update, &tx, &mut transient_retry).await;
+        assert!(
+            matches!(outcome, UpdateOutcome::Advanced),
+            "past the cap an admitted message must advance the offset"
+        );
+        let msg = rx
+            .try_recv()
+            .expect("an admitted reply must still be delivered past the cap");
+        assert!(
+            msg.content
+                .contains("[Document: download failed after retries"),
+            "the quote must render an explicit failure, got: {}",
+            msg.content
+        );
+        assert!(
+            !msg.content.contains("Q3_report_final.pdf"),
+            "the quote must not reference a file that never arrived, got: {}",
+            msg.content
         );
     }
 
