@@ -9,7 +9,9 @@
 //! not an endorsement: the convergence will flip specific assertions on
 //! purpose as this path moves onto the runtime-owned assembler. When a test
 //! here fails, the channel turn's behaviour changed; confirm that was the
-//! intent and update the pin in the same change.
+//! intent and update the pin in the same change. A test named without the
+//! `characterize_` prefix is a regression test for behaviour every path
+//! already shares: when it fails, fix the change, not the test.
 //!
 //! The runtime crate's `agent::turn_characterization` tests pin the other
 //! entry points over the same kind of config: A (`loop_::run_inner`), B
@@ -28,23 +30,20 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
-use zeroclaw_api::attribution::{
-    Attributable, ChannelKind, MemoryKind, ModelProviderKind, ProviderKind, Role,
-};
+use zeroclaw_api::attribution::{Attributable, ChannelKind, Role};
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass, TurnOrigin};
-use zeroclaw_api::tool::{Tool, ToolResult};
 use zeroclaw_config::schema::{
     AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig,
     RuntimeProfileConfig,
 };
-use zeroclaw_memory::{Memory, MemoryCategory, MemoryEntry};
-use zeroclaw_providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
+use zeroclaw_runtime::agent::turn_fixtures::{
+    PROBE, ProbeTool, REPLY, RecallLog, Recalls, SUMMARY, Script, ScriptedProvider, Sent,
+};
 use zeroclaw_runtime::observability::NoopObserver;
 
 use super::{
@@ -55,237 +54,6 @@ use super::{
 const AGENT: &str = "test-agent";
 const CHANNEL: &str = "char-channel";
 const PROVIDER_REF: &str = "openai.char";
-const PROBE: &str = "char_probe";
-const REPLY: &str = "char reply";
-const SUMMARY: &str = "char final summary";
-
-// ── Scripted provider ───────────────────────────────────────────────────────
-
-/// How the provider answers each tool-loop request.
-#[derive(Clone, Copy)]
-enum Script {
-    Reply,
-    /// Two identical text-protocol probe calls in the first response, then a
-    /// reply.
-    DoubleProbe,
-    /// Native tool calling: a fresh native probe call whenever the request
-    /// offers tools, and [`SUMMARY`] when it offers none.
-    NativeProbeWhileOffered,
-    /// A reply after this many seconds.
-    Slow(u64),
-}
-
-/// One tool-loop request as the provider received it.
-struct Request {
-    /// (role, content) of each message.
-    messages: Vec<(String, String)>,
-    /// Names of the native tool specs offered; `None` when it offered none.
-    tools: Option<Vec<String>>,
-}
-
-/// Every tool-loop request the provider received, in order.
-type Sent = Arc<Mutex<Vec<Request>>>;
-
-struct ScriptedProvider {
-    script: Script,
-    sent: Sent,
-}
-
-impl Attributable for ScriptedProvider {
-    fn role(&self) -> Role {
-        Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-    }
-    fn alias(&self) -> &str {
-        "char"
-    }
-}
-
-#[async_trait]
-impl ModelProvider for ScriptedProvider {
-    /// Only the channel's reply-intent precheck calls this; it always votes to
-    /// reply, so every turn reaches the tool loop.
-    async fn chat_with_system(
-        &self,
-        _system_prompt: Option<&str>,
-        _message: &str,
-        _model: &str,
-        _temperature: Option<f64>,
-    ) -> anyhow::Result<String> {
-        Ok("REPLY".into())
-    }
-
-    fn supports_native_tools(&self) -> bool {
-        matches!(self.script, Script::NativeProbeWhileOffered)
-    }
-
-    async fn chat(
-        &self,
-        request: ChatRequest<'_>,
-        _model: &str,
-        _temperature: Option<f64>,
-    ) -> anyhow::Result<ChatResponse> {
-        let messages: Vec<(String, String)> = request
-            .messages
-            .iter()
-            .map(|message| (message.role.clone(), message.content.clone()))
-            .collect();
-        let tools: Option<Vec<String>> = request
-            .tools
-            .map(|specs| specs.iter().map(|spec| spec.name.clone()).collect());
-        let tools_offered = tools.is_some();
-        let index = {
-            let mut sent = self.sent.lock();
-            sent.push(Request { messages, tools });
-            sent.len()
-        };
-        let text_probe = |n: usize| {
-            format!("<tool_call>{{\"name\":\"{PROBE}\",\"arguments\":{{\"n\":{n}}}}}</tool_call>")
-        };
-        let (text, tool_calls) = match self.script {
-            Script::DoubleProbe if index == 1 => (
-                Some(format!("{}\n{}", text_probe(1), text_probe(1))),
-                Vec::new(),
-            ),
-            Script::NativeProbeWhileOffered if tools_offered => (
-                None,
-                vec![ToolCall {
-                    id: format!("char-call-{index}"),
-                    name: PROBE.into(),
-                    arguments: format!("{{\"n\":{index}}}"),
-                    extra_content: None,
-                }],
-            ),
-            Script::NativeProbeWhileOffered => (Some(SUMMARY.into()), Vec::new()),
-            Script::Slow(secs) => {
-                tokio::time::sleep(Duration::from_secs(secs)).await;
-                (Some(REPLY.into()), Vec::new())
-            }
-            _ => (Some(REPLY.into()), Vec::new()),
-        };
-        Ok(ChatResponse {
-            text,
-            tool_calls,
-            usage: None,
-            reasoning_content: None,
-        })
-    }
-}
-
-// ── Supplied tool ───────────────────────────────────────────────────────────
-
-/// Counts its executions.
-struct ProbeTool(Arc<AtomicUsize>);
-
-zeroclaw_api::mock_tool_attribution!(ProbeTool);
-
-#[async_trait]
-impl Tool for ProbeTool {
-    fn name(&self) -> &str {
-        PROBE
-    }
-    fn description(&self) -> &str {
-        "char probe registry description"
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}})
-    }
-    async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolResult::ok("probe ran"))
-    }
-}
-
-// ── Recall-recording memory ─────────────────────────────────────────────────
-
-/// The `(session scope, limit)` of each recall request, in order.
-type Recalls = Arc<Mutex<Vec<(Option<String>, usize)>>>;
-
-/// Records the session scope and `limit` of every recall request and returns
-/// nothing, so it sees what the caller asks for, not what a storage backend
-/// would fetch.
-struct RecallLog(Recalls);
-
-impl Attributable for RecallLog {
-    fn role(&self) -> Role {
-        Role::Memory(MemoryKind::InMemory)
-    }
-    fn alias(&self) -> &str {
-        "char-recall"
-    }
-}
-
-#[async_trait]
-impl Memory for RecallLog {
-    fn name(&self) -> &str {
-        "char-recall"
-    }
-    async fn store(
-        &self,
-        _key: &str,
-        _content: &str,
-        _category: MemoryCategory,
-        _session_id: Option<&str>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn recall(
-        &self,
-        _query: &str,
-        limit: usize,
-        session_id: Option<&str>,
-        _since: Option<&str>,
-        _until: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.0.lock().push((session_id.map(str::to_string), limit));
-        Ok(Vec::new())
-    }
-    async fn get(&self, _key: &str) -> anyhow::Result<Option<MemoryEntry>> {
-        Ok(None)
-    }
-    async fn list(
-        &self,
-        _category: Option<&MemoryCategory>,
-        _session_id: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        Ok(Vec::new())
-    }
-    async fn forget(&self, _key: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn forget_for_agent(&self, _key: &str, _agent_id: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn count(&self) -> anyhow::Result<usize> {
-        Ok(0)
-    }
-    async fn health_check(&self) -> bool {
-        true
-    }
-    async fn store_with_agent(
-        &self,
-        _key: &str,
-        _content: &str,
-        _category: MemoryCategory,
-        _session_id: Option<&str>,
-        _namespace: Option<&str>,
-        _importance: Option<f64>,
-        _agent_id: Option<&str>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn recall_for_agents(
-        &self,
-        _allowed_agent_ids: &[&str],
-        _query: &str,
-        limit: usize,
-        session_id: Option<&str>,
-        _since: Option<&str>,
-        _until: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.0.lock().push((session_id.map(str::to_string), limit));
-        Ok(Vec::new())
-    }
-}
 
 // ── Recording channel ───────────────────────────────────────────────────────
 
@@ -481,7 +249,8 @@ fn roles(roles: &[&str]) -> Vec<String> {
 
 // ── Characterization ────────────────────────────────────────────────────────
 
-/// Pins current behaviour; the turn-path convergence will change this deliberately.
+/// Regression test: every entry point already resolves the recall limit this
+/// way, and the convergence must not flip it.
 ///
 /// Memory recall limit: the channel turn's memory injector asks for the
 /// runtime profile's `memory_recall_limit`
@@ -491,7 +260,7 @@ fn roles(roles: &[&str]) -> Vec<String> {
 /// per turn. The recorder observes the injector's requests, not what a
 /// storage backend would fetch for them.
 #[tokio::test]
-async fn characterize_channel_memory_recall_limit() {
+async fn channel_memory_recall_limit_reaches_every_session_scope() {
     let h = Harness::new(
         Script::Reply,
         RuntimeProfileConfig {
@@ -521,13 +290,14 @@ async fn characterize_channel_memory_recall_limit() {
     );
 }
 
-/// Pins current behaviour; the turn-path convergence will change this deliberately.
+/// Regression test: every entry point already resolves the recall limit from
+/// the config its turn runs on, and the convergence must not flip it.
 ///
 /// Memory recall limit across a config reload: each channel turn resolves
 /// the limit from its per-turn config snapshot, so a reload accepted between
 /// two turns on the same context applies to the next turn's requests.
 #[tokio::test]
-async fn characterize_channel_memory_recall_limit_after_reload() {
+async fn channel_memory_recall_limit_follows_a_reload() {
     let h = Harness::new(
         Script::Reply,
         RuntimeProfileConfig {
