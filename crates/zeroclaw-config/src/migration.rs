@@ -960,11 +960,20 @@ pub(crate) fn refuse_spellings_left_by_migration(existing: &str) -> Result<()> {
         return Ok(());
     }
     let migrated = run_chain(value, from, &mut Vec::new())?;
-    let mut migrated: toml_edit::DocumentMut = toml::to_string(&migrated)
+    let migrated: toml_edit::DocumentMut = toml::to_string(&migrated)
         .context("failed to render the migrated config")?
         .parse()
         .context("failed to parse the migrated config")?;
-    if let Err(err) = use_written_spellings(migrated.as_table_mut()) {
+    refuse_spellings_left_in(migrated.as_table(), from)
+}
+
+/// Refuse `migrated`, a config migrated from schema V`from`, when it still
+/// holds two spellings of one setting, which the schema cannot read together
+/// (see [`use_written_spellings`]). Checks a copy, so `migrated` keeps the
+/// spellings it was written with.
+fn refuse_spellings_left_in(migrated: &toml_edit::Table, from: u32) -> Result<()> {
+    let mut probe = migrated.clone();
+    if let Err(err) = use_written_spellings(&mut probe) {
         anyhow::bail!("{err} (the file is V{from}, and migrating it does not choose between them)");
     }
     Ok(())
@@ -1547,14 +1556,22 @@ pub fn migrate_file_with_notices(input: &str) -> Result<Option<(String, Vec<Migr
     // Try to preserve comments by reconciling into the original DocumentMut.
     // If the original doesn't parse as toml_edit (rare — toml::from_str
     // already succeeded on it), fall back to a fresh serialization.
-    if let Ok(mut doc) = input.parse::<toml_edit::DocumentMut>() {
-        sync_table(doc.as_table_mut(), &migrated_table);
-        Ok(Some((doc.to_string(), notices)))
-    } else {
-        let serialized = toml::to_string_pretty(&toml::Value::Table(migrated_table))
-            .context("failed to serialize migrated config")?;
-        Ok(Some((serialized, notices)))
-    }
+    let migrated: toml_edit::DocumentMut = match input.parse::<toml_edit::DocumentMut>() {
+        Ok(mut doc) => {
+            sync_table(doc.as_table_mut(), &migrated_table);
+            doc
+        }
+        Err(_) => toml::to_string_pretty(&toml::Value::Table(migrated_table))
+            .context("failed to serialize migrated config")?
+            .parse()
+            .context("failed to parse the migrated config")?,
+    };
+    // The chain chooses between some spellings itself (V1's `channels_config`
+    // over `channels`); one it leaves, such as a V2 file's `channels` beside
+    // its `channels_config`, would be written into a file the schema cannot
+    // read. Refuse it, as a save refuses it.
+    refuse_spellings_left_in(migrated.as_table(), from)?;
+    Ok(Some((migrated.to_string(), notices)))
 }
 
 /// Set `schema_version` to [`CURRENT_SCHEMA_VERSION`] in place, keeping the
