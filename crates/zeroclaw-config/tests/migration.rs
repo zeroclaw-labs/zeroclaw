@@ -1,10 +1,11 @@
-//! End-to-end migration tests for the V1 → V2 → V3 chain.
+//! End-to-end migration tests for the V1 → V2 → V3 → V4 chain.
 
 use zeroclaw_config::autonomy::AutonomyLevel;
 use zeroclaw_config::migration::{
-    CURRENT_SCHEMA_VERSION, GenerateOptions, MigrateReport, detect_version, encrypt_secret_strings,
-    ensure_disk_at_current_version, generate, migrate_file, migrate_file_in_place,
-    migrate_to_current,
+    CURRENT_SCHEMA_VERSION, GenerateOptions, MigrateReport, MigrationNotice, detect_version,
+    encrypt_secret_strings, ensure_disk_at_current_version, generate, migrate_file,
+    migrate_file_in_place, migrate_file_with_notices, migrate_to_current,
+    migrate_to_current_salvaged,
 };
 use zeroclaw_config::schema::Config;
 use zeroclaw_config::schema::v2::V2Config;
@@ -253,6 +254,69 @@ allowed_users = ["@u:matrix.org"]
             .any(|r| r == "!fold-test:matrix.org"),
         "V1 matrix.room_id was not folded into V3 allowed_rooms[]; got {:?}",
         matrix.allowed_rooms
+    );
+}
+
+#[test]
+fn empty_unversioned_channel_table_produces_no_default_alias() {
+    let raw = "[channels.matrix]\n";
+
+    let (migrated, _) = migrate_file_with_notices(raw)
+        .expect("empty channel table migrates")
+        .expect("unversioned input is migrated");
+    assert!(
+        !migrated.contains("[channels.matrix.default]"),
+        "migration must not write an empty default alias:\n{migrated}"
+    );
+
+    let cfg = migrate_to_current(raw).expect("migrated config loads strictly");
+    assert!(
+        !cfg.channels.matrix.contains_key("default"),
+        "empty matrix table must not synthesize a default alias"
+    );
+
+    let load = migrate_to_current_salvaged(raw);
+    assert!(
+        !load
+            .dropped
+            .iter()
+            .any(|path| path == "channels.matrix.default"),
+        "the migrated config must not need malformed-alias salvage: {:?}",
+        load.dropped
+    );
+}
+
+/// The V2 lens reads only `channels`, so a V2 file that also holds
+/// `channels_config` keeps both roots through the chain, and the schema
+/// cannot read the two together. The file migration refuses it, naming both,
+/// instead of writing a config that does not load, and leaves the file as it
+/// was.
+#[test]
+fn v2_config_with_both_channel_roots_is_refused() {
+    let raw = "schema_version = 2\n\n\
+               [channels.telegram]\nenabled = true\nbot_token = \"keep-telegram\"\n\n\
+               [channels_config.discord]\nenabled = true\nbot_token = \"keep-discord\"\n";
+
+    let err = migrate_file_with_notices(raw)
+        .expect_err("a V2 file holding both spellings of the channel root is refused");
+    let err = format!("{err:#}");
+    assert!(err.contains("`channels`"), "{err}");
+    assert!(err.contains("`channels_config`"), "{err}");
+    assert!(err.contains("the file is V2"), "{err}");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, raw).unwrap();
+    assert!(migrate_file_in_place(&path).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        raw,
+        "the refused file is left exactly as it was"
+    );
+    assert!(
+        !dir.path().join("config.toml.backup").exists()
+            && !dir.path().join("config.toml.v2.backup").exists(),
+        "a refused migration writes no backup"
     );
 }
 
@@ -1855,22 +1919,6 @@ allowed_rooms = ["!ops:matrix.org"]
 }
 
 #[test]
-fn v2_channels_voice_duplex_block_alias_wraps() {
-    let raw = r#"
-default_provider = "openai"
-default_model = "gpt-4o-mini"
-
-[channels_config.voice_duplex]
-enabled = false
-"#;
-    let cfg = migrate_to_current(raw)
-        .expect("voice_duplex flat V2 block must alias-wrap, not deserialize as flat struct");
-    // enabled = false drops the block entirely (T7 enabled-keep filter),
-    // so we just assert the migration succeeded.
-    assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
-}
-
-#[test]
 fn v2_channels_voice_wake_block_alias_wraps() {
     let raw = r#"
 default_provider = "openai"
@@ -1974,8 +2022,11 @@ max_results = 5
 fn rename_subkey_drops_v2_form_when_operator_already_wrote_v3_form() {
     // Defensive: an operator who hand-edited their config to use the V3
     // qualified key but left the V2 stale key behind should not double-error
-    // — V3 wins, V2 is dropped silently.
+    // — V3 wins, V2 is dropped silently. The file states its version: with
+    // none, the V3 key beside older settings is refused as a mix of layouts
+    // rather than guessed.
     let raw = r#"
+schema_version = 1
 default_provider = "openai"
 default_model = "gpt-4o-mini"
 
@@ -1988,6 +2039,12 @@ funnel = true
 "#;
     let cfg = migrate_to_current(raw).expect("V3-key-wins semantics");
     assert_eq!(cfg.tunnel.tunnel_provider, "tailscale");
+
+    let unversioned = raw.replacen("schema_version = 1\n", "", 1);
+    let err = migrate_to_current(&unversioned)
+        .expect_err("an unversioned mix of layouts is refused")
+        .to_string();
+    assert!(err.contains("tunnel.tunnel_provider"), "{err}");
 }
 
 #[test]
@@ -2462,7 +2519,6 @@ fn generate_v3_channel_breadth_lower_bound() {
         + cfg.channels.linq.len()
         + cfg.channels.nextcloud_talk.len()
         + cfg.channels.mqtt.len()
-        + cfg.channels.irc.len()
         + cfg.channels.lark.len()
         + cfg.channels.line.len()
         + cfg.channels.dingtalk.len()
@@ -2629,7 +2685,7 @@ fn encryption_covers_compound_map_secret_field() {
     let store = SecretStore::new(tmp.path(), true);
 
     let raw_toml = r#"
-schema_version = 3
+schema_version = 4
 
 [[mcp.servers]]
 name = "primary"
@@ -2695,7 +2751,7 @@ fn encryption_preserves_onepassword_secret_references() {
     let store = SecretStore::new(tmp.path(), true);
 
     let raw_toml = r#"
-schema_version = 3
+schema_version = 4
 
 [providers.models.openai.default]
 model = "gpt-5"
@@ -2798,7 +2854,7 @@ fn lookup_dotted<'a>(value: &'a toml::Value, path: &str) -> Option<&'a toml::Val
 fn get_prop_resolves_model_field_for_typed_provider_alias() {
     use zeroclaw_config::schema::Config;
     let raw = r#"
-schema_version = 3
+schema_version = 4
 
 [providers.models.anthropic.glados]
 model = "claude-opus-4-7"
@@ -2828,7 +2884,7 @@ fn prop_fields_includes_providers_models_alias_model_path() {
     // the frontend's resolveModelToProviderType walk silently drops the alias.
     use zeroclaw_config::schema::Config;
     let raw = r#"
-schema_version = 3
+schema_version = 4
 
 [providers.models.anthropic.glados]
 model = "claude-opus-4-7"
@@ -2851,7 +2907,7 @@ model = "claude-opus-4-7"
 fn typed_family_root_is_not_a_map_keyed_section() {
     use zeroclaw_config::schema::Config;
     let raw = r#"
-schema_version = 3
+schema_version = 4
 [providers.models.anthropic.glados]
 model = "claude-opus-4-7"
 "#;
@@ -2955,7 +3011,7 @@ fn v3_explicit_empty_allowed_tools_stays_unrestricted() {
     // No schema migration touches `allowed_tools`: V3 files with an explicit
     // `allowed_tools = []` keep the legacy unrestricted meaning.
     let raw = r#"
-schema_version = 3
+schema_version = 4
 
 [risk_profiles.default]
 allowed_tools = []
@@ -2987,7 +3043,7 @@ fn v3_deny_all_tools_flag_loads_without_migration() {
     // `deny_all_tools` is a plain additive V3 field: no migration step, it
     // deserializes directly and maps to deny-all at the policy boundary.
     let raw = r#"
-schema_version = 3
+schema_version = 4
 
 [risk_profiles.default]
 deny_all_tools = true
@@ -3010,5 +3066,237 @@ deny_all_tools = true
     assert!(
         !policy.is_tool_allowed("filesystem__write_file"),
         "deny_all_tools = true must deny MCP-shaped names; the __ auto-admit is nonempty-allowlist only"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────
+// V4 fixture: the committed at-rest V4 config loads and is idempotent.
+// The fixture is regenerated from this chain with
+// `zeroclaw config generate 4`.
+// ─────────────────────────────────────────────────────────────
+
+const V4_FIXTURE: &str = include_str!("../fixtures/v4.toml");
+
+#[test]
+fn v4_fixture_is_at_current_version() {
+    let v: toml::Value = toml::from_str(V4_FIXTURE).expect("V4 fixture parses as TOML");
+    assert_eq!(detect_version(&v).expect("detect V4"), 4);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+}
+
+#[test]
+fn v4_fixture_loads_as_config() {
+    let cfg: Config = toml::from_str(V4_FIXTURE).expect("V4 fixture parses as Config");
+    assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+}
+
+#[test]
+fn v4_fixture_is_migration_idempotent() {
+    assert!(
+        migrate_file(V4_FIXTURE)
+            .expect("migrate_file on V4 succeeds")
+            .is_none(),
+        "a config already at CURRENT_SCHEMA_VERSION with no retired key must not be rewritten"
+    );
+}
+
+#[test]
+fn v1_to_v4_round_trip_matches_committed_fixture() {
+    // The fixture is the acceptance record of exactly what the chain produces
+    // from the V1 fixture, so compare the generated text byte for byte. (A
+    // loaded `Config` holds hash maps whose serialization order varies, so
+    // re-serialized configs are not comparable as strings.)
+    let generated = generate(4, &GenerateOptions::default()).expect("generate V4");
+    assert!(
+        generated == V4_FIXTURE,
+        "the V1 -> V4 chain drifted from fixtures/v4.toml; if intended, regenerate it with \
+         `zeroclaw config generate 4 > crates/zeroclaw-config/fixtures/v4.toml`"
+    );
+    let _: Config = toml::from_str(&generated).expect("generated V4 parses as Config");
+}
+
+// ─────────────────────────────────────────────────────────────
+// Retired keys and a missing schema_version against real configs
+// ─────────────────────────────────────────────────────────────
+
+/// Drop every table that is empty, recursively, so two configs that differ
+/// only in empty tables compare equal.
+fn prune_empty_tables(value: &mut toml::Value) {
+    if let Some(table) = value.as_table_mut() {
+        for (_, child) in table.iter_mut() {
+            prune_empty_tables(child);
+        }
+        table.retain(|_, child| child.as_table().is_none_or(|t| !t.is_empty()));
+    }
+}
+
+/// A real, current-format config: the checked-in dev template, reached through
+/// an in-crate symlink so the published crate stays self-contained.
+const DEV_TEMPLATE: &str = include_str!("../fixtures/dev-config.template.toml");
+
+/// The dev template with one key from each retired shape added: a literal
+/// table, a per-agent tunable, and a per-profile nested key.
+fn dev_template_with_retired_keys() -> String {
+    let with_agent_tunable = DEV_TEMPLATE.replacen(
+        "[agents.default]\n",
+        "[agents.default]\nmax_tool_iterations = 40\n",
+        1,
+    );
+    assert_ne!(
+        with_agent_tunable, DEV_TEMPLATE,
+        "the template has [agents.default]"
+    );
+    format!(
+        "{with_agent_tunable}\n\
+         [runtime_profiles.default.context_compression]\n\
+         summary_model = \"haiku\"\n\n\
+         [security.nevis]\n\
+         client_secret = \"plaintext-nevis-secret\"\n"
+    )
+}
+
+#[test]
+fn current_config_without_retired_keys_is_not_rewritten() {
+    assert_eq!(
+        detect_version(&toml::from_str(DEV_TEMPLATE).unwrap()).unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    assert!(migrate_file_with_notices(DEV_TEMPLATE).unwrap().is_none());
+    let load = migrate_to_current_salvaged(DEV_TEMPLATE);
+    assert!(load.notices.is_empty(), "{:?}", load.notices);
+}
+
+#[test]
+fn current_config_with_retired_keys_migrates_only_those_keys() {
+    let raw = dev_template_with_retired_keys();
+    let (migrated, notices) = migrate_file_with_notices(&raw)
+        .expect("a current config holding retired keys migrates")
+        .expect("and is rewritten");
+
+    let mut removed: Vec<&str> = notices
+        .iter()
+        .map(|notice| match notice {
+            MigrationNotice::Removed { path, .. } => path.as_str(),
+            other => panic!("only removals expected, got {other:?}"),
+        })
+        .collect();
+    removed.sort_unstable();
+    assert_eq!(
+        removed,
+        [
+            "agents.default.max_tool_iterations",
+            "runtime_profiles.default.context_compression.summary_model",
+            "security.nevis",
+        ]
+    );
+
+    // Everything else is untouched: apart from tables left empty by the
+    // removals, the migrated file equals the template.
+    let mut migrated_value: toml::Value = toml::from_str(&migrated).unwrap();
+    let mut template_value: toml::Value = toml::from_str(DEV_TEMPLATE).unwrap();
+    prune_empty_tables(&mut migrated_value);
+    prune_empty_tables(&mut template_value);
+    assert_eq!(migrated_value, template_value);
+
+    assert!(!migrated.contains("plaintext-nevis-secret"));
+    assert!(
+        migrated.contains("# Ollama runs on the host."),
+        "comments in the operator's file survive the migration"
+    );
+    let _: zeroclaw_config::schema::Config =
+        toml::from_str(&migrated).expect("the migrated file loads");
+    assert!(
+        migrate_file(&migrated).unwrap().is_none(),
+        "a second migration has nothing to do"
+    );
+
+    let load = migrate_to_current_salvaged(&raw);
+    assert!(load.dropped.is_empty() && load.dropped_security.is_empty());
+    assert_eq!(load.notices, notices);
+}
+
+#[test]
+fn missing_schema_version_warns_and_migrates_instead_of_erroring() {
+    // detect_version keeps its V1 assumption for a missing key.
+    assert_eq!(
+        detect_version(&toml::from_str("foo = 1").unwrap()).unwrap(),
+        1
+    );
+
+    // A legacy V1 config without the key migrates and reports the assumption.
+    assert!(!V1_FIXTURE.lines().any(|l| l.starts_with("schema_version")));
+    let (_, notices) = migrate_file_with_notices(V1_FIXTURE).unwrap().unwrap();
+    assert_eq!(notices.first(), Some(&MigrationNotice::AssumedV1));
+
+    // A modern config that only lost its `schema_version` line is plainly in
+    // the V3 shape, so it is read as V3 rather than V1: it migrates rather
+    // than erroring, says why, and loads without resetting any section.
+    let unversioned: String = DEV_TEMPLATE
+        .lines()
+        .filter(|line| !line.starts_with("schema_version"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (migrated, notices) = migrate_file_with_notices(&unversioned)
+        .expect("an unversioned modern config does not error")
+        .expect("it is migrated from V3");
+    assert!(
+        notices.contains(&MigrationNotice::InferredV3),
+        "{notices:?}"
+    );
+    assert!(
+        !notices.contains(&MigrationNotice::AssumedV1),
+        "{notices:?}"
+    );
+    assert_eq!(
+        detect_version(&toml::from_str(&migrated).unwrap()).unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    let load = migrate_to_current_salvaged(&unversioned);
+    assert!(load.notices.contains(&MigrationNotice::InferredV3));
+    assert!(
+        load.dropped.is_empty() && load.dropped_security.is_empty(),
+        "dropped={:?} dropped_security={:?}",
+        load.dropped,
+        load.dropped_security
+    );
+}
+
+/// A V3 file that spells the channel section both ways cannot be migrated
+/// into something loadable: the strict load refuses two spellings of one
+/// root. The migration says so instead of stamping the duplicate roots and
+/// writing back a config the daemon cannot read, and nothing is written.
+#[test]
+fn unversioned_config_with_both_channel_roots_is_refused() {
+    let raw = "\
+[channels_config]
+cli = false
+
+[channels_config.discord.work]
+enabled = true
+bot_token = \"keep-token\"
+
+[channels]
+cli = true
+";
+    assert_eq!(detect_version(&toml::from_str(raw).unwrap()).unwrap(), 3);
+
+    let err = migrate_file_with_notices(raw)
+        .expect_err("a file holding both spellings of the channel root is refused");
+    let err = format!("{err:#}");
+    assert!(err.contains("`channels`"), "{err}");
+    assert!(err.contains("`channels_config`"), "{err}");
+    assert!(err.contains("cannot read together"), "{err}");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    std::fs::write(&config_path, raw).unwrap();
+    assert!(
+        migrate_file_in_place(&config_path).is_err(),
+        "the in-place migration must not stamp the duplicate roots"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        raw,
+        "the refused file is left exactly as it was"
     );
 }

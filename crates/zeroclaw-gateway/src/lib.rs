@@ -13,6 +13,7 @@ pub mod api_browse;
 pub mod api_config;
 pub mod api_logs;
 pub mod api_oidc;
+mod api_oidc_enroll;
 pub mod api_pairing;
 pub mod api_personality;
 pub mod api_plugins;
@@ -33,20 +34,26 @@ pub mod api_webauthn;
 pub mod api_webhook;
 pub mod auth_rate_limit;
 pub mod canvas;
+mod chat_core;
+pub mod core_rpc;
+pub mod dashboard_core;
+pub mod dashboard_session;
 pub mod node_tool;
 pub mod nodes;
+#[cfg(test)]
+mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
 pub mod principal_gate;
+mod relay_ingress;
 pub mod security_headers;
 pub mod session_queue;
 pub mod sse;
+mod startup_health;
 pub mod static_files;
 pub mod tls;
 pub mod version;
-#[cfg(feature = "gateway-voice-duplex")]
-pub mod voice_duplex;
 #[cfg(any(
     feature = "channel-linq",
     feature = "channel-nextcloud",
@@ -166,7 +173,7 @@ use zeroclaw_runtime::cost::CostTracker;
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::platform;
 use zeroclaw_runtime::security::pairing::{
-    GATEWAY_ADMIN_TOKEN_HEADER, PairingCodePolicy, PairingGuard, constant_time_eq,
+    GATEWAY_ADMIN_TOKEN_HEADER, PairingCodePolicy, PairingGuard, PairingLimits, constant_time_eq,
     gateway_admin_token_path, is_public_bind,
 };
 use zeroclaw_runtime::tools;
@@ -180,15 +187,13 @@ pub const REQUEST_TIMEOUT_SECS: u64 = 30;
 
 pub const LONG_RUNNING_REQUEST_TIMEOUT_SECS: u64 = 600;
 
-/// Gateway request timeout (seconds) for routes other than the long-running
-/// cron-trigger endpoint. Reads from typed config.
+/// Gateway request timeout (seconds) for ordinary routes. Reads from typed config.
 pub fn gateway_request_timeout_secs(cfg: &zeroclaw_config::schema::GatewayConfig) -> u64 {
     cfg.request_timeout_secs
 }
 
-/// Manual cron-trigger request timeout (seconds), exempt from the
-/// gateway-wide [`gateway_request_timeout_secs`] limit so synchronous agent
-/// jobs can run to completion. Reads from typed config.
+/// Request timeout (seconds) for webhook, manual cron and A2A task routes,
+/// exempt from [`gateway_request_timeout_secs`]. Reads from typed config.
 pub fn gateway_long_running_request_timeout_secs(
     cfg: &zeroclaw_config::schema::GatewayConfig,
 ) -> u64 {
@@ -623,11 +628,32 @@ fn auto_detect_web_dist_dir() -> Option<std::path::PathBuf> {
 }
 
 fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    if let Some(xff) = headers.get("X-Forwarded-For").and_then(|v| v.to_str().ok()) {
-        for candidate in xff.split(',') {
-            if let Some(ip) = parse_client_ip(candidate) {
+    // Appending proxies add the connecting peer at the right-hand end. Prefer
+    // that hop so a client-supplied leading entry cannot pick the rate-limit key.
+    // Skip loopback hops: a real client never arrives as loopback through a
+    // proxy, and a same-host proxy chain can append 127.0.0.1 while the real
+    // caller sits further left.
+    if let Some(xff) = headers.get("X-Forwarded-For") {
+        let mut rightmost_loopback = None;
+        // A proxy can append a valid address to a caller's opaque header
+        // bytes. Decode each hop separately so that prefix cannot hide the
+        // proxy's suffix and restore the loopback peer's limiter exemption.
+        for candidate in xff.as_bytes().rsplit(|byte| *byte == b',') {
+            if let Some(ip) = std::str::from_utf8(candidate)
+                .ok()
+                .and_then(parse_client_ip)
+            {
+                if ip.is_loopback() {
+                    if rightmost_loopback.is_none() {
+                        rightmost_loopback = Some(ip);
+                    }
+                    continue;
+                }
                 return Some(ip);
             }
+        }
+        if rightmost_loopback.is_some() {
+            return rightmost_loopback;
         }
     }
 
@@ -643,12 +669,43 @@ pub(crate) fn client_key_from_request(
     trust_forwarded_headers: bool,
 ) -> String {
     if trust_forwarded_headers && let Some(ip) = forwarded_client_ip(headers) {
-        return ip.to_string();
+        // A real loopback caller never arrives through a proxy with a
+        // forwarded header. Treat a loopback-only forwarded value as spoofed.
+        if !ip.is_loopback() {
+            return ip.to_string();
+        }
+        // Do not inherit a loopback peer exemption from a proxied path — that
+        // would let a remote caller behind a same-host proxy skip per-client
+        // limits. Prefer a non-loopback peer; otherwise a non-exempt sentinel.
+        if let Some(addr) = peer_addr {
+            if !addr.ip().is_loopback() {
+                return addr.ip().to_string();
+            }
+        }
+        return "unknown".to_string();
     }
 
     peer_addr
         .map(|addr| addr.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Whether this request counts as a local (loopback) caller for locality guards.
+///
+/// Defined as the rate-limit key being a loopback address, so
+/// [`client_key_from_request`] and SOP-cancel locality cannot drift apart: a
+/// forwarded loopback address is never local, and a direct loopback peer with
+/// no trusted forwarded header still is.
+pub(crate) fn request_is_local(
+    peer_addr: Option<SocketAddr>,
+    headers: &HeaderMap,
+    trust_forwarded_headers: bool,
+) -> bool {
+    auth_rate_limit::is_loopback_key(&client_key_from_request(
+        peer_addr,
+        headers,
+        trust_forwarded_headers,
+    ))
 }
 
 fn normalize_max_keys(configured: usize, fallback: usize) -> usize {
@@ -765,8 +822,6 @@ pub struct AppState {
     pub session_queue: Arc<session_queue::SessionActorQueue>,
     /// Device registry for paired device management
     pub device_registry: Option<Arc<api_pairing::DeviceRegistry>>,
-    /// Pending pairing request store
-    pub pending_pairings: Option<Arc<api_pairing::PairingStore>>,
     /// Shared canvas store for Live Canvas (A2UI) system
     pub canvas_store: CanvasStore,
     /// WebAuthn state for hardware key authentication (optional, requires `webauthn` feature)
@@ -826,6 +881,9 @@ pub struct GatewaySupervision {
     /// register resumed headless drivers here so a reload drains them with the
     /// generation that owns them. `None` standalone, where no generation exists.
     sop_driver_handles: Option<zeroclaw_runtime::sop::SopDriverHandles>,
+    /// Where the relay bridge hands over the browser connections of a
+    /// relay-served dashboard (`[relay.dashboard]`). `None` serves none.
+    dashboard_ingress: Option<zeroclaw_runtime::relay_dashboard::DashboardIngress>,
 }
 
 impl GatewaySupervision {
@@ -842,6 +900,37 @@ impl GatewaySupervision {
             plugin_webhooks,
             authority,
             sop_driver_handles,
+            dashboard_ingress: None,
+        }
+    }
+
+    /// Serve the dashboard connections the relay bridge delivers to
+    /// `ingress` as well as this gateway's own listener.
+    #[must_use]
+    pub fn with_dashboard_ingress(
+        mut self,
+        ingress: zeroclaw_runtime::relay_dashboard::DashboardIngress,
+    ) -> Self {
+        self.dashboard_ingress = Some(ingress);
+        self
+    }
+}
+
+/// The relay-forwarded dashboard connections one gateway generation
+/// serves. Waits forever when it has none attached, or once a later
+/// generation has taken over and every connection queued here is served.
+struct DashboardFeed(Option<zeroclaw_runtime::relay_dashboard::DashboardIngressReceiver>);
+
+impl DashboardFeed {
+    async fn next(&mut self) -> zeroclaw_runtime::relay_dashboard::DashboardConn {
+        loop {
+            match &mut self.0 {
+                Some(receiver) => match receiver.recv().await {
+                    Some(conn) => return conn,
+                    None => self.0 = None,
+                },
+                None => std::future::pending::<()>().await,
+            }
         }
     }
 }
@@ -851,7 +940,7 @@ impl GatewaySupervision {
 /// never per handler: every route whose handler lives in `api_config`,
 /// `api_quickstart`, or `api_sections` MUST be registered on THIS router,
 /// whatever its URL prefix.
-fn config_admin_router(inbound_auth: &Arc<principal_gate::GatewayInboundAuth>) -> Router<AppState> {
+fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<AppState> {
     Router::new()
         .route(
             "/api/config",
@@ -865,6 +954,12 @@ fn config_admin_router(inbound_auth: &Arc<principal_gate::GatewayInboundAuth>) -
                 .put(api_config::handle_prop_put)
                 .delete(api_config::handle_prop_delete)
                 .options(api_config::handle_options_prop),
+        )
+        .route(
+            "/api/config/plugin-tls-credentials",
+            get(api_config::list_plugin_tls_credentials)
+                .post(api_config::mutate_plugin_tls_credential)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/config/list", get(api_config::handle_list))
         .route("/api/config/drift", get(api_config::handle_drift))
@@ -897,7 +992,8 @@ fn config_admin_router(inbound_auth: &Arc<principal_gate::GatewayInboundAuth>) -
         .route("/api/config/catalog", get(api_sections::handle_catalog))
         .route(
             "/api/config/catalog/models",
-            get(api_sections::handle_catalog_models),
+            get(api_sections::handle_catalog_models)
+                .post(api_sections::handle_draft_catalog_models),
         )
         .route(
             "/api/config/status",
@@ -937,7 +1033,7 @@ fn config_admin_router(inbound_auth: &Arc<principal_gate::GatewayInboundAuth>) -
             post(api_config::handle_api_channel_bind),
         )
         .route_layer(axum::middleware::from_fn_with_state(
-            Arc::clone(inbound_auth),
+            route_auth,
             principal_gate::config_route_auth,
         ))
 }
@@ -946,6 +1042,21 @@ fn config_admin_router(inbound_auth: &Arc<principal_gate::GatewayInboundAuth>) -
 /// flight. With [`RETIRE_JOIN`] it stays inside the daemon's 500 ms grace for
 /// the gateway, so what is left is cancelled before that grace runs out.
 const CONNECTION_DRAIN: Duration = Duration::from_millis(300);
+
+#[cfg(test)]
+tokio::task_local! {
+    static LISTENER_RELEASED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
+fn release_listener(listener: tokio::net::TcpListener) {
+    drop(listener);
+    #[cfg(test)]
+    let _ = LISTENER_RELEASED.try_with(|released| {
+        if let Some(released) = released.borrow_mut().take() {
+            let _ = released.send(());
+        }
+    });
+}
 
 /// How long retirement waits for the tasks it cancelled to end. Cancelling
 /// only asks: a task ends, and drops what it owns, when it is next polled.
@@ -1004,7 +1115,10 @@ impl ServeTasks {
         let cancelled = self.0.cancelled.clone();
         // No lock is held here: spawning can drop the task at once (a runtime
         // that has shut down does), and that only updates the count.
-        zeroclaw_spawn::spawn!(async move {
+        // Every connection and HTTP/2 stream is one of these tasks, so their
+        // lifecycle is recorded at DEBUG: at INFO it would fill the runtime
+        // trace with routine traffic.
+        zeroclaw_spawn::spawn!(level = DEBUG, async move {
             // Moves the whole task in. Naming only `task.future` below would
             // capture just that field, and `_done` would take the task off the
             // count as soon as `spawn` returned.
@@ -1141,7 +1255,7 @@ where
 /// What a stopped gateway answers: try again on a new connection, which the
 /// next gateway serves. Nothing in it comes from the stopped gateway's
 /// configuration or state.
-fn gateway_restarting(version: axum::http::Version) -> Response {
+pub(crate) fn gateway_restarting(version: axum::http::Version) -> Response {
     let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::RETRY_AFTER, "1")],
@@ -1333,15 +1447,32 @@ pub async fn run_gateway_with_plugin_webhooks(
         plugin_webhooks,
         authority,
         sop_driver_handles,
+        dashboard_ingress,
     } = supervision;
-    let (shared_pairing, shared_inbound_auth, shared_config) = match daemon_authority {
-        Some(authority) => (
-            Some(authority.pairing),
-            Some(authority.inbound_auth),
-            Some(authority.config),
-        ),
-        None => (None, None, None),
-    };
+    let (shared_pairing, shared_inbound_auth, shared_config, shared_cert_audit) =
+        match daemon_authority {
+            Some(authority) => (
+                Some(authority.pairing),
+                Some(authority.inbound_auth),
+                Some(authority.config),
+                authority.cert_audit,
+            ),
+            None => (None, None, None, None),
+        };
+
+    // The in-process RPC seam: dial the daemon's dispatcher when a
+    // supervised run provides its connector, and hand the handle to every
+    // request as an extension so routes can migrate onto RPC one at a time.
+    // The gateway has no credential of its own yet, so the dial is refused
+    // and the seam stays idle until that credential exists; it never rides
+    // the daemon's anonymous compatibility path.
+    let core_rpc = core_rpc::CoreRpc::default();
+    if let Some(connector) = reload_controls
+        .as_ref()
+        .and_then(|controls| controls.inproc.clone())
+    {
+        core_rpc.attach_inproc(connector, zeroclaw_rpc_client::ConnectOptions::default());
+    }
     // ── Security: warn on public bind without tunnel or explicit opt-in ──
     if is_public_bind(host)
         && config.tunnel.tunnel_provider == "none"
@@ -1383,6 +1514,80 @@ pub async fn run_gateway_with_plugin_webhooks(
     let actual_addr = listener.local_addr()?;
     let actual_port = actual_addr.port();
     let display_addr = format!("{host}:{actual_port}");
+
+    // ── Pairing guard ──────────────────────────────────────
+    // Supervised runs share the daemon's live authority so pairing and
+    // revocation reach RPC authentication too; standalone constructs its
+    // own from config exactly as before. Either way the pairing-code policy
+    // is resolved from config in exactly one guard: startup pairing,
+    // `gateway get-paircode --new`, the dashboard pairing flow, and
+    // rotate-device all issue through it. Its code lifetime and brute-force
+    // limits are read from `[gateway.pairing_dashboard]` in live config on
+    // every use, in the daemon's guard as in this one.
+    let pairing = Arc::new(shared_pairing.unwrap_or_else(|| {
+        PairingGuard::new(
+            config.gateway.require_pairing,
+            &config.gateway.paired_tokens,
+            config.gateway.pairing_code,
+        )
+        .with_live_limits(PairingLimits::live(config_state.clone()))
+    }));
+
+    // ── TLS / mTLS setup ───────────────────────────────────────────
+    let tls_acceptor = match &config.gateway.tls {
+        Some(tls_cfg) if tls_cfg.enabled => {
+            let has_mtls = tls_cfg.client_auth.as_ref().is_some_and(|ca| ca.enabled);
+            if has_mtls {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    "TLS enabled with mutual TLS (mTLS) client verification"
+                );
+            } else {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    "TLS enabled (no client certificate requirement)"
+                );
+            }
+            Some(tls::build_tls_acceptor(tls_cfg)?)
+        }
+        _ => None,
+    };
+
+    // ── Startup health responder ───────────────────────────────────
+    // Everything from here to the accept loop can take a long time: the
+    // dashboard seed and the per-agent `/api/tools` listings connect every
+    // granted MCP server once. Health checks must not queue unanswered in
+    // the listen backlog meanwhile, or a liveness probe restarts the process
+    // during an MCP server outage. Serve `/health` (same body) until the
+    // router is ready and hold every other request for it; see
+    // `startup_health`. The pairing guard and the TLS acceptor are built
+    // above so the responder serves the same body over the same transport.
+    let startup_health = {
+        let pairing = Arc::clone(&pairing);
+        let prefix = config
+            .gateway
+            .path_prefix
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or("");
+        let router = startup_health::startup_router(prefix, move || {
+            let pairing = Arc::clone(&pairing);
+            async move { Json(public_health_body(&pairing)) }
+        });
+        let router = if tls_acceptor.is_some() {
+            router.layer(axum::middleware::from_fn(security_headers::apply_with_hsts))
+        } else {
+            router.layer(axum::middleware::from_fn(security_headers::apply))
+        };
+        startup_health::StartupHealthResponder::spawn(
+            listener,
+            prefix,
+            router,
+            tls_acceptor.clone(),
+        )
+    };
 
     // Seed the install-wide default provider from the first entry that
     // actually declares a `model`. Entries without one cannot serve as the
@@ -1573,7 +1778,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                         security: &security,
                         built: all_tools_result,
                         // The gateway registers no skills today; unifying the two
-                        // skill loaders through this seam is the Epic F follow-up.
+                        // skill loaders through this seam is follow-up work.
                         skills: &[],
                         runtime: Arc::clone(&runtime),
                         caller_allowed: None,
@@ -1743,7 +1948,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             security: &security,
             built: agent_tools_result,
             // Same divergence note as the dashboard seed: no skills on the
-            // gateway until Epic F unifies the loaders.
+            // gateway until the two skill loaders are unified.
             skills: &[],
             runtime: Arc::clone(&runtime),
             caller_allowed: None,
@@ -2014,20 +2219,6 @@ pub async fn run_gateway_with_plugin_webhooks(
         None
     };
 
-    // ── Pairing guard ──────────────────────────────────────
-    // Supervised runs share the daemon's live authority so pairing and
-    // revocation reach RPC authentication too; standalone constructs its
-    // own from config exactly as before. Either way the pairing-code policy
-    // is resolved from config in exactly one guard: startup pairing,
-    // `gateway get-paircode --new`, the dashboard pairing flow, and
-    // rotate-device all issue through it.
-    let pairing = Arc::new(shared_pairing.unwrap_or_else(|| {
-        PairingGuard::new(
-            config.gateway.require_pairing,
-            &config.gateway.paired_tokens,
-            config.gateway.pairing_code,
-        )
-    }));
     let rate_limit_max_keys = normalize_max_keys(
         config.gateway.rate_limit_max_keys,
         RATE_LIMIT_MAX_KEYS_DEFAULT,
@@ -2329,7 +2520,10 @@ pub async fn run_gateway_with_plugin_webhooks(
 
     // Device registry and pairing store (only when pairing is required)
     let device_registry = if config.gateway.require_pairing {
-        let registry = Arc::new(api_pairing::DeviceRegistry::new(&config.data_dir));
+        let registry = Arc::new(
+            api_pairing::DeviceRegistry::new(&config.data_dir)
+                .context("Initialize paired-device registry")?,
+        );
         // Reconcile the registry against the canonical paired-token set so that
         // tokens paired via the legacy `/pair` route (and any other historical
         // orphans) become visible and revocable in the management UI. The token
@@ -2351,11 +2545,6 @@ pub async fn run_gateway_with_plugin_webhooks(
             ),
         }
         Some(registry)
-    } else {
-        None
-    };
-    let pending_pairings = if config.gateway.require_pairing {
-        Some(Arc::new(api_pairing::PairingStore::new()))
     } else {
         None
     };
@@ -2384,7 +2573,9 @@ pub async fn run_gateway_with_plugin_webhooks(
         pairing,
         trust_forwarded_headers: config.gateway.trust_forwarded_headers,
         rate_limiter,
-        auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::new()),
+        auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::with_max_keys(
+            rate_limit_max_keys,
+        )),
         idempotency_store,
         #[cfg(feature = "channel-whatsapp-cloud")]
         whatsapp: whatsapp_channel,
@@ -2413,7 +2604,6 @@ pub async fn run_gateway_with_plugin_webhooks(
         session_backend,
         session_queue: Arc::new(session_queue::SessionActorQueue::new(8, 30, 600)),
         device_registry,
-        pending_pairings,
         path_prefix: path_prefix.unwrap_or("").to_string(),
         web_dist_dir,
         canvas_store,
@@ -2449,10 +2639,19 @@ pub async fn run_gateway_with_plugin_webhooks(
         },
     };
 
+    let dashboard_layer_state = state.clone();
+    // On every route that issues or redeems a pairing code: refused through a
+    // relay-served dashboard, where the relay would see the code.
+    let no_relayed_pairing = axum::middleware::from_fn(relay_ingress::no_pairing_through_a_relay);
+
     // Build router with middleware
     let inner = Router::new()
-        .merge(config_admin_router(&inbound_auth))
+        .merge(config_admin_router(principal_gate::ConfigRouteAuth::new(
+            &inbound_auth,
+            &state.config,
+        )))
         .merge(api_oidc::routes())
+        .merge(api_oidc_enroll::routes(Arc::clone(&inbound_auth), shared_cert_audit))
         // ── Admin routes (for CLI management) ──
         .route("/admin/shutdown", post(handle_admin_shutdown))
         .route("/admin/reload", post(handle_admin_reload))
@@ -2465,16 +2664,21 @@ pub async fn run_gateway_with_plugin_webhooks(
         // ── Existing routes ──
         .route("/health", get(handle_health))
         .route("/metrics", get(handle_metrics))
-        .route("/pair", post(handle_pair))
+        .route(
+            "/pair",
+            post(handle_pair).layer(no_relayed_pairing.clone()),
+        )
         .route("/pair/code", get(handle_pair_code))
-        .route("/webhook", post(handle_webhook))
         .merge(sop_webhook_routes())
         .merge(optional_channel_routes())
         .merge(optional_tool_routes())
         // ── Web Dashboard API routes ──
-        .route("/api/status", get(api::handle_api_status))
+        .route("/api/status", get(dashboard_core::status))
         .route("/api/version/check", get(version::handle_version_check))
-        .route("/api/version/upgrade", post(version::handle_version_upgrade))
+        .route(
+            "/api/version/upgrade",
+            post(version::handle_version_upgrade),
+        )
         .route(
             "/api/version/upgrade/status",
             get(version::handle_version_upgrade_status),
@@ -2492,10 +2696,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             "/api/sops/{name}/graph",
             get(api_sop_author::handle_sop_graph),
         )
-        .route(
-            "/api/sops/{name}/run",
-            post(api_sop_author::handle_sop_run),
-        )
+        .route("/api/sops/{name}/run", post(api_sop_author::handle_sop_run))
         .route(
             "/api/sops/{name}/rename",
             post(api_sop_author::handle_sop_rename),
@@ -2622,6 +2823,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/memory", post(api::handle_api_memory_store))
         .route("/api/memory/{key}", delete(api::handle_api_memory_delete))
         .route("/api/cost", get(api::handle_api_cost))
+        .route(
+            "/api/openrouter/credits",
+            get(api::handle_api_openrouter_credits),
+        )
         .route("/api/cli-tools", get(api::handle_api_cli_tools))
         .route("/api/channels", get(api::handle_api_channels))
         .route(
@@ -2630,19 +2835,28 @@ pub async fn run_gateway_with_plugin_webhooks(
         )
         .route("/api/health", get(api::handle_api_health))
         .route("/api/tuis", get(api::handle_api_tuis))
-        .route("/api/sessions", get(api::handle_api_sessions_list))
+        .route("/api/sessions", get(dashboard_core::sessions_list))
         .route("/api/sessions/running", get(api::handle_api_sessions_running))
         .route(
             "/api/sessions/{id}/messages",
-            get(api::handle_api_session_messages).post(api::handle_api_session_message_post),
+            get(dashboard_core::session_messages).post(api::handle_api_session_message_post),
         )
-        .route("/api/sessions/{id}", delete(api::handle_api_session_delete).put(api::handle_api_session_rename))
+        .route("/api/sessions/{id}", delete(dashboard_core::session_delete).put(dashboard_core::session_rename))
         .route("/api/sessions/{id}/state", get(api::handle_api_session_state))
-        .route("/api/sessions/{id}/abort", post(api::handle_api_session_abort))
+        .route("/api/sessions/{id}/abort", post(dashboard_core::session_abort))
+        .route("/api/agents/available", get(dashboard_core::agents_available))
         // ── Pairing + Device management API ──
-        .route("/api/pairing/initiate", post(api_pairing::initiate_pairing))
-        .route("/api/pair", post(api_pairing::submit_pairing_enhanced))
+        .route(
+            "/api/pairing/initiate",
+            post(api_pairing::initiate_pairing).layer(no_relayed_pairing.clone()),
+        )
+        .route(
+            "/api/pair",
+            post(api_pairing::submit_pairing_enhanced).layer(no_relayed_pairing.clone()),
+        )
         .route("/api/devices", get(api_pairing::list_devices))
+        .route("/api/devices/{id}/voice", get(api_pairing::get_device_voice_preferences).put(api_pairing::put_device_voice_preferences))
+        .route("/api/devices/me/voice", get(api_pairing::get_my_voice_preferences).put(api_pairing::put_my_voice_preferences))
         .route(
             "/api/devices/me/capabilities",
             post(api_pairing::update_my_capabilities),
@@ -2650,7 +2864,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/devices/{id}", delete(api_pairing::revoke_device))
         .route(
             "/api/devices/{id}/token/rotate",
-            post(api_pairing::rotate_token),
+            post(api_pairing::rotate_token).layer(no_relayed_pairing),
         )
         // ── Live Canvas (A2UI) routes ──
         .route("/api/canvas", get(canvas::handle_canvas_list))
@@ -2755,12 +2969,13 @@ pub async fn run_gateway_with_plugin_webhooks(
         ));
     let inner = inner.merge(upload_router);
 
-    // Manual cron-trigger and A2A task routes live on their own sub-router so
-    // they can opt out of the 30s gateway-wide TimeoutLayer. Both run a
-    // synchronous agent turn inline. Layers attached here travel with the
-    // route through `merge`, so only these endpoints see the longer timeout.
-    let long_running_router: Router<AppState> =
-        Router::new().route("/api/cron/{id}/run", post(api::handle_api_cron_run));
+    // These routes can wait for a complete agent turn. Keep their timeout and
+    // body limit on the sub-router so both survive `merge`. For `/webhook`,
+    // this also bounds body extraction and SOP/SSE response creation; the SSE
+    // body and its cancellation remain owned by the streaming path.
+    let long_running_router: Router<AppState> = Router::new()
+        .route("/webhook", post(handle_webhook))
+        .route("/api/cron/{id}/run", post(api::handle_api_cron_run));
     #[cfg(feature = "a2a")]
     let long_running_router = long_running_router.merge(a2a::a2a_task_route());
     let long_running_router: Router = long_running_router
@@ -2771,7 +2986,9 @@ pub async fn run_gateway_with_plugin_webhooks(
             Duration::from_secs(gateway_long_running_request_timeout_secs(&config.gateway)),
         ));
 
-    let inner = inner.merge(long_running_router);
+    let inner = inner
+        .merge(long_running_router)
+        .layer(axum::Extension(core_rpc));
 
     // Nest under path prefix when configured (axum strips prefix before routing).
     // nest() at "/prefix" handles both "/prefix" and "/prefix/*" but not "/prefix/"
@@ -2786,6 +3003,26 @@ pub async fn run_gateway_with_plugin_webhooks(
         inner
     };
 
+    // Dashboard sign-in sessions: classified once per request for every
+    // route, upgrades and the fallback included. A no-op unless
+    // `[gateway.dashboard_sign_in]` offers a provider.
+    // Bound to this generation before it serves anything, so its stop
+    // retires the sessions' sockets and refuses their later requests.
+    let dashboard_auth = Arc::new(
+        dashboard_session::DashboardAuth::new(
+            dashboard_session::DashboardSessions::process_shared(),
+            Arc::clone(&inbound_auth),
+        )
+        .for_generation(&dashboard_layer_state),
+    );
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        dashboard_session::DashboardLayer {
+            state: dashboard_layer_state,
+            auth: dashboard_auth,
+        },
+        dashboard_session::layer,
+    ));
+
     let tls_enabled = config
         .gateway
         .tls
@@ -2797,27 +3034,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         app.layer(axum::middleware::from_fn(security_headers::apply))
     };
 
-    // ── TLS / mTLS setup ───────────────────────────────────────────
-    let tls_acceptor = match &config.gateway.tls {
-        Some(tls_cfg) if tls_cfg.enabled => {
-            let has_mtls = tls_cfg.client_auth.as_ref().is_some_and(|ca| ca.enabled);
-            if has_mtls {
-                ::zeroclaw_log::record!(
-                    INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    "TLS enabled with mutual TLS (mTLS) client verification"
-                );
-            } else {
-                ::zeroclaw_log::record!(
-                    INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    "TLS enabled (no client certificate requirement)"
-                );
-            }
-            Some(tls::build_tls_acceptor(tls_cfg)?)
-        }
-        _ => None,
-    };
+    // Hand the listener from the startup health responder to the accept
+    // loop below, with the connections it held for the real router.
+    let (listener, deferred) = startup_health.into_listener()?;
+    let mut deferred = Some(deferred);
 
     if let Some(readiness) = readiness {
         readiness.report_ready(actual_addr);
@@ -2828,6 +3048,14 @@ pub async fn run_gateway_with_plugin_webhooks(
     // the stop no request reaches this gateway's router. Its tasks are in
     // `tasks`, so the stop also cancels whatever outlasts the drain.
     let mut app = app.into_make_service_with_connect_info::<SocketAddr>();
+    // Attached once this generation is about to serve, and detached when
+    // it returns, so the bridge never hands a connection to a gateway that
+    // can't serve it.
+    let mut dashboard_feed = DashboardFeed(
+        dashboard_ingress
+            .as_ref()
+            .map(zeroclaw_runtime::relay_dashboard::DashboardIngress::attach),
+    );
     let tasks = ServeTasks::default();
     let _cancel_on_drop = ServeTasksGuard::new(tasks.clone());
     let admission = Admission {
@@ -2836,7 +3064,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     };
     loop {
         tokio::select! {
-            conn = listener.accept() => {
+            conn = startup_health::accept_next(&listener, &mut deferred) => {
                 let (tcp_stream, remote_addr) = match conn {
                     Ok(pair) => pair,
                     Err(e) => match accept_error_action(&e, tls_acceptor.is_some()) {
@@ -2907,7 +3135,8 @@ pub async fn run_gateway_with_plugin_webhooks(
                                 }
                             };
                             let io = hyper_util::rt::TokioIo::new(tls_stream);
-                            serve_until_stopped!(builder.serve_connection(io, hyper_svc))
+                            // With upgrades, as over plain HTTP: WebSockets work over TLS too.
+                            serve_until_stopped!(builder.serve_connection_with_upgrades(io, hyper_svc))
                         }
                         None => {
                             let io = hyper_util::rt::TokioIo::new(tcp_stream);
@@ -2919,6 +3148,54 @@ pub async fn run_gateway_with_plugin_webhooks(
                     }
                 });
             }
+            conn = dashboard_feed.next() => {
+                // A browser connection a relay-served dashboard forwarded.
+                // Served like an accepted socket - same router, admission
+                // and drain - with the browser's address as the peer (never
+                // loopback) and each request admitted for that dashboard's
+                // origin alone. No TLS here: the browser's ended at the
+                // relay, and the bridge carries the stream inside the
+                // daemon's own TLS link to it.
+                let (stream, client_addr, origin) = conn.into_parts();
+                let relay = relay_ingress::RelayConnection::new(origin);
+                let svc = tower::MakeService::<
+                    SocketAddr,
+                    hyper::Request<hyper::body::Incoming>,
+                >::make_service(&mut app, client_addr)
+                .await
+                .expect("infallible make_service");
+                let mut stopping = shutdown_rx.clone();
+                let admission = admission.clone();
+                tasks.spawn(async move {
+                    let hyper_svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                        let svc = svc.clone();
+                        let admission = admission.clone();
+                        let admitted = relay.admit(&mut req);
+                        async move {
+                            match admitted {
+                                Ok(()) => serve_while_current(svc, &admission, req).await,
+                                Err(refusal) => Ok(*refusal),
+                            }
+                        }
+                    });
+                    // HTTP/1.1 only, which is all the relay offers browsers:
+                    // one connection then carries requests for one host.
+                    let connection = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), hyper_svc)
+                        .with_upgrades();
+                    tokio::pin!(connection);
+                    let served = tokio::select! {
+                        served = connection.as_mut() => served,
+                        () = gateway_stop_requested(&mut stopping) => {
+                            connection.as_mut().graceful_shutdown();
+                            connection.as_mut().await
+                        }
+                    };
+                    if let Err(e) = served {
+                        ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"error": format!("{}", e), "remote_addr": client_addr})), "relay dashboard connection error from");
+                    }
+                });
+            }
             _ = shutdown_rx.changed() => {
                 ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "ZeroClaw Gateway shutting down");
                 break;
@@ -2927,7 +3204,10 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
     // Let go of the port at once, as `axum::serve` does: a connection made
     // from here on is refused, not accepted into a backlog nothing serves.
-    drop(listener);
+    release_listener(listener);
+    // And stop taking relay-forwarded dashboard connections: the bridge
+    // refuses them until the next generation attaches.
+    drop(dashboard_feed);
     // Every connection finishes the request in flight and closes; whatever
     // is still open after the drain (an event stream, a connection that
     // ignored the shutdown) is cancelled. Nothing waits on it beyond that:
@@ -3081,13 +3361,18 @@ fn public_health_snapshot() -> serde_json::Value {
 
 /// GET /health — always public (no secrets leaked)
 async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
-    let body = serde_json::json!({
+    Json(public_health_body(&state.pairing))
+}
+
+/// The public `/health` body, shared by [`handle_health`] and the startup
+/// health responder that answers before the router is ready.
+fn public_health_body(pairing: &PairingGuard) -> serde_json::Value {
+    serde_json::json!({
         "status": "ok",
-        "paired": state.pairing.is_paired(),
-        "require_pairing": state.pairing.require_pairing(),
+        "paired": pairing.is_paired(),
+        "require_pairing": pairing.require_pairing(),
         "runtime": public_health_snapshot(),
-    });
-    Json(body)
+    })
 }
 
 /// Prometheus content type for text exposition format.
@@ -3274,12 +3559,26 @@ async fn handle_pair(
 
 pub(crate) async fn persist_pairing_tokens(state: &AppState) -> Result<()> {
     // Self-contained: no caller pre-reads config for modify, so this
-    // admits its own commit rather than taking one as a param. The
-    // admitted commit (writer guard + config-work lease) is held across
-    // the whole read-modify-save-publish below and runs the irreversible
-    // phase retained, so a cancelled request cannot strand a committed
-    // token write without its publication.
+    // admits its own commit rather than taking one as a param.
     let commit = state.begin_config_commit().await?;
+    persist_pairing_tokens_under(state, commit).await.map(drop)
+}
+
+/// [`persist_pairing_tokens`] for a caller that already holds an admitted
+/// commit: a revocation that removed a live token under it, through
+/// [`PairingGuard::revoke_under_config_write_lock`], persists under the same
+/// commit.
+///
+/// The commit (writer guard + config-work lease) is held across the whole
+/// read-modify-save-publish below and runs the irreversible phase retained,
+/// so a cancelled request cannot strand a committed token write without its
+/// publication. It is handed back once the publication lands, so a caller
+/// that must stay serialized past the persist (a rotation issuing its new
+/// pairing code) keeps the writer gate until it is done.
+pub(crate) async fn persist_pairing_tokens_under(
+    state: &AppState,
+    commit: ConfigWriteGuard,
+) -> Result<ConfigWriteGuard> {
     let paired_tokens = state.pairing.tokens();
     let mut updated_cfg = commit.current_config();
     updated_cfg.gateway.paired_tokens = paired_tokens;
@@ -3299,11 +3598,9 @@ pub(crate) async fn persist_pairing_tokens(state: &AppState) -> Result<()> {
             commit
                 .publish(revision, config)
                 .context("Failed to publish paired tokens to the live config")?;
-            Ok::<(), anyhow::Error>(())
+            Ok::<ConfigWriteGuard, anyhow::Error>(commit)
         }));
-    task.await
-        .context("Paired-token persistence task failed")??;
-    Ok(())
+    task.await.context("Paired-token persistence task failed")?
 }
 
 /// Result of a gateway chat turn.
@@ -3385,6 +3682,34 @@ struct GatewayChatDispatchCapture {
 static GATEWAY_CHAT_DISPATCH_CAPTURES: std::sync::Mutex<Vec<GatewayChatDispatchCapture>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Events the test-only streamed dispatch delivered into the relay, per
+/// session id, so a test can tell a relay that drained everything from one
+/// that closed its receiver early.
+#[cfg(test)]
+static SSE_TEST_EVENTS_DELIVERED: std::sync::Mutex<Vec<(String, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn sse_test_record_event_delivered(session_id: &str) {
+    let mut delivered = SSE_TEST_EVENTS_DELIVERED
+        .lock()
+        .expect("sse delivery counter mutex poisoned");
+    match delivered.iter_mut().find(|(key, _)| key == session_id) {
+        Some((_, count)) => *count += 1,
+        None => delivered.push((session_id.to_owned(), 1)),
+    }
+}
+
+#[cfg(test)]
+fn sse_test_events_delivered(session_id: &str) -> usize {
+    SSE_TEST_EVENTS_DELIVERED
+        .lock()
+        .expect("sse delivery counter mutex poisoned")
+        .iter()
+        .find(|(key, _)| key == session_id)
+        .map_or(0, |(_, count)| *count)
+}
+
 // Tests that read or clear the shared capture buffer hold this lock so
 // parallel webhook tests cannot invalidate one another's evidence.
 #[cfg(test)]
@@ -3436,6 +3761,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    prior_history: Vec<zeroclaw_providers::ChatMessage>,
 ) -> anyhow::Result<GatewayChatOutcome> {
     if let Some(err) = needs_quickstart_for(&state.model) {
         return Err(err);
@@ -3447,6 +3773,10 @@ pub(crate) async fn run_gateway_chat_with_tools(
     // doesn't go through the cost-tracking scope.
     #[cfg(test)]
     {
+        // The mock provider doesn't assemble a real history, so `prior_history`
+        // is only consumed by the production runtime path. The transcript
+        // round-trip itself is covered by the webhook-ingress unit tests.
+        let _ = &prior_history;
         record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
         let response = state
             .model_provider
@@ -3502,7 +3832,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
             turn_usage.clone(),
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission(
+                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
                     config,
                     state.config.clone(),
                     &agent_alias,
@@ -3510,6 +3840,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
                     session_id,
                     zeroclaw_api::ingress::TurnOrigin::Interactive,
                     Some(execution_admission),
+                    prior_history,
                 ),
             ),
         ))
@@ -3587,6 +3918,14 @@ pub struct WebhookBody {
     /// send an `Accept: text/event-stream` header.
     #[serde(default)]
     pub stream: bool,
+    /// Keep a streamed turn running after this response body is dropped,
+    /// instead of cancelling it. Requires `X-Session-Id`, so the turn stays
+    /// addressable through `POST /api/sessions/{id}/abort`. The webhook keeps
+    /// no transcript, so a detached turn's text has no reader: what it
+    /// leaves behind is its memory writes, tool effects and usage records.
+    /// Only meaningful with `stream: true`.
+    #[serde(default)]
+    pub continue_on_disconnect: bool,
 }
 
 /// Webhook query parameters
@@ -3685,26 +4024,32 @@ fn authorize_webhook_request(
     let mut secret_verified = false;
 
     if require_pairing {
-        if let Err(e) = state.auth_limiter.check_rate_limit(&rate_key) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"rate_key": rate_key})),
-                "webhook: auth rate limit exceeded for"
-            );
-            let err = serde_json::json!({
-                "error": format!("Too many auth attempts. Try again in {}s.", e.retry_after_secs),
-                "retry_after": e.retry_after_secs,
-            });
-            return Err((StatusCode::TOO_MANY_REQUESTS, Json(err)));
-        }
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
-        if !state.pairing.is_authenticated(token) {
+        let authenticated = match state
+            .auth_limiter
+            .check_paired_bearer(&rate_key, || state.pairing.token_is_paired(token))
+        {
+            Ok(authenticated) => authenticated,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"rate_key": rate_key})),
+                    "webhook: auth rate limit exceeded for"
+                );
+                let err = serde_json::json!({
+                    "error": format!("Too many auth attempts. Try again in {}s.", e.retry_after_secs),
+                    "retry_after": e.retry_after_secs,
+                });
+                return Err((StatusCode::TOO_MANY_REQUESTS, Json(err)));
+            }
+        };
+        if !authenticated {
             state.auth_limiter.record_attempt(&rate_key);
             ::zeroclaw_log::record!(
                 WARN,
@@ -3946,6 +4291,22 @@ async fn handle_webhook(
         }
     }
 
+    // A streamed turn may only outlive its body when it stays abortable, so
+    // `continue_on_disconnect` needs an `X-Session-Id`. Refused here, before
+    // idempotency and autosave, so the rejected attempt neither consumes the
+    // caller's idempotency key (a corrected retry must run) nor saves its
+    // message.
+    if webhook_body.stream
+        && webhook_body.continue_on_disconnect
+        && accepts_sse(&headers)
+        && webhook_session_id(&headers).is_none()
+    {
+        let err = serde_json::json!({
+            "error": "continue_on_disconnect requires an X-Session-Id header"
+        });
+        return (StatusCode::BAD_REQUEST, Json(err)).into_response();
+    }
+
     if !has_matching_sop && let Some(response) = check_webhook_idempotency(&state, &headers, None) {
         return response.into_response();
     }
@@ -4002,12 +4363,20 @@ async fn handle_webhook(
             message,
             session_id.as_deref(),
             agent_override,
+            webhook_body.continue_on_disconnect,
             started_at,
         )
         .await;
     }
 
-    match run_gateway_chat_with_tools(&state, message, session_id.as_deref(), agent_override).await
+    match run_gateway_chat_with_tools(
+        &state,
+        message,
+        session_id.as_deref(),
+        agent_override,
+        Vec::new(),
+    )
+    .await
     {
         Ok(GatewayChatOutcome { response, .. }) => {
             let duration = started_at.elapsed();
@@ -4111,14 +4480,27 @@ fn reconcile_sse_final_response(cumulative: &mut String, final_response: &str) -
 
 type SseFrame = Result<SseWireEvent, std::convert::Infallible>;
 
-async fn send_sse_frame_or_cancel(
+/// Why a frame did not reach the SSE body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseSend {
+    Sent,
+    /// The turn was cancelled while the frame waited for queue space.
+    Cancelled,
+    /// The client dropped the response body: there is no viewer any more.
+    ViewerGone,
+}
+
+async fn send_sse_frame(
     frame_tx: &tokio::sync::mpsc::Sender<SseFrame>,
     frame: SseFrame,
     cancel_token: &tokio_util::sync::CancellationToken,
-) -> bool {
+) -> SseSend {
     tokio::select! {
-        result = frame_tx.send(frame) => result.is_ok(),
-        _ = cancel_token.cancelled() => false,
+        result = frame_tx.send(frame) => match result {
+            Ok(()) => SseSend::Sent,
+            Err(_) => SseSend::ViewerGone,
+        },
+        _ = cancel_token.cancelled() => SseSend::Cancelled,
     }
 }
 
@@ -4164,10 +4546,10 @@ pub(crate) fn remove_cancel_token_if_current(
     }
 }
 
-struct SseClientStream {
-    receiver: tokio::sync::mpsc::Receiver<SseFrame>,
-    terminal_receiver: Option<tokio::sync::oneshot::Receiver<SseFrame>>,
-    terminal_delivered: bool,
+/// The cancellation a body holds when it owns its turn, which is every
+/// streamed turn that did not opt into `continue_on_disconnect`: leaving
+/// cancels it at once rather than at the next chunk.
+struct OwnedTurnCancel {
     cancel_token: Arc<tokio_util::sync::CancellationToken>,
     cancel_tokens: Arc<
         std::sync::Mutex<
@@ -4175,6 +4557,31 @@ struct SseClientStream {
         >,
     >,
     cancel_key: String,
+}
+
+/// The streamed response body. By default it owns its turn and cancels it
+/// when dropped. A turn that opted into `continue_on_disconnect` (with an
+/// `X-Session-Id`) is only viewed by its body: dropping it closes the frame
+/// queue, which the relay task reads as the viewer leaving, and the turn
+/// runs on until it ends or `POST /api/sessions/{id}/abort` cancels it.
+struct SseClientStream {
+    receiver: tokio::sync::mpsc::Receiver<SseFrame>,
+    terminal_receiver: Option<tokio::sync::oneshot::Receiver<SseFrame>>,
+    terminal_delivered: bool,
+    owned_turn: Option<OwnedTurnCancel>,
+}
+
+impl Drop for SseClientStream {
+    fn drop(&mut self) {
+        if let Some(owned) = &self.owned_turn {
+            owned.cancel_token.cancel();
+            remove_cancel_token_if_current(
+                &owned.cancel_tokens,
+                &owned.cancel_key,
+                &owned.cancel_token,
+            );
+        }
+    }
 }
 
 impl futures_util::Stream for SseClientStream {
@@ -4215,13 +4622,6 @@ impl futures_util::Stream for SseClientStream {
     }
 }
 
-impl Drop for SseClientStream {
-    fn drop(&mut self) {
-        self.cancel_token.cancel();
-        remove_cancel_token_if_current(&self.cancel_tokens, &self.cancel_key, &self.cancel_token);
-    }
-}
-
 /// Stream one gateway chat turn over Server-Sent Events.
 ///
 /// Drives the turn with the same streamed agent API the `/ws/chat` path uses
@@ -4229,12 +4629,20 @@ impl Drop for SseClientStream {
 /// `TurnEvent::Chunk` text as `event: token` frames. The turn's cancellation
 /// token is registered under the same `gw_{session}` key the abort endpoint
 /// uses, so an in-flight streamed turn is cancellable exactly like a
-/// WebSocket turn; a client disconnect cancels the token too.
+/// WebSocket turn. By default the stream owns its turn and dropping it
+/// cancels, the contract streamed webhook callers have always had. A caller
+/// that sends `continue_on_disconnect: true` with its `X-Session-Id` makes
+/// the stream a viewer instead, like a WebSocket: a disconnect mid-turn
+/// detaches, the turn runs to completion unattended and the token stays
+/// registered until it ends, so only `POST /api/sessions/{id}/abort`, or a
+/// newer turn on the same session, cancels it. The handler refuses the opt-in
+/// without a session, since nobody could abort such a turn.
 async fn run_gateway_chat_streaming_response(
     state: &AppState,
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    continue_on_disconnect: bool,
     started_at: Instant,
 ) -> Response {
     if let Some(err) = needs_quickstart_for(&state.model) {
@@ -4294,38 +4702,71 @@ async fn run_gateway_chat_streaming_response(
 
     let state_for_frames = state.clone();
     let cancel_key_for_frames = cancel_key.clone();
-    let token_for_stream = Arc::clone(&cancel_token);
+    let session_key_for_frames = session_key.clone();
+    // Only an opted-in turn with a session outlives its body: it stays
+    // abortable through the registered token. Every other stream owns its
+    // turn, so dropping it cancels.
+    let viewer_owns_turn = session_id.is_none() || !continue_on_disconnect;
+    let token_for_body = Arc::clone(&cancel_token);
     zeroclaw_spawn::spawn!(async move {
         let mut terminal_tx = Some(terminal_tx);
         let mut cumulative = String::new();
+        // An opted-in body is a viewer of the turn, not its owner. Once the
+        // client is gone (the frame queue's receiver dropped) this task stops
+        // sending frames but keeps draining `event_rx`, so the agent runs to
+        // completion: its memory writes, tool effects and usage records
+        // happen, although the webhook keeps no transcript of its text. Only
+        // the explicit abort path (`cancel_token`, reached through
+        // `POST /api/sessions/{id}/abort`) or a newer turn on the session
+        // cancels it. Any other body owns its turn: its leaving cancels.
+        let mut viewer_attached = true;
+        let interrupted = || {
+            zeroclaw_providers::sanitize_api_error(
+                &zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user"),
+            )
+        };
+        let detach = |viewer_attached: &mut bool| {
+            if *viewer_attached {
+                *viewer_attached = false;
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "session_key": session_key_for_frames,
+                            "transport": "sse",
+                        })),
+                    "SSE client detached mid-turn; turn continues unattended"
+                );
+            }
+        };
         loop {
             tokio::select! {
                 maybe = event_rx.recv() => match maybe {
                     Some(zeroclaw_api::agent::TurnEvent::Chunk { delta }) => {
                         cumulative.push_str(&delta);
-                        if !send_sse_frame_or_cancel(
-                            &frame_tx,
-                            sse_token_frame(&cumulative),
-                            &cancel_token,
-                        )
-                        .await
+                        if !viewer_attached {
+                            continue;
+                        }
+                        match send_sse_frame(&frame_tx, sse_token_frame(&cumulative), &cancel_token)
+                            .await
                         {
-                            // The bounded token queue may be full, so a
-                            // cancellation-aware send can return without
-                            // delivering the terminal frame through it.
-                            cancel_token.cancel();
-                            let message = zeroclaw_providers::sanitize_api_error(
-                                &zeroclaw_runtime::i18n::get_required_cli_string(
-                                    "turn-interrupted-by-user",
-                                ),
-                            );
-                            send_sse_terminal_error(&mut terminal_tx, &message);
-                            remove_cancel_token_if_current(
-                                &state_for_frames.cancel_tokens,
-                                &cancel_key_for_frames,
-                                &cancel_token,
-                            );
-                            return;
+                            SseSend::Sent => {}
+                            SseSend::ViewerGone if !viewer_owns_turn => detach(&mut viewer_attached),
+                            SseSend::ViewerGone | SseSend::Cancelled => {
+                                if viewer_owns_turn {
+                                    cancel_token.cancel();
+                                }
+                                // The bounded token queue may be full, so a
+                                // cancellation-aware send can return without
+                                // delivering the terminal frame through it.
+                                send_sse_terminal_error(&mut terminal_tx, &interrupted());
+                                remove_cancel_token_if_current(
+                                    &state_for_frames.cancel_tokens,
+                                    &cancel_key_for_frames,
+                                    &cancel_token,
+                                );
+                                return;
+                            }
                         }
                     }
                     Some(_) => {}
@@ -4334,14 +4775,9 @@ async fn run_gateway_chat_streaming_response(
                 _ = cancel_token.cancelled() => {
                     // A server-side abort can leave the HTTP connection open.
                     // Emit one sanitized terminal frame before ending the
-                    // stream; a disconnected client makes this send fail and
-                    // is handled by the same path without additional work.
-                    let message = zeroclaw_providers::sanitize_api_error(
-                        &zeroclaw_runtime::i18n::get_required_cli_string(
-                            "turn-interrupted-by-user",
-                        ),
-                    );
-                    send_sse_terminal_error(&mut terminal_tx, &message);
+                    // stream; a client that is already gone makes this send
+                    // fail and is handled by the same path without more work.
+                    send_sse_terminal_error(&mut terminal_tx, &interrupted());
                     remove_cancel_token_if_current(
                         &state_for_frames.cancel_tokens,
                         &cancel_key_for_frames,
@@ -4364,74 +4800,59 @@ async fn run_gateway_chat_streaming_response(
                 started_at.elapsed(),
             ),
         );
+        if !viewer_attached {
+            // Nobody is listening and there is no body to finish. The turn's
+            // memory writes, tool effects and usage records are done; the
+            // webhook path keeps no transcript, so its text has no reader.
+            return;
+        }
         match result {
             Ok(final_response) => {
                 if let Some(frame) = reconcile_sse_final_response(&mut cumulative, &final_response)
+                    && send_sse_frame(&frame_tx, frame, &cancel_token).await != SseSend::Sent
                 {
-                    if !send_sse_frame_or_cancel(&frame_tx, frame, &cancel_token).await {
-                        cancel_token.cancel();
-                        let message = zeroclaw_providers::sanitize_api_error(
-                            &zeroclaw_runtime::i18n::get_required_cli_string(
-                                "turn-interrupted-by-user",
-                            ),
-                        );
-                        send_sse_terminal_error(&mut terminal_tx, &message);
-                        return;
-                    }
+                    // Cancelled or gone during the final frame: the turn is
+                    // over either way, so a terminal frame is all that is
+                    // left to offer, and a gone client simply never reads it.
+                    send_sse_terminal_error(&mut terminal_tx, &interrupted());
+                    return;
                 }
-                if !send_sse_frame_or_cancel(
+                if send_sse_frame(
                     &frame_tx,
                     Ok(SseWireEvent::default().event("done").data("{}")),
                     &cancel_token,
                 )
                 .await
+                    != SseSend::Sent
                 {
-                    cancel_token.cancel();
-                    let message = zeroclaw_providers::sanitize_api_error(
-                        &zeroclaw_runtime::i18n::get_required_cli_string(
-                            "turn-interrupted-by-user",
-                        ),
-                    );
-                    send_sse_terminal_error(&mut terminal_tx, &message);
+                    send_sse_terminal_error(&mut terminal_tx, &interrupted());
                 }
             }
             Err(e) => {
                 if cancel_token.is_cancelled() {
-                    let message = zeroclaw_providers::sanitize_api_error(
-                        &zeroclaw_runtime::i18n::get_required_cli_string(
-                            "turn-interrupted-by-user",
-                        ),
-                    );
-                    send_sse_terminal_error(&mut terminal_tx, &message);
+                    send_sse_terminal_error(&mut terminal_tx, &interrupted());
                 } else {
                     let sanitized = zeroclaw_providers::sanitize_api_error(&e.to_string());
-                    if !send_sse_frame_or_cancel(
-                        &frame_tx,
-                        sse_error_frame(&sanitized),
-                        &cancel_token,
-                    )
-                    .await
+                    if send_sse_frame(&frame_tx, sse_error_frame(&sanitized), &cancel_token).await
+                        != SseSend::Sent
                     {
-                        cancel_token.cancel();
-                        let message = zeroclaw_providers::sanitize_api_error(
-                            &zeroclaw_runtime::i18n::get_required_cli_string(
-                                "turn-interrupted-by-user",
-                            ),
-                        );
-                        send_sse_terminal_error(&mut terminal_tx, &message);
+                        send_sse_terminal_error(&mut terminal_tx, &interrupted());
                     }
                 }
             }
         }
     });
 
+    let owned_turn = viewer_owns_turn.then(|| OwnedTurnCancel {
+        cancel_token: token_for_body,
+        cancel_tokens: Arc::clone(&state.cancel_tokens),
+        cancel_key: cancel_key.clone(),
+    });
     let body = SseBody::new(SseClientStream {
         receiver: frame_rx,
         terminal_receiver: Some(terminal_rx),
         terminal_delivered: false,
-        cancel_token: token_for_stream,
-        cancel_tokens: Arc::clone(&state.cancel_tokens),
-        cancel_key,
+        owned_turn,
     })
     .keep_alive(SseKeepAlive::default());
     (
@@ -4489,9 +4910,20 @@ async fn dispatch_gateway_turn_streaming(
         tokio::select! {
             result = call => {
                 let response = result?;
-                let _ = event_tx
-                    .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: response.clone() })
-                    .await;
+                // One chunk per line, so a fixture can emit more events than
+                // the relay's queue holds and prove the relay keeps reading.
+                // Delivered events are counted per session, so a test can
+                // tell a relay that closed its receiver early from one that
+                // drained everything.
+                for delta in response.split_inclusive('\n') {
+                    if event_tx
+                        .send(zeroclaw_api::agent::TurnEvent::Chunk { delta: delta.to_owned() })
+                        .await
+                        .is_ok()
+                    {
+                        sse_test_record_event_delivered(session_id.unwrap_or("anonymous"));
+                    }
+                }
                 Ok(response)
             }
             _ = cancel_token.cancelled() => Err(anyhow::Error::msg(
@@ -4530,8 +4962,15 @@ async fn dispatch_gateway_turn_streaming_with_agent(
 ) -> anyhow::Result<String> {
     let config = state.config.read().clone();
     let agent_alias = require_gateway_chat_agent_alias(&config, agent_override)?;
+    // Same lifecycle authority the WebSocket turn passes: tools built for this
+    // turn, notably a plugin's `dispatch.wake`, admit and pin their targets
+    // against it rather than running without a lease.
+    let execution_capability = zeroclaw_runtime::AgentExecutionCapability::from_parts(
+        state.config.clone(),
+        state.agent_lifecycle.clone(),
+    );
     let mut agent =
-        zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel(
+        zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
             state.config.clone(),
             &agent_alias,
             None,
@@ -4541,6 +4980,7 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             state.sop_engine.clone(),
             state.sop_audit.clone(),
             Some(state.canvas_store.clone()),
+            Some(execution_capability),
         )
         .await?;
     #[cfg(test)]
@@ -5067,11 +5507,45 @@ fn gmail_bearer_matches(provided: &str, secret: &str) -> bool {
     zeroclaw_config::pairing::constant_time_eq(provided, secret)
 }
 
+#[cfg(feature = "channel-email")]
+fn gmail_webhook_authorized(
+    configured_secret: &str,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), &'static str> {
+    let secret = configured_secret.trim();
+    if secret.is_empty() {
+        return Err("Gmail push webhook_secret is not configured");
+    }
+    let provided_bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|auth| auth.strip_prefix("Bearer "));
+    let authorized = provided_bearer.is_some_and(|tok| gmail_bearer_matches(tok, secret))
+        || query_token.is_some_and(|tok| gmail_bearer_matches(tok, secret));
+    if authorized {
+        Ok(())
+    } else {
+        Err("Unauthorized")
+    }
+}
+
+#[cfg(feature = "channel-email")]
+#[derive(serde::Deserialize, Default)]
+struct GmailWebhookQuery {
+    token: Option<String>,
+}
+
 /// POST /webhook/gmail — incoming Gmail Pub/Sub push notification
+///
+/// Accepts the configured `webhook_secret` either via `Authorization: Bearer <secret>`
+/// or as the `?token=<secret>` query parameter (Google Cloud Pub/Sub's documented
+/// shared-secret push-endpoint pattern).
 #[cfg(feature = "channel-email")]
 async fn handle_gmail_push_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<GmailWebhookQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
     let Some(ref gmail_push) = state.gmail_push else {
@@ -5089,28 +5563,23 @@ async fn handle_gmail_push_webhook(
         );
     }
 
-    // Authenticate the webhook request using a shared secret.
-    let secret = gmail_push.config.webhook_secret.clone();
-    if !secret.is_empty() {
-        let provided = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|auth| auth.strip_prefix("Bearer "))
-            .unwrap_or("");
-
-        if !gmail_bearer_matches(provided, &secret) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"channel": "gmail_push"})),
-                "webhook: unauthorized request"
-            );
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Unauthorized"})),
-            );
-        }
+    // Authenticate the webhook request using a shared secret (fail closed when unconfigured).
+    if let Err(err_msg) = gmail_webhook_authorized(
+        &gmail_push.config.webhook_secret,
+        &headers,
+        query.token.as_deref(),
+    ) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"channel": "gmail_push", "reason": err_msg})),
+            "webhook: rejected gmail push request"
+        );
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": err_msg})),
+        );
     }
 
     let body_str = String::from_utf8_lossy(&body);
@@ -5213,8 +5682,17 @@ fn require_gateway_admin_token(
 async fn handle_admin_shutdown(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    require_localhost(&peer)?;
+    let trust_forwarded = state.config.read().gateway.trust_forwarded_headers;
+    if !request_is_local(Some(peer), &headers, trust_forwarded) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Admin endpoints are restricted to localhost"
+            })),
+        ));
+    }
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -5266,6 +5744,75 @@ fn admin_reload_gate(
     }
 }
 
+// A validator's text can contain arbitrary values. Even its dotted path may
+// contain a name taken from a value rather than a TOML key (e.g. a plugin).
+fn reload_field_error(field: &zeroclaw_config::api_error::ConfigApiError, raw: &str) -> String {
+    use zeroclaw_config::api_error::ConfigApiCode;
+    let Some(path) = field.path.as_deref() else {
+        return "config validation failed".into();
+    };
+    if path == "schema_version" {
+        return "schema_version: expected a supported schema version".into();
+    }
+    // A deserialization path identifies the input, not its expected type.
+    // Use the schema's generated property metadata, never the parser message.
+    if field.code == ConfigApiCode::ValueTypeMismatch {
+        let name = path.replace('_', "-");
+        if let Some(prop) = Config::default()
+            .prop_fields()
+            .into_iter()
+            .find(|f| f.name == name)
+        {
+            return format!("{path}: expected {}", prop.kind.wire_name());
+        }
+    }
+    let present = toml::from_str::<toml::Value>(raw).is_ok_and(|doc| {
+        path.split('.')
+            .try_fold(&doc, |parent, key| parent.get(key))
+            .is_some()
+    });
+    if !present {
+        return zeroclaw_config::sections::section_for_path(path).map_or_else(
+            || "config validation failed".into(),
+            |s| format!("invalid setting in {}", s.key()),
+        );
+    }
+    if let Some(related) = field.related_setting {
+        return format!("{path}: conflicts with {related}");
+    }
+    let reason = match field.code {
+        ConfigApiCode::DanglingReference => "referenced entry does not exist",
+        ConfigApiCode::InvalidNumericRange => "number is outside the allowed range",
+        ConfigApiCode::RequiredFieldEmpty => "value is required",
+        _ => "invalid setting",
+    };
+    format!("{path}: {reason}")
+}
+
+// Unlike cold start, reload must not create a missing config, salvage bad
+// sections or publish process-wide settings just to check the candidate.
+async fn preflight_reload(state: &AppState) -> Result<(), String> {
+    let (config_path, data_dir) = {
+        let live = state.config.read();
+        (live.config_path.clone(), live.data_dir.clone())
+    };
+    let raw = tokio::fs::read_to_string(&config_path)
+        .await
+        .map_err(|e| format!("cannot read config.toml: {e}"))?;
+    let prepare = Config::prepare_from_migrated_toml(&raw, &config_path, &data_dir);
+    Box::pin(prepare).await.map_err(|e| {
+        // TOML source and resolver chains can contain credentials.
+        if let Some(field) = e.downcast_ref::<zeroclaw_config::api_error::ConfigApiError>() {
+            reload_field_error(field, &raw)
+        } else if let Some(span) = e.downcast_ref::<toml::de::Error>().and_then(|e| e.span()) {
+            format!("invalid TOML at byte {} in config.toml", span.start)
+        } else {
+            "could not prepare config.toml: check its schema, secret references and environment overrides".into()
+        }
+    })?;
+    Ok(())
+}
+
 async fn handle_admin_reload(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -5275,12 +5822,19 @@ async fn handle_admin_reload(
     // unless the operator opted in via `gateway.allow_remote_admin`, and even
     // then must pass pairing auth — which requires pairing to be enabled, so
     // opting in without pairing is rejected rather than left unauthenticated.
-    let allow_remote = state.config.read().gateway.allow_remote_admin;
+    let (allow_remote, trust_forwarded) = {
+        let cfg = state.config.read();
+        (
+            cfg.gateway.allow_remote_admin,
+            cfg.gateway.trust_forwarded_headers,
+        )
+    };
     // Source pairing status from the guard `require_auth` consults, not the
     // raw config field, so the gate's `RequireAuth` decision can never
     // diverge from what `require_auth` will actually enforce.
     let require_pairing = state.pairing.require_pairing();
-    match admin_reload_gate(peer.ip().is_loopback(), allow_remote, require_pairing) {
+    let is_local = request_is_local(Some(peer), &headers, trust_forwarded);
+    match admin_reload_gate(is_local, allow_remote, require_pairing) {
         AdminReloadGate::Allow => {}
         AdminReloadGate::RequireAuth => api::require_auth(&state, &headers)?,
         AdminReloadGate::Forbidden => {
@@ -5316,6 +5870,15 @@ async fn handle_admin_reload(
             })),
         ));
     };
+
+    preflight_reload(&state).await.map_err(|detail| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Reload refused: {detail}")
+            })),
+        )
+    })?;
 
     ::zeroclaw_log::record!(
         INFO,
@@ -5393,6 +5956,20 @@ pub(crate) fn live_pairing_code_policy(state: &AppState) -> PairingCodePolicy {
     state.config.read().gateway.pairing_code
 }
 
+/// The admin rotate response when its config commit is refused before
+/// anything changed: the daemon generation is closing.
+fn admin_revocation_not_admitted(
+    error: zeroclaw_runtime::live_config_authority::ConfigCommitError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let body = serde_json::json!({
+        "success": false,
+        "pairing_required": true,
+        "pairing_code": null,
+        "message": format!("Revocation refused without any change: {error}"),
+    });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body))
+}
+
 #[derive(Debug, serde::Deserialize, Default)]
 pub struct AdminPaircodeQuery {
     #[serde(default)]
@@ -5426,19 +6003,33 @@ async fn handle_admin_paircode_new(
 
     let revocation_message = match rotate {
         Some("all") => {
-            let revoked = state.pairing.revoke_all_tokens();
-            if let Some(registry) = state.device_registry.as_ref() {
-                if let Err(e) = registry.clear() {
-                    let body = serde_json::json!({
-                        "success": false,
-                        "pairing_required": true,
-                        "pairing_code": null,
-                        "message": format!("Tokens revoked in memory but device registry clear failed: {e}"),
-                    });
-                    return Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(body)));
-                }
+            // Every live token and every device row go in one step under
+            // the lock, so a dropped request leaves neither half behind.
+            let ((revoked, cleared), config_write_guard) = match state
+                .pairing
+                .revoke_under_config_write_lock(state.begin_config_commit(), |pairing| {
+                    let revoked = pairing.revoke_all_tokens();
+                    let cleared = state
+                        .device_registry
+                        .as_ref()
+                        .map(|registry| registry.clear());
+                    (revoked, cleared)
+                })
+                .await
+            {
+                Ok(revoked) => revoked,
+                Err(e) => return Ok(admin_revocation_not_admitted(e)),
+            };
+            if let Some(Err(e)) = cleared {
+                let body = serde_json::json!({
+                    "success": false,
+                    "pairing_required": true,
+                    "pairing_code": null,
+                    "message": format!("Tokens revoked in memory but device registry clear failed: {e}"),
+                });
+                return Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(body)));
             }
-            if let Err(e) = persist_pairing_tokens(&state).await {
+            if let Err(e) = persist_pairing_tokens_under(&state, config_write_guard).await {
                 let body = serde_json::json!({
                     "success": false,
                     "pairing_required": true,
@@ -5467,9 +6058,20 @@ async fn handle_admin_paircode_new(
                 });
                 return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(body)));
             };
-            let token_hash = match registry.revoke(device_id) {
-                Ok(Some(hash)) => hash,
-                Ok(None) => {
+            let config_write_guard = match state.begin_config_commit().await {
+                Ok(commit) => commit,
+                Err(e) => return Ok(admin_revocation_not_admitted(e)),
+            };
+            let revoked = api_pairing::revoke_device_credential(
+                &state,
+                registry,
+                device_id,
+                &config_write_guard,
+                || require_gateway_admin_token(&state, &headers),
+            )?;
+            match revoked {
+                Ok(true) => {}
+                Ok(false) => {
                     let body = serde_json::json!({
                         "success": false,
                         "pairing_required": true,
@@ -5487,9 +6089,8 @@ async fn handle_admin_paircode_new(
                     });
                     return Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(body)));
                 }
-            };
-            state.pairing.revoke_token_hash(&token_hash);
-            if let Err(e) = persist_pairing_tokens(&state).await {
+            }
+            if let Err(e) = persist_pairing_tokens_under(&state, config_write_guard).await {
                 let body = serde_json::json!({
                     "success": false,
                     "pairing_required": true,
@@ -6051,7 +6652,8 @@ mod tests {
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         };
-        let registry = with_registry.then(|| Arc::new(api_pairing::DeviceRegistry::new(&data_dir)));
+        let registry =
+            with_registry.then(|| Arc::new(api_pairing::DeviceRegistry::new(&data_dir).unwrap()));
         let state_authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
         AppState {
             config: state_authority.live_handle(),
@@ -6107,7 +6709,6 @@ mod tests {
                 8, 30, 600,
             )),
             device_registry: registry,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -6521,6 +7122,67 @@ path = "{trigger_path}"
                 .is_empty(),
             "rotate=all must clear the device registry"
         );
+    }
+
+    /// The admin rotate paths dropped while they wait for the config write
+    /// lock, as the gateway's request timeout drops them, must leave every
+    /// device row and token in place, and the retried request revokes them.
+    #[tokio::test]
+    async fn admin_paircode_rotate_dropped_while_waiting_can_be_retried() {
+        for target in ["dev-a", "all"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = admin_paircode_state(&tmp, true, true);
+            let token_a = pair_device(&state, "dev-a").await;
+            let token_b = pair_device(&state, "dev-b").await;
+            let listed = |state: &AppState| -> Vec<String> {
+                let mut ids: Vec<String> = state
+                    .device_registry
+                    .as_ref()
+                    .unwrap()
+                    .list()
+                    .expect("test device registry list")
+                    .into_iter()
+                    .map(|device| device.id)
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let call = |state: AppState| {
+                handle_admin_paircode_new(
+                    State(state.clone()),
+                    test_connect_info(),
+                    admin_headers(&state),
+                    Query(AdminPaircodeQuery {
+                        rotate: Some(target.into()),
+                    }),
+                )
+            };
+
+            let in_flight = state.config_authority.lock_config_writer().await;
+            let mut waiting = Box::pin(call(state.clone()));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(waiting.as_mut(), &mut cx).is_pending(),
+                "{target}: the rotation must wait for the config write lock"
+            );
+            drop(waiting);
+            drop(in_flight);
+
+            assert_eq!(listed(&state), vec!["dev-a", "dev-b"], "{target}");
+            assert!(state.pairing.is_authenticated(&token_a), "{target}");
+            assert!(state.pairing.is_authenticated(&token_b), "{target}");
+
+            let (status, _) = admin_paircode_response_json(call(state.clone()).await).await;
+            assert_eq!(status, StatusCode::OK, "{target}: the retry");
+            assert!(!state.pairing.is_authenticated(&token_a), "{target}");
+            if target == "all" {
+                assert!(listed(&state).is_empty());
+                assert!(!state.pairing.is_authenticated(&token_b));
+            } else {
+                assert_eq!(listed(&state), vec!["dev-b"]);
+                assert!(state.pairing.is_authenticated(&token_b));
+            }
+        }
     }
 
     #[tokio::test]
@@ -7209,6 +7871,186 @@ path = "{trigger_path}"
         handle.abort();
     }
 
+    /// The gateway's startup tool listing connects every granted MCP server
+    /// once before the accept loop runs. While an MCP server accepts the
+    /// connection but does not answer, `/health` must still answer within a
+    /// 1s probe timeout and report the runtime components, or a liveness
+    /// probe restarts the process for as long as the MCP server is down.
+    #[tokio::test]
+    async fn run_gateway_answers_health_while_mcp_listing_connect_is_pending() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, McpBundleConfig, McpServerConfig, McpTransport, RiskProfileConfig,
+        };
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+
+        // Accepts the connection and holds `initialize` for 3s, then fails
+        // it: the listing skips the server and the gateway finishes setup.
+        let mcp = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({"method": "initialize"}),
+            ))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(3)))
+            .mount(&mcp)
+            .await;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.gateway.require_pairing = false;
+        config.memory.backend = "none".into();
+        config.mcp.enabled = true;
+        config.mcp.servers = vec![McpServerConfig {
+            name: "docs".into(),
+            transport: McpTransport::Http,
+            url: Some(mcp.uri()),
+            ..Default::default()
+        }];
+        config.mcp_bundles.insert(
+            "docsbundle".into(),
+            McpBundleConfig {
+                servers: vec!["docs".into()],
+                exclude: Vec::new(),
+            },
+        );
+        config
+            .risk_profiles
+            .insert("probe-profile".into(), RiskProfileConfig::default());
+        config.agents.insert(
+            "probe-agent".into(),
+            AliasedAgentConfig {
+                enabled: true,
+                risk_profile: "probe-profile".into(),
+                mcp_bundles: vec!["docsbundle".into()],
+                ..AliasedAgentConfig::default()
+            },
+        );
+
+        // Any runtime component set before the router is ready must show up.
+        let component = "startup-health-probe";
+        zeroclaw_runtime::health::mark_component_starting(component);
+
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(None);
+        let readiness = zeroclaw_runtime::daemon::GatewayReadinessReporter::new(move |addr| {
+            let _ = ready_tx.send(Some(addr));
+        });
+        let handle = zeroclaw_spawn::spawn!(async move {
+            run_gateway(
+                "127.0.0.1",
+                port,
+                config,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(readiness),
+            )
+            .await
+        });
+
+        // Precondition: the gateway's listing is blocked in `initialize`.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while mcp.received_requests().await.unwrap_or_default().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the gateway listing must connect the granted MCP server");
+
+        let get = |path: &'static str| async move {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let request =
+                    format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                response
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path} must answer within the 1s probe timeout"))
+        };
+
+        let health_body = |health: &str| -> serde_json::Value {
+            assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+            let (_, body) = health.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str(body).unwrap()
+        };
+
+        // During setup: the startup responder answers.
+        let body = health_body(&get("/health").await);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["require_pairing"], false);
+        assert_eq!(
+            body["runtime"]["components"][component]["status"], "starting",
+            "{body}"
+        );
+        // Not ready yet: a real route is held for the router, neither
+        // answered by the startup responder nor refused.
+        let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        held.write_all(
+            format!("GET /api/tools HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut byte = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), held.read(&mut byte))
+                .await
+                .is_err(),
+            "/api/tools must wait for the router while the gateway starts"
+        );
+        assert!(
+            ready_rx.borrow().is_none(),
+            "the gateway must still be in setup, waiting on the MCP listing"
+        );
+        assert!(!handle.is_finished());
+
+        // Handover: once `initialize` fails the listing finishes, readiness is
+        // reported, and the real router serves on the same port, starting
+        // with the request held during setup.
+        tokio::time::timeout(Duration::from_secs(20), ready_rx.wait_for(Option::is_some))
+            .await
+            .expect("the gateway must become ready once the MCP listing is done")
+            .unwrap();
+        assert_eq!(ready_rx.borrow().unwrap().port(), port);
+        let mut held_response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            held.read_to_string(&mut held_response),
+        )
+        .await
+        .expect("the held request must be served once the gateway is ready")
+        .unwrap();
+        assert!(held_response.starts_with("HTTP/1.1 200"), "{held_response}");
+        let tools = get("/api/tools").await;
+        assert!(tools.starts_with("HTTP/1.1 200"), "{tools}");
+        let body = health_body(&get("/health").await);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(
+            body["runtime"]["components"][component]["status"], "starting",
+            "{body}"
+        );
+        handle.abort();
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn run_gateway_isolates_failed_seatbelt_tool_listings() {
@@ -7365,6 +8207,20 @@ path = "{trigger_path}"
         tls: Option<(&std::path::Path, &std::path::Path)>,
         event_bus: Option<zeroclaw_runtime::observability::EventBus>,
     ) -> (
+        std::net::SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        start_drain_test_gateway_with_release(data, port, tls, event_bus, None).await
+    }
+
+    async fn start_drain_test_gateway_with_release(
+        data: &std::path::Path,
+        port: u16,
+        tls: Option<(&std::path::Path, &std::path::Path)>,
+        event_bus: Option<zeroclaw_runtime::observability::EventBus>,
+        released: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> (
         SocketAddr,
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<Result<()>>,
@@ -7399,21 +8255,25 @@ path = "{trigger_path}"
             reload_tx,
         );
         let server = zeroclaw_spawn::spawn!(async move {
-            run_gateway(
-                "127.0.0.1",
-                port,
-                config,
-                event_bus,
-                Some(controls),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(readiness),
-            )
-            .await
+            LISTENER_RELEASED
+                .scope(std::cell::RefCell::new(released), async move {
+                    run_gateway(
+                        "127.0.0.1",
+                        port,
+                        config,
+                        event_bus,
+                        Some(controls),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(readiness),
+                    )
+                    .await
+                })
+                .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             ready_rx.wait_for(Option::is_some).await.unwrap();
@@ -7640,6 +8500,66 @@ path = "{trigger_path}"
             Arc::strong_count(&owned),
             1,
             "a stream task outlived its gateway's retirement"
+        );
+    }
+
+    /// Each connection, and each stream hyper hands to the executor, is a task
+    /// of the set. Their spawn and completion are recorded at DEBUG, so the
+    /// runtime trace, recorded at INFO by default, does not get a pair of
+    /// records for every connection.
+    #[test]
+    fn serve_tasks_record_their_lifecycle_below_info() {
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut receiver = zeroclaw_log::subscribe_or_install();
+        let test_case = "serve-tasks-lifecycle-level";
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(::zeroclaw_log::scope!(test_case: test_case, => async {
+            let tasks = ServeTasks::default();
+            tasks.spawn(async {});
+            hyper::rt::Executor::execute(&tasks, async {});
+            tasks.idle().await;
+        }));
+        drop(runtime);
+
+        let mut records = Vec::new();
+        loop {
+            let event = match receiver.try_recv() {
+                Ok(event) => event,
+                // Other tests log into the same capture; a lagged receiver
+                // has only dropped older events, so keep reading.
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
+            if event
+                .pointer("/attributes/test_case")
+                .and_then(|v| v.as_str())
+                == Some(test_case)
+                && event.pointer("/attributes/task_site").is_some()
+            {
+                records.push(format!(
+                    "{} {}",
+                    event["severity_text"].as_str().unwrap_or_default(),
+                    event["message"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+        zeroclaw_log::clear_broadcast_hook();
+
+        records.sort();
+        assert_eq!(
+            records,
+            [
+                "DEBUG task complete",
+                "DEBUG task complete",
+                "DEBUG task spawned",
+                "DEBUG task spawned",
+            ],
+            "a connection's or stream's task lifecycle must stay out of the INFO trace"
         );
     }
 
@@ -8592,10 +9512,11 @@ path = "{trigger_path}"
     }
 
     /// A stopped gateway lets go of its port as soon as it stops accepting,
-    /// as `axum::serve` does, so a fresh connection is refused rather than
-    /// left in a backlog nothing serves, even while the drain still holds a
-    /// response in flight. The next gateway then takes the port. Over plain
-    /// HTTP and TLS.
+    /// as `axum::serve` does, even while the drain still holds a response in
+    /// flight: the listener is dropped within the drain, and the next
+    /// gateway then takes the port. Off Windows, a fresh connection made
+    /// during the drain is also seen to be refused rather than left in a
+    /// backlog nothing serves. Over plain HTTP and TLS.
     #[tokio::test]
     async fn a_stopped_gateway_releases_its_port_before_its_drain_ends() {
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
@@ -8605,11 +9526,13 @@ path = "{trigger_path}"
             let certs = over_tls.then_some((cert_path.as_path(), key_path.as_path()));
             let tls = over_tls.then_some(&connector);
             let label = if over_tls { "tls" } else { "plain" };
-            let (addr, shutdown_tx, server) = start_drain_test_gateway_with(
+            let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+            let (addr, shutdown_tx, server) = start_drain_test_gateway_with_release(
                 &tmp.path().join(format!("{label}-first")),
                 0,
                 certs,
                 None,
+                Some(released_tx),
             )
             .await;
             let mut streaming = drain_test_connect(addr, tls).await;
@@ -8617,19 +9540,31 @@ path = "{trigger_path}"
             assert!(head.starts_with("HTTP/1.1 200"), "{label}: {head}");
 
             shutdown_tx.send(true).unwrap();
-            let released = tokio::time::timeout(std::time::Duration::from_millis(150), async {
-                loop {
-                    match tokio::net::TcpStream::connect(addr).await {
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
-                        _ => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            // Observe the owned listener's release, not the peer's retry
+            // timer: Windows may defer a refused TCP connect beyond the whole
+            // drain. The signal is in-process, so the drain bounds it.
+            tokio::time::timeout(CONNECTION_DRAIN, released_rx)
+                .await
+                .expect("the listener is released before the drain ends")
+                .expect("the listener release is reported");
+            // Where a refused connect is reported promptly, also see the
+            // release from the client side.
+            #[cfg(not(windows))]
+            {
+                let refused = tokio::time::timeout(std::time::Duration::from_millis(150), async {
+                    loop {
+                        match tokio::net::TcpStream::connect(addr).await {
+                            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                            _ => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+                        }
                     }
-                }
-            })
-            .await;
-            assert!(
-                released.is_ok(),
-                "{label}: the stopped gateway still held its port while it drained"
-            );
+                })
+                .await;
+                assert!(
+                    refused.is_ok(),
+                    "{label}: the stopped gateway still held its port while it drained"
+                );
+            }
             assert!(
                 !server.is_finished(),
                 "{label}: the drain still holds the event stream"
@@ -8656,6 +9591,262 @@ path = "{trigger_path}"
             next_shutdown.send(true).unwrap();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), next).await;
         }
+    }
+
+    /// The native TLS listener serves WebSocket upgrades, as plain HTTP
+    /// does: a socket opened over TLS completes its upgrade, gets its
+    /// route's first frame, and stays open.
+    #[tokio::test]
+    async fn a_websocket_over_native_tls_stays_open() {
+        use futures_util::StreamExt;
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (cert_path, key_path, connector) = drain_test_tls(tmp.path());
+        let (addr, shutdown_tx, server) = start_drain_test_gateway_with(
+            &tmp.path().join("tls-ws"),
+            0,
+            Some((cert_path.as_path(), key_path.as_path())),
+            None,
+        )
+        .await;
+        let tls = drain_test_tls_connect(&connector, addr).await;
+        let url = format!("ws://localhost:{}/ws/canvas/tls-upgrade", addr.port());
+        let (mut socket, response) = tokio_tungstenite::client_async(url, tls)
+            .await
+            .expect("the upgrade completes");
+        assert_eq!(response.status(), 101);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("a first frame in time")
+            .expect("the upgraded TLS socket is still open")
+            .expect("a frame, not an error");
+        let text = first.into_text().expect("a text frame").to_string();
+        assert!(text.contains(r#""type":"connected""#), "{text}");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), socket.next())
+                .await
+                .is_err(),
+            "the upgraded TLS socket closed on its own"
+        );
+        drop(socket);
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+    }
+
+    /// A TLS gateway generation with dashboard sign-in on, at the root path,
+    /// verified by the mock provider at `issuer`.
+    async fn start_signed_in_tls_gateway(
+        data: &std::path::Path,
+        cert_path: &std::path::Path,
+        key_path: &std::path::Path,
+        issuer: &str,
+    ) -> (
+        SocketAddr,
+        Config,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let mut config = Config {
+            data_dir: data.join("data"),
+            config_path: data.join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.memory.backend = "none".into();
+        crate::dashboard_session::test_support::add_sign_in(&mut config, issuer);
+        // The process's rustls provider, as `main.rs` installs it: with both
+        // ring and aws-lc-rs compiled in (a workspace build), rustls picks none.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        config.gateway.tls = Some(zeroclaw_config::schema::GatewayTlsConfig {
+            enabled: true,
+            cert_path: cert_path.display().to_string(),
+            key_path: key_path.display().to_string(),
+            ..Default::default()
+        });
+        let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(None);
+        let readiness = zeroclaw_runtime::daemon::GatewayReadinessReporter::new(move |addr| {
+            let _ = ready_tx.send(Some(addr));
+        });
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (reload_tx, _) = tokio::sync::watch::channel(false);
+        let controls = zeroclaw_runtime::daemon::GatewayReloadControls::standalone(
+            shutdown_tx.clone(),
+            reload_tx,
+        );
+        let served = config.clone();
+        let server = zeroclaw_spawn::spawn!(async move {
+            run_gateway(
+                "127.0.0.1",
+                0,
+                served,
+                None,
+                Some(controls),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(readiness),
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            ready_rx.wait_for(Option::is_some).await.unwrap();
+        })
+        .await
+        .expect("the gateway becomes ready");
+        let addr = ready_rx.borrow().unwrap();
+        (addr, config, shutdown_tx, server)
+    }
+
+    /// A signed-in dashboard socket over native TLS is closed with 1001
+    /// (going away) when its gateway stops, as over plain HTTP: the upgrade
+    /// hands the socket to its route, and the session's watch ends it.
+    #[tokio::test]
+    async fn a_signed_in_socket_over_native_tls_closes_when_its_gateway_stops() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::{
+            Message, client::IntoClientRequest, protocol::frame::coding::CloseCode,
+        };
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (cert_path, key_path, connector) = drain_test_tls(tmp.path());
+        let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+        let (addr, config, shutdown_tx, server) = start_signed_in_tls_gateway(
+            &tmp.path().join("signed-in"),
+            &cert_path,
+            &key_path,
+            &idp.uri(),
+        )
+        .await;
+        // Signed in on the process's shared store, which every generation reads.
+        let pairing = Arc::new(PairingGuard::new(
+            config.gateway.require_pairing,
+            &config.gateway.paired_tokens,
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
+        let auth = crate::dashboard_session::DashboardAuth::new(
+            crate::dashboard_session::DashboardSessions::process_shared(),
+            Arc::new(
+                crate::principal_gate::GatewayInboundAuth::from_config(&config, pairing).unwrap(),
+            ),
+        );
+        let (cookie, _) = auth
+            .sign_in(
+                "corp",
+                crate::dashboard_session::ProviderPin::of(&config.oidc["corp"]),
+                "at-alice".into(),
+                3600,
+            )
+            .await
+            .expect("alice signs in");
+
+        let tls = drain_test_tls_connect(&connector, addr).await;
+        let origin = format!("https://localhost:{}", addr.port());
+        let mut request = format!("{origin}/ws/canvas/signed-in")
+            .replacen("https", "ws", 1)
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert(
+            "cookie",
+            format!("{}={cookie}", crate::dashboard_session::HOST_SESSION_COOKIE)
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("origin", origin.parse().unwrap());
+        let (mut socket, response) = tokio_tungstenite::client_async(request, tls)
+            .await
+            .expect("the signed-in upgrade completes");
+        assert_eq!(response.status(), 101);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("a first frame in time")
+            .expect("the socket is open")
+            .expect("a frame");
+        assert!(
+            first.to_string().contains(r#""type":"connected""#),
+            "{first}"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = socket.next().await {
+                if let Ok(Message::Close(close)) = frame {
+                    return close.map(|close| close.code);
+                }
+            }
+            None
+        })
+        .await
+        .expect("the socket is closed when its gateway stops");
+        assert_eq!(
+            closed,
+            Some(CloseCode::Away),
+            "closed with 1001 (going away)"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("the gateway returns")
+            .expect("the gateway task does not panic")
+            .expect("the gateway stops cleanly");
+    }
+
+    /// The same race as `an_upgrade_racing_the_stop_never_upgrades`, over
+    /// native TLS, which now serves upgrades: the upgrade request never
+    /// upgrades once the stop is sent.
+    #[tokio::test]
+    async fn an_upgrade_racing_the_stop_over_tls_never_upgrades() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (cert_path, key_path, connector) = drain_test_tls(tmp.path());
+        let (addr, shutdown_tx, server) = start_drain_test_gateway_with(
+            &tmp.path().join("tls-upgrade"),
+            0,
+            Some((cert_path.as_path(), key_path.as_path())),
+            None,
+        )
+        .await;
+        let mut kept = drain_test_tls_connect(&connector, addr).await;
+        let head = drain_test_request(&mut kept, "/health").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+        kept.write_all(
+            b"GET /ws/canvas/race HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        kept.flush().await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            kept.read_to_end(&mut answer),
+        )
+        .await
+        .expect("the kept connection closes");
+        let answer = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+        assert!(
+            !answer.contains(" 101 "),
+            "an upgrade was admitted after the stop: {answer}"
+        );
+        if !answer.is_empty() {
+            assert!(answer.starts_with("http/1.1 503"), "{answer}");
+            assert!(answer.contains("connection: close"), "{answer}");
+            assert!(
+                answer.contains(r#""reason":"gateway_restarting""#),
+                "{answer}"
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("the gateway returns")
+            .expect("the gateway task does not panic")
+            .expect("the gateway stops cleanly");
     }
 
     #[tokio::test]
@@ -8897,7 +10088,6 @@ path = "{trigger_path}"
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -8986,7 +10176,6 @@ path = "{trigger_path}"
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -9112,11 +10301,83 @@ path = "{trigger_path}"
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Forwarded-For",
+            // Client-supplied leftmost entry, then the address the immediate
+            // proxy appended (rightmost).
             HeaderValue::from_static("198.51.100.10, 203.0.113.11"),
         );
 
         let key = client_key_from_request(Some(peer), &headers, true);
+        assert_eq!(key, "203.0.113.11");
+    }
+
+    #[test]
+    fn client_key_preserves_proxy_suffix_after_opaque_xff_prefix() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 42617));
+        for value in [
+            &b"\x80, 198.51.100.10"[..],
+            &b"\x80, 198.51.100.10, 127.0.0.1"[..],
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Forwarded-For", HeaderValue::from_bytes(value).unwrap());
+            assert_eq!(
+                client_key_from_request(Some(peer), &headers, true),
+                "198.51.100.10"
+            );
+            assert_eq!(
+                client_key_from_request(Some(peer), &headers, false),
+                "127.0.0.1"
+            );
+        }
+    }
+
+    #[test]
+    fn client_key_ignores_spoofed_loopback_forwarded_header() {
+        let peer = SocketAddr::from(([203, 0, 113, 50], 42617));
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Forwarded-For", HeaderValue::from_static("127.0.0.1"));
+
+        let key = client_key_from_request(Some(peer), &headers, true);
+        assert_eq!(key, "203.0.113.50");
+    }
+
+    #[test]
+    fn client_key_skips_rightmost_loopback_for_earlier_xff_hop() {
+        // Same-host proxy chain: immediate hop appended loopback; the real
+        // caller remains further left. Must not fall back to a loopback peer
+        // (that would grant the local-only limiter exemption).
+        let peer = SocketAddr::from(([127, 0, 0, 1], 42617));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-Forwarded-For",
+            HeaderValue::from_static("198.51.100.10, 127.0.0.1"),
+        );
+
+        let key = client_key_from_request(Some(peer), &headers, true);
         assert_eq!(key, "198.51.100.10");
+    }
+
+    #[test]
+    fn client_key_loopback_only_xff_with_loopback_peer_is_non_exempt() {
+        let peer = SocketAddr::from(([127, 0, 0, 1], 42617));
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Forwarded-For", HeaderValue::from_static("127.0.0.1"));
+
+        let key = client_key_from_request(Some(peer), &headers, true);
+        assert_eq!(key, "unknown");
+    }
+
+    #[test]
+    fn request_is_local_matches_rate_limit_loopback_exemption() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 42617));
+        let remote = SocketAddr::from(([203, 0, 113, 50], 42617));
+        let mut forwarded_loopback = HeaderMap::new();
+        forwarded_loopback.insert("X-Forwarded-For", HeaderValue::from_static("127.0.0.1"));
+
+        assert!(request_is_local(Some(loopback), &HeaderMap::new(), true));
+        assert!(request_is_local(Some(loopback), &HeaderMap::new(), false));
+        assert!(!request_is_local(Some(loopback), &forwarded_loopback, true));
+        assert!(!request_is_local(Some(remote), &forwarded_loopback, true));
+        assert!(!request_is_local(Some(remote), &HeaderMap::new(), true));
     }
 
     #[test]
@@ -9666,7 +10927,6 @@ path = "{trigger_path}"
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -10062,6 +11322,7 @@ path = "{trigger_path}"
             Ok(Json(WebhookBody {
                 message: "transport overlap".to_string(),
                 stream: true,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -10177,6 +11438,7 @@ path = "{trigger_path}"
             Ok(Json(WebhookBody {
                 message: message.to_string(),
                 stream: true,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -10202,6 +11464,44 @@ data: [DONE]\n\n";
     const PRODUCTION_FIXTURE_FINAL_STREAM: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n\
 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
 data: [DONE]\n\n";
+
+    /// Answers once the test releases it, and records that it did: a turn
+    /// that outlives its viewer can be shown to run to completion.
+    struct GatedProvider {
+        release: Arc<tokio::sync::Notify>,
+        completed: Arc<std::sync::atomic::AtomicUsize>,
+        reply: String,
+    }
+
+    #[async_trait]
+    impl ModelProvider for GatedProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.release.notified().await;
+            self.completed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.reply.clone())
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for GatedProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "GatedProvider"
+        }
+    }
 
     struct HangingProvider;
 
@@ -10268,6 +11568,164 @@ data: [DONE]\n\n";
         let stats = by_agent.get("web").expect("agent alias attribution");
         assert_eq!(stats.total_tokens, 15);
         assert!(stats.cost_usd > 0.0);
+    }
+
+    #[tokio::test]
+    async fn webhook_sse_production_agent_tools_admit_against_the_gateway_lifecycle() {
+        // The streamed constructor must hand its tools the gateway's lifecycle
+        // authority, as the WebSocket turn does. A plugin's `dispatch.wake`
+        // pins and leases its target through it; `send_message_to_peer` admits
+        // its recipient through the same capability, which this fixture can
+        // drive without a WASM backend. With the recipient reserved for
+        // deletion the send must be refused; without the capability it was
+        // queued for an agent that is being deleted.
+        use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig};
+        use zeroclaw_config::policy::AutonomyLevel;
+
+        let peer_tool_stream = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_peer\",\"type\":\"function\",\"function\":{\"name\":\"send_message_to_peer\",\"arguments\":\"{\\\"channel\\\":\\\"telegram.prod\\\",\\\"target\\\":\\\"peer\\\",\\\"message\\\":\\\"hello\\\"}\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+data: [DONE]\n\n";
+        let request_bodies = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let responses = Arc::new(vec![
+            peer_tool_stream.to_string(),
+            PRODUCTION_FIXTURE_FINAL_STREAM.to_string(),
+            peer_tool_stream.to_string(),
+            PRODUCTION_FIXTURE_FINAL_STREAM.to_string(),
+        ]);
+        let app = {
+            let request_bodies = Arc::clone(&request_bodies);
+            Router::new().route(
+                "/v1/chat/completions",
+                post(
+                    move |axum::extract::Json(request): axum::extract::Json<serde_json::Value>| {
+                        let request_bodies = Arc::clone(&request_bodies);
+                        let responses = Arc::clone(&responses);
+                        async move {
+                            let index = {
+                                let mut bodies = request_bodies.lock();
+                                bodies.push(request);
+                                bodies.len() - 1
+                            };
+                            let body = responses
+                                .get(index)
+                                .or_else(|| responses.last())
+                                .cloned()
+                                .unwrap_or_default();
+                            (
+                                [(
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("text/event-stream"),
+                                )],
+                                Body::from(body),
+                            )
+                                .into_response()
+                        }
+                    },
+                ),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind recording provider fixture");
+        let address = listener.local_addr().expect("recording fixture address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve recording provider fixture");
+        });
+
+        // The recipient answers from its own provider, so a delivered message's
+        // turn cannot consume the sender's scripted responses.
+        let peer_provider = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
+        let tmp = tempfile::tempdir().expect("production gateway temp dir");
+        let (state, _tracker) =
+            production_sse_state(&tmp, &format!("http://{address}/v1"), 1.0, false);
+        {
+            let mut config = state.config.read().clone();
+            config.tools.optional = vec!["send_message_to_peer".to_string()];
+            let risk = config
+                .risk_profiles
+                .get_mut("fixture")
+                .expect("fixture risk profile");
+            risk.level = AutonomyLevel::Full;
+            risk.allowed_tools = vec!["send_message_to_peer".to_string()];
+            config
+                .runtime_profiles
+                .get_mut("fixture")
+                .expect("fixture runtime profile")
+                .max_tool_iterations = 2;
+            let web = config.agents.get_mut("web").expect("web agent");
+            web.channels = vec!["telegram.prod".into()];
+            let mut peer = web.clone();
+            peer.workspace.path = Some(tmp.path().join("peer-workspace"));
+            peer.model_provider = "custom.peer".into();
+            config.agents.insert("peer".to_string(), peer);
+            let mut peer_provider_config = config
+                .providers
+                .models
+                .custom
+                .get("fixture")
+                .expect("fixture provider")
+                .clone();
+            peer_provider_config.base.uri = Some(peer_provider.base_url());
+            config
+                .providers
+                .models
+                .custom
+                .insert("peer".to_string(), peer_provider_config);
+            config.peer_groups.insert(
+                "mesh".to_string(),
+                PeerGroupConfig {
+                    channel: "telegram".into(),
+                    agents: vec![AgentAlias::new("web"), AgentAlias::new("peer")],
+                    ..PeerGroupConfig::default()
+                },
+            );
+            state.config_authority.publish_for_test(config);
+        }
+
+        // The fixture does not echo tool results back into the next request,
+        // so the send is observed through its durable effect: a delivered
+        // peer message registers an inbox task for the recipient before the
+        // tool returns.
+        let data_dir = state.config.read().data_dir.clone();
+        let peer_tasks = || async {
+            zeroclaw_runtime::control_plane::ControlPlaneHandle::open(&data_dir)
+                .expect("open the gateway task store")
+                .store
+                .list_by_agent("peer")
+                .await
+                .expect("list peer tasks")
+        };
+
+        let deletion = state
+            .agent_lifecycle
+            .begin_delete("peer")
+            .expect("an idle peer can be reserved for deletion");
+        let text = collect_production_sse(&state, "message the peer", "peer-delete").await;
+        assert!(text.contains("event: done"), "{text}");
+        assert_eq!(
+            request_bodies.lock().len(),
+            2,
+            "one tool round, then the answer"
+        );
+        assert!(
+            peer_tasks().await.is_empty(),
+            "a peer reserved for deletion must not be sent a message"
+        );
+
+        // Control: with the reservation rolled back the same turn delivers,
+        // so the refusal above came from admission, not from a tool that
+        // never ran.
+        drop(deletion);
+        let text = collect_production_sse(&state, "message the peer", "peer-delete").await;
+        assert!(text.contains("event: done"), "{text}");
+        assert_eq!(
+            peer_tasks().await.len(),
+            1,
+            "an admitted peer send registers one inbox task"
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -10420,6 +11878,7 @@ data: [DONE]\n\n";
         let body = Ok(Json(WebhookBody {
             message: "sse cumulative hello".into(),
             stream: true,
+            continue_on_disconnect: false,
         }));
 
         let response = handle_webhook(
@@ -10469,6 +11928,7 @@ data: [DONE]\n\n";
         let body = Ok(Json(WebhookBody {
             message: "hello".into(),
             stream: true,
+            continue_on_disconnect: false,
         }));
 
         let response = handle_webhook(
@@ -10499,6 +11959,7 @@ data: [DONE]\n\n";
         let body = Ok(Json(WebhookBody {
             message: "hello".into(),
             stream: true,
+            continue_on_disconnect: false,
         }));
 
         let state_for_task = state.clone();
@@ -10595,8 +12056,185 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
-    async fn webhook_sse_body_drop_cancels_turn() {
+    async fn webhook_sse_anonymous_body_drop_cancels_turn() {
+        // Without `X-Session-Id` the turn runs under a key the client never
+        // learns and sets no memory session, so nobody could abort it or read
+        // its result: the body owns it, and dropping the body cancels at once.
         let state = sse_test_state(Arc::new(HangingProvider));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        let response = handle_webhook(
+            State(state.clone()),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: "hello".into(),
+                stream: true,
+                continue_on_disconnect: false,
+            })),
+        )
+        .await;
+        let token = {
+            let tokens = state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock poisoned");
+            assert_eq!(tokens.len(), 1, "one generated key: {:?}", tokens.keys());
+            tokens.values().next().cloned().expect("registered token")
+        };
+
+        drop(response);
+
+        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
+            .await
+            .expect("dropping an anonymous SSE body must cancel its turn");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned")
+            .is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the cancelled anonymous turn must release its token"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_sse_body_drop_cancels_turn() {
+        // The contract streamed webhook callers have always had: a named
+        // session alone does not opt into unattended execution, so dropping
+        // the body cancels the turn and releases its token.
+        let state = sse_test_state(Arc::new(HangingProvider));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert("X-Session-Id", HeaderValue::from_static("sse-drop-default"));
+
+        let response = handle_webhook(
+            State(state.clone()),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: "hello".into(),
+                stream: true,
+                continue_on_disconnect: false,
+            })),
+        )
+        .await;
+        let token = state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned")
+            .get("gw_sse-drop-default")
+            .cloned()
+            .expect("streamed turn must register its cancellation token");
+
+        drop(response);
+
+        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
+            .await
+            .expect("dropping the SSE body must cancel the in-flight turn");
+        assert!(
+            !state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock poisoned")
+                .contains_key("gw_sse-drop-default"),
+            "dropping the SSE body must remove its cancellation token"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_sse_continue_on_disconnect_requires_session_id() {
+        // Nobody could abort a detached turn without a session, so the opt-in
+        // is refused up front instead of being silently ignored.
+        let state = sse_test_state(Arc::new(HangingProvider));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert("X-Idempotency-Key", HeaderValue::from_static("retry-key"));
+
+        let response = handle_webhook(
+            State(state.clone()),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: "hello".into(),
+                stream: true,
+                continue_on_disconnect: true,
+            })),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock poisoned")
+                .is_empty(),
+            "a refused request must not start a turn"
+        );
+
+        // The refusal happens before the idempotency key is reserved, so a
+        // corrected retry under the same key runs instead of being answered
+        // as a duplicate.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert("X-Idempotency-Key", HeaderValue::from_static("retry-key"));
+        headers.insert("X-Session-Id", HeaderValue::from_static("sse-retry"));
+        let response = handle_webhook(
+            State(state.clone()),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: "hello".into(),
+                stream: true,
+                continue_on_disconnect: true,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock poisoned")
+                .contains_key("gw_sse-retry"),
+            "the corrected retry must start a streamed turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_sse_body_drop_detaches_turn_which_runs_to_completion() {
+        // The body is a viewer of the turn, not its owner: dropping it must
+        // not cancel the turn, and the token must stay registered so the
+        // abort endpoint still reaches the detached turn until it ends.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = sse_test_state(Arc::new(GatedProvider {
+            release: Arc::clone(&release),
+            completed: Arc::clone(&completed),
+            reply: "gated ok".into(),
+        }));
         let mut headers = HeaderMap::new();
         headers.insert(
             header::ACCEPT,
@@ -10612,6 +12250,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "hello".into(),
                 stream: true,
+                continue_on_disconnect: true,
             })),
         )
         .await;
@@ -10625,17 +12264,158 @@ data: [DONE]\n\n";
 
         drop(response);
 
-        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
-            .await
-            .expect("dropping the SSE body must cancel the in-flight turn");
         assert!(
-            !state
+            tokio::time::timeout(Duration::from_millis(300), token.cancelled())
+                .await
+                .is_err(),
+            "dropping the SSE body must not cancel the in-flight turn"
+        );
+        assert!(
+            state
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock poisoned")
                 .contains_key("gw_sse-drop"),
-            "dropping the SSE body must remove its cancellation token"
+            "the detached turn stays abortable while it runs"
         );
+        assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        release.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned")
+            .contains_key("gw_sse-drop")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the detached turn must finish and release its token"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            completed.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the turn ran to completion with nobody listening"
+        );
+        assert!(!token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn webhook_sse_detached_turn_drains_events_past_the_queue() {
+        // Once the viewer is gone the relay must keep reading the turn's
+        // events: the event queue holds 64, so a turn that emits more than
+        // that would block on a relay that stopped after the first failed
+        // frame, and never finish.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = sse_test_state(Arc::new(GatedProvider {
+            release: Arc::clone(&release),
+            completed: Arc::clone(&completed),
+            reply: "line\n".repeat(200),
+        }));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert("X-Session-Id", HeaderValue::from_static("sse-flood"));
+
+        let response = handle_webhook(
+            State(state.clone()),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: "hello".into(),
+                stream: true,
+                continue_on_disconnect: true,
+            })),
+        )
+        .await;
+        let token = state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned")
+            .get("gw_sse-flood")
+            .cloned()
+            .expect("streamed turn must register its cancellation token");
+
+        drop(response);
+        release.notify_one();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned")
+            .contains_key("gw_sse-flood")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "a detached turn emitting more events than the queue holds must still finish"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!token.is_cancelled());
+        assert_eq!(
+            sse_test_events_delivered("sse-flood"),
+            200,
+            "every event must reach the relay: a receiver closed early fails sends"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_sse_detached_turn_still_stops_on_abort() {
+        // After the viewer is gone, the explicit abort path is the one way
+        // to end the turn, exactly as for a detached WebSocket.
+        let state = sse_test_state(Arc::new(HangingProvider));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        headers.insert("X-Session-Id", HeaderValue::from_static("sse-abort"));
+
+        let response = handle_webhook(
+            State(state.clone()),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: "hello".into(),
+                stream: true,
+                continue_on_disconnect: true,
+            })),
+        )
+        .await;
+        let token = state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned")
+            .get("gw_sse-abort")
+            .cloned()
+            .expect("streamed turn must register its cancellation token");
+        drop(response);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!token.is_cancelled(), "a dropped body does not cancel");
+
+        token.cancel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock poisoned")
+            .contains_key("gw_sse-abort")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "an aborted detached turn must release its token"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
@@ -10653,6 +12433,7 @@ data: [DONE]\n\n";
                 Ok(Json(WebhookBody {
                     message: "hello".into(),
                     stream: true,
+                    continue_on_disconnect: false,
                 })),
             )
         };
@@ -11254,7 +13035,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -11272,6 +13052,7 @@ data: [DONE]\n\n";
         let body = Ok(Json(WebhookBody {
             message: "hello".into(),
             stream: false,
+            continue_on_disconnect: false,
         }));
         let first = handle_webhook(
             State(state.clone()),
@@ -11287,6 +13068,7 @@ data: [DONE]\n\n";
         let body = Ok(Json(WebhookBody {
             message: "hello".into(),
             stream: false,
+            continue_on_disconnect: false,
         }));
         let second = handle_webhook(
             State(state),
@@ -11484,6 +13266,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "deploy".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -11504,6 +13287,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "chat instead".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -11538,6 +13322,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "chat".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -11751,6 +13536,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "deploy".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -11895,6 +13681,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "hello".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -12041,6 +13828,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "deploy".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -12055,6 +13843,31 @@ data: [DONE]\n\n";
         // Rejected outright — a matching SOP with no configured credential
         // must never silently fall back to the chat/model path.
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_overflow_preserves_verified_webhook_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = admin_paircode_state(&tmp, false, false);
+        let token = format!("zc_{}", generate_test_secret());
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            std::slice::from_ref(&token),
+            PairingCodePolicy::default(),
+        ));
+        state.auth_limiter = Arc::new(auth_rate_limit::AuthRateLimiter::with_max_keys(1));
+        let peer: SocketAddr = "192.0.2.2:1234".parse().unwrap();
+        for _ in 0..auth_rate_limit::MAX_ATTEMPTS {
+            state.auth_limiter.record_attempt("192.0.2.1");
+        }
+        assert!(state.auth_limiter.check_rate_limit("192.0.2.1").is_err());
+        for _ in 0..auth_rate_limit::MAX_ATTEMPTS {
+            state.auth_limiter.record_attempt("192.0.2.2");
+        }
+        let rejected = authorize_webhook_request(&state, peer, &HeaderMap::new()).unwrap_err();
+        assert_eq!(rejected.0, StatusCode::TOO_MANY_REQUESTS);
+        let valid = authorize_webhook_request(&state, peer, &bearer_headers(&token)).unwrap();
+        assert!(valid.pairing_verified);
     }
 
     #[tokio::test]
@@ -12103,6 +13916,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "deploy".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -12176,7 +13990,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -12202,6 +14015,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "hello".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -12300,7 +14114,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -12322,6 +14135,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "hello".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -12403,7 +14217,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -12420,6 +14233,7 @@ data: [DONE]\n\n";
         let body1 = Ok(Json(WebhookBody {
             message: "hello one".into(),
             stream: false,
+            continue_on_disconnect: false,
         }));
         let first = handle_webhook(
             State(state.clone()),
@@ -12435,6 +14249,7 @@ data: [DONE]\n\n";
         let body2 = Ok(Json(WebhookBody {
             message: "hello two".into(),
             stream: false,
+            continue_on_disconnect: false,
         }));
         let second = handle_webhook(
             State(state),
@@ -12612,7 +14427,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -12632,6 +14446,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "hello".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -12702,7 +14517,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -12728,6 +14542,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "hello".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -12797,7 +14612,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -12820,6 +14634,7 @@ data: [DONE]\n\n";
             Ok(Json(WebhookBody {
                 message: "hello".into(),
                 stream: false,
+                continue_on_disconnect: false,
             })),
         )
         .await
@@ -12897,7 +14712,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -12992,7 +14806,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -13095,7 +14908,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -13249,7 +15061,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             sop_engine: None,
@@ -13764,6 +15575,48 @@ data: [DONE]\n\n";
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
+    #[cfg(feature = "channel-email")]
+    #[test]
+    fn gmail_webhook_authorization_fails_closed_and_accepts_bearer_or_query_token() {
+        let empty_headers = HeaderMap::new();
+        // Empty or whitespace-only configured secret must fail closed.
+        assert_eq!(
+            gmail_webhook_authorized("", &empty_headers, None),
+            Err("Gmail push webhook_secret is not configured")
+        );
+        assert_eq!(
+            gmail_webhook_authorized("   ", &empty_headers, Some("anything")),
+            Err("Gmail push webhook_secret is not configured")
+        );
+        // Valid Pub/Sub `?token=` query parameter succeeds.
+        assert!(gmail_webhook_authorized("s3cr3t", &empty_headers, Some("s3cr3t")).is_ok());
+        assert!(gmail_webhook_authorized("s3cr3t", &empty_headers, Some("wrong")).is_err());
+
+        // Valid `Authorization: Bearer` header succeeds.
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer s3cr3t"),
+        );
+        assert!(gmail_webhook_authorized("s3cr3t", &bearer_headers, None).is_ok());
+    }
+
+    #[test]
+    fn request_is_local_respects_forwarded_headers_for_admin_routes() {
+        let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 44321)));
+        let mut proxied = HeaderMap::new();
+        proxied.insert(
+            "X-Forwarded-For",
+            axum::http::HeaderValue::from_static("203.0.113.42"),
+        );
+        // With trust_forwarded_headers = true, reverse-proxied traffic is NOT local.
+        assert!(!request_is_local(loopback, &proxied, true));
+        // Direct loopback without forwarded headers stays local.
+        assert!(request_is_local(loopback, &HeaderMap::new(), true));
+        // With trust_forwarded_headers = false, raw peer IP decides.
+        assert!(request_is_local(loopback, &proxied, false));
+    }
+
     #[test]
     fn admin_reload_gate_loopback_always_allowed() {
         // Loopback is allowed regardless of the opt-in or pairing flags.
@@ -13826,6 +15679,7 @@ data: [DONE]\n\n";
         tokens: &[String],
     ) -> AppState {
         let mut state = admin_paircode_state(tmp, require_pairing, false);
+        std::fs::write(tmp.path().join("config.toml"), "schema_version = 4\n").unwrap();
         state.publish_test_config(|c| c.gateway.allow_remote_admin = allow_remote_admin);
         state.pairing = Arc::new(PairingGuard::new(
             require_pairing,
@@ -13862,12 +15716,115 @@ data: [DONE]\n\n";
     async fn admin_reload_loopback_no_token_reloads() {
         let tmp = tempfile::tempdir().unwrap();
         let state = admin_reload_state(&tmp, false, true, &[]);
+        let mut shutdown = state.shutdown_tx.subscribe();
+        let mut reload = state.reload_tx.as_ref().unwrap().reload_tx.subscribe();
         let resp =
             handle_admin_reload(State(state), ConnectInfo(loopback_peer()), HeaderMap::new())
                 .await
                 .unwrap()
                 .into_response();
         assert_eq!(resp.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            shutdown.wait_for(|&stop| stop).await.unwrap();
+            reload.wait_for(|&requested| requested).await.unwrap();
+        })
+        .await
+        .expect("accepted reload must signal both gateway and daemon");
+    }
+
+    #[tokio::test]
+    async fn admin_reload_refuses_conflicting_agent_memory_before_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = admin_reload_state(&tmp, false, true, &[]);
+        let path = tmp.path().join("config.toml");
+        let candidate = r#"schema_version = 4
+[memory]
+backend = "sqlite"
+consolidation_extract_facts = true
+[agents.probe.memory]
+backend = "markdown"
+"#;
+        std::fs::write(&path, candidate).unwrap();
+        let mut shutdown = state.shutdown_tx.subscribe();
+        let mut reload = state.reload_tx.as_ref().unwrap().reload_tx.subscribe();
+        state
+            .pending_reload
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let (status, Json(body)) = handle_admin_reload(
+            State(state.clone()),
+            ConnectInfo(loopback_peer()),
+            HeaderMap::new(),
+        )
+        .await
+        .err()
+        .expect("invalid disk candidate must be refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("agents.probe.memory.backend"), "{error}");
+        assert!(
+            error.contains("memory.consolidation_extract_facts"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), candidate);
+        assert!(
+            state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        // Include the success path's delayed signal, not just synchronous sends.
+        tokio::select! {
+            _ = shutdown.changed() => panic!("rejected reload stopped the gateway"),
+            _ = reload.changed() => panic!("rejected reload signalled the daemon"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {},
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_reload_reports_validation_errors_without_echoing_file_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = admin_reload_state(&tmp, false, true, &[]);
+        let path = tmp.path().join("config.toml");
+        for (candidate, expected) in [
+            (
+                "schema_version = 4\n[risk_profiles.probe]\ndeny_all_tools = true\nallowed_tools = ['weather']",
+                "risk_profiles.probe.deny_all_tools",
+            ),
+            (
+                "schema_version = 4\n[heartbeat]\nenabled = true\nagent = 'secret-marker'",
+                "heartbeat.agent: referenced entry does not exist",
+            ),
+            (
+                "schema_version = 4\n[proxy]\nhttp_proxy = 'not-a-url-secret-marker'",
+                "proxy.http_proxy",
+            ),
+            (
+                "schema_version = 4\n[gateway]\nport = secret-marker",
+                "invalid TOML at byte",
+            ),
+            (
+                "schema_version = 4\n[gateway]\nport = 'secret-marker'",
+                "gateway.port: expected integer",
+            ),
+            (
+                "schema_version = 1000000",
+                "schema_version: expected a supported schema version",
+            ),
+        ] {
+            std::fs::write(&path, candidate).unwrap();
+            let (status, Json(body)) = handle_admin_reload(
+                State(state.clone()),
+                ConnectInfo(loopback_peer()),
+                HeaderMap::new(),
+            )
+            .await
+            .err()
+            .expect("bad candidate must be refused");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let error = body["error"].as_str().unwrap();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("secret-marker") && !error.contains("1000000"));
+        }
     }
 
     #[tokio::test]
@@ -14137,7 +16094,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -14225,7 +16181,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -14656,6 +16611,158 @@ data: [DONE]\n\n";
         );
     }
 
+    /// Dispatch one verified Linq message through the shared lifecycle in
+    /// `Synchronous` mode so a test can await each turn deterministically
+    /// (FastAck spawns background tasks that are awkward to join).
+    #[cfg(feature = "channel-linq")]
+    async fn dispatch_linq_message(
+        state: &AppState,
+        channel: &Arc<dyn Channel>,
+        sender: &str,
+        content: &str,
+    ) {
+        let verified = webhook_ingress::authenticate(
+            &webhook_ingress::LINQ_WEBHOOK,
+            "default",
+            Some("secret"),
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            |_, _, _| true,
+        )
+        .expect("stub verification must succeed");
+
+        let verified = verified
+            .parse_messages(|body| {
+                assert_eq!(body, b"{}", "the parser receives the verified request body");
+                Ok::<_, ()>(vec![test_channel_message(sender, content)])
+            })
+            .expect("verified request should parse");
+
+        let (status, _body) = webhook_ingress::dispatch_verified_webhook(
+            state,
+            verified,
+            webhook_ingress::WebhookDispatchContext {
+                channel: Arc::clone(channel),
+                memory_key: linq_memory_key,
+                agent_override: None,
+                mode: webhook_ingress::WebhookDispatchMode::Synchronous,
+                suppress_reply_send: false,
+            },
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A model provider that blocks until `n` concurrent calls rendezvous, so a
+    /// concurrency test can force every turn to load its transcript before any
+    /// turn persists.
+    #[cfg(feature = "channel-linq")]
+    struct BarrierProvider {
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[async_trait]
+    impl ModelProvider for BarrierProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.barrier.wait().await;
+            Ok("ok".into())
+        }
+    }
+
+    #[cfg(feature = "channel-linq")]
+    impl ::zeroclaw_api::attribution::Attributable for BarrierProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "BarrierProvider"
+        }
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[tokio::test]
+    async fn webhook_history_persists_across_turns_end_to_end() {
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let mut state = linq_test_state("default", Some("secret"));
+        let backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+                .expect("sqlite session backend"),
+        );
+        state.session_backend = Some(backend.clone());
+        let channel: Arc<dyn Channel> = Arc::new(CapturingChannel::default());
+        let history_key = zeroclaw_channels::orchestrator::conversation_history_key(
+            &test_channel_message("+15551234567", "List SOPs"),
+        );
+
+        dispatch_linq_message(&state, &channel, "+15551234567", "List SOPs").await;
+        dispatch_linq_message(&state, &channel, "+15551234567", "Can you run it").await;
+
+        let loaded = backend.load(&history_key);
+        assert_eq!(loaded.len(), 4, "two turns must persist four messages");
+        assert_eq!(loaded[0].role, "user");
+        assert_eq!(loaded[0].content, "List SOPs");
+        assert_eq!(loaded[1].role, "assistant");
+        assert_eq!(loaded[1].content, "ok");
+        assert_eq!(loaded[2].role, "user");
+        assert_eq!(loaded[2].content, "Can you run it");
+        assert_eq!(loaded[3].role, "assistant");
+        assert_eq!(loaded[3].content, "ok");
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[tokio::test]
+    async fn concurrent_webhook_turns_do_not_lose_history() {
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let mut state = linq_test_state("default", Some("secret"));
+        let backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+                .expect("sqlite session backend"),
+        );
+        state.session_backend = Some(backend.clone());
+        // Both turns rendezvous in the provider before either persists, so each
+        // loads the same (empty) transcript; the per-key write lock plus its
+        // re-read must keep both turns.
+        state.model_provider = Arc::new(BarrierProvider {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        });
+        let channel: Arc<dyn Channel> = Arc::new(CapturingChannel::default());
+        let history_key = zeroclaw_channels::orchestrator::conversation_history_key(
+            &test_channel_message("+15551234567", "turn A"),
+        );
+
+        tokio::join!(
+            dispatch_linq_message(&state, &channel, "+15551234567", "turn A"),
+            dispatch_linq_message(&state, &channel, "+15551234567", "turn B"),
+        );
+
+        let loaded = backend.load(&history_key);
+        assert_eq!(
+            loaded.len(),
+            4,
+            "concurrent turns must not overwrite each other"
+        );
+        let user_turns: Vec<&str> = loaded
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(user_turns.len(), 2);
+        assert!(user_turns.contains(&"turn A"));
+        assert!(user_turns.contains(&"turn B"));
+    }
+
     #[cfg(feature = "channel-linq")]
     #[tokio::test]
     async fn linq_webhook_alias_dispatches_to_configured_channel_agent() {
@@ -14840,7 +16947,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            pending_pairings: None,
             canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),

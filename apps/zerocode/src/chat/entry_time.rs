@@ -21,6 +21,8 @@ pub(super) struct EntryStamp {
     /// When the entry happened: the daemon's `created_at` for history, the
     /// local receive time for live entries.
     pub at: Option<DateTime<Local>>,
+    /// A live steering message is activity within the current turn.
+    pub steered: bool,
     /// Whether this entry is the last output of a finished turn; the turn's
     /// footer follows it and its `at` is the turn's end.
     pub ends_turn: TurnEnd,
@@ -258,6 +260,7 @@ mod tests {
         EntryStamp {
             at: Some(at),
             ends_turn: TurnEnd::No,
+            steered: false,
         }
     }
 
@@ -265,6 +268,7 @@ mod tests {
         EntryStamp {
             at: Some(at),
             ends_turn: TurnEnd::Settled,
+            steered: false,
         }
     }
 

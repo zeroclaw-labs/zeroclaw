@@ -1,15 +1,15 @@
-//! Out-of-band SOP approval plane (EPIC C; EPIC G broker).
+//! Out-of-band SOP approval plane and its broker.
 //!
-//! The resolution layer on top of EPIC A (the engine singleton) and EPIC B (the
-//! durable run store + append-only event log). `resolve_gate` (`resolve`) is the
+//! The resolution layer on top of the engine singleton and the durable run
+//! store + append-only event log. `resolve_gate` (`resolve`) is the
 //! ONE gate-clearing entry point, reachable from four principals - the agent
 //! tool, the loopback CLI, the gateway, and the timeout tick - each recorded
-//! into B's append-only ledger with a transport-derived principal that a client
+//! into the store's append-only ledger with a transport-derived principal that a client
 //! body can never forge. `ApprovalBroker` (`broker`) wraps that chokepoint with
-//! an authorization + quorum layer (EPIC G): required-group membership and
+//! an authorization + quorum layer: required-group membership and
 //! N-distinct-approver quorum, resolved from the engine's live
-//! `[sop.approval]` config. With no policy configured the broker is a
-//! pass-through to `resolve_gate` - unchanged behavior.
+//! `[sop.approval]` config. On a waiting approval gate whose step names no
+//! policy, approve and deny go straight to `resolve_gate`.
 
 pub mod broker;
 pub mod channel_route;

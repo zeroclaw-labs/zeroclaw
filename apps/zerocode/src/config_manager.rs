@@ -272,10 +272,10 @@ fn scalar_validation_status_key(kind: PropKind, value: &str) -> Option<&'static 
             .parse::<i64>()
             .err()
             .map(|_| "zc-config-status-invalid-integer"),
-        PropKind::Float => value
-            .parse::<f64>()
-            .err()
-            .map(|_| "zc-config-status-invalid-float"),
+        // The daemon refuses `inf`, `NaN` and out-of-range text such as
+        // `1e999`, which `str::parse` reads as non-finite floats.
+        PropKind::Float => (!value.parse::<f64>().is_ok_and(f64::is_finite))
+            .then_some("zc-config-status-invalid-float"),
         _ => None,
     }
 }
@@ -502,6 +502,9 @@ pub(crate) struct App {
     select_cursor: usize,
     select_items: Vec<String>,
     status_msg: Option<String>,
+    /// The daemon's reason for refusing this principal its config sections
+    /// (it lacks `config:read`), shown in place of the section list.
+    refused: Option<String>,
     application_feedback: crate::config_application::ApplicationFeedback,
     // Filter state: None = inactive, Some(buf) = active filter
     filter: Option<String>,
@@ -582,6 +585,7 @@ impl App {
             select_cursor: 0,
             select_items: Vec::new(),
             status_msg: None,
+            refused: None,
             application_feedback: crate::config_application::ApplicationFeedback::new(),
             filter: None,
             filter_cursor: 0,
@@ -626,7 +630,20 @@ impl App {
 
     /// Load initial data from the daemon. Call once before draw/handle_key.
     pub(crate) async fn init(&mut self) -> Result<()> {
-        self.sections = self.rpc.config_sections().await?;
+        self.sections = match self.rpc.config_sections().await {
+            Ok(sections) => sections,
+            Err(error) => {
+                // A principal without `config:read` still gets the rest of
+                // the TUI; this pane says why it is empty.
+                return match crate::client::forbidden_reason(&error).map(str::to_string) {
+                    Some(reason) => {
+                        self.refused = Some(reason);
+                        Ok(())
+                    }
+                    None => Err(error),
+                };
+            }
+        };
         for section in &mut self.sections {
             localize_section_metadata(section);
         }
@@ -4836,6 +4853,16 @@ impl App {
         }
         let list_area = rows[1];
 
+        if let Some(reason) = &self.refused {
+            let notice = crate::i18n::t_args("zc-config-refused", &[("reason", reason)]);
+            frame.render_widget(
+                Paragraph::new(Span::styled(notice, theme::warn_style()))
+                    .wrap(ratatui::widgets::Wrap { trim: true }),
+                list_area,
+            );
+            return;
+        }
+
         let labels: Vec<String> = self.sections.iter().map(|s| s.label.clone()).collect();
         let visible = self.filtered_section_indices(&labels);
 
@@ -6499,6 +6526,76 @@ fn render_breadcrumb(frame: &mut Frame, area: Rect, segments: &[String]) -> Vec<
 
 // ── $EDITOR helper ───────────────────────────────────────────────
 
+/// Sanitize a daemon-supplied filename hint down to a safe ASCII suffix (e.g. `.md`, `.toml`)
+/// so a `NamedTempFile` gets syntax highlighting without allowing path traversal or shell injection.
+fn safe_editor_suffix(filename_hint: &str) -> String {
+    let ext = std::path::Path::new(filename_hint)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!(".{ext}"),
+        None => ".txt".to_string(),
+    }
+}
+
+/// Split an `$EDITOR` / `$VISUAL` string into program + arguments without invoking a shell.
+/// Preserves Windows path backslashes (e.g. `"C:\Program Files\Code\code.exe" --wait`)
+/// by treating `\` as an escape only before `"` or `\` inside double quotes, or before
+/// whitespace/quotes outside quotes when not looking like a Windows drive path.
+fn parse_editor_command(editor: &str) -> Result<(String, Vec<String>), String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = editor.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() && !in_single && !in_double {
+            if token_started {
+                parts.push(std::mem::take(&mut current));
+                token_started = false;
+            }
+            continue;
+        }
+        token_started = true;
+        match ch {
+            '\\' if in_double => {
+                // Inside double quotes, only escape `"` or `\\` before `"`, so Windows
+                // paths like `"C:\Program Files\Code\code.exe"` retain their separators.
+                if matches!(chars.peek(), Some('"')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\\' if !in_single && !in_double => {
+                if matches!(chars.peek(), Some(' ' | '\t' | '"' | '\'')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c => current.push(c),
+        }
+    }
+    if in_single || in_double {
+        return Err("unterminated quote in EDITOR/VISUAL".to_string());
+    }
+    if token_started {
+        parts.push(current);
+    }
+    let mut iter = parts.into_iter();
+    let program = iter
+        .next()
+        .filter(|program| !program.is_empty())
+        .ok_or_else(|| "empty EDITOR/VISUAL command".to_string())?;
+    Ok((program, iter.collect()))
+}
+
 /// Open `content` in `$EDITOR` (or `$VISUAL`). Returns `Ok(edited)` on
 /// success, or `Err(reason)` if the editor could not be launched / exited
 /// non-zero. The caller falls back to the inline TUI editor on `Err`.
@@ -6510,11 +6607,18 @@ fn edit_in_external_editor(
     let Some(editor) = crate::editor::editor_from_env_or_path() else {
         return Err("no external editor found; set VISUAL or EDITOR".to_string());
     };
+    let (program, editor_args) = parse_editor_command(&editor)?;
 
-    // Write content to a temp file with the right extension.
-    let dir = std::env::temp_dir();
-    let tmp_path = dir.join(filename_hint);
-    std::fs::write(&tmp_path, content).map_err(|e| format!("tmp write: {e}"))?;
+    // Write content to a private, unique temp file (0600 on Unix) with a safe suffix.
+    let suffix = safe_editor_suffix(filename_hint);
+    let mut tmp = tempfile::Builder::new()
+        .prefix("zerocode-edit-")
+        .suffix(&suffix)
+        .tempfile()
+        .map_err(|e| format!("tmp create: {e}"))?;
+    std::io::Write::write_all(tmp.as_file_mut(), content.as_bytes())
+        .map_err(|e| format!("tmp write: {e}"))?;
+    let tmp_path = tmp.path().to_path_buf();
 
     // Suspend TUI: leave alternate screen + disable raw mode so the
     // child process gets a normal terminal.
@@ -6526,11 +6630,11 @@ fn edit_in_external_editor(
     );
     let _ = disable_raw_mode();
 
-    // Launch via `sh -c` so $EDITOR values with flags (e.g. "vim -u NONE",
-    // "code --wait") work correctly.
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{} \"{}\"", editor, tmp_path.display()))
+    // Launch directly via argv without `sh -c` so neither $EDITOR nor the temp
+    // file path is interpreted by a shell.
+    let status = std::process::Command::new(&program)
+        .args(&editor_args)
+        .arg(&tmp_path)
         .status();
 
     // Restore TUI.
@@ -6551,19 +6655,10 @@ fn edit_in_external_editor(
 
     match status {
         Ok(s) if s.success() => {
-            let edited =
-                std::fs::read_to_string(&tmp_path).map_err(|e| format!("tmp read: {e}"))?;
-            let _ = std::fs::remove_file(&tmp_path);
-            Ok(edited)
+            std::fs::read_to_string(&tmp_path).map_err(|e| format!("tmp read: {e}"))
         }
-        Ok(s) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("{editor} exited with {s}"))
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("failed to launch {editor}: {e}"))
-        }
+        Ok(s) => Err(format!("{editor} exited with {s}")),
+        Err(e) => Err(format!("failed to launch {editor}: {e}")),
     }
 }
 
@@ -6575,6 +6670,52 @@ mod tests {
     fn mouse_shift_capture_uses_xtshiftescape_sequences() {
         assert_eq!(mouse_shift_capture_sequence(true), "\x1b[>1s");
         assert_eq!(mouse_shift_capture_sequence(false), "\x1b[>0s");
+    }
+
+    #[test]
+    fn safe_editor_suffix_strips_traversal_and_shell_metachars() {
+        assert_eq!(safe_editor_suffix("SOUL.md"), ".md");
+        assert_eq!(safe_editor_suffix("config.toml"), ".toml");
+        assert_eq!(safe_editor_suffix("../../foo.md"), ".md");
+        assert_eq!(safe_editor_suffix("../../.bashrc"), ".txt");
+        assert_eq!(safe_editor_suffix("$(touch /tmp/pwn).md"), ".md");
+        assert_eq!(safe_editor_suffix("evil.\"$(id)\""), ".txt");
+        assert_eq!(safe_editor_suffix("noext"), ".txt");
+    }
+
+    #[test]
+    fn parse_editor_command_splits_flags_without_shell() {
+        assert_eq!(
+            parse_editor_command(r#"editor --label '' --title """#)
+                .unwrap()
+                .1,
+            ["--label", "", "--title", ""]
+        );
+        assert!(parse_editor_command("'' --wait").is_err());
+        assert_eq!(
+            parse_editor_command("vim -u NONE").unwrap(),
+            (
+                "vim".to_string(),
+                vec!["-u".to_string(), "NONE".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"/Applications/Visual Studio Code.app/code\" --wait").unwrap(),
+            (
+                "/Applications/Visual Studio Code.app/code".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" --wait")
+                .unwrap(),
+            (
+                "C:\\Program Files\\Microsoft VS Code\\Code.exe".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert!(parse_editor_command("vim \"unterminated").is_err());
+        assert!(parse_editor_command("   ").is_err());
     }
 
     #[test]
@@ -6609,6 +6750,29 @@ mod tests {
             Some("zc-config-status-invalid-float")
         );
         assert_eq!(scalar_validation_status_key(PropKind::Float, "0.7"), None);
+    }
+
+    /// The daemon refuses text that `str::parse` reads as infinity or NaN for
+    /// a float field, so the edit is refused here before it is sent. Finite
+    /// edge values still pass.
+    #[test]
+    fn config_scalar_validation_refuses_non_finite_float() {
+        for text in [
+            "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
+        ] {
+            assert_eq!(
+                scalar_validation_status_key(PropKind::Float, text),
+                Some("zc-config-status-invalid-float"),
+                "{text}"
+            );
+        }
+        for text in ["-0.0", "5e-324", "1.7976931348623157e308", "5"] {
+            assert_eq!(
+                scalar_validation_status_key(PropKind::Float, text),
+                None,
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -6791,6 +6955,67 @@ mod tests {
             entry_with_cost("gamma", ""),
         ];
         (mgr, mode, seen)
+    }
+
+    /// A config manager, as built at startup, on a fake daemon that answers
+    /// every request with `answer` and records the method of each.
+    fn manager_answered_with(
+        answer: crate::jsonrpc::JsonRpcError,
+    ) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::jsonrpc::RpcOutbound;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (daemon, daemon_seen) = (outbound.clone(), seen.clone());
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let request: serde_json::Value = serde_json::from_str(&frame).expect("a request");
+                daemon_seen
+                    .lock()
+                    .unwrap()
+                    .push(request["method"].as_str().unwrap_or_default().to_string());
+                let id = request["id"].as_str().unwrap_or_default().to_string();
+                daemon.dispatch_response(&id, None, Some(answer.clone()));
+            }
+        });
+        let mgr = App::new(
+            Arc::new(RpcClient::with_rpc(outbound)),
+            std::path::Path::new("/tmp"),
+        );
+        (mgr, seen)
+    }
+
+    /// An account without `config:read` still opens the TUI: the pane keeps
+    /// the daemon's reason, and nothing more is asked of the daemon.
+    #[tokio::test]
+    async fn refused_config_sections_leave_the_pane_open_with_the_reason() {
+        let reason = "Principal is not granted config:read (required by config/sections)";
+        let (mut mgr, seen) = manager_answered_with(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::FORBIDDEN,
+            message: reason.to_string(),
+            data: None,
+        });
+
+        mgr.init()
+            .await
+            .expect("refused config sections are not a startup failure");
+
+        assert_eq!(mgr.refused.as_deref(), Some(reason));
+        assert!(mgr.sections.is_empty());
+        assert_eq!(*seen.lock().unwrap(), ["config/sections"]);
+    }
+
+    /// Any other failure still fails startup, as before.
+    #[tokio::test]
+    async fn failed_config_sections_still_fail_startup() {
+        let (mut mgr, _) = manager_answered_with(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::INTERNAL_ERROR,
+            message: "boom".to_string(),
+            data: None,
+        });
+
+        assert!(mgr.init().await.is_err());
+        assert!(mgr.refused.is_none());
     }
 
     /// The real handlers take the app's `Term`. A fixed viewport never

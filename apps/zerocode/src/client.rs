@@ -115,6 +115,7 @@ pub mod method {
     // Session
     pub const SESSION_NEW: &str = "session/new";
     pub const SESSION_PROMPT: &str = "session/prompt";
+    pub const SESSION_STEER: &str = "session/steer";
     pub const SESSION_CONFIGURE: &str = "session/configure";
     pub const SESSION_CANCEL: &str = "session/cancel";
     pub const SESSION_STATE: &str = "session/state";
@@ -639,6 +640,18 @@ impl fmt::Display for DaemonRpcTimeout {
     }
 }
 
+/// The daemon's reason when it refused an RPC for the caller's permissions
+/// (`FORBIDDEN`): the principal lacks the method's grant, or the method is
+/// limited to administrators. Read from the structured error, never from its
+/// text. Like a stalled call, one pane's refusal is not a reason to exit the
+/// TUI: a pane that only reads shows the reason and stays open.
+pub(crate) fn forbidden_reason(error: &anyhow::Error) -> Option<&str> {
+    error
+        .downcast_ref::<crate::jsonrpc::JsonRpcError>()
+        .filter(|error| error.code == crate::jsonrpc::error_codes::FORBIDDEN)
+        .map(|error| error.message.as_str())
+}
+
 impl std::error::Error for DaemonRpcTimeout {}
 
 #[derive(Debug)]
@@ -709,6 +722,18 @@ pub(crate) fn parse_initialize_response(resp: &Value) -> Result<InitializeRespon
     })
 }
 
+/// Retain the handshake's structured authentication verdict so startup can
+/// re-enroll a saved login once. Never infer this from error message text.
+#[derive(Debug)]
+pub(crate) struct AuthenticationRequired;
+
+impl fmt::Display for AuthenticationRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("initialize: authentication required (-32010)")
+    }
+}
+impl std::error::Error for AuthenticationRequired {}
+
 async fn request_initialize(
     rpc: &RpcOutbound,
     init_params: Value,
@@ -716,6 +741,9 @@ async fn request_initialize(
 ) -> Result<Value> {
     match tokio::time::timeout(timeout, rpc.request(method::INITIALIZE, init_params)).await {
         Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) if e.code == zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED => {
+            Err(AuthenticationRequired.into())
+        }
         Ok(Err(e)) => Err(anyhow::Error::msg(format!(
             "initialize: {} ({})",
             e.message, e.code
@@ -1119,7 +1147,7 @@ pub(crate) fn persist_relay_pin(path: &std::path::Path, pin: &str) {
 /// its leaf certificate fingerprint (it is not yet trusted/pinned), so the
 /// operator can confirm it interactively before it is remembered. Returns the
 /// SHA-256 pin the relay would be pinned to. The outer TLS is a metadata boundary;
-/// the inner mutual TLS to the daemon is unaffected (A2).
+/// the inner mutual TLS to the daemon is unaffected.
 ///
 /// The probe runs under the same absolute setup budget as a real dial: it is
 /// the FIRST thing an interactive relay session does, and an unreachable or
@@ -1227,7 +1255,7 @@ fn relay_outer_connector(
     // inner mTLS to the daemon). Precedence: insecure (dev) > configured CA > a
     // leaf pin (explicit, enrollment-delivered, or remembered) > opt-in TOFU >
     // the public roots (`None`). The outer TLS is a metadata boundary, not the
-    // RPC boundary (A2).
+    // RPC boundary.
     let builder = || {
         rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -2186,10 +2214,9 @@ impl RpcClient {
                 .context("adding daemon CA to the client root store")?;
             builder.with_root_certificates(roots)
         } else {
-            anyhow::bail!(
-                "WSS client certificate requires either tls.ca_cert_path (the daemon CA to trust) \
-                 or tls.skip_verify"
-            );
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            builder.with_root_certificates(roots)
         };
 
         // Mutual-TLS client identity.
@@ -2860,6 +2887,21 @@ impl RpcClient {
                 "tui_id": tui_id,
                 "keep_siblings": true,
             }),
+        )
+        .await
+    }
+
+    /// Offer `content` to the session's running turn (`session/steer`).
+    /// `accepted` confirms enqueueing, not consumption. Explicit refusals
+    /// leave the caller owning the text; a timeout leaves delivery unknown.
+    pub async fn session_steer(
+        &self,
+        session_id: &str,
+        content: &str,
+    ) -> Result<SessionSteerResult> {
+        self.call(
+            method::SESSION_STEER,
+            serde_json::json!({ "session_id": session_id, "content": content }),
         )
         .await
     }
@@ -4184,8 +4226,8 @@ impl StepFailure {
     }
 }
 
-/// Mirror of runtime `PlannedToolCall`; drift is caught by the
-/// `draft_wire_shape` tests on both sides.
+/// Mirror of runtime `PlannedToolCall`; the
+/// `step_calls_serialize_to_canonical_wire` test pins the client's expected wire shape.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlannedToolCall {
     pub tool: String,
@@ -4470,6 +4512,12 @@ pub struct SessionNewResult {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SessionCancelResult {}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SessionSteerResult {
+    pub accepted: bool,
+}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5402,6 +5450,32 @@ mod session_method_tests {
             .expect("client.session_new_acp must resolve")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_steer_sends_content_and_reads_accepted() {
+        let (rpc, mut write_rx) = make_rpc();
+        let client = RpcClient::with_rpc(rpc.clone());
+
+        let task = tokio::spawn(async move { client.session_steer("s1", "also X").await });
+
+        let line = tokio::time::timeout(std::time::Duration::from_secs(2), write_rx.recv())
+            .await
+            .expect("client.session_steer must send a wire request")
+            .unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "session/steer");
+        assert_eq!(req["params"]["session_id"], "s1");
+        assert_eq!(req["params"]["content"], "also X");
+
+        let id = req["id"].as_str().unwrap().to_string();
+        rpc.dispatch_response(&id, Some(json!({"session_id":"s1","accepted":true})), None);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("client.session_steer must resolve")
+            .unwrap()
+            .unwrap();
+        assert!(result.accepted);
     }
 
     #[tokio::test]
@@ -6571,15 +6645,9 @@ mod tls_tests {
     }
 
     #[test]
-    fn client_cert_requires_ca_or_skip() {
-        // A client cert with neither a CA nor skip_verify is a clear error, not
-        // a silent fall-through to system roots.
-        let tls = ClientTls {
-            client_cert_path: Some("/x/cert.pem".into()),
-            client_key_path: Some("/x/key.pem".into()),
-            ..Default::default()
-        };
-        assert!(RpcClient::wss_tls_config(&tls).is_err());
+    fn default_tls_config_uses_public_roots() {
+        let cfg = RpcClient::wss_tls_config(&ClientTls::default()).unwrap();
+        assert!(!cfg.client_auth_cert_resolver.has_certs());
     }
 
     #[test]
