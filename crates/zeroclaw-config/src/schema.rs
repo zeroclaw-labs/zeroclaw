@@ -9826,7 +9826,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -9894,7 +9894,9 @@ pub struct WebSearchConfig {
 }
 
 fn default_web_search_provider() -> String {
-    "duckduckgo".into()
+    crate::web_search_providers::WebSearchProvider::DEFAULT
+        .canonical_name()
+        .into()
 }
 
 fn default_web_search_max_results() -> usize {
@@ -16033,8 +16035,10 @@ pub struct RuntimeProfileConfig {
     /// channels, `0` also skips persisting the current turn's tool rows.
     /// `None` inherits the global default (2).
     pub keep_tool_context_turns: Option<usize>,
-    /// Maximum memory entries injected per turn. `None` inherits global default (5).
-    /// Set to `0` for unlimited.
+    /// Base number of memory candidates automatic memory injection requests
+    /// per session scope; reranking can multiply it. `None` inherits the
+    /// global default (5). Set to `0` for no profile limit. Requests are
+    /// capped at 1,024 candidates either way.
     pub memory_recall_limit: Option<usize>,
     /// How skills are injected into the system prompt for agents on this
     /// profile. `None` inherits the global `[skills] prompt_injection_mode`;
@@ -17287,10 +17291,6 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub voice_wake: HashMap<String, VoiceWakeConfig>,
-    /// Voice duplex instances (`[channels.voice_duplex.<alias>]`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[nested]
-    pub voice_duplex: HashMap<String, VoiceDuplexConfig>,
     /// MQTT channel instances (`[channels.mqtt.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17666,7 +17666,6 @@ impl ChannelsConfig {
             || self.bluesky.values().any(|c| c.enabled)
             || self.voice_call.values().any(|c| c.enabled)
             || self.voice_wake.values().any(|c| c.enabled)
-            || self.voice_duplex.values().any(|c| c.enabled)
             || self.mqtt.values().any(|c| c.enabled)
             || self.amqp.values().any(|c| c.enabled)
             || self.filesystem.values().any(|c| c.enabled)
@@ -17681,7 +17680,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 33] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -17712,7 +17711,6 @@ impl ChannelsConfig {
             ("git", !self.git.is_empty(), true),
             ("voice_call", !self.voice_call.is_empty(), true),
             ("voice_wake", !self.voice_wake.is_empty(), false),
-            ("voice_duplex", !self.voice_duplex.is_empty(), false),
             ("mqtt", !self.mqtt.is_empty(), false),
             ("amqp", !self.amqp.is_empty(), false),
             ("filesystem", !self.filesystem.is_empty(), false),
@@ -17809,7 +17807,6 @@ impl Default for ChannelsConfig {
             git: HashMap::new(),
             voice_call: HashMap::new(),
             voice_wake: HashMap::new(),
-            voice_duplex: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
             filesystem: HashMap::new(),
@@ -21996,25 +21993,6 @@ pub struct GitEventRoute {
     pub sop: Option<String>,
 }
 
-/// Voice duplex configuration (`[channels.voice_duplex]`).
-///
-/// Enables full-duplex voice event handling over WebSocket.
-/// When disabled (default), voice events are rejected as unknown types.
-#[derive(Debug, Clone, Serialize, Deserialize, Configurable, Default)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-pub struct VoiceDuplexConfig {
-    /// Whether this channel is active. The runtime only loads channels whose
-    /// `enabled = true`. Default: `false` so an operator who pastes a partial
-    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
-    /// live before the rest of its config is filled in.
-    #[serde(default)]
-    pub enabled: bool,
-    /// Tools excluded from this channel's tool spec. When set, these tools
-    /// are not exposed to the model when responding via this channel.
-    #[serde(default)]
-    pub excluded_tools: Vec<String>,
-}
-
 /// Voice wake word detection channel configuration.
 ///
 /// Listens on the default microphone for a configurable wake word,
@@ -25529,6 +25507,13 @@ impl Config {
             );
         }
         for (profile_alias, profile) in &self.runtime_profiles {
+            if profile.eval.enabled {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("runtime_profiles.{profile_alias}.eval.enabled"),
+                    "runtime_profiles.{profile_alias}.eval.enabled must be false: in-loop response scoring is not implemented"
+                );
+            }
             if profile.max_execution_tree_iterations == Some(0) {
                 validation_bail!(
                     InvalidNumericRange,
@@ -25807,6 +25792,26 @@ impl Config {
                     Some(url) => validate_http_base_url(&path, url)?,
                 }
             }
+        }
+
+        // Web search: an unknown provider name used to fall back to DuckDuckGo
+        // at search time, so a typo quietly changed which service saw every
+        // query. Checked only when the tool can run, like other opt-in tools.
+        if crate::opt_in_tools::OptInTool::WebSearch.runs_in(self)
+            && crate::web_search_providers::WebSearchProvider::from_config_name(
+                &self.web_search.search_provider,
+            )
+            .is_none()
+        {
+            let known = crate::web_search_providers::WebSearchProvider::ALL
+                .map(|provider| provider.canonical_name())
+                .join(", ");
+            validation_bail!(
+                InvalidEnumVariant,
+                "web_search.search_provider",
+                "web_search.search_provider = {:?} is not a known provider; use one of: {known}",
+                self.web_search.search_provider
+            );
         }
 
         for name in self.http_request.secrets.keys() {
@@ -34282,6 +34287,40 @@ enabled = true
     }
 
     #[test]
+    async fn validate_rejects_unknown_web_search_provider_while_enabled() {
+        let mut config = Config::default();
+        for name in ["keenable", "Keenable", " ddg ", "default", ""] {
+            config.web_search.search_provider = name.into();
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{name:?} must be accepted: {err}"));
+        }
+
+        config.web_search.search_provider = "kenable".into();
+        if cfg!(feature = "tools-external") {
+            let err = config
+                .validate()
+                .expect_err("an unknown provider must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("web_search.search_provider"), "{msg}");
+            assert!(msg.contains("\"kenable\""), "{msg}");
+            assert!(
+                msg.contains("keenable"),
+                "error must list the known names: {msg}"
+            );
+        } else {
+            config
+                .validate()
+                .expect("a compiled-out tool's settings are not checked");
+        }
+
+        config.web_search.enabled = false;
+        config
+            .validate()
+            .expect("a disabled section's provider is not checked");
+    }
+
+    #[test]
     async fn validate_global_voice_silence_timeout_bounds() {
         let mut config = Config::default();
         assert_eq!(config.gateway.voice_silence_timeout_secs, 15);
@@ -36647,7 +36686,6 @@ auto_save = true
                 bluesky: HashMap::new(),
                 git: HashMap::new(),
                 voice_call: HashMap::new(),
-                voice_duplex: HashMap::new(),
                 voice_wake: HashMap::new(),
                 mqtt: HashMap::new(),
                 amqp: HashMap::new(),
@@ -39215,7 +39253,6 @@ access_token = "tok"
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
-            voice_duplex: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -39885,7 +39922,6 @@ allowed_numbers = ["+1", "+2"]
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
-            voice_duplex: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -57262,7 +57298,7 @@ model_provider = \"ollama.default\"
         undeliverable.sort_unstable();
         assert_eq!(
             undeliverable,
-            ["amqp", "filesystem", "mqtt", "voice_duplex", "voice_wake"],
+            ["amqp", "filesystem", "mqtt", "voice_wake"],
             "only input-only transports may be non-deliverable; update channel_presence and is_channel_deliverable together"
         );
     }
@@ -57527,6 +57563,28 @@ model_provider = \"ollama.default\"
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn runtime_profile_cannot_enable_unimplemented_response_scoring() {
+        let mut config = Config::default();
+        let profile = config.runtime_profiles.entry("quality".into()).or_default();
+        profile.eval.enabled = true;
+        let error = config
+            .validate()
+            .expect_err("reserved scoring option must fail validation");
+        assert!(
+            error
+                .to_string()
+                .contains("runtime_profiles.quality.eval.enabled")
+        );
+        config
+            .runtime_profiles
+            .get_mut("quality")
+            .unwrap()
+            .eval
+            .enabled = false;
+        config.validate().expect("disabled scoring remains valid");
     }
 
     #[tokio::test]

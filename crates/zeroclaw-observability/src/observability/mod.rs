@@ -337,12 +337,25 @@ fn warn_otel_content_policy(config: OtelContentConfig) {
 
 /// Factory: create the right observer from config
 pub fn create_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
+    create_observer_with_tool_scrubber(config, zeroclaw_infra::redact::scrub_for_export)
+}
+
+/// Create an observer using the host's tool-content export scrubber.
+pub fn create_observer_with_tool_scrubber(
+    config: &ObservabilityConfig,
+    scrub_tool_content: fn(&str) -> String,
+) -> Box<dyn Observer> {
     Box::new(TeeObserver {
-        primary: create_primary_observer(config),
+        primary: create_primary_observer(config, scrub_tool_content),
     })
 }
 
-fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
+fn create_primary_observer(
+    config: &ObservabilityConfig,
+    scrub_tool_content: fn(&str) -> String,
+) -> Box<dyn Observer> {
+    #[cfg(not(feature = "observability-otel"))]
+    let _ = scrub_tool_content;
     match config.backend {
         ObservabilityBackend::Log => Box::new(LogObserver::new()),
         ObservabilityBackend::Verbose => Box::new(VerboseObserver::new()),
@@ -373,7 +386,8 @@ fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
                     config.otel_headers.clone(),
                     content_config,
                 ) {
-                    Ok(obs) => {
+                    Ok(mut obs) => {
+                        obs.scrub_tool_content = scrub_tool_content;
                         warn_otel_content_policy(content_config);
 
                         ::zeroclaw_log::record!(
@@ -400,7 +414,7 @@ fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
                                 ::zeroclaw_log::Action::Fail
                             )
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            .with_attrs(::serde_json::json!({"error": e.to_string()})),
                             "Failed to create OTel observer. Falling back to noop."
                         );
                         Box::new(NoopObserver)
@@ -429,8 +443,7 @@ fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
 /// `parking_lot`) so async tests can hold the guard across the `.await` on
 /// `run()` without tripping `clippy::await_holding_lock`; plain `#[test]`s
 /// use [`tokio::sync::Mutex::blocking_lock`].
-#[cfg(test)]
-pub(crate) static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,5 @@
 use super::traits::{LlmMessageSnapshot, Observer, ObserverEvent, ObserverMetric};
-use crate::agent::loop_::scrub_for_export;
 use crate::observability::otel_config::OtelContentConfig;
-use crate::util::{truncate_field, truncate_json_leaves};
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use opentelemetry::trace::{Span, SpanKind, Status, TraceContextExt as _, Tracer};
 use opentelemetry::{Context, KeyValue, global};
@@ -13,6 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use zeroclaw_config::schema::OtelContentPolicy;
+use zeroclaw_infra::redact::scrub_for_export;
+use zeroclaw_infra::util::{truncate_field, truncate_json_leaves};
 
 struct ActiveAgentSpan {
     span: global::BoxedSpan,
@@ -28,6 +28,7 @@ pub struct OtelObserver {
     /// export boundary (`record_event` + attribute builders) consults a stable
     /// privacy policy that no other observer can overwrite.
     content_config: OtelContentConfig,
+    pub(super) scrub_tool_content: fn(&str) -> String,
     tracer_provider: SdkTracerProvider,
     meter_provider: SdkMeterProvider,
 
@@ -224,6 +225,7 @@ impl OtelObserver {
             .build();
 
         Ok(Self {
+            scrub_tool_content: scrub_for_export,
             content_config,
             tracer_provider,
             meter_provider: meter_provider_clone,
@@ -381,6 +383,7 @@ impl Observer for OtelObserver {
                 span_attrs.extend(tool_start_content_attrs(
                     arguments.as_deref(),
                     self.content_config,
+                    self.scrub_tool_content,
                 ));
 
                 let parent_cx = self.parent_cx_for(turn_id.as_deref());
@@ -812,6 +815,7 @@ impl Observer for OtelObserver {
                     arguments.as_deref(),
                     result.as_deref(),
                     self.content_config,
+                    self.scrub_tool_content,
                 ));
                 let parent_cx = self.parent_cx_for(turn_id.as_deref());
                 let mut span = tracer.build_with_context(
@@ -1019,8 +1023,13 @@ fn process_agent_message(
 /// Scrub + (under `Redacted`) JSON-leaf-truncate tool arguments. Shared by
 /// `tool_start_content_attrs` and `tool_result_content_attrs` so the JSON
 /// truncation / scrubbing logic lives in one place.
-fn process_tool_arguments(raw: &str, policy: OtelContentPolicy, max_chars: usize) -> String {
-    let scrubbed = scrub_for_export(raw);
+fn process_tool_arguments(
+    raw: &str,
+    policy: OtelContentPolicy,
+    max_chars: usize,
+    scrub: fn(&str) -> String,
+) -> String {
+    let scrubbed = scrub(raw);
     if policy == OtelContentPolicy::Redacted {
         // Try JSON leaf truncation first, fall back to string truncation.
         match serde_json::from_str::<serde_json::Value>(&scrubbed) {
@@ -1036,8 +1045,13 @@ fn process_tool_arguments(raw: &str, policy: OtelContentPolicy, max_chars: usize
 
 /// Scrub + (under `Redacted`) string-truncate tool result text. Result text is
 /// not assumed to be JSON, so it does not go through JSON-leaf truncation.
-fn process_tool_result(raw: &str, policy: OtelContentPolicy, max_chars: usize) -> String {
-    let scrubbed = scrub_for_export(raw);
+fn process_tool_result(
+    raw: &str,
+    policy: OtelContentPolicy,
+    max_chars: usize,
+    scrub: fn(&str) -> String,
+) -> String {
+    let scrubbed = scrub(raw);
     if policy == OtelContentPolicy::Redacted {
         truncate_field(&scrubbed, max_chars).unwrap_or(scrubbed)
     } else {
@@ -1048,7 +1062,11 @@ fn process_tool_result(raw: &str, policy: OtelContentPolicy, max_chars: usize) -
 /// Build the `gen_ai.tool.arguments` / `input.value` attributes for a
 /// `ToolCallStart` event under the given observer-owned content policy.
 /// Returns an empty vec when the policy is `Off` or no arguments were supplied.
-fn tool_start_content_attrs(arguments: Option<&str>, config: OtelContentConfig) -> Vec<KeyValue> {
+fn tool_start_content_attrs(
+    arguments: Option<&str>,
+    config: OtelContentConfig,
+    scrub: fn(&str) -> String,
+) -> Vec<KeyValue> {
     let (policy, max_chars) = (config.tool_io_policy, config.tool_io_max_chars);
     if policy == OtelContentPolicy::Off {
         return Vec::new();
@@ -1056,7 +1074,7 @@ fn tool_start_content_attrs(arguments: Option<&str>, config: OtelContentConfig) 
     let Some(args) = arguments else {
         return Vec::new();
     };
-    let processed = process_tool_arguments(args, policy, max_chars);
+    let processed = process_tool_arguments(args, policy, max_chars, scrub);
     vec![
         KeyValue::new("gen_ai.tool.arguments", processed.clone()),
         KeyValue::new("input.value", processed),
@@ -1071,6 +1089,7 @@ fn tool_result_content_attrs(
     arguments: Option<&str>,
     result: Option<&str>,
     config: OtelContentConfig,
+    scrub: fn(&str) -> String,
 ) -> Vec<KeyValue> {
     let (policy, max_chars) = (config.tool_io_policy, config.tool_io_max_chars);
     if policy == OtelContentPolicy::Off {
@@ -1078,12 +1097,12 @@ fn tool_result_content_attrs(
     }
     let mut attrs = Vec::new();
     if let Some(args) = arguments {
-        let processed = process_tool_arguments(args, policy, max_chars);
+        let processed = process_tool_arguments(args, policy, max_chars, scrub);
         attrs.push(KeyValue::new("gen_ai.tool.arguments", processed.clone()));
         attrs.push(KeyValue::new("input.value", processed));
     }
     if let Some(res) = result {
-        let processed = process_tool_result(res, policy, max_chars);
+        let processed = process_tool_result(res, policy, max_chars, scrub);
         attrs.push(KeyValue::new("gen_ai.tool.result", processed.clone()));
         attrs.push(KeyValue::new("output.value", processed));
     }
@@ -1949,29 +1968,59 @@ mod tests {
         let off = all_off_config();
         let full = tool_io_full_config();
 
-        let off_attrs = tool_result_content_attrs(Some(r#"{"cmd":"ls"}"#), Some("ok"), off);
+        let off_attrs =
+            tool_result_content_attrs(Some(r#"{"cmd":"ls"}"#), Some("ok"), off, scrub_for_export);
         assert!(off_attrs.is_empty());
 
-        let full_attrs = tool_result_content_attrs(Some(r#"{"cmd":"ls"}"#), Some("ok"), full);
+        let full_attrs =
+            tool_result_content_attrs(Some(r#"{"cmd":"ls"}"#), Some("ok"), full, scrub_for_export);
         assert!(attr_value(&full_attrs, "gen_ai.tool.arguments").is_some());
         assert!(attr_value(&full_attrs, "gen_ai.tool.result").is_some());
         assert!(attr_value(&full_attrs, "input.value").is_some());
         assert!(attr_value(&full_attrs, "output.value").is_some());
 
         // The earlier `off` config is unaffected by the `full` config used above.
-        let off_attrs_again = tool_result_content_attrs(Some(r#"{"cmd":"ls"}"#), Some("ok"), off);
+        let off_attrs_again =
+            tool_result_content_attrs(Some(r#"{"cmd":"ls"}"#), Some("ok"), off, scrub_for_export);
         assert!(off_attrs_again.is_empty());
     }
 
     #[test]
+    fn tool_export_uses_host_scrubber_for_arguments_and_results() {
+        fn scrub_private_content(_: &str) -> String {
+            "[private content omitted]".to_owned()
+        }
+
+        let config = tool_io_full_config();
+        let start =
+            tool_start_content_attrs(Some("private arguments"), config, scrub_private_content);
+        let result = tool_result_content_attrs(
+            Some("private arguments"),
+            Some("private result"),
+            config,
+            scrub_private_content,
+        );
+        assert_eq!(start.len(), 2);
+        assert_eq!(result.len(), 4);
+        for attribute in start.iter().chain(&result) {
+            assert_eq!(attribute.value.as_str(), "[private content omitted]");
+        }
+    }
+
+    #[test]
     fn tool_start_content_attrs_off_returns_empty() {
-        let attrs = tool_start_content_attrs(Some(r#"{"cmd":"ls"}"#), all_off_config());
+        let attrs =
+            tool_start_content_attrs(Some(r#"{"cmd":"ls"}"#), all_off_config(), scrub_for_export);
         assert!(attrs.is_empty());
     }
 
     #[test]
     fn tool_start_content_attrs_full_emits_arguments() {
-        let attrs = tool_start_content_attrs(Some(r#"{"cmd":"ls"}"#), tool_io_full_config());
+        let attrs = tool_start_content_attrs(
+            Some(r#"{"cmd":"ls"}"#),
+            tool_io_full_config(),
+            scrub_for_export,
+        );
         assert!(attr_value(&attrs, "gen_ai.tool.arguments").is_some());
         assert!(attr_value(&attrs, "input.value").is_some());
         assert!(attr_value(&attrs, "gen_ai.tool.result").is_none());
