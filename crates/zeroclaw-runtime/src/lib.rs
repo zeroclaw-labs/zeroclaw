@@ -20,7 +20,14 @@ pub mod browse;
 pub mod calendar;
 pub mod composition;
 pub mod control_plane;
-pub mod cost;
+// Re-export observability from zeroclaw-observability crate.
+// The `observability`, `process_stats`, and `cost` modules now live in
+// `crates/zeroclaw-observability`; re-exports here preserve the existing
+// `crate::observability::*` / `crate::process_stats::*` / `crate::cost::*`
+// paths so internal code and open PRs don't churn on move days.
+pub use zeroclaw_observability::cost;
+pub use zeroclaw_observability::observability;
+pub use zeroclaw_observability::process_stats;
 pub mod cron;
 pub mod daemon;
 pub mod doctor;
@@ -29,13 +36,11 @@ pub use zeroclaw_infra::health;
 pub mod heartbeat;
 pub mod hooks;
 pub mod integrations;
-pub mod observability;
 pub mod peers;
 pub mod platform;
 pub mod plugin_runtime;
 #[cfg(feature = "plugins-wasm")]
 pub(crate) mod plugin_state;
-pub mod process_stats;
 pub mod quickstart;
 pub mod rag;
 pub mod relay;

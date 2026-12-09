@@ -952,6 +952,7 @@ cli-plugin-namespace-changed = Opération sur le plugin refusée, car la propri�
 cli-plugin-list-entry-loads = {$name} v{$version} — {$description} [se charge]
 cli-plugin-list-entry-failed = {$name} v{$version} — {$description} [ne se charge pas : {$error}]
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description} [aucun composant à charger]
+cli-plugin-list-entry-signature-refused = {$name} v{$version} — {$description} [non chargé : {$error}]
 cli-config-section-degraded = avertissement : la section de configuration `{$section}` dans {$path} est mal formée et a été réinitialisée aux valeurs par défaut pour cette exécution. Les valeurs de cette section NE sont PAS appliquées. Exécutez `zeroclaw config migrate` pour voir l'erreur d'analyse, puis réparez le fichier.
 cli-config-migration-assumed-v1 = avertissement : {$path} n’a pas de `schema_version`, il a donc été lu comme schéma V1 et migré à partir de là. La migration V1 restructure les sections écrites pour une version plus récente : les entrées de fournisseurs peuvent se retrouver imbriquées d’un niveau de trop, et les sections de canaux sont fusionnées dans un alias `default`. Si ce fichier a été écrit pour un ZeroClaw plus récent, ajoutez `schema_version` en tête avec la version pour laquelle il a été écrit (restaurez d’abord la copie `.backup` si `zeroclaw config migrate` l’a déjà réécrit).
 cli-config-retired-key-removed = avertissement : la clé de configuration obsolète `{$key}` a été supprimée de {$path} : {$reason}
@@ -1022,6 +1023,7 @@ cli-plugin-channel-bind-hint-egress = Le paquet « {$name} » fournit un canal, 
 cli-plugin-not-found = Plugin « {$name} » introuvable.
 cli-plugin-legacy-detected = Remarque : les plugins situés à un emplacement hérité ({$path}) ne sont pas chargés par l'agent. Exécutez `zeroclaw plugin migrate` pour les déplacer vers {$target}.
 cli-plugin-migrated = {$count} plugin(s) déplacé(s) de {$path} vers {$target}.
+cli-plugin-migrate-skipped = {$name} ignoré depuis {$path} : un paquet nommé {$name} existe déjà dans {$target}.
 cli-plugin-migrate-none = Rien à migrer.
 cli-plugin-install-already-installed = échec de l'installation : '{$name}' est déjà installé, et l'installation ne remplace jamais un paquet. Mettez-le à jour avec : {$command}
 cli-plugin-list-displaced = Remarque : une mise à jour interrompue a laissé '{$name}' déplacé, il n'est donc pas chargé. Exécutez `{$command}` pour le remettre en place et le mettre à jour depuis le registre, ou `{$local}` pour le remettre en place et le mettre à jour depuis un répertoire de paquet.
@@ -1087,7 +1089,11 @@ cli-plugin-info-load-failed =
     Chargement : non. {$error}
     Recompilez le plugin avec le WIT fourni par cet hôte (voir wit/v0), puis réinstallez-le.
 cli-plugin-info-load-not-applicable = Chargement : sans objet. Ce plugin ne contient que des compétences, il n'y a donc aucun composant à instancier.
+cli-plugin-info-load-signature-refused = Chargement : non. La politique de signature a refusé le paquet à la découverte, avant l'admission du composant : {$error}
 cli-plugin-info-load-failed-exit = le plugin « {$name} » ne se charge pas sur cet hôte
+cli-plugin-info-signature-refused = Le plugin « {$name} » v{$version} est installé mais non chargé.
+cli-plugin-info-signature-refused-reason = Refusé par signature_mode = strict : {$reason}
+cli-plugin-info-signature-refused-exit = le plugin « {$name} » est installé mais la politique de confiance le refuse
 cli-plugin-info-load-config-refused =
     Chargement : non. Le composant s'instancie avec le monde WIT de cet hôte, mais le runtime refuse sa configuration : {$error}
     La configuration est la table `config` de la ligne [[plugins.entries]] nommée « {$key} ». Rendez-la conforme au config_schema du paquet installé, ou supprimez ses valeurs si le paquet n'en déclare aucun.
