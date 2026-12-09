@@ -92,7 +92,6 @@ impl ResponseCache {
     /// Look up a cached response. Returns `None` on miss or expired entry.
     /// Two-tier lookup: checks the in-memory hot cache first, then falls
     /// through to SQLite. On a SQLite hit the entry is promoted to hot cache.
-    #[allow(clippy::cast_sign_loss)]
     pub fn get(&self, key: &str) -> Result<Option<String>> {
         // Tier 1: hot cache (with TTL check)
         {
@@ -179,7 +178,6 @@ impl ResponseCache {
         )?;
 
         // LRU eviction if over max_entries
-        #[allow(clippy::cast_possible_wrap)]
         let max = self.max_entries as i64;
         conn.execute(
             "DELETE FROM response_cache WHERE prompt_hash IN (
@@ -253,7 +251,6 @@ impl ResponseCache {
             |row| row.get(0),
         )?;
 
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         Ok((count as usize, hits as u64, tokens_saved as u64))
     }
 
