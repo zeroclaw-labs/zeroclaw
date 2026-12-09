@@ -1,6 +1,5 @@
 use super::traits::{LlmMessageSnapshot, Observer, ObserverEvent, ObserverMetric};
 use crate::observability::otel_config::OtelContentConfig;
-use crate::util::{truncate_field, truncate_json_leaves};
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use opentelemetry::trace::{Span, SpanKind, Status, TraceContextExt as _, Tracer};
 use opentelemetry::{Context, KeyValue, global};
@@ -13,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use zeroclaw_config::schema::OtelContentPolicy;
 use zeroclaw_infra::redact::scrub_for_export;
+use zeroclaw_infra::util::{truncate_field, truncate_json_leaves};
 
 struct ActiveAgentSpan {
     span: global::BoxedSpan,
