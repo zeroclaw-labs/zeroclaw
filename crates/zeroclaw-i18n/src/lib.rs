@@ -1,6 +1,9 @@
 //! Fluent-based i18n for tool descriptions.
+//!
 //! English descriptions are embedded via `include_str!` at compile time.
 //! Non-English locales are loaded from disk and override English per-key.
+
+mod generated_locales;
 
 use fluent::{FluentArgs, FluentBundle, FluentResource};
 use std::collections::HashMap;
@@ -94,8 +97,8 @@ fn cli_ftl_sources() -> &'static CliFtlSources {
     CLI_FTL_SOURCES.get_or_init(|| load_cli_ftl_sources(active_locale()))
 }
 
-#[cfg(test)]
-pub(crate) fn get_english_cli_string_with_args(key: &str, args: &[(&str, &str)]) -> String {
+#[doc(hidden)]
+pub fn get_english_cli_string_with_args(key: &str, args: &[(&str, &str)]) -> String {
     let english = CliFtlSources {
         locale: "en".to_string(),
         disk: None,
@@ -106,8 +109,8 @@ pub(crate) fn get_english_cli_string_with_args(key: &str, args: &[(&str, &str)])
 
 /// Render a key from a caller-supplied disk override without changing the
 /// process-global locale. This keeps locale-sensitive boundary tests isolated.
-#[cfg(test)]
-pub(crate) fn get_disk_override_cli_string_for_test(
+#[doc(hidden)]
+pub fn get_disk_override_cli_string_for_test(
     locale: &str,
     disk_ftl: &str,
     key: &str,
@@ -122,11 +125,11 @@ pub(crate) fn get_disk_override_cli_string_for_test(
 }
 
 fn missing_cli_string(key: &str) -> String {
-    ::zeroclaw_log::record!(
+    zeroclaw_log::record!(
         WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-            .with_attrs(::serde_json::json!({"error_key": "i18n.missing_cli_string", "key": key})),
+        zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(serde_json::json!({"error_key": "i18n.missing_cli_string", "key": key})),
         "missing CLI Fluent string"
     );
     format!("{{{key}}}")
@@ -290,10 +293,10 @@ fn load_ftl_with_reader(
     let search_paths = [path];
     for path in search_paths.into_iter().flatten() {
         if let Some(content) = read(&path) {
-            ::zeroclaw_log::record!(
+            zeroclaw_log::record!(
                 DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({"path": path.display().to_string()})),
+                zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(serde_json::json!({"path": path.display().to_string()})),
                 "loaded locale FTL from disk"
             );
             return Some(content);
@@ -2643,7 +2646,7 @@ mod tests {
         /// One parity case: the Fluent key, its arguments, and the substrings
         /// every locale's rendering must contain.
         type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [ParityCase; 8] = [
+        let cases: [ParityCase; 13] = [
             (
                 "cli-plugin-list-entry-loads",
                 &row,
@@ -2653,6 +2656,26 @@ mod tests {
                 "cli-plugin-list-entry-failed",
                 &failed_row,
                 &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-list-entry-signature-refused",
+                &failed_row,
+                &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-info-signature-refused",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            (
+                "cli-plugin-info-signature-refused-reason",
+                &[("reason", ERROR)],
+                &["signature_mode = strict", ERROR],
+            ),
+            (
+                "cli-plugin-info-signature-refused-exit",
+                &[("name", NAME)],
+                &[NAME],
             ),
             (
                 "cli-plugin-list-entry-no-component",
@@ -2667,6 +2690,11 @@ mod tests {
                 &["WIT", CONFIG_ERROR, KEY, "config_schema"],
             ),
             ("cli-plugin-info-load-not-applicable", &[], &[]),
+            (
+                "cli-plugin-info-load-signature-refused",
+                &[("error", ERROR)],
+                &[ERROR],
+            ),
             (
                 "cli-plugin-info-load-failed-exit",
                 &[("name", NAME)],

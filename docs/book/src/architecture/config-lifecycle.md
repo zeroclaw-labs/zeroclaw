@@ -128,7 +128,15 @@ The daemon owns the long-lived subsystem graph: gateway, channel listeners,
 scheduler, MQTT listener, session wiring, memory backend, provider factories,
 and cost wiring. `POST /admin/reload` signals the daemon loop, which re-reads
 `config.toml` and re-instantiates those subsystems in the same process. The PID
-stays the same, but listeners briefly rebind.
+stays the same, but listeners briefly rebind. Before signalling, the HTTP
+endpoint strictly prepares and validates the on-disk config, including
+per-agent settings. A rejected request returns HTTP 400 without stopping the
+listeners, clearing the pending-reload flag, or rewriting the file. Fix the
+reported setting and retry. If preflight outlasts `gateway.request_timeout_secs`
+(for example, waiting for a secret resolver), the gateway returns HTTP 408
+without scheduling a reload. Once the resolver is responsive, retry. The supervisor still reads the file again after
+drain: do not edit it between an accepted request and the new gateway becoming
+ready. This preflight does not change cold-start recovery or other reload triggers.
 
 A few settings are decided once when the process starts and are not re-read by a reload; a change takes a restart. The emergency stop is the case today: whether it exists, its `state_file`, `require_otp_to_resume` and the OTP secret are fixed at daemon start, because the stop is live process state and not a policy that a config write can swap.
 

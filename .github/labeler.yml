@@ -415,11 +415,6 @@
       - any-glob-to-any-file:
           - "crates/zeroclaw-providers/src/gemini.rs"
 
-"provider:glm":
-  - changed-files:
-      - any-glob-to-any-file:
-          - "crates/zeroclaw-providers/src/glm.rs"
-
 "provider:kilocli":
   - changed-files:
       - any-glob-to-any-file:
@@ -590,24 +585,24 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/observability/**"
-          - "crates/zeroclaw-runtime/src/observability/**"
+          - "crates/zeroclaw-observability/src/observability/**"
 
 "observability:log":
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-log/src/**"
-          - "crates/zeroclaw-runtime/src/observability/log.rs"
+          - "crates/zeroclaw-observability/src/observability/log.rs"
 
 "observability:otel":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/observability/otel.rs"
+          - "crates/zeroclaw-observability/src/observability/otel.rs"
           - "tests/component/otel_dependency_feature_regression.rs"
 
 "observability:prometheus":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/observability/prometheus.rs"
+          - "crates/zeroclaw-observability/src/observability/prometheus.rs"
 
 "tests":
   - changed-files:

@@ -3837,6 +3837,12 @@ enum PluginLoadStatus {
     },
     /// A skill-only package ships no component, so there is nothing to load.
     NoComponent,
+    /// The package is present on disk, but signature policy refused it before
+    /// component admission, so there is no component to type-check. Carries
+    /// admission's own refusal reason. `plugin list --verify` reports these
+    /// rows; the load check itself never produces one, because a refused
+    /// package is not in the host's admitted set.
+    SignatureRefused(String),
 }
 
 #[cfg(feature = "plugins-wasm")]
@@ -3847,7 +3853,10 @@ impl PluginLoadStatus {
     const fn is_load_failure(&self) -> bool {
         matches!(
             self,
-            Self::Fails(_) | Self::ConfigRefused { .. } | Self::NameRefused { .. }
+            Self::Fails(_)
+                | Self::ConfigRefused { .. }
+                | Self::NameRefused { .. }
+                | Self::SignatureRefused(_)
         )
     }
 }
@@ -3995,6 +4004,16 @@ fn plugin_list_lines(
                 &args,
                 format!("{identity} [no component to load]"),
             ),
+            PluginLoadStatus::SignatureRefused(reason) => {
+                let cause = first_line(reason);
+                let mut args = args.to_vec();
+                args.push(("error", cause));
+                ta(
+                    "cli-plugin-list-entry-signature-refused",
+                    &args,
+                    format!("{identity} [not loaded: {cause}]"),
+                )
+            }
         };
         lines.push(format!("  {row}"));
     }
@@ -4139,6 +4158,17 @@ fn plugin_info_lines(
         PluginLoadStatus::NoComponent => t(
             "cli-plugin-info-load-not-applicable",
             "Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.",
+        ),
+        // `plugin info` reports a refused package before this rendering and
+        // never reaches it with one, because the package is not in the
+        // admitted set; the arm keeps the verdict complete for the list rows
+        // the variant is built for.
+        PluginLoadStatus::SignatureRefused(reason) => ta(
+            "cli-plugin-info-load-signature-refused",
+            &[("error", reason)],
+            format!(
+                "Loads: no. Signature policy refused the package at discovery, before component admission: {reason}"
+            ),
         ),
     });
     lines
@@ -14085,6 +14115,17 @@ Add pricing to the active provider profile or supply a catalog entry."
                             Some(installed_plugin_load_status(&host, info, limits, &config).await?),
                         ));
                     }
+                    // A package trust policy refuses never enters the admitted
+                    // set, but it is still installed: list it with its refusal
+                    // rather than report an empty installation.
+                    for refusal in host.discover_signature_refusals()? {
+                        entries.push((
+                            refusal.info().clone(),
+                            Some(PluginLoadStatus::SignatureRefused(
+                                refusal.reason().to_string(),
+                            )),
+                        ));
+                    }
                     for line in plugin_list_lines(&entries) {
                         println!("{line}");
                     }
@@ -14378,12 +14419,54 @@ Add pricing to the active provider profile or supply a catalog entry."
                     }
                     // A name that is not installed is an error, not a report:
                     // a script asking about a plugin must not read exit 0 as
-                    // "it is here and loads".
-                    None => bail!(ta(
-                        "cli-plugin-not-found",
-                        &[("name", &name)],
-                        "Plugin not found"
-                    )),
+                    // "it is here and loads". A package present on disk but
+                    // refused by signature policy is not missing either:
+                    // report the refusal and the setting behind it. Only the
+                    // strict mode refuses, so the setting the report names is
+                    // the one in effect whenever a refusal exists.
+                    None => {
+                        if let Some(refusal) = host.discover_signature_refusal(&name)? {
+                            println!(
+                                "{}",
+                                ta(
+                                    "cli-plugin-info-signature-refused",
+                                    &[
+                                        ("name", &refusal.info().name),
+                                        ("version", &refusal.info().version),
+                                    ],
+                                    format!(
+                                        "Plugin '{}' v{} is installed but not loaded.",
+                                        refusal.info().name,
+                                        refusal.info().version,
+                                    ),
+                                )
+                            );
+                            println!(
+                                "{}",
+                                ta(
+                                    "cli-plugin-info-signature-refused-reason",
+                                    &[("reason", refusal.reason())],
+                                    format!(
+                                        "Refused by signature_mode = strict: {}",
+                                        refusal.reason()
+                                    ),
+                                )
+                            );
+                            bail!(ta(
+                                "cli-plugin-info-signature-refused-exit",
+                                &[("name", &refusal.info().name)],
+                                format!(
+                                    "plugin '{}' is installed but trust policy refuses it",
+                                    refusal.info().name
+                                ),
+                            ));
+                        }
+                        bail!(ta(
+                            "cli-plugin-not-found",
+                            &[("name", &name)],
+                            "Plugin not found"
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -14411,15 +14494,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let target_str = target.display().to_string();
                 let legacy_dirs = crate::config::schema::legacy_plugin_dirs_with_entries(&config);
                 let mut total = 0usize;
+                let mut skipped = 0usize;
                 for legacy in &legacy_dirs {
-                    let moved = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
-                    if moved > 0 {
+                    let report = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
+                    if report.moved > 0 {
                         println!(
                             "{}",
                             ta(
                                 "cli-plugin-migrated",
                                 &[
-                                    ("count", &moved.to_string()),
+                                    ("count", &report.moved.to_string()),
                                     ("path", &legacy.display().to_string()),
                                     ("target", &target_str),
                                 ],
@@ -14427,9 +14511,27 @@ Add pricing to the active provider profile or supply a catalog entry."
                             )
                         );
                     }
-                    total += moved;
+                    for name in &report.skipped {
+                        println!(
+                            "{}",
+                            ta(
+                                "cli-plugin-migrate-skipped",
+                                &[
+                                    ("name", name),
+                                    ("path", &legacy.display().to_string()),
+                                    ("target", &target_str),
+                                ],
+                                format!(
+                                    "Skipped {name} from {}: a package named {name} already exists in {target_str}.",
+                                    legacy.display()
+                                ),
+                            )
+                        );
+                    }
+                    skipped += report.skipped.len();
+                    total += report.moved;
                 }
-                if total == 0 {
+                if total == 0 && skipped == 0 {
                     println!("{}", t("cli-plugin-migrate-none", "Nothing to migrate."));
                 }
                 Ok(())
@@ -18229,23 +18331,23 @@ mod tests {
         let locales: [(&str, &str); 5] = [
             (
                 "en",
-                include_str!("../crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/en/cli.ftl"),
             ),
             (
                 "es",
-                include_str!("../crates/zeroclaw-runtime/locales/es/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/es/cli.ftl"),
             ),
             (
                 "fr",
-                include_str!("../crates/zeroclaw-runtime/locales/fr/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/fr/cli.ftl"),
             ),
             (
                 "ja",
-                include_str!("../crates/zeroclaw-runtime/locales/ja/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/ja/cli.ftl"),
             ),
             (
                 "zh-CN",
-                include_str!("../crates/zeroclaw-runtime/locales/zh-CN/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/zh-CN/cli.ftl"),
             ),
         ];
 
@@ -18298,23 +18400,23 @@ mod tests {
         let locales: [(&str, &str); 5] = [
             (
                 "en",
-                include_str!("../crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/en/cli.ftl"),
             ),
             (
                 "es",
-                include_str!("../crates/zeroclaw-runtime/locales/es/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/es/cli.ftl"),
             ),
             (
                 "fr",
-                include_str!("../crates/zeroclaw-runtime/locales/fr/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/fr/cli.ftl"),
             ),
             (
                 "ja",
-                include_str!("../crates/zeroclaw-runtime/locales/ja/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/ja/cli.ftl"),
             ),
             (
                 "zh-CN",
-                include_str!("../crates/zeroclaw-runtime/locales/zh-CN/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/zh-CN/cli.ftl"),
             ),
         ];
         for key in crate::config::migration::RETIRED_KEYS {
@@ -18352,7 +18454,7 @@ mod tests {
         // 1 and every label fitted to ".". Both must now be rejected before
         // any interaction can start.
         let rows = quickstart_checklist_rows_for_locale(include_str!(
-            "../crates/zeroclaw-runtime/locales/en/cli.ftl"
+            "../crates/zeroclaw-i18n/locales/en/cli.ftl"
         ));
 
         for width in [0usize, 1, 2, 3, 4, 5, 10, 19] {

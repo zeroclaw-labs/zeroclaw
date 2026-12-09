@@ -26,12 +26,29 @@ The agent operates within a configured workspace directory. `file_read`, `file_w
 
 **Important:** the `cwd` parameter changes which directory on the **ZeroClaw host** the agent is sandboxed to, it does not affect which machine tools run on. Tool use (shell commands, file reads/writes) always executes on the machine running ZeroClaw. If you connect to a remote ZeroClaw instance over the gateway WebSocket, tool calls operate on the remote machine's filesystem, not on your local machine. For localhost-only deployments this distinction does not matter, but remote setups should account for it.
 
-Beyond the workspace, `forbidden_paths` defaults include `/etc`, `/sys`,
-`/boot`, `~/.ssh`, and other sensitive roots. Absolute allow and forbidden
-entries use component-prefix specificity: the most specific matching entry
-wins, with forbidden winning an equal-depth tie. This lets a nested forbidden
-subtree block part of the workspace or an allowed root without making broad
-defaults such as `/home` override a narrower operator-configured allow.
+Beyond the workspace, `forbidden_paths` has platform-specific defaults:
+
+- Unix system roots: `/etc`, `/root`, `/home`, `/usr`, `/bin`, `/sbin`,
+  `/lib`, `/opt`, `/boot`, `/dev`, `/proc`, `/sys`, `/var`, and `/tmp`.
+- Unix user credential paths: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`,
+  `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.docker`, `~/.kube`,
+  `~/.cargo/credentials.toml`, `~/.cargo/credentials`, `~/.pypirc`, `~/.gem`,
+  `~/.terraform.d`, `~/.azure`, `~/.zsh_history`, and `~/.bash_history`.
+- Unix macOS user-state roots: `~/Library/Keychains`, `~/Library/Cookies`,
+  `~/Library/Application Support`, `~/Library/Group Containers`,
+  `~/Library/Containers`, `~/Library/Messages`, `~/Library/Safari`,
+  `~/Library/Mail`, and `~/Library/LaunchAgents`.
+- Windows: `C:\Windows`, `C:\Windows\System32`, `C:\Program Files`,
+  `C:\Program Files (x86)`, `C:\ProgramData`, `~/.ssh`, `~/.gnupg`, `~/.aws`,
+  and `~/.config`.
+
+Absolute allow and forbidden entries use component-prefix specificity: the
+most specific matching entry wins, with forbidden winning an equal-depth tie.
+This lets a nested forbidden subtree block part of the workspace or an allowed
+root without making broad defaults such as `/home` override a narrower
+operator-configured allow. A narrower `allowed_roots` entry remains the
+operator opt-in for a permitted subtree, while an equal-or-more-specific
+forbidden entry still denies it.
 
 ## Shell command policy
 
