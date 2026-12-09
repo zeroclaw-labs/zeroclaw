@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const EN_CLI_FTL: &str = include_str!("../../crates/zeroclaw-runtime/locales/en/cli.ftl");
+const EN_CLI_FTL: &str = include_str!("../../crates/zeroclaw-i18n/locales/en/cli.ftl");
 const NOTICE_KEY: &str = "cli-agent-error-protocol-guard-withheld";
 const EXPECTED_NOTICE: &str =
     "I withheld the tool-protocol-shaped part of this reply, and a retry produced the same text.";

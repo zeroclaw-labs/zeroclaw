@@ -69,11 +69,11 @@ This bounded non-streaming entry point disables hidden HTTP retries and
 automatic redirects and preserves the selected native or prompt tool protocol.
 Unsupported adapters decline before generation, allowing
 Reliable to try another eligible configured candidate. Exhaustion is terminal
-for the operation. The CLI adapters and directly constructed native Ollama or
-`GlmModelProvider` implementations currently decline this entry point. Configured
-Ollama and GLM use the supported Compatible adapter. Ordinary chat and streaming keep their existing
-recovery policies. No runtime consumer is switched to bounded execution by
-the provider API addition itself.
+for the operation. The CLI adapters and the directly constructed native Ollama
+adapter currently decline this entry point. Configured Ollama and GLM use the
+supported Compatible adapter. Ordinary chat and streaming keep their existing
+recovery policies. No runtime consumer is switched to bounded execution by the
+provider API addition itself.
 
 The allowance counts client submissions. Anthropic server-side fallback and
 gateway-internal routing can perform additional remote work behind one
@@ -102,7 +102,7 @@ This division keeps transport recovery in the runtime, provider-specific framing
 
 `ProviderDispatch` opens attribution around each provider call. `ReliableModelProvider` records a requested-versus-served fallback only after a non-streaming call succeeds or a fallback stream completes without error. Runtime and channel code can consume that task-local record to tell a user that recovery occurred.
 
-The record is only a family/model recovery hint. Production entries use the provider family as `display_name`, so the record can lose the dotted profile alias. A same-family, same-model fallback between aliases may therefore be indistinguishable from the requested route. Runtime responses append a model/provider fallback notice when the record differs. Channel delivery preserves the cross-family footer and uses `channels.model_fallback_notice` for ordinary same-family fallback to a different model. The global modes are `off` by default, `redacted` without routing identifiers, and `detailed` with requested and served provider/model identifiers. See [Model fallback notices](../channels/overview.md#model-fallback-notices) for configuration and audience privacy tradeoffs.
+The record is only a family/model recovery hint. Production entries use the provider family as `display_name`, so the record can lose the dotted profile alias. A same-family, same-model fallback between aliases may therefore be indistinguishable from the requested route. Runtime responses append a model/provider fallback notice when the record differs. Channel delivery preserves the cross-family footer and uses `channels.model_fallback_notice` for ordinary same-family fallback to a different model. `channels.provider_fallback_footer` (`inline` by default, or `separate`) decides whether the cross-family notice rides on the reply or follows it as its own message; see [Provider fallback footer](../channels/overview.md#provider-fallback-footer). The global modes are `off` by default, `redacted` without routing identifiers, and `detailed` with requested and served provider/model identifiers. See [Model fallback notices](../channels/overview.md#model-fallback-notices) for configuration and audience privacy tradeoffs.
 
 The channel orchestrator resolves this policy from the current live `Config` at outbound delivery rather than snapshotting it into a long-lived channel handle. Existing config publication and reload paths apply changes to a running daemon. The notice decorates outbound content after the assistant response enters history, so it does not become prompt history or change the serving-attempt record. Safeguard notices retain their separate behavior.
 

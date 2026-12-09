@@ -38,13 +38,15 @@ const fakeWindow = {
   addEventListener: () => {},
   removeEventListener: () => {},
 };
-// Document listeners are kept so a test can dispatch a key press to them.
+// Document listeners are kept so a test can dispatch a key press to them, and the
+// focused element is tracked so the composer can be told it still holds focus.
 type DocumentListener = (event: { key?: string; defaultPrevented?: boolean; isComposing?: boolean }) => void;
 const documentListeners = new Map<string, Set<DocumentListener>>();
 function dispatchDocumentEvent(type: string, event: Parameters<DocumentListener>[0]): void {
   for (const listener of [...(documentListeners.get(type) ?? [])]) listener(event);
 }
 const fakeDocument: { activeElement?: unknown } & Record<string, unknown> = {
+  activeElement: null,
   addEventListener: (type: string, listener: DocumentListener) => {
     const listeners = documentListeners.get(type) ?? new Set<DocumentListener>();
     listeners.add(listener);
@@ -75,6 +77,11 @@ Object.defineProperty(globalThis, 'navigator', {
 });
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
   .IS_REACT_ACT_ENVIRONMENT = true;
+
+// The composer textarea's node mock: counts focus() calls, and reports no
+// client rects while `composerVisible` is false (a `display: none` pane).
+let composerFocusCalls = 0;
+let composerVisible = true;
 
 let listedSessions: Array<Record<string, unknown>> = [];
 type SessionsResponder = () => Promise<Array<Record<string, unknown>>>;
@@ -365,11 +372,17 @@ async function mountChat(
       ),
       {
         createNodeMock: (element) => element.type === 'textarea'
-          ? { style: {}, focus: () => {}, scrollHeight: 24 }
+          ? {
+            style: {},
+            focus: () => { composerFocusCalls += 1; },
+            scrollHeight: 24,
+            getClientRects: () => (composerVisible ? [{}] : []),
+          }
           : {
             focus: () => { lastFocused = element as typeof lastFocused; },
             scrollIntoView: () => {},
             contains: (node: unknown) => containedNodes.has(node),
+            querySelector: () => null,
           },
       },
     );
@@ -1026,6 +1039,65 @@ test('composer drafts follow agent and session without crossing conversations', 
   await unmount(mounted.renderer);
 });
 
+test('the composer takes focus back when a turn ends, unless hidden or focus moved', async () => {
+  const runtime = new FakeSessionRuntime();
+  runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  async function runTurn(reply: string): Promise<number> {
+    await act(async () => { mounted.context().sendMessage(`ask ${reply}`); });
+    assert.equal(textarea(mounted.renderer).props.disabled, true, 'locked during the turn');
+    const before = composerFocusCalls;
+    await act(async () => {
+      runtime.sockets[0]!.emitMessage({ type: 'done', full_response: reply });
+    });
+    assert.equal(textarea(mounted.renderer).props.disabled, false, 'unlocked after the turn');
+    return composerFocusCalls - before;
+  }
+
+  assert.equal(await runTurn('first'), 1, 'focus returns to the composer');
+
+  fakeDocument.activeElement = { tagName: 'BUTTON' };
+  try {
+    assert.equal(await runTurn('second'), 0, 'focus the user moved elsewhere is kept');
+  } finally {
+    fakeDocument.activeElement = null;
+  }
+
+  composerVisible = false;
+  try {
+    assert.equal(await runTurn('third'), 0, 'a hidden pane does not take focus');
+  } finally {
+    composerVisible = true;
+  }
+
+  assert.equal(await runTurn('fourth'), 1);
+  await unmount(mounted.renderer);
+});
+
+test('a per-socket conversation closed mid-turn gives the enabled composer its focus back', async () => {
+  await withSession(scopedSession, async () => {
+    const runtime = new FakeSessionRuntime();
+    const mounted = await mountChat(runtime, true);
+    const socket = await startConversation(mounted, runtime, 'hello', 'core-1');
+    assert.equal(textarea(mounted.renderer).props.disabled, true, 'locked during the turn');
+    const before = composerFocusCalls;
+
+    await act(async () => { socket.emitClose(1006); });
+    await settle();
+
+    assert.equal(mounted.context().connected, false);
+    assert.equal(mounted.context().startsConversationOnSend, true);
+    assert.equal(textarea(mounted.renderer).props.disabled, false, 'usable without a socket');
+    assert.equal(composerFocusCalls - before, 1, 'focus returns without reconnecting');
+    assert.equal(runtime.sockets.length, 1, 'no new socket was opened for the focus');
+    assert.equal(socket.connectCalls, 1);
+    await unmount(mounted.renderer);
+  });
+});
+
 test('a late close from the previous session socket cannot clear the active approval', async () => {
   const runtime = new FakeSessionRuntime();
   runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
@@ -1232,21 +1304,15 @@ test('a paired browser falls back to its local transcript when the gateway has n
 
 test('a socket closed mid-turn stops the turn and reloads the transcript when it reopens', async () => {
   const runtime = new FakeSessionRuntime();
-  const mounted = await mountChat(runtime);
+  const mounted = await mountChat(runtime, true);
   await openSocket(runtime, 0);
   await settle();
   await act(async () => { mounted.context().sendMessage('hello'); });
   assert.equal(mounted.context().typing, true);
 
   // The session ends mid-turn (4401); the turn finishes on the server.
-  runtime.queueMessages('A', () => Promise.resolve({
-    session_id: 'A',
-    session_persistence: true,
-    messages: [
-      { role: 'user', content: 'hello', created_at: null },
-      { role: 'assistant', content: 'finished while away', created_at: null },
-    ],
-  }));
+  const answer = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => answer.promise);
   const callsBefore = runtime.messageCalls.length;
   await act(async () => { runtime.sockets[0]!.emitClose(4401); });
   assert.equal(mounted.context().typing, false);
@@ -1254,10 +1320,17 @@ test('a socket closed mid-turn stops the turn and reloads the transcript when it
   assert.equal(mounted.context().error, null);
 
   // The client reconnects (after re-auth) and the transcript catches up.
+  const focusBefore = composerFocusCalls;
   await openSocket(runtime, 0);
   await settle();
   assert.equal(runtime.messageCalls.length, callsBefore + 1);
+  assert.equal(textarea(mounted.renderer).props.disabled, true);
+  assert.equal(composerFocusCalls, focusBefore, 'reconnect waits for the transcript before refocusing');
+
+  await act(async () => { answer.resolve(answered('hello', 'finished while away')); });
   assert.ok(mounted.context().messages.some((m) => m.content === 'finished while away'));
+  assert.equal(textarea(mounted.renderer).props.disabled, false);
+  assert.equal(composerFocusCalls - focusBefore, 1, 'focus returns once the answer arrives');
   await unmount(mounted.renderer);
 });
 
@@ -1303,7 +1376,7 @@ const stateCallsFor = (runtime: FakeSessionRuntime, id: string) =>
 
 test('a socket that reopens while its turn still runs shows the turn and loads the answer once it ends', async () => {
   const runtime = new FakeSessionRuntime();
-  const mounted = await mountChat(runtime);
+  const mounted = await mountChat(runtime, true);
   await openSocket(runtime, 0);
   await settle();
   await act(async () => { mounted.context().sendMessage('hello'); });
@@ -1313,13 +1386,15 @@ test('a socket that reopens while its turn still runs shows the turn and loads t
   // answer yet, and the state route still reports the turn running.
   runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
   runtime.queueStates('A', 'running', 'running', 'idle');
-  runtime.queueMessages('A', () => Promise.resolve(answered('hello', 'finished while away')));
+  const answer = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => answer.promise);
   await act(async () => { runtime.sockets[0]!.emitClose(1006); });
   assert.equal(mounted.context().typing, false);
 
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
     const messageCallsBefore = runtime.messageCalls.length;
+    const focusBefore = composerFocusCalls;
     await openSocket(runtime, 0);
     await flushPromises();
     assert.equal(mounted.context().hydrated, true);
@@ -1339,10 +1414,16 @@ test('a socket that reopens while its turn still runs shows the turn and loads t
     await advancePoll();
     assert.equal(mounted.context().typing, false);
     assert.equal(runtime.messageCalls.length, messageCallsBefore + 2);
+    assert.equal(textarea(mounted.renderer).props.disabled, true);
+    assert.equal(composerFocusCalls, focusBefore, 'focus waits while the finished turn loads');
+
+    await act(async () => { answer.resolve(answered('hello', 'finished while away')); });
     assert.ok(
       mounted.context().messages.some((m) => m.content === 'finished while away'),
       'the answer appears without a page reload',
     );
+    assert.equal(textarea(mounted.renderer).props.disabled, false);
+    assert.equal(composerFocusCalls - focusBefore, 1, 'focus returns once the answer arrives');
     // The prompt shows once, and the page never sent it again: the gateway
     // ran it once, so no tool action can repeat from this page.
     assert.equal(
@@ -2096,6 +2177,50 @@ test('F5 after the detached turn committed shows the prompt once, with its answe
   // `Array.prototype.at` is ES2022; web/tsconfig.app.json:6 has lib ES2020.
   assert.equal(contents[contents.length - 1], 'finished');
   await unmount(second.renderer);
+});
+
+test('a chat rebuilt from the stored transcript shows the typed prompt and stored times', async () => {
+  const runtime = new FakeSessionRuntime();
+  runtime.queueMessages('A', () => Promise.resolve({
+    session_id: 'A',
+    session_persistence: true,
+    messages: [
+      {
+        role: 'user',
+        content: '[CURRENT DATE & TIME: 2026-10-01 10:00:00 UTC]\n\nfirst prompt',
+        created_at: '2001-01-01T00:00:07+00:00',
+      },
+      { role: 'assistant', content: 'first reply', created_at: '2001-01-01T00:00:09+00:00' },
+      // A backend without per-row times still gets a synthetic time.
+      { role: 'user', content: 'second prompt', created_at: null },
+      // A datetime the user typed at the start survives the prefix strip.
+      {
+        role: 'user',
+        content: '[CURRENT DATE & TIME: 2026-10-01 10:01:00 UTC]\n\n[2026-01-01 00:00:00 UTC] kept',
+        created_at: null,
+      },
+      // An agent reply quoting the envelope is shown as is.
+      { role: 'assistant', content: '[CURRENT DATE & TIME: quoted]\n\nreply', created_at: null },
+    ],
+  }));
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  const [first, reply, synthetic] = mounted.context().messages.map((m) => m.timestamp.getTime());
+  assert.deepEqual(
+    [first, reply],
+    [Date.parse('2001-01-01T00:00:07Z'), Date.parse('2001-01-01T00:00:09Z')],
+    'hydrated bubbles must take the rows\' created_at',
+  );
+  assert.ok((synthetic ?? 0) > (reply ?? 0), 'a row without created_at keeps a synthetic time');
+
+  const rendered = nodeText(mounted.renderer.root);
+  assert.ok(rendered.includes('first prompt'), rendered);
+  assert.ok(rendered.includes('[2026-01-01 00:00:00 UTC] kept'), rendered);
+  assert.ok(!rendered.includes('2026-10-01 10:0'), `the runtime's date prefix must not be displayed: ${rendered}`);
+  assert.ok(rendered.includes('[CURRENT DATE & TIME: quoted]'), rendered);
+  await unmount(mounted.renderer);
 });
 
 test('an uncommitted prompt does not follow the operator into another conversation', async () => {

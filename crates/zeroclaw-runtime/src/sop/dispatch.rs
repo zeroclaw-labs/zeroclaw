@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use super::audit::SopAuditLogger;
 use super::engine::{SopEngine, now_iso8601};
+use super::external_content::{ScreenVerdict, SopContentSafetyExt};
 use super::types::{
     SopAdmission, SopEvent, SopExecutionMode, SopRun, SopRunAction, SopRunStatus, SopTriggerSource,
 };
-use crate::security::{ContentSafety, ScanOutcome, ScreenVerdict};
+use crate::security::{ContentSafety, ScanOutcome};
 
 /// Public request bound for semantic work-item identifiers. Git message IDs are
 /// short; the cap prevents an API caller from retaining unbounded key material.
@@ -1690,7 +1691,9 @@ impl SopCronCache {
             for trigger in &sop.triggers {
                 if let super::types::SopTrigger::Cron { expression } = trigger {
                     // Normalize 5-field crontab to 6-field (prepend seconds)
-                    let normalized = match crate::cron::normalize_expression(expression) {
+                    let normalized = match zeroclaw_infra::cron_expr::normalize_expression(
+                        expression,
+                    ) {
                         Ok(n) => n,
                         Err(e) => {
                             ::zeroclaw_log::record!(
@@ -1802,8 +1805,10 @@ mod tests {
         Sop, SopExecutionMode, SopPriority, SopRunAction, SopStep, SopStepResult, SopStepStatus,
         SopTrigger, SopTriggerSource,
     };
+    use zeroclaw_api::decision::{Answer, Answers, DecisionModel, Question};
     use zeroclaw_config::schema::SopConfig;
     use zeroclaw_memory::traits::{Memory, MemoryCategory, MemoryEntry};
+    use zeroclaw_providers::decision::SystemOneClient;
 
     fn test_sop(name: &str, triggers: Vec<SopTrigger>) -> Sop {
         Sop {
@@ -3782,9 +3787,7 @@ mod tests {
 
     mod decision_gating {
         use super::*;
-        use crate::sop::decision::{
-            Answer, Answers, DecisionModel, GateOnError, Question, SopDecisionSpec, SystemOneClient,
-        };
+        use crate::sop::decision::{GateOnError, SopDecisionSpec};
         use std::collections::BTreeMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4161,6 +4164,41 @@ mod tests {
             assert_eq!(run.current_step, 2, "step 1 was answered no and skipped");
             assert_eq!(run.step_results[0].status, SopStepStatus::Skipped);
             assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn supervised_run_gates_before_the_first_step_that_executes() {
+            // A `supervised` run gates once, before its first executed step.
+            // Step 1 answered no is skipped, so the gate must move to step 2
+            // instead of disappearing with the step it was tied to.
+            let model = Arc::new(Scripted {
+                answers: Some(Answers {
+                    model: None,
+                    answers: BTreeMap::from([("part_1".to_string(), Answer::Noul { noul: 0.1 })]),
+                    usage: None,
+                }),
+                calls: AtomicUsize::new(0),
+            });
+            let mut sop = part_sop();
+            sop.execution_mode = SopExecutionMode::Supervised;
+            let engine = engine_with(vec![sop], Some(model));
+            let results = dispatch_sop_event(&engine, &test_audit(), ticket("typo fix")).await;
+
+            let Some(DispatchResult::Started { action, .. }) = results.first() else {
+                panic!("expected one started run, got {results:?}");
+            };
+            assert!(
+                matches!(
+                    action.as_ref(),
+                    SopRunAction::WaitApproval { step, .. } if step.number == 2
+                ),
+                "the supervised gate must move to the first executed step, got {action:?}"
+            );
+
+            let run = active_run(&engine);
+            assert_eq!(run.current_step, 2, "step 1 was answered no and skipped");
+            assert_eq!(run.step_results[0].status, SopStepStatus::Skipped);
+            assert_eq!(run.status, SopRunStatus::WaitingApproval);
         }
 
         #[tokio::test]

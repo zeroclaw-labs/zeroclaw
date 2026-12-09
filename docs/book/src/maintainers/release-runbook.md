@@ -18,7 +18,7 @@ Last verified against the `v0.8.2` release cycle.
 2. [Open and merge a version bump PR](#step-2-bump-and-merge-the-version-pr)
 3. [Dry-run the release workflows locally with `act`](#step-3-dry-run-the-release-workflows-locally-with-act)
 4. [Trigger the `Release Stable` workflow via manual dispatch](#step-4-trigger-the-release)
-5. [Approve the two environment gates when prompted](#step-5-approve-the-environment-gates)
+5. [Approve the three environment gates when prompted](#step-5-approve-the-environment-gates)
 6. [Verify the release exists and assets are downloadable](#step-6-verify-the-release)
 7. [Versioned documentation deployment](#step-7-versioned-documentation-deployment)
 
@@ -524,7 +524,7 @@ later `crates-io` job uploads what that preflight verified without repeating it:
 |---|---|---|
 | `github-releases` | `publish` | Creates the GitHub Release and uploads assets |
 | `docker` | `docker` | Pushes images to GHCR |
-| `crates-io` | `crates / Publish to crates.io` | Publishes the verified 23-crate workspace in dependency order |
+| `crates-io` | `crates / Publish to crates.io` | Publishes the verified workspace crates in dependency order |
 
 If you miss the approval window and a job times out, re-run only the failed
 job from the workflow run page; you do not need to restart from scratch.
