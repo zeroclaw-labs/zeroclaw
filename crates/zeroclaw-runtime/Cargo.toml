@@ -13,6 +13,7 @@ zeroclaw-api.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
 zeroclaw-i18n.workspace = true
+zeroclaw-observability.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-relay-proto.workspace = true
@@ -86,10 +87,8 @@ zeroize = { version = "1.8", features = ["alloc"] }
 zeroclaw-macros.workspace = true
 
 # Optional deps
-prometheus = { version = "0.14", default-features = false, optional = true }
-opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
+# Note: prometheus and opentelemetry deps now live in zeroclaw-observability,
+# forwarded via the observability-prometheus / observability-otel features.
 # Optional deps for specific features
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -104,14 +103,15 @@ process-wrap = { version = "=9.0.0", default-features = false, features = ["job-
 
 [features]
 default = ["observability-prometheus", "schema-export"]
-observability-prometheus = ["dep:prometheus"]
-observability-otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
+observability-prometheus = ["zeroclaw-observability/observability-prometheus"]
+observability-otel = ["zeroclaw-observability/observability-otel"]
 sandbox-landlock = ["dep:landlock"]
 schema-export = [
     "dep:schemars",
     "zeroclaw-config/schema-export",
     "zeroclaw-i18n/schema-export",
     "zeroclaw-infra/schema-export",
+    "zeroclaw-observability/schema-export",
     "zeroclaw-rpc-proto/schema-export",
     "zeroclaw-sop-graph/schema-export",
 ]
@@ -151,8 +151,6 @@ sandbox-bubblewrap = []
 test-util = []
 
 [dev-dependencies]
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs"] }
-prost = { version = "0.14", default-features = false, features = ["derive"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

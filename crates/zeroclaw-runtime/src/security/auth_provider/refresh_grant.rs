@@ -327,6 +327,20 @@ impl PendingGrants {
         Some(entry.grant)
     }
 
+    /// Drop every entry whose lifetime has run out, freeing the refresh token
+    /// it held.
+    ///
+    /// [`len`](Self::len) already hides expired entries, but hiding is not
+    /// dropping: an abandoned sign-in would otherwise keep its zeroizing token
+    /// in memory until the next [`hold`](Self::hold) prunes it. This takes the
+    /// lock once and samples the clock once, so a sweep never races a grant
+    /// that is still live when it starts.
+    pub fn sweep_expired(&self) {
+        let mut held = self.held.lock();
+        let now = Instant::now();
+        held.retain(|_, entry| entry.expires_at > now);
+    }
+
     /// How many unexpired grants are held.
     pub fn len(&self) -> usize {
         self.held
@@ -1043,6 +1057,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         assert!(grants.claim("at-1", &binding("corp", "alice")).is_none());
         assert_eq!(grants.len(), 0);
+    }
+
+    #[test]
+    fn sweeping_drops_expired_entries_without_a_claim() {
+        let grants = PendingGrants::default();
+        assert!(grants.hold("at-live", pending("alice", "rt-live"), MINUTE));
+        // An entry left behind by a sign-in whose certificate request never
+        // came. `len` already filters it out, so without a sweep it keeps its
+        // refresh token in memory until another sign-in happens to prune.
+        grants.held.lock().insert(
+            token_key("at-old"),
+            HeldGrant {
+                grant: pending("alice", "rt-old"),
+                expires_at: Instant::now(),
+            },
+        );
+        assert_eq!(grants.held.lock().len(), 2);
+        assert_eq!(grants.len(), 1);
+
+        grants.sweep_expired();
+
+        let held = grants.held.lock();
+        assert_eq!(held.len(), 1);
+        assert!(!held.contains_key(&token_key("at-old")));
+        assert!(held.contains_key(&token_key("at-live")));
+        drop(held);
+
+        // The live grant is untouched and still claimable.
+        let claimed = grants.claim("at-live", &binding("corp", "alice")).unwrap();
+        assert_eq!(claimed.refresh_token.as_str(), "rt-live");
     }
 
     #[test]
