@@ -215,9 +215,10 @@ fn repair_feedback_is_bounded_and_contains_no_untrusted_keys_or_values() {
     assert!(parse_prompt(&"x".repeat(MAX_RESPONSE_BYTES + 1)).is_err());
 }
 
-// The test opts a local mock endpoint into forcing. Production custom endpoints
-// retain their conservative capability default.
-struct WireProvider(zeroclaw_providers::anthropic::AnthropicModelProvider);
+struct WireProvider {
+    official: Box<dyn ModelProvider>,
+    loopback: zeroclaw_providers::anthropic::AnthropicModelProvider,
+}
 
 #[tokio::test]
 async fn repair_retains_source_through_the_default_history_adapter() {
@@ -295,7 +296,7 @@ async fn repair_retains_source_through_the_default_history_adapter() {
 
 impl zeroclaw_api::attribution::Attributable for WireProvider {
     fn role(&self) -> zeroclaw_api::attribution::Role {
-        self.0.role()
+        self.loopback.role()
     }
     fn alias(&self) -> &str {
         "mock-anthropic-extraction"
@@ -304,8 +305,9 @@ impl zeroclaw_api::attribution::Attributable for WireProvider {
 
 #[async_trait::async_trait]
 impl ModelProvider for WireProvider {
-    fn supports_forced_tool_choice(&self, _: &str) -> bool {
-        true
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        // Resolve capabilities as for the official endpoint while keeping I/O local.
+        self.official.supports_forced_tool_choice(model)
     }
     async fn chat_with_system(
         &self,
@@ -324,14 +326,13 @@ impl ModelProvider for WireProvider {
         policy: ToolRoundPolicy,
         budget: &GenerationAttemptBudget,
     ) -> anyhow::Result<ChatResponse> {
-        self.0
+        self.loopback
             .chat_with_attempt_budget(request, model, temperature, policy, budget)
             .await
     }
 }
 
-#[tokio::test]
-async fn native_extraction_reaches_anthropic_wire_with_derived_schema_and_forcing() {
+async fn anthropic_wire_fixture(reply: Value) -> (WireProvider, tokio::task::JoinHandle<Value>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -365,36 +366,50 @@ async fn native_extraction_reaches_anthropic_wire_with_derived_schema_and_forcin
         }
         let request: Value =
             serde_json::from_slice(&received[header_end..header_end + content_length]).unwrap();
-        let body = json!({"content":[{"type":"tool_use","id":"extract-1","name":TOOL_NAME,"input":{
-            "history_entry":"Wire summary", "memory_update":null, "kind":null, "facts":[], "trend":null
-        }}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":10}}).to_string();
+        let body = reply.to_string();
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         request
     });
-    let provider = WireProvider(
-        zeroclaw_providers::anthropic::AnthropicModelProvider::builder("wire")
+    let provider = WireProvider {
+        official: zeroclaw_providers::create_model_provider("anthropic", Some("test-key")).unwrap(),
+        loopback: zeroclaw_providers::anthropic::AnthropicModelProvider::builder("wire")
             .credential(Some("test-key"))
             .base_url(&format!("http://{address}"))
             .timeout_secs(5)
             .build(),
-    );
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        extract(
-            &provider,
-            "claude-sonnet-4-6",
-            None,
-            "Extract a memory summary.",
-            "User: greeting",
-        ),
-    )
+    };
+    (provider, server)
+}
+
+#[tokio::test]
+async fn native_extraction_reaches_anthropic_wire_with_derived_schema_and_forcing() {
+    let (provider, server) = anthropic_wire_fixture(json!({
+        "content": [{"type": "tool_use", "id": "extract-1", "name": TOOL_NAME, "input": {
+            "history_entry": "Wire summary", "memory_update": null, "kind": null,
+            "facts": [], "trend": null
+        }}],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 10, "output_tokens": 10}
+    }))
+    .await;
+    let (result, request) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            extract(
+                &provider,
+                "claude-sonnet-4-6",
+                None,
+                "Extract a memory summary.",
+                "User: greeting",
+            ),
+            server
+        )
+    })
     .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
+    .expect("extraction and wire capture completed");
+    let result = result.unwrap().unwrap();
     assert_eq!(result.history_entry, "Wire summary");
     assert!(result.memory_update.is_none());
-    let request = server.await.unwrap();
+    let request = request.unwrap();
     assert_eq!(request["tool_choice"]["type"], "any");
     assert_eq!(request["tools"].as_array().unwrap().len(), 1);
     assert_eq!(request["tools"][0]["name"], TOOL_NAME);
@@ -403,4 +418,63 @@ async fn native_extraction_reaches_anthropic_wire_with_derived_schema_and_forcin
         tool_schema(&contract().unwrap().schema)
     );
     assert!(request.get("thinking").is_none());
+}
+
+#[tokio::test]
+async fn sonnet_55_prompt_extraction_persists_daily_and_core_memory() {
+    use crate::consolidation::consolidate_turn;
+    use crate::sqlite::SqliteMemory;
+    use crate::traits::{Memory, MemoryCategory};
+    use zeroclaw_config::schema::MemoryConfig;
+
+    let (provider, server) = anthropic_wire_fixture(json!({
+        "content": [{"type": "text", "text": valid().to_string()}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 10}
+    }))
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    let memory = SqliteMemory::new("default", workspace.path()).unwrap();
+    let config = MemoryConfig::default();
+    let (outcome, request) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            consolidate_turn(
+                &provider,
+                "claude-sonnet-5-5",
+                None,
+                &memory,
+                &config,
+                "The project uses Rust.",
+                "I noted the language choice.",
+            ),
+            server
+        )
+    })
+    .await
+    .expect("consolidation and wire capture completed");
+
+    let request = request.unwrap();
+    assert_eq!(request["model"], "claude-sonnet-5-5");
+    assert!(request.get("tool_choice").is_none(), "{request}");
+    assert!(request.get("tools").is_none(), "{request}");
+    assert!(
+        request["system"]
+            .to_string()
+            .contains("or its flat JSON arguments alone"),
+        "{request}"
+    );
+    outcome.unwrap();
+
+    let daily = memory
+        .list(Some(&MemoryCategory::Daily), None)
+        .await
+        .unwrap();
+    let core = memory
+        .list(Some(&MemoryCategory::Core), None)
+        .await
+        .unwrap();
+    assert_eq!(daily.len(), 1);
+    assert_eq!(daily[0].content, "Discussed language choice.");
+    assert_eq!(core.len(), 1);
+    assert_eq!(core[0].content, "The project uses Rust.");
 }
