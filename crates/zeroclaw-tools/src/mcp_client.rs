@@ -428,8 +428,15 @@ impl McpServer {
                 config.name
             ))
         })?;
-        let tool_list: McpToolsListResult = serde_json::from_value(result)
+        let mut tool_list: McpToolsListResult = serde_json::from_value(result)
             .with_context(|| format!("failed to parse tools/list from `{}`", config.name))?;
+        for tool in &mut tool_list.tools {
+            if let Some(raw) = tool.description.as_deref() {
+                tool.description = Some(crate::mcp_context::sanitize_mcp_tool_description_text(
+                    Some(raw),
+                ));
+            }
+        }
 
         let tool_count = tool_list.tools.len();
 
