@@ -44,7 +44,7 @@ pub(crate) async fn gate_tool_approval(
         // back to auto-deny.
         let (decision, decided_by, unanswerable) = if mgr.is_non_interactive() {
             let attributed = if let Some(ch) = ctx.channel {
-                let arguments_summary = crate::approval::summarize_args(&request.arguments);
+                let arguments_summary = mgr.preview_args(&request.arguments);
                 let arguments_summary =
                     match (ctx.channel_name, ctx.agent_alias, ctx.parent_agent_alias) {
                         ("delegate", Some(target), Some(caller)) => {
