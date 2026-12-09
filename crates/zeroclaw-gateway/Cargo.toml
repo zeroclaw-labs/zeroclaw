@@ -17,6 +17,8 @@ zeroclaw-spawn.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-observability.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
@@ -127,12 +129,11 @@ channel-nostr = ["zeroclaw-channels/channel-nostr"]
 channel-wechat = ["zeroclaw-channels/channel-wechat"]
 channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web"]
-gateway-voice-duplex = []
 # Serves the Claude Code runner's progress hooks at `/hooks/claude-code`.
 tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
 # Enables OPTIONS /api/config* responses with the schemars-generated
 # JSON Schema body and the serde-side schemars derives transitively. Defaults
 # on; turning it off omits OPTIONS schema bodies (returns a small placeholder)
 # and saves a bit of build time. Mirrors zeroclaw-config's `schema-export`.
-schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "dep:schemars"]
+schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "zeroclaw-observability/schema-export", "dep:schemars"]
 embedded-web = ["dep:include_dir"]
