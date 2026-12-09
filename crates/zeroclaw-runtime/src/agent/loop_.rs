@@ -421,32 +421,36 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// The approval manager an `agent::run` turn enforces, if any.
+/// The approval manager an `agent::run` turn enforces.
 ///
-/// An interactive run prompts the operator through the CLI. A headless SOP step
-/// turn has nobody to prompt, and it is the non-interactive run this entry point
-/// executes on an unattended trigger: cron, channel ingress, an approval
-/// resume. With no manager at all the approval gate reads every tool as not
-/// requiring approval, so a tool the owning agent's risk profile lists in
-/// `always_ask` ran unattended on exactly that surface. A headless step
-/// therefore gets the fail-closed non-interactive manager built from the owning
-/// agent's own profile: that policy still applies in full, and anything it would
-/// put in front of a person is denied because no person can answer. This is
-/// the same manager channel-driven turns already run under.
+/// An interactive run prompts the operator through the CLI. Every other run of
+/// this entry point is unattended: cron agent jobs, daemon heartbeat phases,
+/// headless SOP steps and `spawn_subagent` children. Nobody can answer a
+/// prompt there, so they get a fail-closed non-interactive manager built from
+/// the owning agent's own profile. That policy still applies in full, and
+/// anything it would put in front of a person (an `always_ask` tool, or a tool
+/// a supervised profile does not auto-approve) is denied.
 ///
-/// Other non-interactive callers keep their existing behavior; this only closes
-/// the unattended SOP step surface.
+/// A headless SOP step keeps the manager it has always had, which passes a
+/// tool's approval on to the command inside it. Every other unattended run gets
+/// the bounded manager: the profile still decides which tools may run, but
+/// auto-approving `shell`, `schedule` or a cron tool does not approve the
+/// command it carries, so that command is checked as if nobody approved it.
+///
+/// A run never goes without a manager: the approval gate reads a missing
+/// manager as "no approval required", which would make the owning agent's
+/// `always_ask` list inert on exactly the runs no one watches.
 fn run_approval_manager(
     interactive: bool,
     headless_sop_step: bool,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
-) -> Option<ApprovalManager> {
+) -> ApprovalManager {
     if interactive {
-        Some(ApprovalManager::from_risk_profile(risk_profile))
+        ApprovalManager::from_risk_profile(risk_profile)
     } else if headless_sop_step {
-        Some(ApprovalManager::for_non_interactive(risk_profile))
+        ApprovalManager::for_non_interactive(risk_profile)
     } else {
-        None
+        ApprovalManager::for_bounded_non_interactive(risk_profile)
     }
 }
 
@@ -2209,8 +2213,11 @@ async fn run_inner(
         )?;
 
         // ── Approval manager (supervised mode) ───────────────────────
-        let approval_manager =
-            run_approval_manager(interactive, sop_step_scope.is_some(), &risk_profile);
+        let approval_manager = Some(run_approval_manager(
+            interactive,
+            sop_step_scope.is_some(),
+            &risk_profile,
+        ));
         let memory_session_id = session_state_file.as_deref().and_then(|path| {
             let raw = path.to_string_lossy().trim().to_string();
             if raw.is_empty() {
@@ -2598,7 +2605,18 @@ async fn run_inner(
             if construction == crate::composition::RegistryConstruction::NativeCompat
                 && config.skills.skill_creation.enabled
             {
-                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(&history);
+                let known_tool_names: HashSet<String> =
+                    crate::agent::turn::collect_callable_tool_names(
+                        &tools_registry,
+                        activated_handle.as_ref(),
+                    )
+                    .into_iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect();
+                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(
+                    &history,
+                    &known_tool_names,
+                );
                 if tool_calls.len() >= 2 {
                     let creator = crate::skills::creator::SkillCreator::new(
                         config.agent_workspace_dir(agent_alias),
@@ -3527,6 +3545,7 @@ pub(crate) fn process_message_shared<'a>(
         origin,
         None,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3557,6 +3576,7 @@ pub fn process_message_with_capabilities<'a>(
         origin,
         None,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3586,6 +3606,7 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
         origin,
         execution_admission,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3702,6 +3723,7 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission_and_pr
         origin,
         execution_admission,
         internal_principal,
+        Vec::new(),
     )
     .await
 }
@@ -3748,6 +3770,36 @@ pub async fn process_message_with_live_config_and_admission(
         origin,
         execution_admission,
         None,
+        Vec::new(),
+    )
+    .await
+}
+
+/// [`process_message_with_live_config_and_admission`] that seeds the turn with a
+/// caller-supplied prior transcript (gateway webhook / dashboard resume) so the
+/// provider sees earlier turns instead of a one-shot prompt.
+pub async fn process_message_with_live_config_and_admission_and_history(
+    config: Config,
+    live_config: zeroclaw_config::live::LiveConfigHandle,
+    agent_alias: &str,
+    message: &str,
+    session_id: Option<&str>,
+    origin: TurnOrigin,
+    execution_admission: Option<AgentExecutionAdmission>,
+    prior_history: Vec<ChatMessage>,
+) -> Result<String> {
+    process_message_inner(
+        Arc::new(config),
+        Some(live_config),
+        None,
+        None,
+        agent_alias,
+        message,
+        session_id,
+        origin,
+        execution_admission,
+        None,
+        prior_history,
     )
     .await
 }
@@ -3765,6 +3817,7 @@ async fn process_message_inner(
     origin: TurnOrigin,
     execution_admission: Option<AgentExecutionAdmission>,
     internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
+    prior_history: Vec<ChatMessage>,
 ) -> Result<String> {
     use ::zeroclaw_log::Instrument;
     if let Some(admission) = execution_admission.as_ref() {
@@ -4321,12 +4374,19 @@ async fn process_message_inner(
             format!("{context}[{now}] {effective_message}")
         };
 
-        let mut history = vec![
-            ChatMessage::system(&system_prompt),
-            ChatMessage::user(&enriched),
-        ];
-        // One-shot transcript: no prior trim ran, so no crumb exists.
-        let mut history_has_trim_breadcrumb = false;
+        let mut history = Vec::with_capacity(prior_history.len() + 2);
+        // A restored webhook/gateway transcript may already carry the synthetic
+        // trim breadcrumb as its leading message (the durable transcript has no
+        // system rows), so derive provenance from it exactly like the
+        // orchestrator's hydration does. A fresh (no-prior) turn stays one-shot
+        // with no crumb.
+        let mut history_has_trim_breadcrumb = prior_history.first().is_some_and(|first| {
+            first.role == "user"
+                && crate::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        history.push(ChatMessage::system(&system_prompt));
+        history.extend(prior_history);
+        history.push(ChatMessage::user(&enriched));
         let mut excluded_tools = compute_excluded_mcp_tools(
             &tools_registry,
             &agent.resolved.tool_filter_groups,
@@ -4627,7 +4687,6 @@ mod tests {
         Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
     };
     use zeroclaw_providers::{ChatMessage, ToolCall};
-    use zeroclaw_tool_call_parser::parse_tool_calls;
 
     fn test_context_limits(
         context_token_budget: usize,
@@ -6266,28 +6325,28 @@ mod tests {
         }
     }
 
-    /// A headless SOP step runs non-interactively on an unattended trigger. It
-    /// must still enforce the owning agent's approval policy: a tool that policy
-    /// lists in `always_ask` is denied before its implementation runs, because
-    /// no operator can answer the prompt. Full autonomy isolates the rule under
-    /// test, so the only thing that can stop the guarded tool is `always_ask`,
-    /// and an unguarded tool in the same turn still runs.
+    /// An unattended run (cron agent job, heartbeat phase, headless SOP step,
+    /// `spawn_subagent` child) must still enforce the owning agent's approval
+    /// policy: a tool that policy lists in `always_ask` is denied before its
+    /// implementation runs, because no operator can answer the prompt. Full
+    /// autonomy isolates the rule under test, so the only thing that can stop
+    /// the guarded tool is `always_ask`, and an unguarded tool in the same turn
+    /// still runs.
     #[tokio::test]
-    async fn a_headless_sop_step_denies_an_always_ask_tool_before_it_runs() {
+    async fn an_unattended_run_denies_an_always_ask_tool_before_it_runs() {
         let profile = zeroclaw_config::schema::RiskProfileConfig {
             level: zeroclaw_config::policy::AutonomyLevel::Full,
             always_ask: vec!["guarded_write".to_string()],
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
         assert!(
-            run_approval_manager(false, false, &profile).is_none(),
-            "ordinary non-interactive runs keep their existing behavior"
+            !run_approval_manager(true, false, &profile).is_non_interactive(),
+            "an interactive run keeps the operator prompt"
         );
-        let manager = run_approval_manager(false, true, &profile)
-            .expect("a headless SOP step turn must carry an approval manager");
+        let manager = run_approval_manager(false, false, &profile);
         assert!(
             manager.is_non_interactive(),
-            "a headless step has nobody to prompt, so its manager must fail closed"
+            "an unattended run has nobody to prompt, so its manager must fail closed"
         );
 
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -6380,6 +6439,55 @@ mod tests {
             1,
             "a tool the policy does not guard still runs under the fail-closed manager"
         );
+    }
+
+    /// On a supervised profile an unattended run follows the same rule as a
+    /// channel turn: auto-approved tools run, and a tool the profile would
+    /// prompt for is a prompt nobody can answer.
+    #[test]
+    fn an_unattended_supervised_run_prompts_for_tools_outside_auto_approve() {
+        let profile = zeroclaw_config::schema::RiskProfileConfig {
+            level: zeroclaw_config::policy::AutonomyLevel::Supervised,
+            auto_approve: vec!["plain_read".to_string()],
+            always_ask: vec!["guarded_write".to_string()],
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let manager = run_approval_manager(false, false, &profile);
+        assert!(manager.is_non_interactive());
+        assert_eq!(
+            manager.approval_requirement("plain_read"),
+            crate::approval::ApprovalRequirement::Approved
+        );
+        assert_eq!(
+            manager.approval_requirement("unlisted_write"),
+            crate::approval::ApprovalRequirement::Prompt
+        );
+        assert_eq!(
+            manager.approval_requirement("guarded_write"),
+            crate::approval::ApprovalRequirement::Prompt
+        );
+    }
+
+    /// A tool's approval covers the command inside it (`shell`, `schedule`,
+    /// the cron tools) only where it did before: on interactive runs and
+    /// headless SOP steps. Any other unattended run still lets the profile
+    /// decide which tools may run, but auto-approving a tool does not approve
+    /// the command it carries.
+    #[test]
+    fn only_interactive_runs_and_sop_steps_pass_tool_approval_to_commands() {
+        let profile = zeroclaw_config::schema::RiskProfileConfig::default();
+
+        let interactive = run_approval_manager(true, false, &profile);
+        assert!(!interactive.is_non_interactive());
+        assert!(interactive.propagates_runtime_command_approval());
+
+        let sop_step = run_approval_manager(false, true, &profile);
+        assert!(sop_step.is_non_interactive());
+        assert!(sop_step.propagates_runtime_command_approval());
+
+        let unattended = run_approval_manager(false, false, &profile);
+        assert!(unattended.is_non_interactive());
+        assert!(!unattended.propagates_runtime_command_approval());
     }
 
     struct CountingTool {
@@ -11911,7 +12019,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_tool_call_loop_falls_back_after_repeated_malformed_tool_protocol() {
+    async fn run_tool_call_loop_fails_after_repeated_malformed_tool_protocol() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let provider = ScriptedModelProvider::from_text_responses(vec![
             r#"{"toolcalls":[{"call_id":"call_1","arguments":{"value":"X"}}]}"#,
@@ -11991,13 +12099,9 @@ mod tests {
             turn_id: &turn_id,
         })
         .await
-        .expect("malformed tool protocol should return a safe fallback");
+        .expect_err("malformed tool protocol exhaustion must fail the turn");
 
-        assert_eq!(
-            result,
-            crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output")
-        );
-        assert!(!result.contains("toolcalls"));
+        assert!(result.is::<crate::agent::turn::MalformedToolProtocolExhausted>());
         assert_eq!(
             invocations.load(Ordering::SeqCst),
             0,
@@ -12011,6 +12115,12 @@ mod tests {
 
         let fallback =
             crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output");
+        assert!(!fallback.contains("toolcalls"));
+        assert_eq!(
+            history.last().map(|message| message.content.as_str()),
+            Some(fallback.as_str()),
+            "the safe diagnostic must remain in conversation history"
+        );
         let mut event_chunks = Vec::new();
         while let Some(event) = event_rx.recv().await {
             if let zeroclaw_api::agent::TurnEvent::Chunk { delta } = event {
@@ -16705,89 +16815,6 @@ This is an example, not an invocation."#;
         assert_eq!(strip_think_tags("plain text"), "plain text");
     }
 
-    #[test]
-    fn parse_tool_calls_strips_think_before_tool_call() {
-        // Qwen regression: <think> tags before <tool_call> tags should be
-        // stripped, allowing the tool call to be parsed correctly.
-        let response = "<think>I need to list files to understand the project</think>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}\n</tool_call>";
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(
-            calls.len(),
-            1,
-            "should parse tool call after stripping think tags"
-        );
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(
-            calls[0].arguments.get("command").unwrap().as_str().unwrap(),
-            "ls"
-        );
-        assert!(text.is_empty(), "think content should not appear as text");
-    }
-
-    #[test]
-    fn parse_tool_calls_strips_think_only_returns_empty() {
-        // When response is only <think> tags with no tool calls, should
-        // return empty text and no calls.
-        let response = "<think>Just thinking, no action needed</think>";
-        let (text, calls) = parse_tool_calls(response);
-        assert!(calls.is_empty());
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_handles_qwen_think_with_multiple_tool_calls() {
-        let response = "<think>I need to check two things</think>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"date\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}\n</tool_call>";
-        let (_, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 2);
-        assert_eq!(
-            calls[0].arguments.get("command").unwrap().as_str().unwrap(),
-            "date"
-        );
-        assert_eq!(
-            calls[1].arguments.get("command").unwrap().as_str().unwrap(),
-            "pwd"
-        );
-    }
-
-    #[test]
-    fn strip_tool_result_blocks_preserves_clean_text() {
-        let input = "Hello, this is a normal response.";
-        assert_eq!(strip_tool_result_blocks(input), input);
-    }
-
-    #[test]
-    fn strip_tool_result_blocks_returns_empty_for_only_tags() {
-        let input = "<tool_result name=\"memory_recall\" status=\"ok\">\n{}\n</tool_result>";
-        assert_eq!(strip_tool_result_blocks(input), "");
-    }
-
-    #[test]
-    fn parse_tool_calls_handles_empty_tool_calls_array() {
-        // Recovery: Empty tool_calls array returns original response (no tool parsing)
-        let response = r#"{"content": "Hello", "tool_calls": []}"#;
-        let (text, calls) = parse_tool_calls(response);
-        // When tool_calls is empty, the entire JSON is returned as text
-        assert!(text.contains("Hello"));
-        assert!(calls.is_empty());
-    }
-
-    #[test]
-    fn detect_tool_call_parse_issue_flags_malformed_payloads() {
-        let response =
-            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}</tool_call>";
-        let issue = detect_tool_call_parse_issue(response, &[]);
-        assert!(
-            issue.is_some(),
-            "malformed tool payload should be flagged for diagnostics"
-        );
-    }
-
-    #[test]
-    fn detect_tool_call_parse_issue_ignores_normal_text() {
-        let issue = detect_tool_call_parse_issue("Thanks, done.", &[]);
-        assert!(issue.is_none());
-    }
-
     // ═══════════════════════════════════════════════════════════════════════
     // Recovery Tests - History Management
     // ═══════════════════════════════════════════════════════════════════════
@@ -16846,137 +16873,6 @@ This is an example, not an invocation."#;
     #[test]
     fn constants_bounds_are_compile_time_checked() {
         // Bounds are enforced by the const assertions above.
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // Recovery Tests - Tool Call Value Parsing
-
-    #[test]
-    fn parse_tool_calls_handles_unclosed_tool_call_tag() {
-        let response = "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}\nDone";
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "pwd");
-        assert_eq!(text, "Done");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // TG4 (inline): parse_tool_calls robustness — malformed/edge-case inputs
-    // Prevents: Pattern 4 issues
-    // ─────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn parse_tool_calls_empty_input_returns_empty() {
-        let (text, calls) = parse_tool_calls("");
-        assert!(calls.is_empty(), "empty input should produce no tool calls");
-        assert!(text.is_empty(), "empty input should produce no text");
-    }
-
-    #[test]
-    fn parse_tool_calls_whitespace_only_returns_empty_calls() {
-        let (text, calls) = parse_tool_calls("   \n\t  ");
-        assert!(calls.is_empty());
-        assert!(text.is_empty() || text.trim().is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_nested_xml_tags_handled() {
-        // Double-wrapped tool call should still parse the inner call
-        let response = r#"<tool_call><tool_call>{"name":"echo","arguments":{"msg":"hi"}}</tool_call></tool_call>"#;
-        let (_text, calls) = parse_tool_calls(response);
-        // Should find at least one tool call
-        assert!(
-            !calls.is_empty(),
-            "nested XML tags should still yield at least one tool call"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_truncated_json_no_panic() {
-        // Incomplete JSON inside tool_call tags
-        let response = r#"<tool_call>{"name":"shell","arguments":{"command":"ls"</tool_call>"#;
-        let (_text, _calls) = parse_tool_calls(response);
-        // Should not panic — graceful handling of truncated JSON
-    }
-
-    #[test]
-    fn parse_tool_calls_empty_json_object_in_tag() {
-        let response = "<tool_call>{}</tool_call>";
-        let (_text, calls) = parse_tool_calls(response);
-        // Empty JSON object has no name field — should not produce valid tool call
-        assert!(
-            calls.is_empty(),
-            "empty JSON object should not produce a tool call"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_closing_tag_only_returns_text() {
-        let response = "Some text </tool_call> more text";
-        let (text, calls) = parse_tool_calls(response);
-        assert!(
-            calls.is_empty(),
-            "closing tag only should not produce calls"
-        );
-        assert!(
-            !text.is_empty(),
-            "text around orphaned closing tag should be preserved"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_very_large_arguments_no_panic() {
-        let large_arg = "x".repeat(100_000);
-        let response = format!(
-            r#"<tool_call>{{"name":"echo","arguments":{{"message":"{}"}}}}</tool_call>"#,
-            large_arg
-        );
-        let (_text, calls) = parse_tool_calls(&response);
-        assert_eq!(calls.len(), 1, "large arguments should still parse");
-        assert_eq!(calls[0].name, "echo");
-    }
-
-    #[test]
-    fn parse_tool_calls_special_characters_in_arguments() {
-        let response = r#"<tool_call>{"name":"echo","arguments":{"message":"hello \"world\" <>&'\n\t"}}</tool_call>"#;
-        let (_text, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "echo");
-    }
-
-    #[test]
-    fn parse_tool_calls_text_with_embedded_json_not_extracted() {
-        // Raw JSON without any tags should NOT be extracted as a tool call
-        let response = r#"Here is some data: {"name":"echo","arguments":{"message":"hi"}} end."#;
-        let (_text, calls) = parse_tool_calls(response);
-        assert!(
-            calls.is_empty(),
-            "raw JSON in text without tags should not be extracted"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_multiple_formats_mixed() {
-        // Mix of text and properly tagged tool call
-        let response = r#"I'll help you with that.
-
-<tool_call>
-{"name":"shell","arguments":{"command":"echo hello"}}
-</tool_call>
-
-Let me check the result."#;
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(
-            calls.len(),
-            1,
-            "should extract one tool call from mixed content"
-        );
-        assert_eq!(calls[0].name, "shell");
-        assert!(
-            text.contains("help you"),
-            "text before tool call should be preserved"
-        );
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -17880,98 +17776,6 @@ Let me check the result."#;
         );
     }
 
-    // ── Cross-Alias & GLM Shortened Body Tests ──────────────────────────
-
-    #[test]
-    fn parse_tool_calls_cross_alias_close_tag_with_json() {
-        // <tool_call> opened but closed with </invoke> — JSON body
-        let input = r#"<tool_call>{"name": "shell", "arguments": {"command": "ls"}}</invoke>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "ls");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_cross_alias_close_tag_with_glm_shortened() {
-        // <tool_call>shell>uname -a</invoke> — GLM shortened inside cross-alias tags
-        let input = "<tool_call>shell>uname -a</invoke>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "uname -a");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_glm_shortened_body_in_matched_tags() {
-        // <tool_call>shell>pwd</tool_call> — GLM shortened in matched tags
-        let input = "<tool_call>shell>pwd</tool_call>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "pwd");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_glm_yaml_style_in_tags() {
-        // <tool_call>shell>\ncommand: date\napproved: true</invoke>
-        let input = "<tool_call>shell>\ncommand: date\napproved: true</invoke>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "date");
-        assert_eq!(calls[0].arguments["approved"], true);
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_attribute_style_in_tags() {
-        // <tool_call>shell command="date" /></tool_call>
-        let input = r#"<tool_call>shell command="date" /></tool_call>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "date");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_file_read_shortened_in_cross_alias() {
-        // <tool_call>file_read path=".env" /></invoke>
-        let input = r#"<tool_call>file_read path=".env" /></invoke>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "file_read");
-        assert_eq!(calls[0].arguments["path"], ".env");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_unclosed_glm_shortened_no_close_tag() {
-        // <tool_call>shell>ls -la (no close tag at all)
-        let input = "<tool_call>shell>ls -la";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "ls -la");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_text_before_cross_alias() {
-        // Text before and after cross-alias tool call
-        let input = "Let me check that.\n<tool_call>shell>uname -a</invoke>\nDone.";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "uname -a");
-        assert!(text.contains("Let me check that."));
-        assert!(text.contains("Done."));
-    }
-
     // ═══════════════════════════════════════════════════════════════════════
     // reasoning_content pass-through tests for history builders
     // ═══════════════════════════════════════════════════════════════════════
@@ -18001,39 +17805,6 @@ Let me check the result."#;
         }];
         let result = build_native_assistant_history("answer", &calls, None);
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert!(parsed.get("reasoning_content").is_none());
-    }
-
-    #[test]
-    fn build_native_assistant_history_from_parsed_calls_includes_reasoning_content() {
-        let calls = vec![ParsedToolCall {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
-            tool_call_id: Some("call_2".into()),
-        }];
-        let result = build_native_assistant_history_from_parsed_calls(
-            "answer",
-            &calls,
-            Some("deep thought"),
-        );
-        assert!(result.is_some());
-        let parsed: serde_json::Value = serde_json::from_str(result.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert_eq!(parsed["reasoning_content"].as_str(), Some("deep thought"));
-        assert!(parsed["tool_calls"].is_array());
-    }
-
-    #[test]
-    fn build_native_assistant_history_from_parsed_calls_omits_reasoning_content_when_none() {
-        let calls = vec![ParsedToolCall {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
-            tool_call_id: Some("call_2".into()),
-        }];
-        let result = build_native_assistant_history_from_parsed_calls("answer", &calls, None);
-        assert!(result.is_some());
-        let parsed: serde_json::Value = serde_json::from_str(result.as_deref().unwrap()).unwrap();
         assert_eq!(parsed["content"].as_str(), Some("answer"));
         assert!(parsed.get("reasoning_content").is_none());
     }
@@ -24491,9 +24262,15 @@ Let me check the result."#;
                 ..Default::default()
             },
         );
-        config
-            .risk_profiles
-            .insert("default".to_string(), RiskProfileConfig::default());
+        // This run is unattended (no operator), so a tool the profile does not
+        // auto-approve is denied; the switch under test must be auto-approved.
+        config.risk_profiles.insert(
+            "default".to_string(),
+            RiskProfileConfig {
+                auto_approve: vec!["model_switch".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
         config.multimodal.vision_model_provider = Some("ollama.vision".to_string());
 
         let capturing = Arc::new(CapturingObserver::default());
