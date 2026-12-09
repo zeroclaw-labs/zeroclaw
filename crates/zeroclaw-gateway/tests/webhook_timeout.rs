@@ -155,7 +155,6 @@ impl Fixture {
                 None,
                 None,
                 None,
-                None,
                 sop_engine,
                 sop_audit,
                 None,

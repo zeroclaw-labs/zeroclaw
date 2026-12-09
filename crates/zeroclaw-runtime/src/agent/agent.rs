@@ -2567,7 +2567,6 @@ impl Agent {
             None,
             None,
             None,
-            None,
             CapabilityBinding::ConfigBacked,
         )
         .await
@@ -2582,7 +2581,6 @@ impl Agent {
         acp_delivery: bool,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
     ) -> Result<Self> {
         Self::from_config_with_session_cwd_and_mcp_backchannel_with_capability(
             config,
@@ -2593,7 +2591,6 @@ impl Agent {
             acp_delivery,
             sop_engine,
             sop_audit,
-            canvas_store,
             None,
         )
         .await
@@ -2608,7 +2605,6 @@ impl Agent {
         acp_delivery: bool,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Result<Self> {
         Self::from_config_with_session_cwd_and_mcp_approval_mode(
@@ -2622,7 +2618,6 @@ impl Agent {
             None,
             sop_engine,
             sop_audit,
-            canvas_store,
             None,
             None,
             None,
@@ -2642,7 +2637,6 @@ impl Agent {
         acp_delivery: bool,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
     ) -> Result<Self> {
         Self::from_config_with_session_cwd_and_mcp_approval_mode(
@@ -2656,7 +2650,6 @@ impl Agent {
             None,
             sop_engine,
             sop_audit,
-            canvas_store,
             Some(acp_session_store),
             None,
             None,
@@ -2679,7 +2672,6 @@ impl Agent {
         acp_delivery: bool,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
     ) -> Result<Self> {
         Self::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
             live_config,
@@ -2690,7 +2682,6 @@ impl Agent {
             acp_delivery,
             sop_engine,
             sop_audit,
-            canvas_store,
             None,
         )
         .await
@@ -2705,7 +2696,6 @@ impl Agent {
         acp_delivery: bool,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Result<Self> {
         let config = live_config.read().clone();
@@ -2720,7 +2710,6 @@ impl Agent {
             None,
             sop_engine,
             sop_audit,
-            canvas_store,
             None,
             Some(live_config),
             None,
@@ -2742,7 +2731,6 @@ impl Agent {
         acp_delivery: bool,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
     ) -> Result<Self> {
         Self::from_pinned_live_config_with_session_cwd_and_mcp_backchannel(
             live_config,
@@ -2753,7 +2741,6 @@ impl Agent {
             acp_delivery,
             sop_engine,
             sop_audit,
-            canvas_store,
         )
         .await
     }
@@ -2767,7 +2754,6 @@ impl Agent {
         acp_delivery: bool,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
     ) -> Result<Self> {
         Self::from_live_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions_with_capability(
@@ -2779,7 +2765,6 @@ impl Agent {
             acp_delivery,
             sop_engine,
             sop_audit,
-            canvas_store,
             acp_session_store,
             None,
         )
@@ -2796,7 +2781,6 @@ impl Agent {
         acp_delivery: bool,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Result<Self> {
@@ -2812,7 +2796,6 @@ impl Agent {
             None,
             sop_engine,
             sop_audit,
-            canvas_store,
             Some(acp_session_store),
             Some(live_config),
             None,
@@ -2874,7 +2857,6 @@ impl Agent {
             tui_env,
             sop_engine,
             sop_audit,
-            None,
             None,
             None,
             None,
@@ -3063,7 +3045,6 @@ impl Agent {
         capabilities: &crate::composition::RuntimeCapabilities,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas: Option<tools::CanvasStore>,
         store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
         execution: Option<AgentExecutionCapability>,
@@ -3082,7 +3063,6 @@ impl Agent {
             None,
             sop_engine,
             sop_audit,
-            canvas,
             store,
             live_config,
             None,
@@ -3118,7 +3098,6 @@ impl Agent {
             false,
             false,
             false,
-            None,
             None,
             None,
             None,
@@ -3238,7 +3217,6 @@ impl Agent {
                 tui_env,
                 sop_engine,
                 sop_audit,
-                None,
                 acp_session_store,
                 Some(live_config.clone()),
                 Some(live_config),
@@ -3269,7 +3247,6 @@ impl Agent {
         tui_env: Option<std::collections::HashMap<String, String>>,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
         live_model_config: Option<zeroclaw_config::live::LiveConfigHandle>,
@@ -3309,7 +3286,6 @@ impl Agent {
             tui_env,
             sop_engine,
             sop_audit,
-            canvas_store,
             acp_session_store,
             live_config,
             live_model_config,
@@ -3334,7 +3310,6 @@ impl Agent {
         tui_env: Option<std::collections::HashMap<String, String>>,
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
         live_model_config: Option<zeroclaw_config::live::LiveConfigHandle>,
@@ -3464,7 +3439,6 @@ impl Agent {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &security.workspace_dir,
-                canvas_store,
                 is_subagent_caller: false,
                 forwarded_environment: tui_env.clone(),
                 sop_engine,
@@ -6910,7 +6884,6 @@ mod tests {
             &config.agents,
             None,
             &config,
-            None,
             false,
             None,
             None,
@@ -7236,7 +7209,6 @@ mod tests {
             &config.agents,
             None,
             &config,
-            None,
             false,
             None,
             None,
@@ -7427,7 +7399,6 @@ mod tests {
             &HashMap::new(),
             None,
             config,
-            None,
             false,
             None,
         )
@@ -7941,7 +7912,6 @@ mod tests {
             &HashMap::new(),
             None,
             &config,
-            None,
             false,
             None,
             Some(Arc::clone(&engine)),
@@ -13887,7 +13857,6 @@ mod tests {
             true,
             None,
             None,
-            None,
             Arc::clone(&store),
         )
         .await
@@ -13901,7 +13870,6 @@ mod tests {
             false,
             true,
             true,
-            None,
             None,
             None,
             Arc::clone(&store),
@@ -21856,7 +21824,6 @@ model_provider = "custom.only"
             false,
             None,
             None,
-            None,
         )
         .await
         .expect("direct Agent construction");
@@ -21915,7 +21882,6 @@ model_provider = "custom.only"
             false,
             true,
             false,
-            None,
             None,
             None,
         )

@@ -512,7 +512,6 @@ mod tests {
             &c.agents,
             None,
             &c,
-            None,
             false,
             None,
         )

@@ -98,7 +98,6 @@ impl Gateway {
                 None,
                 None,
                 None,
-                None,
                 supervision,
             )
         ));

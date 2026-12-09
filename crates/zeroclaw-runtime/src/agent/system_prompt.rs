@@ -1379,7 +1379,7 @@ mod tests {
         // and the runtime-owned timestamp orientation must survive it rather
         // than being chopped off in the truncatable tail. Register enough
         // tools and pick a budget small enough to force the truncation path.
-        let tools: [(&str, &str); 12] = [
+        let tools: [(&str, &str); 11] = [
             (
                 "shell",
                 "Run a shell command with a long description to add bulk",
@@ -1417,10 +1417,6 @@ mod tests {
             (
                 "memory_recall",
                 "Recall memory with a long description to add bulk",
-            ),
-            (
-                "canvas",
-                "Render to a canvas with a long description to add bulk",
             ),
         ];
 

@@ -484,7 +484,6 @@ mod tests {
             &config.agents,
             None,
             config,
-            None,
             false,
             None,
             None,

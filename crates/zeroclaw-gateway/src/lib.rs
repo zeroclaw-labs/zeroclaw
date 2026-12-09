@@ -33,7 +33,6 @@ pub mod api_webauthn;
 ))]
 pub mod api_webhook;
 pub mod auth_rate_limit;
-pub mod canvas;
 mod chat_core;
 pub mod core_rpc;
 pub mod dashboard_core;
@@ -177,7 +176,6 @@ use zeroclaw_runtime::security::pairing::{
     gateway_admin_token_path, is_public_bind,
 };
 use zeroclaw_runtime::tools;
-use zeroclaw_runtime::tools::CanvasStore;
 use zeroclaw_runtime::tools::scoped;
 
 /// Maximum request body size (64KB) — prevents memory exhaustion
@@ -822,8 +820,6 @@ pub struct AppState {
     pub session_queue: Arc<session_queue::SessionActorQueue>,
     /// Device registry for paired device management
     pub device_registry: Option<Arc<api_pairing::DeviceRegistry>>,
-    /// Shared canvas store for Live Canvas (A2UI) system
-    pub canvas_store: CanvasStore,
     /// WebAuthn state for hardware key authentication (optional, requires `webauthn` feature)
     #[cfg(feature = "webauthn")]
     pub webauthn: Option<Arc<api_webauthn::WebAuthnState>>,
@@ -1350,7 +1346,6 @@ pub async fn run_gateway(
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     // TUI session registry from the daemon for the /api/tuis endpoint.
     tui_registry: Option<Arc<zeroclaw_runtime::rpc::tui_identity::TuiRegistry>>,
-    canvas_store: Option<CanvasStore>,
     // Shared SOP engine from the daemon. `None` when standalone — sessions build their own.
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
@@ -1371,7 +1366,6 @@ pub async fn run_gateway(
         external_event_bus,
         reload_controls,
         tui_registry,
-        canvas_store,
         sop_engine,
         sop_audit,
         daemon_authority,
@@ -1392,7 +1386,6 @@ pub async fn run_gateway_with_authority(
     external_event_bus: Option<zeroclaw_runtime::observability::EventBus>,
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     tui_registry: Option<Arc<zeroclaw_runtime::rpc::tui_identity::TuiRegistry>>,
-    canvas_store: Option<CanvasStore>,
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     daemon_authority: Option<zeroclaw_runtime::daemon::DaemonInboundAuthority>,
@@ -1407,7 +1400,6 @@ pub async fn run_gateway_with_authority(
         external_event_bus,
         reload_controls,
         tui_registry,
-        canvas_store,
         sop_engine,
         sop_audit,
         daemon_authority,
@@ -1432,7 +1424,6 @@ pub async fn run_gateway_with_plugin_webhooks(
     external_event_bus: Option<zeroclaw_runtime::observability::EventBus>,
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     tui_registry: Option<Arc<zeroclaw_runtime::rpc::tui_identity::TuiRegistry>>,
-    canvas_store: Option<CanvasStore>,
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     // The daemon generation's one inbound-auth state, shared with the RPC
@@ -1713,7 +1704,6 @@ pub async fn run_gateway_with_plugin_webhooks(
         config.memory.clone(),
         config.data_dir.clone(),
     ));
-    let canvas_store = canvas_store.unwrap_or_default();
     let agent_alias_opt = default_agent_alias(&config);
 
     let (composio_key, composio_entity_id) = if config.composio.enabled {
@@ -1764,7 +1754,6 @@ pub async fn run_gateway_with_plugin_webhooks(
                     .model_provider_for_agent(agent_alias)
                     .and_then(|e| e.api_key.as_deref()),
                 &config,
-                Some(canvas_store.clone()),
                 false,
                 None,
                 sop_engine.clone(),
@@ -1915,7 +1904,6 @@ pub async fn run_gateway_with_plugin_webhooks(
                 .model_provider_for_agent(&alias)
                 .and_then(|e| e.api_key.as_deref()),
             &config,
-            Some(canvas_store.clone()),
             false,
             None,
             sop_engine.clone(),
@@ -2606,7 +2594,6 @@ pub async fn run_gateway_with_plugin_webhooks(
         device_registry,
         path_prefix: path_prefix.unwrap_or("").to_string(),
         web_dist_dir,
-        canvas_store,
         cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         tui_registry,
@@ -2865,18 +2852,6 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route(
             "/api/devices/{id}/token/rotate",
             post(api_pairing::rotate_token).layer(no_relayed_pairing),
-        )
-        // ── Live Canvas (A2UI) routes ──
-        .route("/api/canvas", get(canvas::handle_canvas_list))
-        .route(
-            "/api/canvas/{id}",
-            get(canvas::handle_canvas_get)
-                .post(canvas::handle_canvas_post)
-                .delete(canvas::handle_canvas_clear),
-        )
-        .route(
-            "/api/canvas/{id}/history",
-            get(canvas::handle_canvas_history),
         );
 
     #[cfg(feature = "plugins-wasm")]
@@ -2931,8 +2906,6 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/ws/chat", get(ws::handle_ws_chat))
         // ── WebSocket SOP runs feed ──
         .route("/ws/sops/runs", get(ws_sop_runs::handle_ws_sop_runs))
-        // ── WebSocket canvas updates ──
-        .route("/ws/canvas/{id}", get(canvas::handle_ws_canvas))
         // ── WebSocket node discovery ──
         .route("/ws/nodes", get(nodes::handle_ws_nodes))
         // ── Static assets (web dashboard) ──
@@ -4979,7 +4952,6 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             false,
             state.sop_engine.clone(),
             state.sop_audit.clone(),
-            Some(state.canvas_store.clone()),
             Some(execution_capability),
         )
         .await?;
@@ -6709,7 +6681,6 @@ mod tests {
                 8, 30, 600,
             )),
             device_registry: registry,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -7771,7 +7742,6 @@ path = "{trigger_path}"
                 None,
                 None,
                 None,
-                None,
             )
             .await
         });
@@ -7835,7 +7805,6 @@ path = "{trigger_path}"
                 "127.0.0.1",
                 0,
                 config,
-                None,
                 None,
                 None,
                 None,
@@ -7951,7 +7920,6 @@ path = "{trigger_path}"
                 "127.0.0.1",
                 port,
                 config,
-                None,
                 None,
                 None,
                 None,
@@ -8130,7 +8098,6 @@ path = "{trigger_path}"
                     None,
                     None,
                     None,
-                    None,
                     Some(readiness),
                 )
                 .await
@@ -8211,7 +8178,7 @@ path = "{trigger_path}"
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<Result<()>>,
     ) {
-        start_drain_test_gateway_with_release(data, port, tls, event_bus, None).await
+        start_drain_test_gateway_with_release(data, port, tls, event_bus, None, None).await
     }
 
     async fn start_drain_test_gateway_with_release(
@@ -8220,6 +8187,7 @@ path = "{trigger_path}"
         tls: Option<(&std::path::Path, &std::path::Path)>,
         event_bus: Option<zeroclaw_runtime::observability::EventBus>,
         released: Option<tokio::sync::oneshot::Sender<()>>,
+        sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     ) -> (
         SocketAddr,
         tokio::sync::watch::Sender<bool>,
@@ -8264,8 +8232,7 @@ path = "{trigger_path}"
                         event_bus,
                         Some(controls),
                         None,
-                        None,
-                        None,
+                        sop_engine,
                         None,
                         None,
                         None,
@@ -9533,6 +9500,7 @@ path = "{trigger_path}"
                 certs,
                 None,
                 Some(released_tx),
+                None,
             )
             .await;
             let mut streaming = drain_test_connect(addr, tls).await;
@@ -9602,15 +9570,18 @@ path = "{trigger_path}"
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
         let tmp = tempfile::TempDir::new().unwrap();
         let (cert_path, key_path, connector) = drain_test_tls(tmp.path());
-        let (addr, shutdown_tx, server) = start_drain_test_gateway_with(
+        let engine = zeroclaw_runtime::sop::SopEngine::new(Default::default());
+        let (addr, shutdown_tx, server) = start_drain_test_gateway_with_release(
             &tmp.path().join("tls-ws"),
             0,
             Some((cert_path.as_path(), key_path.as_path())),
             None,
+            None,
+            Some(Arc::new(std::sync::Mutex::new(engine))),
         )
         .await;
         let tls = drain_test_tls_connect(&connector, addr).await;
-        let url = format!("ws://localhost:{}/ws/canvas/tls-upgrade", addr.port());
+        let url = format!("ws://localhost:{}/ws/sops/runs", addr.port());
         let (mut socket, response) = tokio_tungstenite::client_async(url, tls)
             .await
             .expect("the upgrade completes");
@@ -9621,7 +9592,7 @@ path = "{trigger_path}"
             .expect("the upgraded TLS socket is still open")
             .expect("a frame, not an error");
         let text = first.into_text().expect("a text frame").to_string();
-        assert!(text.contains(r#""type":"connected""#), "{text}");
+        assert!(text.contains(r#""type":"snapshot""#), "{text}");
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(500), socket.next())
                 .await
@@ -9674,6 +9645,7 @@ path = "{trigger_path}"
             reload_tx,
         );
         let served = config.clone();
+        let engine = zeroclaw_runtime::sop::SopEngine::new(Default::default());
         let server = zeroclaw_spawn::spawn!(async move {
             run_gateway(
                 "127.0.0.1",
@@ -9682,8 +9654,7 @@ path = "{trigger_path}"
                 None,
                 Some(controls),
                 None,
-                None,
-                None,
+                Some(Arc::new(std::sync::Mutex::new(engine))),
                 None,
                 None,
                 None,
@@ -9744,7 +9715,7 @@ path = "{trigger_path}"
 
         let tls = drain_test_tls_connect(&connector, addr).await;
         let origin = format!("https://localhost:{}", addr.port());
-        let mut request = format!("{origin}/ws/canvas/signed-in")
+        let mut request = format!("{origin}/ws/sops/runs")
             .replacen("https", "ws", 1)
             .into_client_request()
             .unwrap();
@@ -9766,7 +9737,7 @@ path = "{trigger_path}"
             .expect("the socket is open")
             .expect("a frame");
         assert!(
-            first.to_string().contains(r#""type":"connected""#),
+            first.to_string().contains(r#""type":"snapshot""#),
             "{first}"
         );
 
@@ -9814,7 +9785,7 @@ path = "{trigger_path}"
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 
         kept.write_all(
-            b"GET /ws/canvas/race HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+            b"GET /ws/sops/runs HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
               Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
               Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         )
@@ -9871,7 +9842,6 @@ path = "{trigger_path}"
                 "127.0.0.1",
                 0,
                 config,
-                None,
                 None,
                 None,
                 None,
@@ -9942,7 +9912,6 @@ path = "{trigger_path}"
                 config,
                 None,
                 Some(reload_controls),
-                None,
                 None,
                 None,
                 None,
@@ -10020,7 +9989,6 @@ path = "{trigger_path}"
             None,
             None,
             None,
-            None,
             Some(readiness),
         )
         .await;
@@ -10088,7 +10056,6 @@ path = "{trigger_path}"
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -10176,7 +10143,6 @@ path = "{trigger_path}"
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -10927,7 +10893,6 @@ path = "{trigger_path}"
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -13035,7 +13000,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -13990,7 +13954,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -14114,7 +14077,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -14217,7 +14179,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -14427,7 +14388,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -14517,7 +14477,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -14612,7 +14571,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -14712,7 +14670,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -14806,7 +14763,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -14908,7 +14864,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -15061,7 +15016,6 @@ data: [DONE]\n\n";
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             sop_engine: None,
             sop_audit: None,
@@ -16094,7 +16048,6 @@ backend = "markdown"
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -16181,7 +16134,6 @@ backend = "markdown"
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -16947,7 +16899,6 @@ backend = "markdown"
                 8, 30, 600,
             )),
             device_registry: None,
-            canvas_store: CanvasStore::new(),
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -17462,7 +17413,6 @@ mod accept_error_tests {
                 "127.0.0.1",
                 0,
                 config,
-                None,
                 None,
                 None,
                 None,

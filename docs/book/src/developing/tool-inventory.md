@@ -89,7 +89,7 @@ boundaries because they add platform, dependency, network, or UI surface area.
 | `knowledge` | Config-gated knowledge surface. | Keep gated while relationship memory and graph workflows are still being promoted into user-facing docs and skills. |
 | `file_upload`, `file_upload_bundle`, `file_download` | Config-gated data movement. | Keep gated; these are policy-sensitive data movement tools and need an explicit replacement before externalization. |
 | `backup`, `data_management` | Backup mutates local state; data management currently exposes retention preview and storage statistics only. | Keep explicit config boundaries. Re-enable confirmed data-management purge only after its owned categories, confirmation/audit behavior, and rollback contract are defined. |
-| `screenshot`, `image_info`, `canvas` | Visual/UI tool surface. | Keep for now; classify with the visual/UI tool surface once plugin and dashboard boundaries settle. |
+| `screenshot`, `image_info` | Visual/UI tool surface. | Keep for now; classify with the visual/UI tool surface once plugin and dashboard boundaries settle. |
 | `llm_task` | Provider-dependent subtask execution. | Keep until provider-scoped subtask execution has a separate contract from delegation. |
 | `security_ops` | Config-gated security operations. | Keep gated; security operations need first-party policy visibility until a plugin can advertise equivalent permissions, receipts, and rollback. |
 | `verifiable_intent` | Config-gated trust policy. **The `vi_verify` tool is temporarily withheld from the model-visible registry.** | Keep gated and first-party; intent issuance and verification affect trust policy and should stay first-party until the credential boundary is stable. No chain verifier exists yet, so `vi_verify` is not registered even when `verifiable_intent.enabled = true`; enabling the section now only emits a warning naming that gap, traced at process startup, again on each daemon reload, and once more when a `zeroclaw config patch` turns the section from disabled to enabled, and reported by `zeroclaw doctor` and the config API as the `verifiable_intent_tool_withheld` validation warning so it survives `observability.log_persistence = "none"`. Withholding the tool does not remove the issuance and verification library paths, which remain available to embedders. Restore registration only behind a verify-and-evaluate path that consumes a verified chain result, retiring both channels in that same change. |
@@ -213,7 +213,6 @@ keeps constructing them.
 | SOP | `sop_list`, `sop_execute`, `sop_advance`, `sop_approve`, `sop_status`, `sop_workshop` | The SOP engine and audit logger. |
 | Skills | `read_skill` | The skills loader, and the channel prompt path selects the skills prompt mode by whether `read_skill` is available. |
 | Task list | `TodoWrite` | The runtime emits plan events only for this name, and that is the sole feed of the ZeroCode task tracker. |
-| Canvas | `canvas` | The canvas store shared with the gateway. |
 | ACP delivery | `deliver_file` | Admitted only on ACP turns; its helpers are used by the ACP server. |
 | Provider-bound | `llm_task` | Builds a provider from the agent's credential outside the provider source. |
 | Sandbox-bound coding CLIs | `claude_code`, `codex_cli`, `opencode_cli` | The coding-CLI executor wraps the runtime adapter and the shared sandbox. Opt-in by config, but runtime-constructed. |
@@ -277,9 +276,8 @@ move:
   bridging could then move.
 - `ToolRequest` carries the generation's provider source. `llm_task` could
   then move.
-- The SOP engine and audit logger, the ACP session read view, and the canvas
-  store reach tools through the contract. The SOP, sessions, and canvas
-  families could then move.
+- The SOP engine and audit logger and the ACP session read view reach tools
+  through the contract. The SOP and sessions families could then move.
 - The runtime recognizes the plan, delivery, memory, scheduling, and
   skill-reading tools by a typed identity that it checks together with
   `ToolProvenance::Native`, not by the name string alone, including when it

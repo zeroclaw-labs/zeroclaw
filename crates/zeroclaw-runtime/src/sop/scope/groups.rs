@@ -91,7 +91,6 @@ mod tests {
             &HashMap::new(),
             None,
             &root_config,
-            None,
             false,
             None,
             Some(engine),

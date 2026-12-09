@@ -59,8 +59,6 @@ pub use zeroclaw_tools::browser_delegate::BrowserDelegateTool;
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::browser_open::BrowserOpenTool;
 pub use zeroclaw_tools::calculator::CalculatorTool;
-pub use zeroclaw_tools::canvas::{ALLOWED_CONTENT_TYPES, MAX_CONTENT_SIZE};
-pub use zeroclaw_tools::canvas::{CanvasStore, CanvasTool};
 pub use zeroclaw_tools::channel_room::ChannelRoomTool;
 #[cfg(feature = "tool-claude-code")]
 pub use zeroclaw_tools::claude_code::ClaudeCodeTool;
@@ -1601,7 +1599,6 @@ pub fn all_tools(
     agents: &HashMap<String, AliasedAgentConfig>,
     fallback_api_key: Option<&str>,
     root_config: &zeroclaw_config::schema::Config,
-    canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<HashMap<String, String>>,
 ) -> anyhow::Result<AllToolsResult> {
@@ -1622,7 +1619,6 @@ pub fn all_tools(
         agents,
         fallback_api_key,
         root_config,
-        canvas_store,
         is_subagent_caller,
         tui_env,
         None,
@@ -1810,7 +1806,6 @@ pub fn all_tools_with_runtime(
     agents: &HashMap<String, AliasedAgentConfig>,
     fallback_api_key: Option<&str>,
     root_config: &zeroclaw_config::schema::Config,
-    canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<HashMap<String, String>>,
     sop_engine: Option<Arc<Mutex<SopEngine>>>,
@@ -1833,7 +1828,6 @@ pub fn all_tools_with_runtime(
         agents,
         fallback_api_key,
         root_config,
-        canvas_store,
         is_subagent_caller,
         tui_env.map(Arc::new),
         sop_engine,
@@ -1865,7 +1859,6 @@ pub(crate) fn all_tools_with_runtime_context(
     agents: &HashMap<String, AliasedAgentConfig>,
     fallback_api_key: Option<&str>,
     root_config: &zeroclaw_config::schema::Config,
-    canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
     sop_engine: Option<Arc<Mutex<SopEngine>>>,
@@ -1907,7 +1900,6 @@ pub(crate) fn all_tools_with_runtime_context(
             agents,
             fallback_api_key,
             root_config,
-            canvas_store,
             is_subagent_caller,
             tui_env,
             sop_engine,
@@ -1966,7 +1958,6 @@ pub fn all_tools_with_runtime_and_acp_sessions(
     agents: &HashMap<String, AliasedAgentConfig>,
     fallback_api_key: Option<&str>,
     root_config: &zeroclaw_config::schema::Config,
-    canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
     sop_engine: Option<Arc<Mutex<SopEngine>>>,
@@ -1993,7 +1984,6 @@ pub fn all_tools_with_runtime_and_acp_sessions(
         agents,
         fallback_api_key,
         root_config,
-        canvas_store,
         is_subagent_caller,
         tui_env,
         sop_engine,
@@ -2027,7 +2017,6 @@ pub fn all_tools_with_runtime_and_execution_capability(
     agents: &HashMap<String, AliasedAgentConfig>,
     fallback_api_key: Option<&str>,
     root_config: &zeroclaw_config::schema::Config,
-    canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<HashMap<String, String>>,
     sop_engine: Option<Arc<Mutex<SopEngine>>>,
@@ -2051,7 +2040,6 @@ pub fn all_tools_with_runtime_and_execution_capability(
         agents,
         fallback_api_key,
         root_config,
-        canvas_store,
         is_subagent_caller,
         tui_env.map(Arc::new),
         sop_engine,
@@ -2084,7 +2072,6 @@ fn all_tools_with_runtime_on_thread(
     agents: &HashMap<String, AliasedAgentConfig>,
     fallback_api_key: Option<&str>,
     root_config: &zeroclaw_config::schema::Config,
-    canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
     sop_engine: Option<Arc<Mutex<SopEngine>>>,
@@ -2365,10 +2352,6 @@ fn all_tools_with_runtime_on_thread(
     register_tool!("calculator", Arc::new(CalculatorTool::new()));
     #[cfg(feature = "tools-external")]
     register_tool!("weather", Arc::new(WeatherTool::new()));
-    register_tool!(
-        "canvas",
-        Arc::new(CanvasTool::new(canvas_store.unwrap_or_default()))
-    );
     register_tool!("TodoWrite", Arc::new(TodoWriteTool::new()));
 
     // Register discord_search if any configured Discord alias has
@@ -4072,7 +4055,6 @@ mod tests {
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             None,
@@ -4339,7 +4321,6 @@ mod tests {
             &config.agents,
             None,
             &config,
-            None,
             false,
             None,
             None,
@@ -4442,7 +4423,6 @@ mod tests {
                 &HashMap::new(),
                 None,
                 &cfg,
-                None,
                 false,
                 None,
                 None,
@@ -5453,7 +5433,6 @@ permissions = ["http_client"]
             &config.agents,
             None,
             &config,
-            None,
             false,
             None,
             None,
@@ -5770,7 +5749,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &config,
-            None,
             false,
             None,
         )
@@ -5841,7 +5819,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -5907,7 +5884,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -5976,7 +5952,6 @@ permissions = ["http_client"]
                 &HashMap::new(),
                 None,
                 &cfg,
-                None,
                 false,
                 None,
                 None,
@@ -6047,7 +6022,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             None,
@@ -6109,7 +6083,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             Some(engine),
@@ -6267,7 +6240,6 @@ permissions = ["http_client"]
                 &HashMap::new(),
                 None,
                 &cfg,
-                None,
                 false,
                 None,
                 None,
@@ -6361,7 +6333,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             None,
@@ -6433,7 +6404,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             None,
@@ -6519,7 +6489,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             None,
@@ -6595,7 +6564,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             Some(engine),
@@ -6653,7 +6621,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             Some(shared_engine.clone()),
@@ -6677,7 +6644,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
             Some(shared_engine.clone()),
@@ -6805,7 +6771,6 @@ permissions = ["http_client"]
                 &HashMap::new(),
                 None,
                 &cfg,
-                None,
                 false,
                 None,
                 Some(shared_engine.clone()),
@@ -6902,7 +6867,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &root_config,
-            None,
             false,
             None,
             None,
@@ -7003,7 +6967,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &root_config,
-            None,
             false,
             None,
             None,
@@ -7298,7 +7261,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7357,7 +7319,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7406,7 +7367,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7467,7 +7427,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7518,7 +7477,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7578,7 +7536,6 @@ permissions = ["http_client"]
                 &HashMap::new(),
                 None,
                 &cfg,
-                None,
                 false,
                 None,
                 Some(sop_engine),
@@ -7740,7 +7697,6 @@ permissions = ["http_client"]
             &agents,
             Some("delegate-test-credential"),
             &cfg,
-            None,
             false,
             None,
         )
@@ -7780,7 +7736,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7822,7 +7777,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7863,7 +7817,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7913,7 +7866,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -7948,7 +7900,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             is_subagent_caller,
             None,
         )
@@ -8005,7 +7956,6 @@ permissions = ["http_client"]
                 &HashMap::new(),
                 None,
                 &cfg,
-                None,
                 false,
                 None,
             )
@@ -8082,7 +8032,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -8146,7 +8095,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -8192,7 +8140,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &cfg,
-            None,
             false,
             None,
         )
@@ -8291,7 +8238,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &config,
-            None,
             false,
             None,
             None,
@@ -8374,7 +8320,6 @@ permissions = ["http_client"]
             &HashMap::new(),
             None,
             &root_config,
-            None,
             false,
             None,
             None,
@@ -8593,7 +8538,6 @@ permissions = ["http_client"]
             &delegate_targets,
             None,
             &cfg,
-            None,
             false,
             None,
             Some(sop_engine),

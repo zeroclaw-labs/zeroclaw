@@ -338,7 +338,7 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         tier: ToolTier::Host,
         compilation: BuiltinToolCompilation::Always,
     },
-    // Skills, task list, canvas, ACP delivery, and the provider-bound task.
+    // Skills, task list, ACP delivery, and the provider-bound task.
     BuiltinToolSpec {
         name: "read_skill",
         tier: ToolTier::Host,
@@ -346,11 +346,6 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
     },
     BuiltinToolSpec {
         name: "TodoWrite",
-        tier: ToolTier::Host,
-        compilation: BuiltinToolCompilation::Always,
-    },
-    BuiltinToolSpec {
-        name: "canvas",
         tier: ToolTier::Host,
         compilation: BuiltinToolCompilation::Always,
     },

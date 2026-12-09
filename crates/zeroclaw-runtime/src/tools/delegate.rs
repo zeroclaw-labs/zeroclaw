@@ -1841,7 +1841,6 @@ impl DelegateTool {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &target_policy.workspace_dir,
-                canvas_store: None,
                 is_subagent_caller: false,
                 forwarded_environment: None,
                 sop_engine: None,
@@ -9954,7 +9953,6 @@ mod tests {
             crate::composition::NativeRecipeInputs {
                 request: &request,
                 workspace_dir: &security.workspace_dir,
-                canvas_store: None,
                 is_subagent_caller: false,
                 forwarded_environment: None,
                 sop_engine: None,
@@ -12736,7 +12734,6 @@ target = "memory_recall"
                 &config.agents,
                 None,
                 config,
-                None,
                 false,
                 None,
             )
@@ -23291,7 +23288,6 @@ command = "rm independent-delegate-marker"
                     &config.agents,
                     None,
                     &config,
-                    None,
                     false,
                     None,
                     None,

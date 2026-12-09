@@ -1816,7 +1816,6 @@ async fn run_inner(
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &config.data_dir,
-                canvas_store: None,
                 is_subagent_caller,
                 forwarded_environment: None,
                 sop_engine,
@@ -3960,7 +3959,6 @@ async fn process_message_inner(
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &config.data_dir,
-                canvas_store: None,
                 is_subagent_caller: false,
                 forwarded_environment: None,
                 sop_engine,
@@ -21263,7 +21261,6 @@ This is an example, not an invocation."#;
             &config.agents,
             None,
             &config,
-            None,
             false,
             None,
         )
