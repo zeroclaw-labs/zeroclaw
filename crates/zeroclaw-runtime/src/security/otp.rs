@@ -72,17 +72,6 @@ impl OtpValidator {
             return Ok(false);
         }
 
-        {
-            let mut cache = self.cached_codes.lock();
-            cache.retain(|_, expiry| *expiry >= now_secs);
-            if cache
-                .get(normalized)
-                .is_some_and(|expiry| *expiry >= now_secs)
-            {
-                return Ok(true);
-            }
-        }
-
         let step = self.config.token_ttl_secs.max(1);
         let counter = now_secs / step;
         let counters = [
@@ -91,20 +80,33 @@ impl OtpValidator {
             counter.saturating_add(1),
         ];
 
-        let is_valid = counters
-            .iter()
-            .map(|c| compute_totp_code(&self.secret, *c))
-            .any(|candidate| candidate == normalized);
-
-        if is_valid {
-            let mut cache = self.cached_codes.lock();
-            cache.insert(
-                normalized.to_string(),
-                now_secs.saturating_add(self.config.cache_valid_secs),
-            );
+        // Reject replayed TOTP codes within their validity window (RFC 6238 §5.2).
+        let mut used = self.cached_codes.lock();
+        used.retain(|_, expiry| *expiry >= now_secs);
+        if used.contains_key(normalized) {
+            return Ok(false);
         }
 
-        Ok(is_valid)
+        let matched_counter = counters.iter().copied().find(|c| {
+            let candidate = compute_totp_code(&self.secret, *c);
+            zeroclaw_config::pairing::constant_time_eq(&candidate, normalized)
+        });
+
+        if let Some(matched) = matched_counter {
+            // Keep the used code recorded until after its time-step skew window
+            // (and at least `cache_valid_secs`, retained as a replay-retention floor
+            // for compatibility with existing configs) expires. Replay protection
+            // is in-memory per `OtpValidator` instance lifetime.
+            let skew_expiry = matched
+                .saturating_add(2)
+                .saturating_mul(step)
+                .max(now_secs.saturating_add(step));
+            let expiry = skew_expiry.max(now_secs.saturating_add(self.config.cache_valid_secs));
+            used.insert(normalized.to_string(), expiry);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn otpauth_uri(&self) -> String {
@@ -139,17 +141,33 @@ fn write_secret_file(path: &Path, value: &str) -> Result<()> {
     }
 
     let temp_path = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    fs::write(&temp_path, value).with_context(|| {
-        format!(
-            "Failed to write temporary OTP secret {}",
-            temp_path.display()
-        )
-    })?;
-
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp_path).with_context(|| {
+            format!(
+                "Failed to create temporary OTP secret {}",
+                temp_path.display()
+            )
+        })?;
+        file.write_all(value.as_bytes()).with_context(|| {
+            format!(
+                "Failed to write temporary OTP secret {}",
+                temp_path.display()
+            )
+        })?;
+        file.sync_all().with_context(|| {
+            format!(
+                "Failed to sync temporary OTP secret {}",
+                temp_path.display()
+            )
+        })?;
     }
 
     fs::rename(&temp_path, path).with_context(|| {
@@ -280,6 +298,10 @@ mod tests {
         let now = 1_700_000_000u64;
         let code = validator.code_for_timestamp(now);
         assert!(validator.validate_at(&code, now).unwrap());
+        assert!(
+            !validator.validate_at(&code, now).unwrap(),
+            "replayed TOTP code must be rejected per RFC 6238 §5.2"
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 /// A Discord rich embed. Every field is optional per the Discord API;
 /// [`to_api`](DiscordEmbed::to_api) emits only the populated ones, so an empty
 /// embed serializes to `{}` and a content-only message never grows an
-/// `"embeds"` key (the EPIC A byte-identity invariant).
+/// `"embeds"` key (the content-only byte-identity invariant).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct DiscordEmbed {
     pub(crate) title: Option<String>,

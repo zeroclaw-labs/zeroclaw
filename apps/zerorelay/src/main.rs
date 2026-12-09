@@ -19,7 +19,10 @@
 //! `zerorelay` is a standalone networking app (not daemon-path code), so bare
 //! `tokio::spawn` is the right primitive here; the `zeroclaw_spawn::spawn!` rule
 //! is for in-daemon tasks. Mirrors the `apps/zerocode` exemption (and lib.rs).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "zerorelay is a standalone app; its tasks have no daemon attribution span for spawn!"
+)]
 
 use std::fs::File;
 use std::io::BufReader;
@@ -309,10 +312,10 @@ struct LimitsFile {
     max_conns_per_node: Option<usize>,
     idle_timeout_secs: Option<u64>,
     lease_ttl_secs: Option<u64>,
-    /// Per-source-IP connection-handshake rate cap (A6).
+    /// Per-source-IP connection-handshake rate cap.
     accept_burst_per_ip: Option<u32>,
     accept_rate_per_ip: Option<f64>,
-    /// Per-node-id client-connect rate cap (A6).
+    /// Per-node-id client-connect rate cap.
     connect_burst_per_node: Option<u32>,
     connect_rate_per_node: Option<f64>,
     /// Global pre-classification handshake bound + deadline (slowloris).

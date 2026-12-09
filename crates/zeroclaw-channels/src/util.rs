@@ -2,7 +2,6 @@
     test,
     feature = "channel-discord",
     feature = "channel-lark",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -18,7 +17,6 @@ use std::{collections::HashMap, sync::Arc};
     test,
     feature = "channel-discord",
     feature = "channel-lark",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -32,7 +30,6 @@ pub(crate) struct PendingApprovalGuard<V: Send + 'static> {
     test,
     feature = "channel-discord",
     feature = "channel-lark",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -64,7 +61,6 @@ impl<V: Send + 'static> PendingApprovalGuard<V> {
     test,
     feature = "channel-discord",
     feature = "channel-lark",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -297,9 +293,43 @@ pub(crate) fn read_workspace_attachment_limited(
     Ok(OpenedWorkspaceAttachment { file_name, bytes })
 }
 
+/// Pull at most `max_bytes` of the response body, returning what was read and
+/// whether the body continued past the limit.
+///
+/// The limit is applied while reading, so a server that keeps streaming cannot
+/// grow the buffer past `max_bytes`; callers that want the rest of the body
+/// rejected must use [`read_response_body_limited`].
+pub(crate) async fn read_response_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        let room = usize::try_from(remaining).unwrap_or(usize::MAX);
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((body, false))
+}
+
+/// Read at most `max_bytes` of the response body, dropping anything past the limit.
+pub(crate) async fn read_response_body_truncated(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let (body, _truncated) = read_response_body_capped(response, max_bytes).await?;
+    Ok(body)
+}
+
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(content_length) = response.content_length()
@@ -310,23 +340,15 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
-    let mut body = Vec::new();
-
-    while let Some(chunk) = response.chunk().await? {
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_len = u64::try_from(body.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(chunk_len);
-        if next_len > max_bytes {
-            anyhow::bail!("response body exceeds {max_bytes}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
+    let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
+    if truncated {
+        anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
     Ok(body)
 }
 
-#[cfg(all(test, any(feature = "channel-mattermost", feature = "channel-qq")))]
+#[cfg(test)]
 pub(crate) async fn spawn_raw_http_response(
     raw_response: Vec<u8>,
     hold_open: bool,
@@ -876,29 +898,48 @@ pub(crate) fn build_approve_deny_approval_prompt(
     arguments_summary: &str,
     position: Option<(u32, u32)>,
 ) -> String {
-    let position_line = approval_position_line(position);
-    let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
-    let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
-    let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
+    let header = build_approval_prompt_header(token, tool_name, arguments_summary, position);
+    let reply = build_approve_deny_reply_instruction(token);
+    format!("{header}\n\n{reply}")
+}
+
+/// The `<TOKEN> approve` / `<TOKEN> deny` / `<TOKEN> always` reply line of an
+/// approve/deny approval prompt.
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn build_approve_deny_reply_instruction(token: &str) -> String {
     let approve_command = format!("{token} {APPROVAL_REPLY_APPROVE}");
     let deny_command = format!("{token} {APPROVAL_REPLY_DENY}");
     let always_command = format!("{token} {APPROVAL_REPLY_ALWAYS}");
-    let reply = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+    zeroclaw_runtime::i18n::get_required_cli_string_with_args(
         "channel-approval-reply-instruction-approve-deny",
         &[
             ("approve_command", approve_command.as_str()),
             ("deny_command", deny_command.as_str()),
             ("always_command", always_command.as_str()),
         ],
-    );
+    )
+}
+
+/// Heading, position, tool and arguments lines of a Matrix approval prompt,
+/// without the reply instruction.
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn build_approval_prompt_header(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+) -> String {
+    let position_line = approval_position_line(position);
+    let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
+    let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
+    let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
     format!(
-        "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}\n\n{reply}"
+        "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"
     )
 }
 
 #[cfg(any(
     feature = "channel-discord",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
@@ -943,7 +984,6 @@ impl PendingApprovalResolution {
 
 #[cfg(any(
     feature = "channel-discord",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     test
@@ -968,7 +1008,6 @@ pub(crate) async fn resolve_pending_approval(
 
 #[cfg(any(
     feature = "channel-discord",
-    feature = "channel-matrix",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
@@ -1084,7 +1123,6 @@ mod tests {
         assert_eq!(floor_char_boundary(text, usize::MAX), text.len());
     }
 
-    #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
     async fn response_from_raw_http(
         raw_response: Vec<u8>,
         hold_open: bool,
@@ -1132,6 +1170,47 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn truncated_response_body_stops_at_the_limit_of_an_unterminated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_truncated(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn capped_response_body_reports_a_truncated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let (body, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_capped(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+        assert!(truncated);
     }
 
     #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
