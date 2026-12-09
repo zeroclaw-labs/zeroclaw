@@ -677,6 +677,24 @@ async fn classify_gateway_bind_outcome(
     }
 }
 
+async fn keep_goal_admission_closed_before_policy_cutover(
+    restart: &zeroclaw_goal::GoalExecutionRestartCoordinator,
+) {
+    if restart.quiesce_for_restart().await.is_err() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Goal restart settlement did not finish; execution admission remains closed"
+        );
+    }
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+        "Goal Start and Resume are unavailable until production policy reconciliation is installed"
+    );
+}
+
 pub async fn run(
     mut config: Config,
     host: String,
@@ -936,7 +954,11 @@ pub async fn run_with_authority(
     }
     // Respawn the reaper for THIS run iteration against the INSTALLED handle, so its
     // boot_id matches what producers stamp via `control_plane()`.
-    if crate::control_plane::control_plane().is_some() {
+    if let Some(control_plane) = crate::control_plane::control_plane() {
+        // Do not allow production Goal execution before policy cutover and
+        // startup reconciliation are installed.
+        keep_goal_admission_closed_before_policy_cutover(&control_plane.goal_execution_restart())
+            .await;
         let _ = crate::control_plane::spawn_control_plane_reaper(
             crate::control_plane::reaper::DEFAULT_MAX_RUNTIME_SECS,
             channels_cancel.clone(),
@@ -1380,7 +1402,7 @@ pub async fn run_with_authority(
         Ok(None)
     };
 
-    let exit_result = match startup_result {
+    let mut exit_result = match startup_result {
         Err(error) => Err(error),
         Ok(Some(exit)) => Ok(exit),
         Ok(None) if startup_feedback_enabled => {
@@ -1417,6 +1439,20 @@ pub async fn run_with_authority(
             },
         ),
         Err(error) => crate::health::mark_component_error("daemon", format!("{error:#}")),
+    }
+
+    if matches!(exit_result, Ok(DaemonExit::Reload))
+        && let Some(control_plane) = crate::control_plane::control_plane()
+        && let Err(error) = control_plane
+            .goal_execution_restart()
+            .quiesce_for_restart()
+            .await
+    {
+        // Do not begin transport teardown until the Goal coordinator has
+        // either fenced and drained every registered worker or reported the
+        // durable failure that prevented it. Continuing as a reload could let
+        // a successor generation overlap an old Goal executor.
+        exit_result = Err(error.context("quiesce Goal execution before daemon reload"));
     }
 
     // Freeze admission before stopping ingress; detached final writes must
@@ -3227,6 +3263,10 @@ fn has_supervised_channels(config: &Config) -> bool {
 
 // run_mqtt_sop_listener has been moved to zeroclaw-channels::orchestrator::mqtt.
 // The daemon now receives it as a starter via DaemonRegistry::register_mqtt.
+
+#[cfg(test)]
+#[path = "../../tests/support/goal_production_admission_fence.rs"]
+mod goal_production_admission_fence;
 
 #[cfg(test)]
 mod tests {

@@ -14059,6 +14059,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest 0.12.28",
+ "ruma-html",
  "rumqttc-v4-next",
  "rusqlite",
  "rustls",
@@ -14089,7 +14090,9 @@ dependencies = [
  "whatsapp-rust-ureq-http-client",
  "wiremock",
  "zeroclaw-api",
+ "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
@@ -14107,6 +14110,7 @@ name = "zeroclaw-commands"
 version = "0.9.0"
 dependencies = [
  "serde",
+ "zeroclaw-api",
 ]
 
 [[package]]
@@ -14269,6 +14273,25 @@ dependencies = [
  "zeroclaw-tls",
  "zeroclaw-tools",
  "zeroize",
+]
+
+[[package]]
+name = "zeroclaw-goal"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+ "zeroclaw-api",
+ "zeroclaw-commands",
+ "zeroclaw-config",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
 ]
 
 [[package]]
@@ -14638,6 +14661,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
