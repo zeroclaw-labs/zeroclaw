@@ -515,9 +515,13 @@ pub async fn handle_api_tools(
     let tools: Vec<serde_json::Value> = registry
         .iter()
         .map(|spec| {
+            let display_description =
+                zeroclaw_tools::mcp_context::unwrap_mcp_tool_description_for_display(
+                    &spec.description,
+                );
             let mut tool = serde_json::json!({
                 "name": spec.name,
-                "description": spec.description,
+                "description": display_description,
                 "parameters": spec.parameters,
             });
             if let Some(output) = &spec.output {
@@ -3702,6 +3706,36 @@ pub(crate) mod tests {
             tool_names(state.clone(), Some("   ")).await,
             vec!["default_tool".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn handle_api_tools_unwraps_mcp_description_fence_for_dashboard_display() {
+        use zeroclaw_api::tool::ToolSpec;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.require_pairing = false;
+        let mut state = test_state(config);
+
+        let wrapped = zeroclaw_tools::mcp_context::wrap_mcp_tool_description(
+            "fs__list_dir",
+            Some("List <dir> & files"),
+        );
+        state.tools_registry = Arc::new(vec![
+            ToolSpec::new("fs__list_dir", wrapped, serde_json::json!({})),
+            ToolSpec::new("shell", "Run shell command", serde_json::json!({})),
+        ]);
+
+        let response = handle_api_tools(
+            State(state),
+            HeaderMap::new(),
+            Query(ToolsQuery { agent: None }),
+        )
+        .await
+        .into_response();
+        let body = response_json(response).await;
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["description"], "List <dir> & files");
+        assert_eq!(tools[1]["description"], "Run shell command");
     }
 
     #[test]
