@@ -56,7 +56,7 @@ pub enum WsChannelEvent {
         request_id: String,
         tool_name: String,
         arguments_summary: String,
-        /// Redacted, size-limited arguments; see [`display_arguments`].
+        /// Redacted, size-limited arguments; see `display_arguments`.
         arguments: Option<serde_json::Value>,
         timeout_secs: u64,
     },
