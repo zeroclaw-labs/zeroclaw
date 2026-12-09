@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use memchr::memmem;
 use serde_json::Value;
 
 use crate::event::LogEvent;
@@ -125,9 +126,13 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
     // Mixed-schema files are possible after an interrupted rollout. Scan every
     // parseable row and migrate if any row still has legacy shape. Malformed
     // rows are opaque data: migration preserves them but cannot repair them.
+    //
+    // This runs each time a process starts the writer, over the whole active
+    // file, so a row is parsed only when `LegacyRowProbe` cannot rule it out.
     let file = File::open(path)
         .with_context(|| format!("opening log for schema check: {}", path.display()))?;
     let mut reader = BufReader::new(file);
+    let probe = LegacyRowProbe::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -139,7 +144,7 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
             break;
         }
         let trimmed = trim_ascii_whitespace(&line);
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !probe.may_be_legacy(trimmed) {
             continue;
         }
         if let Ok(v) = serde_json::from_slice::<Value>(trimmed)
@@ -149,6 +154,35 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Rules a row out of [`is_legacy_shape`] from its raw bytes, without parsing.
+///
+/// A legacy row has a top-level `event_type` key. JSON text can spell that key
+/// in two ways: with its literal bytes, or with a `\u` escape standing in for
+/// one or more of its characters. No other JSON escape decodes to a letter or
+/// an underscore. A row that holds neither byte sequence therefore cannot
+/// parse to a legacy row, whatever else is in it.
+///
+/// The probe only ever says "cannot be legacy". A row it does not rule out
+/// (the key inside a nested payload, an unrelated `\u` escape) still goes
+/// through the full parse, so the schema check's answer is unchanged.
+struct LegacyRowProbe {
+    key: memmem::Finder<'static>,
+    unicode_escape: memmem::Finder<'static>,
+}
+
+impl LegacyRowProbe {
+    fn new() -> Self {
+        Self {
+            key: memmem::Finder::new(b"event_type"),
+            unicode_escape: memmem::Finder::new(b"\\u"),
+        }
+    }
+
+    fn may_be_legacy(&self, row: &[u8]) -> bool {
+        self.key.find(row).is_some() || self.unicode_escape.find(row).is_some()
+    }
 }
 
 fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
@@ -477,6 +511,85 @@ mod tests {
         let migrated: Value = serde_json::from_str(&lines[1]).unwrap();
         assert_eq!(migrated["id"], "legacy");
         assert_eq!(migrated["schema_version"], LogEvent::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn legacy_row_with_an_escaped_key_still_migrates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        let current = r#"{"id":"current","@timestamp":"2026-05-15T19:00:00Z","severity_number":9,"severity_text":"INFO","event":{"category":"agent","action":"x","outcome":"success"},"service":{"name":"zeroclaw","version":"0.8.3"},"zeroclaw":{},"schema_version":2}"#;
+        // `\u005f` is `_`: the key never appears as the literal bytes.
+        let legacy =
+            r#"{"id":"legacy","timestamp":"2026-05-15T19:01:00Z","event\u005ftype":"agent_end"}"#;
+        assert!(!legacy.contains("event_type"));
+        write_jsonl(&path, &[current, legacy]);
+
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        let lines = read_all_lines(&path);
+        assert_eq!(lines[0], current);
+        let migrated: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(migrated["id"], "legacy");
+        assert_eq!(migrated["@timestamp"], "2026-05-15T19:01:00Z");
+        assert_eq!(migrated["event"]["action"], "agent_end");
+        assert_eq!(migrated["schema_version"], LogEvent::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn probe_never_rules_out_a_row_the_parsed_check_calls_legacy() {
+        // (row, whether the probe may skip parsing it)
+        let rows: &[(&str, bool)] = &[
+            // Legacy rows, with the key literal, partly escaped and fully escaped.
+            (
+                r#"{"id":"a","timestamp":"2026-05-15T19:01:00Z","event_type":"agent_end"}"#,
+                false,
+            ),
+            (
+                r#"{"id":"b","timestamp":"2026-05-15T19:01:00Z","event\u005ftype":"agent_end"}"#,
+                false,
+            ),
+            (
+                r#"{"id":"c","timestamp":"2026-05-15T19:01:00Z","\u0065\u0076\u0065\u006e\u0074\u005f\u0074\u0079\u0070\u0065":"agent_end"}"#,
+                false,
+            ),
+            // Not legacy, but not something the raw bytes can settle.
+            (
+                r#"{"id":"d","@timestamp":"2026-05-15T19:00:00Z","attributes":{"event_type":"nested"},"schema_version":2}"#,
+                false,
+            ),
+            (
+                r#"{"id":"e","@timestamp":"2026-05-15T19:00:00Z","message":"\u001b[31mred\u001b[0m","schema_version":2}"#,
+                false,
+            ),
+            (
+                r#"{"timestamp":"2026-05-15T19:00:00Z","event_type":"#,
+                false,
+            ),
+            // Ruled out without a parse: the common case in a current log.
+            (
+                r#"{"id":"f","@timestamp":"2026-05-15T19:00:00Z","severity_number":9,"severity_text":"INFO","event":{"category":"agent","action":"x","outcome":"success"},"zeroclaw":{},"schema_version":2}"#,
+                true,
+            ),
+            (
+                r#"{"timestamp":"2026-05-15T19:00:00Z","note":"foreign record"}"#,
+                true,
+            ),
+            (
+                r#"{"timestamp":"2026-05-15T19:00:00Z","note":"tab\there \"quoted\" back\\slash\nline"}"#,
+                true,
+            ),
+        ];
+
+        let probe = LegacyRowProbe::new();
+        for (row, skipped) in rows {
+            let legacy = serde_json::from_str::<Value>(row).is_ok_and(|v| is_legacy_shape(&v));
+            let may_be_legacy = probe.may_be_legacy(row.as_bytes());
+            assert!(
+                may_be_legacy || !legacy,
+                "probe ruled out a legacy row: {row}"
+            );
+            assert_eq!(!may_be_legacy, *skipped, "unexpected probe answer: {row}");
+        }
     }
 
     #[test]
