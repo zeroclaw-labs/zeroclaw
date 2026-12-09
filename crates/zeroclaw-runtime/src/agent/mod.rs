@@ -76,3 +76,6 @@ pub use loop_::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod turn_characterization;

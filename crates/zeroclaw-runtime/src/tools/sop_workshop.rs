@@ -364,6 +364,63 @@ mod tests {
         assert!(listed.output.contains("daily-check"));
     }
 
+    #[tokio::test]
+    async fn late_reject_or_quarantine_fails_and_keeps_the_applied_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sops_root = tmp.path().join("sops");
+        let engine = Arc::new(Mutex::new(SopEngine::new(SopConfig {
+            sops_dir: Some(sops_root.display().to_string()),
+            ..SopConfig::default()
+        })));
+        let tool = SopWorkshopTool::new(Arc::clone(&engine), tmp.path().to_path_buf());
+        let proposed = tool
+            .execute(json!({
+                "action": "propose",
+                "sop_name": "daily-check",
+                "description": "Daily check",
+                "procedure_markdown": "## Steps\n\n1. **Check** - Do it.\n"
+            }))
+            .await
+            .unwrap();
+        assert!(proposed.success, "{:?}", proposed.error);
+        let proposal: serde_json::Value = serde_json::from_str(&proposed.output).unwrap();
+        let id = proposal["id"].as_str().unwrap();
+        let applied = tool
+            .execute(json!({"action": "apply", "id": id, "actor": "test"}))
+            .await
+            .unwrap();
+        assert!(applied.success, "{:?}", applied.error);
+
+        for action in ["reject", "quarantine"] {
+            let late = tool
+                .execute(json!({"action": action, "id": id, "reason": "late"}))
+                .await
+                .unwrap();
+            assert!(
+                !late.success,
+                "{action} must not change an applied proposal"
+            );
+            assert!(
+                late.error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("not pending"),
+                "{:?}",
+                late.error
+            );
+        }
+
+        let inspected = tool
+            .execute(json!({"action": "inspect", "id": id}))
+            .await
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_str(&inspected.output).unwrap();
+        assert_eq!(record["status"], "applied");
+        assert_eq!(record["applied_by"], "test");
+        assert!(record["status_reason"].is_null());
+        assert!(sops_root.join("daily-check").join("SOP.md").exists());
+    }
+
     // Regression: apply resolves the configured `sops_dir` against the install
     // root the workshop was constructed with, so the documented `shared/sops`
     // lands at `<install>/shared/sops` (not doubled, not the data dir), and
