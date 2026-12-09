@@ -2201,6 +2201,10 @@ pub struct TelegramChannel {
     /// state at message-time. The grant authorizes every member of the listed
     /// group without bypassing the mention gate, deny entries, or approvals.
     trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Resolves `channels.telegram.<alias>.trusted_dm_users` from canonical
+    /// state at message-time. The grant authorizes private-chat senders
+    /// without granting mention-gate bypass, deny overrides, or approvals.
+    trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     pairing: Option<PairingGuard>,
     typing_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -3140,7 +3144,24 @@ impl TelegramChannel {
         ) {
             return true;
         }
-        chat_id.is_some_and(|chat_id| self.is_trusted_group_scope(chat_id, thread_id))
+        // The model picker is a non-approval callback, so it follows both
+        // grants. Scope still decides which one applies: a private-chat
+        // callback needs a trusted DM user, while a group callback needs a
+        // trusted group or topic entry.
+        let chat_type = message
+            .and_then(|message| message.pointer("/chat/type"))
+            .and_then(serde_json::Value::as_str);
+        match chat_type {
+            Some("private") => callback
+                .get("from")
+                .and_then(|from| from.get("id"))
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|user_id| self.is_trusted_dm_user_id(user_id)),
+            Some("group" | "supergroup") => {
+                chat_id.is_some_and(|chat_id| self.is_trusted_group_scope(chat_id, thread_id))
+            }
+            _ => false,
+        }
     }
 
     async fn prevalidate_model_picker_callback(&self, callback: &serde_json::Value) -> bool {
@@ -3870,6 +3891,8 @@ impl TelegramChannel {
             peer_resolver,
             trusted_group_resolver: Arc::new(Vec::new)
                 as Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+            trusted_dm_user_resolver: Arc::new(Vec::new)
+                as Arc<dyn Fn() -> Vec<String> + Send + Sync>,
             persist: None,
             pairing,
             stream_mode: StreamMode::Off,
@@ -3941,6 +3964,16 @@ impl TelegramChannel {
         trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
         self.trusted_group_resolver = trusted_group_resolver;
+        self
+    }
+
+    /// Set the resolver used for `channels.telegram.<alias>.trusted_dm_users`.
+    /// Resolved live so the grant tracks the shared config without a restart.
+    pub fn with_trusted_dm_user_resolver(
+        mut self,
+        trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.trusted_dm_user_resolver = trusted_dm_user_resolver;
         self
     }
 
@@ -5904,6 +5937,21 @@ impl TelegramChannel {
             .any(|scope| scope.matches(chat_id, thread_id))
     }
 
+    fn is_trusted_dm_user_id(&self, user_id: i64) -> bool {
+        // Direct messages come from positive user IDs. A group chat ID or the
+        // group wildcard must not admit a private-chat sender here.
+        if user_id <= 0 {
+            return false;
+        }
+        (self.trusted_dm_user_resolver)().iter().any(|entry| {
+            let entry = entry.trim();
+            entry == "*"
+                || entry
+                    .parse::<i64>()
+                    .is_ok_and(|trusted_id| trusted_id == user_id)
+        })
+    }
+
     /// Whether `chat_id` is in topic-only mode and `thread_id` is outside its
     /// allowed topics.
     ///
@@ -5918,6 +5966,9 @@ impl TelegramChannel {
                 continue;
             };
             match scope {
+                // The wildcard trusts every group as a whole, so it never puts
+                // a group into topic-only mode.
+                TrustedGroupScope::Wildcard => return false,
                 TrustedGroupScope::Group {
                     chat_id: scoped_chat,
                 } if scoped_chat == chat_id => return false,
@@ -5966,15 +6017,36 @@ impl TelegramChannel {
         self.is_trusted_group_scope(chat_id, Self::message_topic_thread_id(message))
     }
 
+    /// Whether `message` is a private chat from a user listed in
+    /// `channels.telegram.<alias>.trusted_dm_users`.
+    fn is_trusted_dm_message(&self, message: &serde_json::Value) -> bool {
+        if message
+            .get("chat")
+            .and_then(|chat| chat.get("type"))
+            .and_then(serde_json::Value::as_str)
+            != Some("private")
+        {
+            return false;
+        }
+        let Some(user_id) = message
+            .get("from")
+            .and_then(|from| from.get("id"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return false;
+        };
+        self.is_trusted_dm_user_id(user_id)
+    }
+
     /// Inbound admission for the message parsers: the sender allowlist admits
-    /// the identity set, or the message comes from a configured trusted group.
+    /// the identity set, or the message comes from a configured trusted group
+    /// (groups only) or trusted DM user (private chats only).
     ///
     /// `ignore` deny entries are evaluated first and win over both grants.
     /// Topic-only groups then reject every message outside their listed topics,
     /// including messages from peer-authorized senders. The approval path
-    /// deliberately keeps using [`Self::is_any_user_allowed`], so a
-    /// trusted-group member can talk to the agent without gaining approval
-    /// authority.
+    /// deliberately keeps using [`Self::is_any_user_allowed`], so a trusted
+    /// sender can talk to the agent without gaining approval authority.
     fn is_inbound_sender_authorized(&self, message: &serde_json::Value) -> bool {
         let owned: Vec<String> = Self::authorization_identities(message)
             .iter()
@@ -5997,7 +6069,9 @@ impl TelegramChannel {
         ) {
             return true;
         }
-        if identities.is_empty() || !self.is_trusted_group_message(message) {
+        if identities.is_empty()
+            || !(self.is_trusted_group_message(message) || self.is_trusted_dm_message(message))
+        {
             return false;
         }
         // `/bind` must reach the pairing path, not the agent. The listener
@@ -6008,7 +6082,7 @@ impl TelegramChannel {
             .get("text")
             .or_else(|| message.get("caption"))
             .and_then(serde_json::Value::as_str);
-        !bind_text.is_some_and(|text| Self::extract_bind_code(text).is_some())
+        bind_text.is_none_or(|text| Self::extract_bind_code(text).is_none())
     }
 
     fn approval_callback_context(callback: &serde_json::Value) -> (Vec<String>, Option<String>) {
@@ -6181,10 +6255,12 @@ impl TelegramChannel {
 
         let bind_code = Self::extract_bind_code(text);
 
-        // A trusted-group member is already admitted for this chat. Do not
-        // send the unauthorized notice for ordinary group traffic; keep the
-        // `/bind <code>` path available so DM pairing is unchanged.
-        if self.is_trusted_group_message(message) && bind_code.is_none() {
+        // A trusted sender is already admitted for this chat. Do not send the
+        // unauthorized notice for ordinary traffic; keep the `/bind <code>`
+        // path available so pairing is unchanged.
+        if (self.is_trusted_group_message(message) || self.is_trusted_dm_message(message))
+            && bind_code.is_none()
+        {
             return;
         }
 
@@ -10927,6 +11003,14 @@ mod tests {
         mention_only: bool,
         groups: Vec<String>,
     ) -> TelegramChannel {
+        telegram_channel_with_trusted_grants(mention_only, groups, Vec::new())
+    }
+
+    fn telegram_channel_with_trusted_grants(
+        mention_only: bool,
+        groups: Vec<String>,
+        dm_users: Vec<String>,
+    ) -> TelegramChannel {
         TelegramChannel::new(
             "token".into(),
             "telegram_test_alias",
@@ -10934,6 +11018,36 @@ mod tests {
             mention_only,
         )
         .with_trusted_group_resolver(Arc::new(move || groups.clone()))
+        .with_trusted_dm_user_resolver(Arc::new(move || dm_users.clone()))
+    }
+
+    fn telegram_private_message(text: &str, user_id: i64, username: &str) -> serde_json::Value {
+        serde_json::json!({
+            "update_id": 100,
+            "message": {
+                "message_id": 100,
+                "text": text,
+                "from": { "id": user_id, "username": username },
+                "chat": { "id": user_id, "type": "private" }
+            }
+        })
+    }
+
+    fn telegram_group_message(
+        text: &str,
+        chat_id: i64,
+        user_id: i64,
+        username: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "update_id": 101,
+            "message": {
+                "message_id": 101,
+                "text": text,
+                "from": { "id": user_id, "username": username },
+                "chat": { "id": chat_id, "type": "supergroup" }
+            }
+        })
     }
 
     fn telegram_group_text_update(
@@ -20833,6 +20947,329 @@ mod tests {
             resolution,
             crate::util::PendingApprovalResolution::Rejected,
             "trusted-topic admission must not grant approval authority"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_admits_any_group_and_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["*".into()]);
+
+        for chat_id in [-100_200_300, -100_999_999] {
+            let update = telegram_group_message("hello from any group", chat_id, 777, "stranger");
+            assert!(
+                ch.parse_update_message(&update).is_some(),
+                "the group wildcard must admit every group"
+            );
+        }
+
+        let topic = serde_json::json!({
+            "update_id": 102,
+            "message": {
+                "message_id": 102,
+                "text": "hello from a forum topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "is_topic_message": true,
+                "message_thread_id": 42
+            }
+        });
+        let msg = ch
+            .parse_update_message(&topic)
+            .expect("the group wildcard must cover every forum topic");
+        assert_eq!(msg.thread_ts.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn trusted_group_wildcard_does_not_admit_direct_messages() {
+        let ch = telegram_channel_with_trusted_grants(false, vec!["*".into()], Vec::new());
+        let update = telegram_private_message("hello in a DM", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "trusted_groups is a group-only grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_wildcard_admits_any_private_sender() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+
+        for user_id in [111, 222] {
+            let update = telegram_private_message("hello in a DM", user_id, "stranger");
+            let msg = ch
+                .parse_update_message(&update)
+                .expect("the DM wildcard must admit any private sender");
+            assert_eq!(msg.reply_target, user_id.to_string());
+        }
+    }
+
+    #[test]
+    fn trusted_dm_users_admit_only_listed_private_senders() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["111".into()]);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 111, "listed"))
+                .is_some(),
+            "a listed user ID must be admitted"
+        );
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "unlisted"))
+                .is_none(),
+            "an unlisted user ID must not be admitted by the grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_users_do_not_admit_groups() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["777".into()]);
+        let update = telegram_group_message("hello from a group", -100_200_300, 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "trusted_dm_users is a private-chat-only grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_wildcard_respects_ignore_deny_entries() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let update = telegram_private_message("hello", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "an ignore entry must win over the trusted-DM grant"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_still_requires_mention_when_mention_only() {
+        let ch = telegram_channel_with_trusted_groups(true, vec!["*".into()]);
+        *ch.bot_username.lock() = Some("testbot".to_string());
+
+        assert!(
+            ch.parse_update_message(&telegram_group_message(
+                "just talking to the group",
+                -100_200_300,
+                777,
+                "stranger"
+            ))
+            .is_none(),
+            "the wildcard must not bypass the group mention gate"
+        );
+        assert!(
+            ch.parse_update_message(&telegram_group_message(
+                "@testbot hello",
+                -100_200_300,
+                777,
+                "stranger"
+            ))
+            .is_some(),
+            "an addressed message must still pass the group mention gate"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_bind_command_does_not_reach_the_agent() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let update = telegram_private_message("/bind 123456", 777, "stranger");
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a trusted-DM bind command must fall through to the pairing handler"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_model_picker_callback_is_allowed() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["777".into()]);
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            ch.model_picker_callback_user_is_allowed(&callback),
+            "the non-approval model picker must follow the trusted-DM grant"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_model_picker_callback_rejects_ignored_sender() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback),
+            "an explicit ignore must win over the trusted-DM picker fallback"
+        );
+    }
+
+    #[test]
+    fn trusted_group_wildcard_does_not_authorize_private_model_picker_callback() {
+        let ch = telegram_channel_with_trusted_grants(false, vec!["*".into()], Vec::new());
+        let callback = serde_json::json!({
+            "from": { "id": 777, "username": "stranger" },
+            "message": { "chat": { "id": 777, "type": "private" } }
+        });
+
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback),
+            "the group wildcard must not leak into a private-chat callback"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_resolver_tracks_live_config_without_rebuilding_the_channel() {
+        let alias = "telegram_test_alias";
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            alias.to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                trusted_dm_users: vec!["111".into()],
+                ..Default::default()
+            },
+        );
+        let authority = LiveConfigAuthority::new(config);
+        let cfg_arc = authority.live_handle();
+        let resolver_alias = alias.to_string();
+        let trusted_dm_user_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = cfg_arc.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&resolver_alias)
+                    .map(|tg| tg.trusted_dm_users.clone())
+                    .unwrap_or_default()
+            })
+        };
+        let ch = TelegramChannel::new(
+            "test-token".into(),
+            alias.to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_trusted_dm_user_resolver(trusted_dm_user_resolver);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "stranger"))
+                .is_none()
+        );
+
+        let mut updated = authority.snapshot_config();
+        updated
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("alias configured above")
+            .trusted_dm_users = vec!["222".into()];
+        authority.publish_for_test(updated);
+
+        assert!(
+            ch.parse_update_message(&telegram_private_message("hello", 222, "stranger"))
+                .is_some(),
+            "the live config change must apply to the next message"
+        );
+    }
+
+    #[test]
+    fn trusted_dm_user_authorizes_attachment_sender() {
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let message = serde_json::json!({
+            "message_id": 102,
+            "chat": { "id": 777, "type": "private" },
+            "from": { "id": 777, "username": "stranger" },
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+
+        assert_eq!(
+            ch.allowed_attachment_sender(&message).as_deref(),
+            Some("stranger"),
+            "the attachment gate must use the trusted-DM grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_dm_user_cannot_resolve_approval() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = telegram_channel_with_trusted_grants(false, Vec::new(), vec!["*".into()]);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "trusted-dm-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "777".to_string(),
+                tool_name: "shell".to_string(),
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "trusted-dm-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["stranger", "777"]),
+            "777",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Rejected,
+            "trusted-DM admission must not grant approval authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_user_can_still_resolve_approval_next_to_trusted_dm_grant() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["operator".into()]),
+            false,
+        )
+        .with_trusted_dm_user_resolver(Arc::new(|| vec!["*".into()]));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "peer-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "777".to_string(),
+                tool_name: "shell".to_string(),
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "peer-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["operator", "999"]),
+            "777",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Resolved,
+            "peer authorization must keep approval authority when grants are present"
         );
     }
 
