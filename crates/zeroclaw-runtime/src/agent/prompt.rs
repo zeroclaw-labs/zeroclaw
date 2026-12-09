@@ -121,8 +121,8 @@ where
     )
 }
 
-/// The message a user typed, without the timestamp line
-/// [`timestamp_user_message`] put in front of it. Text that does not start
+/// The message a user typed, without the timestamp line that
+/// `timestamp_user_message` put in front of it. Text that does not start
 /// with that line is returned unchanged.
 pub fn strip_user_message_timestamp(message: &str) -> &str {
     message
