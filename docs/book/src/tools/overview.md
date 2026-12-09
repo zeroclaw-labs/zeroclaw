@@ -217,8 +217,12 @@ Search queries are sent to the engine's endpoint under `https://api.autom.dev/v1
 only in the `x-api-key` header, and the request carries only the query: no
 paging or locale parameters. Each result is the title, link, and snippet of an
 organic result, plus the publication date when the engine reports one (Google
-News). An unknown `autom_engine` value fails the search instead of falling back
-to another engine. Selecting this provider sends search queries to a third-party
+News). `autom_engine` and `autom_api_key` are read from `config.toml` on each
+search, so an accepted config edit takes effect on the next search without a
+restart; a `ZEROCLAW_web_search__autom_engine` or
+`ZEROCLAW_web_search__autom_api_key` override wins over the file. An unknown
+`autom_engine` value fails the search instead of falling back to another
+engine. Selecting this provider sends search queries to a third-party
 service. It does not change the default provider and is not used as an
 automatic fallback.
 

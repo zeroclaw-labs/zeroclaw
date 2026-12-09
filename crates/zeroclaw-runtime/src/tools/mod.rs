@@ -2760,7 +2760,7 @@ fn all_tools_with_runtime_on_thread(
                 root_config,
             ))
             .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
-            .with_autom_engine(root_config.web_search.autom_engine.clone()),
+            .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config)),
                 security.clone(),
             ))
         );

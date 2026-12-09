@@ -13,6 +13,8 @@ const AUTOM_API_BASE_URL: &str = "https://api.autom.dev";
 
 const AUTOM_API_KEY_PROP_PATH: &str = "web_search.autom_api_key";
 
+const AUTOM_ENGINE_PROP_PATH: &str = "web_search.autom_engine";
+
 const AUTOM_CONFIG_PARSE_ERROR_CODE: &str = "web_search.autom.config_parse_error";
 
 /// A results page is a few tens of KiB; the cap keeps a misbehaving upstream
@@ -101,10 +103,23 @@ impl WebSearchTool {
         self
     }
 
-    /// Carry `[web_search] autom_engine` into the tool, like the provider
-    /// selector itself. The value is validated when a search runs.
-    pub fn with_autom_engine(mut self, engine: Option<String>) -> Self {
-        self.autom_engine = engine;
+    /// Read the Autom engine override state out of a loaded `Config`, with
+    /// the same states as [`Self::autom_api_key_override`]: `Some(_)` only
+    /// when the loader applied `ZEROCLAW_web_search__autom_engine`, `None`
+    /// when `[web_search] autom_engine` is resolved from `config.toml` at use
+    /// time.
+    pub fn autom_engine_override(
+        config: &zeroclaw_config::schema::Config,
+    ) -> Option<Option<String>> {
+        config
+            .prop_is_env_overridden(AUTOM_ENGINE_PROP_PATH)
+            .then(|| config.web_search.autom_engine.clone())
+    }
+
+    /// Record the schema-mirror env override state for the Autom engine. The
+    /// runtime factory passes `Self::autom_engine_override(config)`.
+    pub fn with_autom_engine_override(mut self, override_engine: Option<Option<String>>) -> Self {
+        self.autom_engine_override = override_engine;
         self
     }
 
@@ -121,21 +136,28 @@ impl WebSearchTool {
         ))
     }
 
-    /// Resolve the Autom API key from `[web_search] autom_api_key`.
-    ///
-    /// Same contract as the Serply and Firecrawl keys: no boot-time snapshot,
-    /// the config field is re-read (and decrypted) on every call, an active
-    /// env override wins outright, and a blank override means "not
-    /// configured" rather than falling back to the on-disk value.
-    fn resolve_autom_api_key(&self) -> anyhow::Result<String> {
-        if let Some(override_key) = &self.autom_api_key_override {
-            return override_key
-                .clone()
-                .ok_or_else(|| Self::autom_api_key_not_configured("env_override"));
-        }
+    /// Resolve the engine and key for one search from their canonical
+    /// sources. Neither is snapshotted: `config.toml` is read once per call
+    /// unless env overrides cover both settings, so an accepted config edit
+    /// (engine switch, key rotation or removal) applies to the next search
+    /// on the same tool instance. An unknown engine fails before the key is
+    /// checked.
+    fn resolve_autom_request(&self) -> anyhow::Result<(AutomEngine, String)> {
+        let config =
+            if self.autom_api_key_override.is_some() && self.autom_engine_override.is_some() {
+                None
+            } else {
+                self.load_autom_config()?
+            };
+        let engine = self.resolve_autom_engine(config.as_ref())?;
+        let api_key = self.resolve_autom_api_key(config.as_ref())?;
+        Ok((engine, api_key))
+    }
 
+    /// Read and parse `config.toml`; `None` when the tool has no config path.
+    fn load_autom_config(&self) -> anyhow::Result<Option<zeroclaw_config::schema::Config>> {
         if self.config_path.as_os_str().is_empty() {
-            return Err(Self::autom_api_key_not_configured("config"));
+            return Ok(None);
         }
 
         let contents = std::fs::read_to_string(&self.config_path).map_err(|e| {
@@ -148,7 +170,7 @@ impl WebSearchTool {
                         "search_provider": "autom",
                         "error": format!("{}", e),
                     })),
-                "web_search: failed to read config for Autom API key"
+                "web_search: failed to read config for Autom"
             );
             let path = self.config_path.display().to_string();
             let error = e.to_string();
@@ -168,7 +190,7 @@ impl WebSearchTool {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                     .with_attrs(autom_config_parse_attrs(&self.config_path, line)),
-                "web_search: failed to parse config for Autom API key"
+                "web_search: failed to parse config for Autom"
             );
             let path = self.config_path.display().to_string();
             let location = line.map_or_else(String::new, |line| {
@@ -187,10 +209,27 @@ impl WebSearchTool {
                 ],
             ))
         })?;
+        Ok(Some(config))
+    }
+
+    /// Resolve the Autom API key from `[web_search] autom_api_key`.
+    ///
+    /// Same contract as the Serply and Firecrawl keys: no boot-time snapshot,
+    /// the config field is re-read (and decrypted) on every call, an active
+    /// env override wins outright, and a blank override means "not
+    /// configured" rather than falling back to the on-disk value.
+    fn resolve_autom_api_key(
+        &self,
+        config: Option<&zeroclaw_config::schema::Config>,
+    ) -> anyhow::Result<String> {
+        if let Some(override_key) = &self.autom_api_key_override {
+            return override_key
+                .clone()
+                .ok_or_else(|| Self::autom_api_key_not_configured("env_override"));
+        }
 
         let raw_key = config
-            .web_search
-            .autom_api_key
+            .and_then(|config| config.web_search.autom_api_key.clone())
             .filter(|k| !k.is_empty())
             .ok_or_else(|| Self::autom_api_key_not_configured("config"))?;
 
@@ -210,9 +249,19 @@ impl WebSearchTool {
         }
     }
 
-    fn resolve_autom_engine(&self) -> anyhow::Result<AutomEngine> {
-        AutomEngine::parse(self.autom_engine.as_deref()).ok_or_else(|| {
-            let engine = cap_provider_error(self.autom_engine.as_deref().unwrap_or_default());
+    /// Resolve `[web_search] autom_engine`: an active env override wins,
+    /// otherwise the value in `config.toml` at use time. A missing or blank
+    /// value selects Google; an unknown name is an error.
+    fn resolve_autom_engine(
+        &self,
+        config: Option<&zeroclaw_config::schema::Config>,
+    ) -> anyhow::Result<AutomEngine> {
+        let raw = match &self.autom_engine_override {
+            Some(engine) => engine.clone(),
+            None => config.and_then(|config| config.web_search.autom_engine.clone()),
+        };
+        AutomEngine::parse(raw.as_deref()).ok_or_else(|| {
+            let engine = cap_provider_error(raw.as_deref().unwrap_or_default());
             anyhow::Error::msg(get_required_tool_string_with_args(
                 "tool-web-search-tool-error-autom-unknown-engine",
                 &[("engine", &engine), ("engines", AutomEngine::NAMES)],
@@ -243,8 +292,7 @@ impl WebSearchTool {
         base_url: &str,
         query: &str,
     ) -> anyhow::Result<String> {
-        let engine = self.resolve_autom_engine()?;
-        let api_key = self.resolve_autom_api_key()?;
+        let (engine, api_key) = self.resolve_autom_request()?;
 
         // Only the query is sent. Every engine serves about ten results on its
         // first page, which covers `max_results` (clamped to 1..=10); paging
@@ -409,6 +457,22 @@ mod tests {
         (tmp, tool)
     }
 
+    fn autom_tool_with_engine(api_key: &str, engine: &str) -> (tempfile::TempDir, WebSearchTool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!("[web_search]\nautom_api_key = \"{api_key}\"\nautom_engine = \"{engine}\"\n"),
+        )
+        .unwrap();
+        let tool = autom_tool(config_path, false);
+        (tmp, tool)
+    }
+
+    fn resolved_key(tool: &WebSearchTool) -> anyhow::Result<String> {
+        tool.resolve_autom_request().map(|(_, key)| key)
+    }
+
     fn test_client() -> reqwest::Client {
         reqwest::Client::builder()
             .no_proxy()
@@ -481,8 +545,7 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let (_tmp, tool) = autom_tool_with_key("k");
-        let tool = tool.with_autom_engine(Some("baidu".to_string()));
+        let (_tmp, tool) = autom_tool_with_engine("k", "baidu");
         let msg = search_mock(&server, &tool).await.unwrap_err().to_string();
         assert!(msg.contains("Unknown Autom engine 'baidu'"), "{msg}");
         assert!(msg.contains(AutomEngine::NAMES), "{msg}");
@@ -507,7 +570,7 @@ mod tests {
     #[test]
     fn resolve_without_config_path_is_not_configured() {
         let tool = WebSearchTool::new("autom".to_string(), None, None, 5, 15);
-        let err = tool.resolve_autom_api_key().unwrap_err().to_string();
+        let err = resolved_key(&tool).unwrap_err().to_string();
         assert!(err.contains("Autom API key not configured"), "{err}");
     }
 
@@ -523,24 +586,24 @@ mod tests {
         )
         .unwrap();
         let tool = autom_tool(config_path, true);
-        assert_eq!(tool.resolve_autom_api_key().unwrap(), "autom-secret-key");
+        assert_eq!(resolved_key(&tool).unwrap(), "autom-secret-key");
     }
 
     #[test]
     fn resolve_tracks_rotation_and_removal() {
         let (tmp, tool) = autom_tool_with_key("initial-key");
         let config_path = tmp.path().join("config.toml");
-        assert_eq!(tool.resolve_autom_api_key().unwrap(), "initial-key");
+        assert_eq!(resolved_key(&tool).unwrap(), "initial-key");
 
         std::fs::write(
             &config_path,
             "[web_search]\nautom_api_key = \"rotated-key\"\n",
         )
         .unwrap();
-        assert_eq!(tool.resolve_autom_api_key().unwrap(), "rotated-key");
+        assert_eq!(resolved_key(&tool).unwrap(), "rotated-key");
 
         std::fs::write(&config_path, "[web_search]\n").unwrap();
-        let err = tool.resolve_autom_api_key().unwrap_err().to_string();
+        let err = resolved_key(&tool).unwrap_err().to_string();
         assert!(err.contains("Autom API key not configured"), "{err}");
     }
 
@@ -549,14 +612,95 @@ mod tests {
         let (tmp, tool) = autom_tool_with_key("stored-key");
         let config_path = tmp.path().join("config.toml");
         let tool = tool.with_autom_api_key_override(Some(Some("env-key".to_string())));
-        assert_eq!(tool.resolve_autom_api_key().unwrap(), "env-key");
+        assert_eq!(resolved_key(&tool).unwrap(), "env-key");
 
         for blank in [None, Some(String::new())] {
             let tool =
                 autom_tool(config_path.clone(), false).with_autom_api_key_override(Some(blank));
-            let err = tool.resolve_autom_api_key().unwrap_err().to_string();
+            let err = resolved_key(&tool).unwrap_err().to_string();
             assert!(err.contains("Autom API key not configured"), "{err}");
         }
+    }
+
+    #[test]
+    fn engine_override_follows_the_loader_override_state() {
+        let mut config = zeroclaw_config::schema::Config::default();
+
+        config.web_search.autom_engine = Some("bing".to_string());
+        assert_eq!(WebSearchTool::autom_engine_override(&config), None);
+
+        config
+            .env_overridden_paths
+            .insert(AUTOM_ENGINE_PROP_PATH.to_string());
+        assert_eq!(
+            WebSearchTool::autom_engine_override(&config),
+            Some(Some("bing".to_string()))
+        );
+    }
+
+    /// A config edit accepted while the tool registry is retained (the
+    /// incremental runtime refresh path) reaches the next search on the same
+    /// tool instance: switching engines, and recovering from an invalid one.
+    #[tokio::test]
+    async fn engine_edit_applies_to_the_same_tool_instance() {
+        let server = MockServer::start().await;
+        for engine_path in ["/v1/google/search", "/v1/bing/search", "/v1/brave/search"] {
+            Mock::given(method("GET"))
+                .and(path(engine_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "organic_results": [
+                        {"title": "Result", "link": "https://example.com/", "snippet": "text"}
+                    ]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let (tmp, tool) = autom_tool_with_key("k");
+        let config_path = tmp.path().join("config.toml");
+        let result = search_mock(&server, &tool).await.unwrap();
+        assert!(result.contains("(via Autom/Google)"), "{result}");
+
+        std::fs::write(
+            &config_path,
+            "[web_search]\nautom_api_key = \"k\"\nautom_engine = \"bing\"\n",
+        )
+        .unwrap();
+        let result = search_mock(&server, &tool).await.unwrap();
+        assert!(result.contains("(via Autom/Bing)"), "{result}");
+
+        std::fs::write(
+            &config_path,
+            "[web_search]\nautom_api_key = \"k\"\nautom_engine = \"baidu\"\n",
+        )
+        .unwrap();
+        let err = search_mock(&server, &tool).await.unwrap_err().to_string();
+        assert!(err.contains("Unknown Autom engine 'baidu'"), "{err}");
+
+        std::fs::write(
+            &config_path,
+            "[web_search]\nautom_api_key = \"k\"\nautom_engine = \"brave\"\n",
+        )
+        .unwrap();
+        let result = search_mock(&server, &tool).await.unwrap();
+        assert!(result.contains("(via Autom/Brave)"), "{result}");
+    }
+
+    #[test]
+    fn engine_env_override_wins_over_disk() {
+        let (_tmp, tool) = autom_tool_with_engine("k", "bing");
+        let (engine, _) = tool.resolve_autom_request().unwrap();
+        assert_eq!(engine, AutomEngine::Bing);
+
+        let tool = tool.with_autom_engine_override(Some(Some("yahoo".to_string())));
+        let (engine, _) = tool.resolve_autom_request().unwrap();
+        assert_eq!(engine, AutomEngine::Yahoo);
+
+        // A blank override selects Google rather than the on-disk engine.
+        let tool = tool.with_autom_engine_override(Some(None));
+        let (engine, _) = tool.resolve_autom_request().unwrap();
+        assert_eq!(engine, AutomEngine::Google);
     }
 
     #[tokio::test]
@@ -651,8 +795,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let (_tmp, tool) = autom_tool_with_key("k");
-            let tool = tool.with_autom_engine(Some(engine.to_string()));
+            let (_tmp, tool) = autom_tool_with_engine("k", engine);
             let result = search_mock(&server, &tool).await.unwrap();
             assert!(
                 result.starts_with(&format!("Search results for: what is rust (via {label})")),
@@ -688,8 +831,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (_tmp, tool) = autom_tool_with_key("k");
-        let tool = tool.with_autom_engine(Some("google_news".to_string()));
+        let (_tmp, tool) = autom_tool_with_engine("k", "google_news");
         let result = search_mock(&server, &tool).await.unwrap();
         assert!(
             result
@@ -835,7 +977,7 @@ mod tests {
             .label();
         let tool = WebSearchTool::new("autom".to_string(), None, None, 5, 15)
             .with_autom_api_key_override(Some(Some(key)))
-            .with_autom_engine(Some(engine));
+            .with_autom_engine_override(Some(Some(engine)));
         let result = tool
             .execute(json!({"query": "rust programming language"}))
             .await

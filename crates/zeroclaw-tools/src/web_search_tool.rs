@@ -263,9 +263,11 @@ pub struct WebSearchTool {
     /// is applied by the config loader, with the same states as
     /// `firecrawl_api_key_override`.
     autom_api_key_override: Option<Option<String>>,
-    /// `[web_search] autom_engine`: the engine Autom queries (`None` selects
-    /// Google). Validated when a search runs.
-    autom_engine: Option<String>,
+    /// Effective Autom engine when `ZEROCLAW_web_search__autom_engine` is
+    /// applied by the config loader (`Some(None)` for a blank override, which
+    /// selects Google), `None` when no override is active and
+    /// `[web_search] autom_engine` is resolved from `config.toml` at use time.
+    autom_engine_override: Option<Option<String>>,
 }
 
 impl WebSearchTool {
@@ -292,7 +294,7 @@ impl WebSearchTool {
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
             autom_api_key_override: None,
-            autom_engine: None,
+            autom_engine_override: None,
         }
     }
 
@@ -372,7 +374,7 @@ impl WebSearchTool {
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
             autom_api_key_override: None,
-            autom_engine: None,
+            autom_engine_override: None,
         }
     }
 
@@ -3725,7 +3727,7 @@ mod tests {
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
             autom_api_key_override: None,
-            autom_engine: None,
+            autom_engine_override: None,
         };
         let url = tool.resolve_searxng_instance_url().unwrap();
         assert_eq!(url, "https://searx.example.com");
