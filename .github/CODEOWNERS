@@ -58,7 +58,8 @@
 /src/daemon/**            @tidux @Audacity88
 /src/doctor/**            @tidux @Audacity88
 /src/hooks/**             @tidux @Audacity88
-/src/observability/**     @tidux @Audacity88
+/src/observability/**             @tidux @Audacity88
+/crates/zeroclaw-observability/** @tidux @Audacity88
 /src/peripherals/**       @tidux @Audacity88
 /src/rag/**               @tidux @Audacity88
 /src/routines/**          @tidux @Audacity88
