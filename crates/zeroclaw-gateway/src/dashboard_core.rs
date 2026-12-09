@@ -1843,12 +1843,12 @@ mod tests {
     use wiremock::matchers::{body_string_contains, method as http_method, path as http_path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use zeroclaw_api::grants::{Resource, Verb};
+    use zeroclaw_api::session_backend::SessionBackend as _;
     use zeroclaw_config::pairing::{PairingCodePolicy, PairingGuard};
     use zeroclaw_config::schema::{
         AliasedAgentConfig, Config, OidcConfig, OidcValidation, PermissionProfileConfig,
         RiskProfileConfig, RuntimeProfileConfig, WireApi,
     };
-    use zeroclaw_infra::session_backend::SessionBackend as _;
     use zeroclaw_rpc_proto::MAX_FRAME_BYTES;
     use zeroclaw_runtime::rpc::context::RpcContext;
     use zeroclaw_runtime::rpc::inproc::InprocConnector;
