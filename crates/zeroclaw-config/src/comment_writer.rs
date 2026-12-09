@@ -22,7 +22,11 @@ pub async fn apply_comments(
     for (path, comment) in annotations {
         decorate_key(doc.as_table_mut(), path, comment);
     }
-    tokio::fs::write(config_path, doc.to_string()).await
+    // Replace the file as every save does, never truncate and rewrite it in
+    // place: a crash between the two would leave it empty or partial.
+    crate::schema::write_config_atomically(config_path, &doc.to_string())
+        .await
+        .map_err(|err| std::io::Error::other(format!("{err:#}")))
 }
 
 /// Path-scoped coordination for whole-file annotation overlap regressions.
@@ -189,5 +193,41 @@ mod tests {
     fn build_comment_prefix_handles_multiline_comment() {
         let out = build_comment_prefix(None, "first\nsecond\nthird");
         assert_eq!(out, "# first\n# second\n# third\n");
+    }
+
+    /// The annotated file replaces config.toml the way every save does: a
+    /// new owner-only file renamed over it, never a truncate and rewrite of
+    /// the live file, which a crash between the two leaves empty or partial.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_comments_replaces_the_file_atomically() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        tokio::fs::write(&path, "[gateway]\nport = 4242\n")
+            .await
+            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+
+        apply_comments(&path, &[("gateway.port".to_string(), "why".to_string())])
+            .await
+            .unwrap();
+
+        let body = tokio::fs::read_to_string(&path).await.unwrap();
+        assert_eq!(body, "[gateway]\n# why\nport = 4242\n");
+        let after = std::fs::metadata(&path).unwrap();
+        assert_ne!(
+            before,
+            after.ino(),
+            "config.toml was truncated and rewritten in place"
+        );
+        assert_eq!(after.permissions().mode() & 0o777, 0o600);
+        let mut leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        leftovers.sort();
+        assert_eq!(leftovers, vec!["config.toml".to_string()]);
     }
 }

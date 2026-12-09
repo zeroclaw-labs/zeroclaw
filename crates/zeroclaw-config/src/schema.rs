@@ -28752,8 +28752,10 @@ fn take_post_replace_sync_failure(config_path: &Path) -> bool {
     }
 }
 
-/// Atomic write shared by `save()` and `save_dirty()`.
-async fn write_config_atomically(config_path: &Path, toml_str: &str) -> Result<()> {
+/// Atomic write shared by `save()`, `save_dirty()` and
+/// `comment_writer::apply_comments`: every write of config.toml goes through
+/// here.
+pub(crate) async fn write_config_atomically(config_path: &Path, toml_str: &str) -> Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     if take_post_replace_sync_failure(config_path) {
         return write_config_atomically_with_sync(
