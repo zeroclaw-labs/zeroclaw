@@ -947,6 +947,7 @@ cli-plugin-namespace-changed = ファイルシステムの所有関係が変わ�
 cli-plugin-list-entry-loads = {$name} v{$version} — {$description}（読み込み可）
 cli-plugin-list-entry-failed = {$name} v{$version} — {$description}（読み込み不可: {$error}）
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description}（読み込むコンポーネントなし）
+cli-plugin-list-entry-signature-refused = {$name} v{$version} — {$description}（未読み込み: {$error}）
 cli-config-section-degraded = 警告: {$path} の設定セクション `{$section}` は不正なため、この実行ではデフォルト値にリセットされました。そのセクションの値は有効ではありません。`zeroclaw config migrate` を実行して解析エラーを確認し、ファイルを修復してください。
 cli-config-migration-assumed-v1 = 警告: {$path} に `schema_version` がないため、スキーマ V1 として読み込み、そこから移行しました。V1 の移行は新しいバージョン向けに書かれたセクションを組み替えます。プロバイダーのエントリが 1 段深くネストされることがあり、チャネルのセクションは `default` エイリアスにまとめられます。このファイルが新しい ZeroClaw 向けに書かれたものであれば、先頭に書かれた時点のバージョンで `schema_version` を追加してください（`zeroclaw config migrate` がすでに書き換えている場合は、先に `.backup` のコピーを復元してください）。
 cli-config-retired-key-removed = 警告: 廃止された設定キー `{$key}` を {$path} から削除しました: {$reason}
@@ -1017,6 +1018,7 @@ cli-plugin-channel-bind-hint-egress = パッケージ '{$name}' はチャネル�
 cli-plugin-not-found = プラグイン '{$name}' が見つかりません。
 cli-plugin-legacy-detected = 注意: レガシーな場所 ({$path}) にあるプラグインはエージェントに読み込まれません。`zeroclaw plugin migrate` を実行して {$target} に移動してください。
 cli-plugin-migrated = {$count} 個のプラグインを {$path} から {$target} に移動しました。
+cli-plugin-migrate-skipped = {$path} からの {$name} をスキップしました: {$target} には同名のパッケージ {$name} が既に存在します。
 cli-plugin-migrate-none = 移行する項目はありません。
 cli-plugin-install-already-installed = インストールに失敗しました: '{$name}' は既にインストールされており、インストールがパッケージを置き換えることはありません。次のコマンドで更新してください: {$command}
 cli-plugin-list-displaced = 注意: 中断された更新により '{$name}' が退避されたままのため、読み込まれていません。`{$command}` を実行すると元に戻してレジストリから更新し、`{$local}` を実行すると元に戻してパッケージディレクトリから更新します。
@@ -1082,7 +1084,11 @@ cli-plugin-info-load-failed =
     読み込み: 不可。{$error}
     このホストに同梱された WIT（wit/v0 を参照）でプラグインを再ビルドし、再インストールしてください。
 cli-plugin-info-load-not-applicable = 読み込み: 対象外。スキルのみのプラグインのため、インスタンス化するコンポーネントはありません。
+cli-plugin-info-load-signature-refused = 読み込み: 不可。署名ポリシーが検出時にコンポーネントの受入前でパッケージを拒否しました: {$error}
 cli-plugin-info-load-failed-exit = プラグイン '{$name}' はこのホストで読み込めません
+cli-plugin-info-signature-refused = プラグイン '{$name}' v{$version} はインストールされていますが読み込まれていません。
+cli-plugin-info-signature-refused-reason = signature_mode = strict によって拒否されました: {$reason}
+cli-plugin-info-signature-refused-exit = プラグイン '{$name}' はインストールされていますが信頼ポリシーによって拒否されています
 cli-plugin-info-load-config-refused =
     読み込み: 不可。コンポーネントはこのホストの WIT ワールドでインスタンス化できますが、ランタイムがその設定を拒否しています: {$error}
     設定は '{$key}' という名前の [[plugins.entries]] 行の `config` マップです。インストールされたパッケージの config_schema に合わせるか、パッケージが config_schema を宣言していない場合はその値を削除してください。

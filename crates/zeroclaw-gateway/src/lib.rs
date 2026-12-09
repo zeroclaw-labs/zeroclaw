@@ -40,6 +40,8 @@ pub mod dashboard_core;
 pub mod dashboard_session;
 pub mod node_tool;
 pub mod nodes;
+#[cfg(test)]
+mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
