@@ -332,7 +332,13 @@ pub fn build_spec() -> serde_json::Value {
                     }}}
                 },
                 "responses": {
-                    "200": {"description": "Only the resulting configured state"},
+                    "200": {
+                        "description": "Only the resulting configured state",
+                        "content": {"application/json": {"schema": {
+                            "type": "object", "required": ["configured"],
+                            "properties": {"configured": {"type": "boolean"}}
+                        }}}
+                    },
                     "400": {"description": "Invalid credential request"},
                     "403": {"description": "Authenticated operator required"},
                     "404": {"description": "Binding not found"},
@@ -760,6 +766,18 @@ pub fn build_spec() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn plugin_tls_mutation_success_describes_the_write_only_result() {
+        let spec = build_spec();
+        let response =
+            &spec["paths"]["/api/config/plugin-tls-credentials"]["post"]["responses"]["200"];
+        let schema = &response["content"]["application/json"]["schema"];
+        assert_eq!(schema["required"], serde_json::json!(["configured"]));
+        assert_eq!(schema["properties"]["configured"]["type"], "boolean");
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+    }
 
     #[cfg(feature = "schema-export")]
     #[test]

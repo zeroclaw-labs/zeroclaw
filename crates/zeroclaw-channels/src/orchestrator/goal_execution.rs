@@ -1770,8 +1770,8 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                     min_relevance_score: self.context.min_relevance_score,
                     ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &self.context.prompt_config.memory,
-                        self.context
-                            .prompt_config
+                        defaults
+                            .config
                             .effective_memory_recall_limit(&self.context.agent_alias),
                     )
                 },
@@ -6620,6 +6620,7 @@ mod tests {
     async fn assert_matrix_goal_recall_is_turn_local(
         recover_first_request: bool,
         profile_limit: Option<(usize, usize)>,
+        reloaded_profile_limit: Option<usize>,
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(GoalMemoryRecordingProvider {
@@ -6643,6 +6644,15 @@ mod tests {
         ctx.memory = Arc::new(super::super::tests::RecallMemory {
             expected_limit: profile_limit.map(|(_, expected)| expected),
         });
+        if let Some(limit) = reloaded_profile_limit {
+            let mut config = context.prompt_config.as_ref().clone();
+            config
+                .runtime_profiles
+                .get_mut("test")
+                .unwrap()
+                .memory_recall_limit = Some(limit);
+            install_matrix_turn_context_reload(&context, config, provider.clone());
+        }
         let session_key = GoalSessionKey::matrix("matrix_goal_memory_fixture").unwrap();
         let history_key = session_key.durable_id();
         install_matrix_test_control_plane(&context, tmp.path(), &history_key);
@@ -8041,13 +8051,23 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_recall_does_not_accumulate_across_continuations() {
-        assert_matrix_goal_recall_is_turn_local(false, None).await;
+        assert_matrix_goal_recall_is_turn_local(false, None, None).await;
     }
 
     #[tokio::test]
     async fn matrix_goal_recall_honors_the_agent_profile_limit() {
-        assert_matrix_goal_recall_is_turn_local(false, Some((3, 3))).await;
-        assert_matrix_goal_recall_is_turn_local(false, Some((0, usize::MAX))).await;
+        assert_matrix_goal_recall_is_turn_local(false, Some((3, 3)), None).await;
+        assert_matrix_goal_recall_is_turn_local(
+            false,
+            Some((0, zeroclaw_memory::rerank::MAX_CANDIDATE_POOL)),
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_recall_follows_reloaded_agent_profile_limit() {
+        assert_matrix_goal_recall_is_turn_local(false, Some((3, 7)), Some(7)).await;
     }
 
     /// Prompt-guided results add a user row without starting another recall.
@@ -8276,35 +8296,30 @@ mod tests {
                 );
             }
             let histories = [("carried", carried), ("durable", backend.load(&key))];
-            for (surface, history) in &histories {
-                eprintln!(
-                    "recall control goal={goal} surface={surface} owned_blocks={}",
+            for (surface, history) in histories {
+                assert!(
                     history
                         .iter()
-                        .filter(|row| row.content.contains("memory_key_1"))
-                        .count()
+                        .all(|row| !row.content.contains("memory_key_1")),
+                    "goal={goal} surface={surface}"
                 );
-            }
-            for (surface, history) in histories {
-                if goal {
-                    assert!(
+                if !goal || surface == "carried" {
+                    assert_eq!(
                         history
                             .iter()
-                            .all(|row| !row.content.contains("memory_key_1")),
+                            .filter(|row| {
+                                row.role == "user"
+                                    && if goal {
+                                        row.content == "bounded repair"
+                                    } else {
+                                        row.content.starts_with('[')
+                                            && row.content.ends_with("] bounded repair")
+                                    }
+                            })
+                            .count(),
+                        1,
                         "goal={goal} surface={surface}"
                     );
-                } else {
-                    // Ordinary resync restores raw input only on the newest user
-                    // row, leaving recall on the earlier injection row.
-                    let owned: Vec<_> = history
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, row)| row.content.contains("memory_key_1"))
-                        .collect();
-                    assert_eq!(owned.len(), 1, "goal={goal} surface={surface}");
-                    let newest = history.iter().rposition(|row| row.role == "user").unwrap();
-                    assert_eq!(owned[0].1.role, "user");
-                    assert!(owned[0].0 < newest, "goal={goal} surface={surface}");
                 }
                 assert!(
                     history
@@ -8317,7 +8332,7 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_recall_strip_follows_recovery_trim_remapping() {
-        assert_matrix_goal_recall_is_turn_local(true, None).await;
+        assert_matrix_goal_recall_is_turn_local(true, None, None).await;
     }
 
     #[tokio::test]
