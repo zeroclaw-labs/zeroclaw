@@ -1,7 +1,7 @@
 //! Per-(channel, peer) outbound pacing wrapper.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -103,10 +103,19 @@ struct RecipientState {
     /// `true` while a worker task owns this recipient's queue. Prevents
     /// spawning a second worker for the same recipient.
     worker_running: bool,
-    in_flight: bool,
+    /// Live while an immediate-path send dispatches. The sender holds the
+    /// `Arc`, so a caller that drops `send` mid-dispatch (a notice timeout)
+    /// cannot leave the row marked in flight.
+    in_flight: Weak<()>,
     /// Sequence counter so the LRU eviction picks the least-recently-touched
     /// recipient when the cap is hit.
     last_touched: u64,
+}
+
+impl RecipientState {
+    fn in_flight(&self) -> bool {
+        self.in_flight.strong_count() > 0
+    }
 }
 
 pub struct PacedChannel {
@@ -150,7 +159,7 @@ impl RecipientMap {
         let victim = self
             .inner
             .iter()
-            .filter(|(_, s)| s.queue.is_empty() && !s.worker_running && !s.in_flight)
+            .filter(|(_, s)| s.queue.is_empty() && !s.worker_running && !s.in_flight())
             .min_by_key(|(_, s)| s.last_touched)
             .map(|(k, _)| k.clone());
         if let Some(key) = victim {
@@ -207,7 +216,7 @@ impl PacedChannel {
                     next_allowed_at: now,
                     queue: VecDeque::new(),
                     worker_running: false,
-                    in_flight: false,
+                    in_flight: Weak::new(),
                     last_touched: touch,
                 });
             state.last_touched = touch;
@@ -219,12 +228,13 @@ impl PacedChannel {
 
             let ready = state.queue.is_empty()
                 && !state.worker_running
-                && !state.in_flight
+                && !state.in_flight()
                 && now >= state.next_allowed_at;
             if ready && !matches!(op, PacedOp::SendPoll(_)) {
                 state.next_allowed_at = now + self.min_interval;
-                state.in_flight = true;
-                (Some(op), None)
+                let dispatching = Arc::new(());
+                state.in_flight = Arc::downgrade(&dispatching);
+                (Some((op, dispatching)), None)
             } else if state.queue.len() >= self.queue_depth {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -264,7 +274,7 @@ impl PacedChannel {
             }
         };
 
-        if let Some(op) = immediate {
+        if let Some((op, dispatching)) = immediate {
             let result = op.dispatch(&self.inner).await;
             // Clear the in-flight marker under the lock. Sends that arrived
             // during this dispatch enqueued behind it (the `in_flight` gate);
@@ -272,7 +282,7 @@ impl PacedChannel {
             let spawn = {
                 let mut map = self.recipients.lock().await;
                 if let Some(state) = map.inner.get_mut(&recipient_key) {
-                    state.in_flight = false;
+                    state.in_flight = Weak::new();
                     let needs_worker = !state.queue.is_empty() && !state.worker_running;
                     if needs_worker {
                         state.worker_running = true;
@@ -282,6 +292,7 @@ impl PacedChannel {
                     false
                 }
             };
+            drop(dispatching);
             if spawn {
                 self.spawn_drain_worker(recipient_key, None);
             }
@@ -1439,6 +1450,8 @@ mod tests {
     /// test can hold an immediate-path dispatch in flight and race a second
     /// send against it.
     struct GatedChannel {
+        /// Calls into `send`, counted before the gate.
+        calls: AtomicUsize,
         sends: AtomicUsize,
         gate: tokio::sync::Semaphore,
     }
@@ -1458,6 +1471,7 @@ mod tests {
             "gated"
         }
         async fn send(&self, _message: &SendMessage) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             // Block until the test grants a permit, then count the send.
             let permit = self.gate.acquire().await.unwrap();
             permit.forget();
@@ -1469,16 +1483,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_immediate_send_forces_concurrent_send_to_enqueue() {
         let gated = Arc::new(GatedChannel {
+            calls: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
             gate: tokio::sync::Semaphore::new(0),
         });
         let inner: Arc<dyn Channel> = gated.clone();
-        // Sub-second floor: by the time the second send arrives the floor has
-        // already elapsed, so only the `in_flight` marker — not the floor —
-        // can keep the second send off the immediate path.
         let cfg = PacingFixture {
             interval_secs: 1,
             depth: 4,
@@ -1490,29 +1502,23 @@ mod tests {
         let a = zeroclaw_spawn::spawn!(async move {
             paced_a.send(&SendMessage::new("a", "alice")).await.unwrap();
         });
-        // Wait until A is parked inside inner.send (in flight).
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(
-            gated.sends.load(Ordering::SeqCst),
-            0,
-            "A is gated; no send has completed yet",
-        );
+        // Let A park inside inner.send and the 1 s floor pass, so only the
+        // `in_flight` marker, not the floor, can keep B off the immediate path.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(gated.calls.load(Ordering::SeqCst), 1, "A is in flight");
 
-        // Send B races in while A is in flight and the floor has elapsed.
-        let paced_b = Arc::clone(&paced);
-        let b = zeroclaw_spawn::spawn!(async move {
-            paced_b.send(&SendMessage::new("b", "alice")).await.unwrap();
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // B must have enqueued, not dispatched: still zero completed sends and
-        // nothing new reached the inner channel while A holds the gate.
+        // B arrives while A is in flight. Polled once, before its drain worker
+        // can run, it must have enqueued rather than called the inner channel.
+        let message_b = SendMessage::new("b", "alice");
+        let mut b = paced.send(&message_b);
+        assert!(futures_util::poll!(&mut b).is_pending());
         assert_eq!(
-            gated.sends.load(Ordering::SeqCst),
-            0,
+            gated.calls.load(Ordering::SeqCst),
+            1,
             "B must enqueue behind the in-flight A, not take a second immediate path",
         );
 
-        // Release both: A completes, then the worker drains B at the floor.
+        // Release both permits and verify that both sends complete.
         gated.gate.add_permits(2);
         a.await.unwrap();
         b.await.unwrap();
@@ -1521,6 +1527,42 @@ mod tests {
             2,
             "both sends eventually dispatch exactly once each",
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_immediate_send_leaves_the_recipient_available() {
+        let gated = Arc::new(GatedChannel {
+            calls: AtomicUsize::new(0),
+            sends: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let inner: Arc<dyn Channel> = gated.clone();
+        let paced = PacedChannel::wrap(
+            inner,
+            &PacingFixture {
+                interval_secs: 1,
+                depth: 4,
+            },
+        );
+        let message = SendMessage::new("notice", "alice");
+
+        // The caller stops waiting while the immediate dispatch is still inside
+        // inner.send, as the orchestrator's notice timeout does.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), paced.send(&message))
+                .await
+                .is_err()
+        );
+
+        gated.gate.add_permits(1);
+        assert!(
+            matches!(
+                futures_util::poll!(paced.send(&message)),
+                std::task::Poll::Ready(Ok(()))
+            ),
+            "a dropped send must not leave the recipient marked in flight"
+        );
+        assert_eq!(gated.sends.load(Ordering::SeqCst), 1);
     }
 }
 
