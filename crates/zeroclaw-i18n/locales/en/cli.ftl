@@ -1125,6 +1125,7 @@ cli-plugin-list-entry-failed = {$name} v{$version} — {$description} [does not 
 cli-plugin-list-entry-package-name-reserved = {$name} v{$version} — {$description} [will not register: package name '{$reserved}' is reserved by a built-in tool]
 cli-plugin-list-entry-tool-name-reserved = {$name} v{$version} — {$description} [will not register: tool name '{$reserved}' is reserved by a built-in tool]
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description} [no component to load]
+cli-plugin-list-entry-signature-refused = {$name} v{$version} — {$description} [not loaded: {$error}]
 cli-config-migration-assumed-v1 = warning: {$path} has no `schema_version`, so it was read as schema V1 and migrated from there. The V1 migration reshapes sections written for a newer version: provider entries can end up nested one level too deep, and channel sections are merged into a `default` alias. If this file was written for a newer ZeroClaw, add `schema_version` at the top with the version it was written for (restore the `.backup` copy first if `zeroclaw config migrate` already rewrote it).
 cli-config-retired-key-removed = warning: dropped retired config key `{$key}` from {$path}: {$reason}
 cli-config-capped-key-lowered = warning: lowered config key `{$key}` in {$path} to its maximum: {$reason}
@@ -1136,6 +1137,7 @@ cli-config-retired-reason-node-transport = the legacy HMAC node transport was re
 cli-config-retired-reason-wati = WATI support was removed; migrate to `[channels.whatsapp.<alias>]` using the Cloud API or WhatsApp Web, then revoke the unused WATI API token
 cli-config-retired-reason-irc = the built-in IRC channel moved to the `irc` plugin; run `zeroclaw plugin install irc` and `zeroclaw plugin bind irc --channel-alias <alias>`, set its config and passwords again, and replace `irc.<alias>` with `plugin.<alias>` in agent channels and peer groups
 cli-config-retired-reason-twitch = the built-in Twitch channel moved to the `twitch` plugin; run `zeroclaw plugin install twitch` and `zeroclaw plugin bind twitch --channel-alias <alias> --egress declared`, set its config and OAuth token again, and replace `twitch.<alias>` with `plugin.<alias>` in agent channels and peer groups
+cli-config-retired-reason-voice-duplex = the experimental voice duplex WebSocket protocol was removed; no released build handled its events
 cli-config-retired-reason-twitter = a top-level `[twitter]` section is not read; configure the Twitter channel as `[channels.twitter.<alias>]`
 cli-config-retired-reason-reddit = a top-level `[reddit]` section is not read; configure the Reddit channel as `[channels.reddit.<alias>]`
 cli-config-retired-reason-notion = a `[channels.notion]` table is not read; Notion is configured in the top-level `[notion]` section, whose database poller is the `notion` channel
@@ -1193,6 +1195,7 @@ cli-plugin-channel-bind-hint-egress = Package '{$name}' provides a channel, and 
 cli-plugin-not-found = Plugin '{$name}' not found.
 cli-plugin-legacy-detected = Note: plugins in a legacy location ({$path}) are not loaded by the agent — run `zeroclaw plugin migrate` to move them into {$target}.
 cli-plugin-migrated = Moved {$count} plugin(s) from {$path} to {$target}.
+cli-plugin-migrate-skipped = Skipped {$name} from {$path}: a package named {$name} already exists in {$target}.
 cli-plugin-migrate-none = Nothing to migrate.
 cli-plugin-install-already-installed = install failed: '{$name}' is already installed, and install never replaces a package. Update it with: {$command}
 cli-plugin-list-displaced = Note: an interrupted update left '{$name}' displaced, so it is not loaded. Run `{$command}` to put it back and update it from the registry, or `{$local}` to put it back and update it from a package directory instead.
@@ -1269,7 +1272,11 @@ cli-plugin-info-tool-name-reserved =
     Loads: no. The component instantiates against this host's WIT world, but the runtime will not register it: tool name '{$name}' is reserved by a built-in tool.
     Declare a different tool name in the plugin.
 cli-plugin-info-load-not-applicable = Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.
+cli-plugin-info-load-signature-refused = Loads: no. Signature policy refused the package at discovery, before component admission: {$error}
 cli-plugin-info-load-failed-exit = plugin '{$name}' does not load against this host
+cli-plugin-info-signature-refused = Plugin '{$name}' v{$version} is installed but not loaded.
+cli-plugin-info-signature-refused-reason = Refused by signature_mode = strict: {$reason}
+cli-plugin-info-signature-refused-exit = plugin '{$name}' is installed but trust policy refuses it
 cli-plugin-info-load-config-refused =
     Loads: no. The component instantiates against this host's WIT world, but the runtime refuses its configuration: {$error}
     The configuration is the `config` map of the [[plugins.entries]] row named '{$key}'. Make it match the installed package's config_schema, or remove its values if the package declares none.
@@ -1706,6 +1713,7 @@ sop-rpc-policy-unavailable = The parked SOP policy is unavailable: {$reason}.
 
 # ── Runtime command construction — shell and skill shell tools ──
 tool-runtime-command-build-failed = Failed to build runtime command: {$error}
+tool-runtime-command-wait-failed = Failed to wait for runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
 tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
@@ -1871,6 +1879,9 @@ goal-mode-child-foreground-only = Goal Mode permits only synchronous foreground 
 goal-mode-child-route-unsupported = Goal Mode cannot start an agent through this tool. Use a supported foreground delegation tool instead.
 goal-mode-child-recursion-disallowed = A Goal child cannot create another child.
 
+tool-shell-memory-unsupported = The shell memory watchdog requires a native Linux, macOS, or Windows command without a Docker sandbox. Use the container runtime's memory limit for containers.
+tool-shell-memory-exceeded = Command exceeded its { $limit } MiB resident-memory threshold (observed { $rss } MiB) and was stopped.
+tool-shell-memory-unavailable = Command stopped because resident-memory monitoring failed: { $error }
 skill-http-request-timeout = HTTP request timed out
 sop-store-busy = SOP storage is busy or unavailable; retry the request.
 sop-store-nonblocking-unavailable = SOP storage cannot provide immediate access; this request was refused.

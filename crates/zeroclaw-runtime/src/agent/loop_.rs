@@ -2643,7 +2643,18 @@ async fn run_inner(
             if construction == crate::composition::RegistryConstruction::NativeCompat
                 && config.skills.skill_creation.enabled
             {
-                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(&history);
+                let known_tool_names: HashSet<String> =
+                    crate::agent::turn::collect_callable_tool_names(
+                        &tools_registry,
+                        activated_handle.as_ref(),
+                    )
+                    .into_iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect();
+                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(
+                    &history,
+                    &known_tool_names,
+                );
                 if tool_calls.len() >= 2 {
                     check_goal_child_continuation()?;
                     let creator = crate::skills::creator::SkillCreator::new(
