@@ -10,7 +10,6 @@ pub use zeroclaw_i18n as i18n;
 
 pub mod identity;
 pub mod live_config_authority;
-pub mod migration;
 pub use zeroclaw_infra::util;
 
 pub mod agent;
@@ -50,7 +49,6 @@ pub mod rag;
 pub mod relay;
 pub mod relay_dashboard;
 pub mod restart;
-pub mod routines;
 pub mod rpc;
 pub use zeroclaw_security::security;
 pub mod service;
@@ -58,7 +56,6 @@ pub mod skills;
 pub mod sop;
 pub mod subagent;
 pub mod tools;
-pub mod trust;
 pub mod tunnel;
 pub mod verifiable_intent;
 
