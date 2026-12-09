@@ -123,6 +123,7 @@ mod tests {
             debounce_ms: None,
 
             rich_messages: false,
+            send_transcript: false,
         };
 
         let discord = DiscordConfig {
