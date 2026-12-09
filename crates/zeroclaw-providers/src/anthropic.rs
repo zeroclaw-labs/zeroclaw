@@ -25,6 +25,13 @@ const TEMPERATURE_DEFAULT: f64 = 1.0;
 /// the max output Anthropic publishes for every model in its models table (64K
 /// or 128K), and for the retired Opus 4 and 4.1 (32K).
 const MAX_TOKENS_DEFAULT: u32 = 32_000;
+/// Whole-request timeout for a non-streamed call when the config sets no
+/// `timeout_secs`. A reply that may run to `MAX_TOKENS_DEFAULT` tokens can take
+/// minutes, and the shared 120-second baseline cuts it off before it arrives.
+/// 600 seconds is the default that Anthropic's own SDKs give a non-streaming
+/// request; Anthropic recommends streaming for anything longer. Streamed calls
+/// have no whole-request deadline, and their header wait keeps the baseline.
+const TIMEOUT_SECS_DEFAULT: u64 = 600;
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
@@ -99,7 +106,13 @@ pub struct AnthropicModelProvider {
     base_url: String,
     single_tool_rounds_supported: bool,
     max_tokens: u32,
+    /// Whole-request deadline for a non-streamed call: the configured
+    /// `timeout_secs`, or `TIMEOUT_SECS_DEFAULT`.
     timeout_secs: u64,
+    /// How long a streamed call waits for response headers, and for the body
+    /// of an error response: the configured `timeout_secs`, or the shared
+    /// 120-second baseline. A stream has no whole-request deadline.
+    stream_phase_timeout_secs: u64,
     /// Opt-in Anthropic server-side fallback targets, sent as the native
     /// `fallbacks` parameter (plus the server-side-fallback beta) on
     /// non-streaming requests only. Empty means requests are byte-identical to
@@ -827,8 +840,10 @@ impl AnthropicBuilder {
         self
     }
 
-    /// Override the HTTP request timeout for LLM API calls. Defaults to
-    /// [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`] when unset.
+    /// Override the HTTP request timeout for LLM API calls. When unset, a
+    /// non-streamed call gets 600 seconds (`TIMEOUT_SECS_DEFAULT`) and a streamed
+    /// call waits [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`] for its
+    /// response headers.
     pub fn timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = Some(timeout_secs);
         self
@@ -872,7 +887,8 @@ impl AnthropicBuilder {
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             single_tool_rounds_supported: self.single_tool_rounds_supported,
             max_tokens: self.max_tokens.unwrap_or(MAX_TOKENS_DEFAULT),
-            timeout_secs: self
+            timeout_secs: self.timeout_secs.unwrap_or(TIMEOUT_SECS_DEFAULT),
+            stream_phase_timeout_secs: self
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
             server_fallback_models: self.server_fallback_models,
@@ -3107,6 +3123,10 @@ impl ModelProvider for AnthropicModelProvider {
         MAX_TOKENS_DEFAULT
     }
 
+    fn default_timeout_secs(&self) -> u64 {
+        TIMEOUT_SECS_DEFAULT
+    }
+
     fn default_base_url(&self) -> Option<&str> {
         Some(BASE_URL)
     }
@@ -3722,7 +3742,7 @@ impl ModelProvider for AnthropicModelProvider {
         let client = self.streaming_http_client();
         let url = format!("{}/v1/messages", self.base_url);
         let is_oauth = Self::is_setup_token(&credential);
-        let phase_timeout = std::time::Duration::from_secs(self.timeout_secs);
+        let phase_timeout = std::time::Duration::from_secs(self.stream_phase_timeout_secs);
         let requested_model = model.to_string();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(64);
@@ -7066,6 +7086,25 @@ data: {\"type\":\"message_stop\"}\n\n";
         }
 
         server.abort();
+    }
+
+    /// With no `timeout_secs` configured, a non-streamed call gets the family's
+    /// 600 seconds while a streamed call's header wait keeps the shared
+    /// baseline; a configured value sets both.
+    #[test]
+    fn anthropic_timeouts_use_family_default_unless_configured() {
+        use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
+
+        let unset = AnthropicModelProvider::builder("native").build();
+        assert_eq!(unset.timeout_secs, TIMEOUT_SECS_DEFAULT);
+        assert_eq!(unset.stream_phase_timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(unset.default_timeout_secs(), TIMEOUT_SECS_DEFAULT);
+
+        let configured = AnthropicModelProvider::builder("native")
+            .timeout_secs(45)
+            .build();
+        assert_eq!(configured.timeout_secs, 45);
+        assert_eq!(configured.stream_phase_timeout_secs, 45);
     }
 
     /// The issue's exact repro, through the mock server so the assertion is on
