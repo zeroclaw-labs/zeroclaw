@@ -1832,6 +1832,30 @@ fn build_telegram_clear_reaction_request(chat_id: &str, message_id: i64) -> serd
     })
 }
 
+/// Sends a Bot API request and strips the URL from any error it returns.
+///
+/// Every Telegram request URL carries the bot token in its path
+/// (`/bot<token>/<method>`, `/file/bot<token>/<path>`), and a reqwest transport
+/// error (refused connection, DNS failure, timeout, redirect) repeats that URL
+/// in its `Display` and `Debug` output. Those errors are returned to the
+/// orchestrator, which logs them, and to tools that hand them to the model.
+/// Every request in this file is sent through this method, as the Discord
+/// channel does with `without_url`; the test
+/// `every_bot_api_request_is_sent_without_its_url` rejects a direct `send` call.
+trait SendWithoutUrl {
+    fn send_without_url(
+        self,
+    ) -> impl std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send;
+}
+
+impl SendWithoutUrl for reqwest::RequestBuilder {
+    async fn send_without_url(self) -> reqwest::Result<reqwest::Response> {
+        reqwest::RequestBuilder::send(self)
+            .await
+            .map_err(reqwest::Error::without_url)
+    }
+}
+
 /// Scrub Telegram credentials from a clear-path error before it reaches a log
 /// or a tool result. The shared leak detector redacts the `/bot<token>/` URL
 /// form; the literal token is also removed because a failed response body may
@@ -1863,12 +1887,17 @@ async fn clear_telegram_reaction(
         // `api_url` embeds the bot token, and reqwest puts the URL in transport
         // errors. Neither those errors nor a reflected error body may reach a
         // log or a tool result unscrubbed: the token grants control of the bot.
-        let response = client.post(url).json(&body).send().await.map_err(|err| {
-            anyhow::Error::msg(format!(
-                "Telegram setMessageReaction (clear) failed: {}",
-                scrub_clear_error(&err.without_url().to_string(), bot_token)
-            ))
-        })?;
+        let response = client
+            .post(url)
+            .json(&body)
+            .send_without_url()
+            .await
+            .map_err(|err| {
+                anyhow::Error::msg(format!(
+                    "Telegram setMessageReaction (clear) failed: {}",
+                    scrub_clear_error(&err.without_url().to_string(), bot_token)
+                ))
+            })?;
         let status = response.status();
         let body = response.text().await.map_err(|err| {
             anyhow::Error::msg(format!(
@@ -3442,7 +3471,7 @@ impl TelegramChannel {
             .http_client()
             .post(self.api_url("answerCallbackQuery"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
@@ -3504,7 +3533,7 @@ impl TelegramChannel {
                 "message_id": message_id,
                 "reply_markup": { "inline_keyboard": [] },
             }))
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
@@ -3580,7 +3609,7 @@ impl TelegramChannel {
                 "text": text,
                 "reply_markup": reply_markup,
             }))
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
@@ -4968,7 +4997,7 @@ impl TelegramChannel {
         let task_state = Arc::clone(&state);
 
         let handle = zeroclaw_spawn::spawn!(async move {
-            match client.post(&url).json(&body).send().await {
+            match client.post(&url).json(&body).send_without_url().await {
                 Ok(response) => {
                     if !response.status().is_success() {
                         let status = response.status();
@@ -5359,7 +5388,13 @@ impl TelegramChannel {
         let url = self.api_url("setMyCommands");
         let body = serde_json::json!({ "commands": commands });
 
-        match self.http_client().post(&url).json(&body).send().await {
+        match self
+            .http_client()
+            .post(&url)
+            .json(&body)
+            .send_without_url()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -5601,7 +5636,7 @@ impl TelegramChannel {
             form = form.text("message_thread_id", tid.to_string());
         }
 
-        let resp = client.post(&url).multipart(form).send().await?;
+        let resp = client.post(&url).multipart(form).send_without_url().await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -5694,7 +5729,11 @@ impl TelegramChannel {
     }
 
     async fn fetch_bot_username(&self) -> anyhow::Result<String> {
-        let resp = self.http_client().get(self.api_url("getMe")).send().await?;
+        let resp = self
+            .http_client()
+            .get(self.api_url("getMe"))
+            .send_without_url()
+            .await?;
 
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch bot info: {}", resp.status());
@@ -6418,7 +6457,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .get(&url)
             .query(&[("file_id", file_id)])
-            .send()
+            .send_without_url()
             .await
         {
             Ok(r) => r,
@@ -6452,7 +6491,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let resp = self
             .http_client()
             .get(&url)
-            .send()
+            .send_without_url()
             .await
             .context("Failed to download Telegram file")?;
 
@@ -7969,7 +8008,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .http_client()
                 .post(self.api_url(method))
                 .json(body)
-                .send()
+                .send_without_url()
                 .await?;
             let status = resp.status();
             if status.is_success() {
@@ -8123,7 +8162,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url(method))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8289,7 +8328,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url(api_method))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8339,7 +8378,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8383,7 +8422,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8432,7 +8471,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8476,7 +8515,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8525,7 +8564,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendVideo"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8574,7 +8613,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendAudio"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8623,7 +8662,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendVoice"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8665,7 +8704,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8707,7 +8746,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
@@ -8873,7 +8912,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("answerCallbackQuery"))
             .json(&answer_body)
-            .send()
+            .send_without_url()
             .await
         {
             ::zeroclaw_log::record!(
@@ -8916,7 +8955,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&edit_body)
-                    .send()
+                    .send_without_url()
                     .await
                 {
                     Ok(resp) => {
@@ -9111,7 +9150,7 @@ impl TelegramChannel {
                 .http_client()
                 .post(self.api_url("sendChatAction"))
                 .json(&typing_body)
-                .send()
+                .send_without_url()
                 .await;
         }
 
@@ -9515,7 +9554,7 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("sendMessage"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
         if !response.status().is_success() {
             anyhow::bail!(
@@ -9624,7 +9663,7 @@ impl Channel for TelegramChannel {
                     .http_client()
                     .post(self.api_url("sendMessage"))
                     .json(&body)
-                    .send()
+                    .send_without_url()
                     .await?;
 
                 if !resp.status().is_success() {
@@ -9721,7 +9760,7 @@ impl Channel for TelegramChannel {
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&body)
-                    .send()
+                    .send_without_url()
                     .await?;
 
                 if resp.status().is_success() {
@@ -9868,7 +9907,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
             return Ok(());
@@ -9906,7 +9945,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
 
@@ -9939,7 +9978,7 @@ impl Channel for TelegramChannel {
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&body)
-                    .send()
+                    .send_without_url()
                     .await
                 {
                     match Self::classify_edit_message_response(resp).await {
@@ -9972,7 +10011,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
 
@@ -10000,7 +10039,7 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         match Self::classify_edit_message_response(resp).await {
@@ -10026,7 +10065,7 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&plain_body)
-            .send()
+            .send_without_url()
             .await?;
 
         match Self::classify_edit_message_response(resp).await {
@@ -10049,7 +10088,7 @@ impl Channel for TelegramChannel {
                 "chat_id": chat_id,
                 "message_id": id,
             }))
-            .send()
+            .send_without_url()
             .await;
 
         match delete_resp {
@@ -10113,7 +10152,7 @@ impl Channel for TelegramChannel {
                 "chat_id": chat_id,
                 "message_id": message_id,
             }))
-            .send()
+            .send_without_url()
             .await?;
 
         if !response.status().is_success() {
@@ -10222,7 +10261,13 @@ impl Channel for TelegramChannel {
                 "timeout": 0,
                 "allowed_updates": ["message", "callback_query"]
             });
-            match self.http_client().post(&url).json(&probe).send().await {
+            match self
+                .http_client()
+                .post(&url)
+                .json(&probe)
+                .send_without_url()
+                .await
+            {
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -10351,7 +10396,13 @@ impl Channel for TelegramChannel {
                 "allowed_updates": ["message", "callback_query"]
             });
 
-            let resp = match self.http_client().post(&url).json(&body).send().await {
+            let resp = match self
+                .http_client()
+                .post(&url)
+                .json(&body)
+                .send_without_url()
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -10481,7 +10532,9 @@ Ensure only one `zeroclaw` process is using this bot token."
 
         match tokio::time::timeout(
             timeout_duration,
-            self.http_client().get(self.api_url("getMe")).send(),
+            self.http_client()
+                .get(self.api_url("getMe"))
+                .send_without_url(),
         )
         .await
         {
@@ -10519,7 +10572,7 @@ Ensure only one `zeroclaw` process is using this bot token."
                     "chat_id": &chat_id,
                     "action": "typing"
                 });
-                let _ = client.post(&url).json(&body).send().await;
+                let _ = client.post(&url).json(&body).send_without_url().await;
                 // Telegram typing indicator expires after 5s; refresh at 4s
                 tokio::time::sleep(Duration::from_secs(4)).await;
             }
@@ -10750,7 +10803,7 @@ impl TelegramChannel {
                 .http_client()
                 .post(self.api_url("sendMessage"))
                 .json(&body)
-                .send()
+                .send_without_url()
                 .await;
 
             match resp {
@@ -10791,7 +10844,7 @@ impl TelegramChannel {
                         .http_client()
                         .post(self.api_url("sendMessage"))
                         .json(&plain_body)
-                        .send()
+                        .send_without_url()
                         .await;
 
                     match plain_resp {
@@ -12036,6 +12089,201 @@ mod tests {
         .expect_err("an error response must surface")
         .to_string();
         assert!(!err.contains(TOKEN), "error leaked the bot token: {err}");
+    }
+
+    const UNREACHABLE_API_TEST_TOKEN: &str = "424242:UNREACHABLE-API-TEST-TOKEN";
+
+    /// A loopback server that closes every connection as soon as it is made,
+    /// so each request to it fails at the transport level. It keeps its port
+    /// for the whole test, where a listener that is bound and then dropped can
+    /// lose the port to another test's server before the request is made, and
+    /// it fails the same way on every platform, where a refused connection
+    /// does not.
+    async fn connection_closing_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        addr
+    }
+
+    /// A channel whose Bot API base closes every connection, so every request
+    /// fails at the transport level: the same error class as a DNS failure,
+    /// refused connection or timeout against api.telegram.org.
+    async fn unreachable_bot_api_channel() -> TelegramChannel {
+        let addr = connection_closing_server().await;
+        TelegramChannel::new(
+            UNREACHABLE_API_TEST_TOKEN.into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(format!("http://{addr}"))
+    }
+
+    /// Record `site` in `leaks` when its transport error shows the bot token
+    /// in `{}`, `{:#}` (the full source chain) or `{:?}`.
+    fn record_token_leak<T: std::fmt::Debug, E: std::fmt::Display + std::fmt::Debug>(
+        leaks: &mut Vec<String>,
+        site: &str,
+        result: Result<T, E>,
+    ) {
+        let err = match result {
+            Ok(value) => {
+                panic!("{site}: the API server closes every connection, got Ok({value:?})")
+            }
+            Err(err) => err,
+        };
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("error sending request"),
+            "{site}: expected a transport error, got {chain}"
+        );
+        for rendered in [format!("{err}"), chain, format!("{err:?}")] {
+            if rendered.contains(UNREACHABLE_API_TEST_TOKEN) {
+                leaks.push(format!("{site}: {rendered}"));
+                return;
+            }
+        }
+    }
+
+    /// The Bot API URL carries the bot token, and a reqwest transport error
+    /// repeats the URL. The orchestrator logs these errors and `send_via`
+    /// returns them to the model, so none may carry the token. One site per
+    /// way this file turns a transport error into the error it returns.
+    #[tokio::test]
+    async fn bot_api_transport_errors_do_not_carry_the_bot_token() {
+        let ch = unreachable_bot_api_channel().await;
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+        let mut leaks = Vec::new();
+
+        // `reqwest::Error` returned by the rate-limit helper, wrapped by the
+        // chunked sender.
+        record_token_leak(
+            &mut leaks,
+            "Channel::send (sendMessage)",
+            ch.send(&SendMessage::new("hello", "123")).await,
+        );
+        // `?` straight into `anyhow`: GET, JSON POST, multipart upload, and a
+        // trait method.
+        record_token_leak(&mut leaks, "getMe", ch.fetch_bot_username().await);
+        record_token_leak(
+            &mut leaks,
+            "sendDocument by URL",
+            ch.send_document_by_url("123", None, "https://example.com/a.pdf", None)
+                .await,
+        );
+        record_token_leak(
+            &mut leaks,
+            "sendDocument upload",
+            ch.send_document_bytes("123", None, b"bytes".to_vec(), "a.txt", None)
+                .await,
+        );
+        record_token_leak(
+            &mut leaks,
+            "Channel::cancel_draft (deleteMessage)",
+            ch.cancel_draft("123", "42").await,
+        );
+        // `.context(..)?` on the `/file/bot<TOKEN>/..` download URL.
+        record_token_leak(
+            &mut leaks,
+            "file download",
+            ch.download_file("documents/file_1.pdf").await,
+        );
+        // Formatted into a `FileLookupError` message.
+        record_token_leak(&mut leaks, "getFile", ch.get_file_path("file-id").await);
+        // `Err(e.into())` from the approval prompt.
+        record_token_leak(
+            &mut leaks,
+            "Channel::request_approval (sendMessage)",
+            ch.request_approval("123", &request).await,
+        );
+
+        assert!(
+            leaks.is_empty(),
+            "transport errors carry the bot token:\n{}",
+            leaks.join("\n")
+        );
+    }
+
+    /// The acknowledgement reaction runs in a detached task that only logs its
+    /// failure; that log record must not carry the bot token either.
+    #[tokio::test]
+    async fn ack_reaction_transport_failure_log_does_not_carry_the_bot_token() {
+        const CHAT_ID: &str = "-100424242";
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let channel = unreachable_bot_api_channel().await;
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("ACK reaction log writer lock acquisition timed out");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("ACK reaction log hook lock acquisition timed out");
+        let _hook_cleanup = BroadcastHookGuard;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        channel.try_add_ack_reaction_nonblocking(CHAT_ID.to_string(), 42);
+        let (_, handle) = channel
+            .ack_reactions_in_flight
+            .lock()
+            .remove(&(CHAT_ID.to_string(), 42))
+            .expect("the ACK reaction task is tracked");
+        await_telegram_mock(deadline, "ACK reaction task", handle)
+            .await
+            .expect("the ACK reaction task completes");
+
+        let events: Vec<serde_json::Value> = (0..rx.len())
+            .map(|_| rx.try_recv().expect("read queued ACK reaction diagnostic"))
+            .filter(|event| {
+                event["message"] == "failed to add ACK reaction to chat_id=, message_id="
+                    && event["attributes"]["chat_id"] == CHAT_ID
+            })
+            .collect();
+        assert!(
+            !events.is_empty(),
+            "expected the ACK reaction transport failure to be logged"
+        );
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(
+            !serialized.contains(UNREACHABLE_API_TEST_TOKEN),
+            "ACK reaction failure log carries the bot token: {serialized}"
+        );
+    }
+
+    /// Every request this file makes has the bot token in its URL, so each one
+    /// must go through `send_without_url`. A bare `.send()` in production code
+    /// would put the token back into transport errors, logs and tool results.
+    #[test]
+    fn every_bot_api_request_is_sent_without_its_url() {
+        const SRC: &str = include_str!("telegram.rs");
+        // Production code ends at the first top-level `#[cfg(test)]`, the same
+        // boundary `scripts/ci/rust_quality_gate.sh` uses.
+        let boundary = SRC
+            .find("\n#[cfg(test)]")
+            .expect("top-level #[cfg(test)] boundary not found");
+        let production = &SRC[..boundary];
+        let bare_sends: Vec<usize> = production
+            .match_indices(".send()")
+            .map(|(offset, _)| production[..offset].matches('\n').count() + 1)
+            .collect();
+        assert!(
+            bare_sends.is_empty(),
+            "bare `.send()` on lines {bare_sends:?} of telegram.rs: use `.send_without_url()` \
+             so a transport error cannot carry the bot token"
+        );
+        assert!(
+            production.matches(".send_without_url()").count() >= 40,
+            "expected to find the Bot API request sites; the scan is likely broken"
+        );
     }
 
     #[test]
