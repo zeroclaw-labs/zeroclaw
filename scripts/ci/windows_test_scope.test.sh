@@ -15,6 +15,7 @@ mkdir -p "$repo_root/crates/zeroclaw-channels" \
     "$repo_root/crates/zeroclaw-plugins" \
     "$repo_root/crates/zeroclaw-runtime" \
     "$repo_root/crates/zeroclaw-i18n" \
+    "$repo_root/crates/zeroclaw-observability" \
     "$repo_root/crates/zeroclaw-gateway" \
     "$repo_root/crates/zeroclaw-providers" \
     "$repo_root/crates/zeroclaw-plugins/tests/fixtures/channel-fixture" \
@@ -30,6 +31,7 @@ cat > "$metadata_file" <<EOF
     {"id": "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4", "name": "zeroclaw-plugins", "manifest_path": "crates/zeroclaw-plugins/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "name": "zeroclaw-runtime", "manifest_path": "crates/zeroclaw-runtime/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4", "name": "zeroclaw-i18n", "manifest_path": "crates/zeroclaw-i18n/Cargo.toml"},
+    {"id": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4", "name": "zeroclaw-observability", "manifest_path": "crates/zeroclaw-observability/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-gateway#zeroclaw-gateway 0.8.4", "name": "zeroclaw-gateway", "manifest_path": "crates/zeroclaw-gateway/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-providers#zeroclaw-providers 0.8.4", "name": "zeroclaw-providers", "manifest_path": "crates/zeroclaw-providers/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-plugins/tests/fixtures/channel-fixture#zeroclaw-channel-plugin-fixture 0.1.0", "name": "zeroclaw-channel-plugin-fixture", "manifest_path": "crates/zeroclaw-plugins/tests/fixtures/channel-fixture/Cargo.toml"},
@@ -43,6 +45,7 @@ cat > "$metadata_file" <<EOF
     "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4",
+    "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-gateway#zeroclaw-gateway 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-providers#zeroclaw-providers 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-plugins/tests/fixtures/channel-fixture#zeroclaw-channel-plugin-fixture 0.1.0",
@@ -55,7 +58,8 @@ cat > "$metadata_file" <<EOF
       {"id": "path+file://${repo_root}/crates/zeroclaw-channels#zeroclaw-channels 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-config#zeroclaw-config 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-api#zeroclaw-api 0.8.4"}]},
-      {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}]},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4"}]},
+    {"id": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-gateway#zeroclaw-gateway 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-providers#zeroclaw-providers 0.8.4"}]},
       {"id": "path+file://${repo_root}/crates/zeroclaw-providers#zeroclaw-providers 0.8.4", "deps": []},
