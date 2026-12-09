@@ -31,7 +31,7 @@ pub enum GuardAction {
 impl GuardAction {
     #[expect(
         clippy::should_implement_trait,
-        reason = "returns Result<Self, String> with a custom config validation error"
+        reason = "infallible parse with a default fallback, not FromStr"
     )]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
