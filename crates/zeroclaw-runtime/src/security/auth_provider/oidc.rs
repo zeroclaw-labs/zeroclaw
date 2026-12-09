@@ -312,6 +312,28 @@ fn audience_is_exactly(aud: Option<&serde_json::Value>, expected: &str) -> bool 
     }
 }
 
+/// Whether `aud` names `audience` and nothing else except, optionally, the
+/// issuer itself. Pocket ID adds its issuer to the audience of every access
+/// token granted an identity scope (`openid`, `profile`, ...) so the token
+/// also works at its own userinfo endpoint; the issuer is not another
+/// resource server.
+fn audience_is_own_or_issuer(
+    aud: Option<&serde_json::Value>,
+    audience: &str,
+    issuer: &str,
+) -> bool {
+    match aud {
+        Some(serde_json::Value::String(s)) => s == audience,
+        Some(serde_json::Value::Array(items)) => {
+            audience_matches(aud, audience)
+                && items
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|v| v == audience || v == issuer))
+        }
+        _ => false,
+    }
+}
+
 /// The verified top-level claim `name` when it is a nonblank string. Any
 /// other shape (absent, null, number, object, blank) counts as absent.
 fn nonblank_str_claim<'a>(
@@ -817,15 +839,46 @@ impl OidcAuthProvider {
         }
         // RFC 7662's active flag alone does not bind the result to the API
         // bearer purpose or to this daemon. Require both from the authority.
-        if !claims
-            .token_type
-            .as_deref()
-            .is_some_and(|token_type| token_type.eq_ignore_ascii_case("Bearer"))
-            || !audience_matches(claims.aud.as_ref(), &self.config.audience)
-        {
+        let bearer_purpose = match claims.token_type.as_deref() {
+            Some(token_type) => token_type.eq_ignore_ascii_case("Bearer"),
+            None => self.untyped_introspection_is_own_login_token(&claims),
+        };
+        if !bearer_purpose || !audience_matches(claims.aud.as_ref(), &self.config.audience) {
+            return deny(DenyReason::BadCredential);
+        }
+        if claims.token_type.is_none() && !self.is_issuer_signed_access_token(token).await {
             return deny(DenyReason::BadCredential);
         }
         self.claims_to_identity(&claims, raw, VerifiedVia::Introspection)
+    }
+
+    /// An untyped answer says nothing about the credential's purpose: a
+    /// fosite introspector falls back to refresh-token validation and
+    /// answers for both alike. The credential itself must prove it is an
+    /// access token: an RFC 9068 `at+jwt` verified against the issuer JWKS.
+    async fn is_issuer_signed_access_token(&self, token: &str) -> bool {
+        let typed_access_token = Self::split_jwt(token)
+            .and_then(|(header, _, _)| URL_SAFE_NO_PAD.decode(header).ok())
+            .and_then(|bytes| serde_json::from_slice::<JwtHeader>(&bytes).ok())
+            .is_some_and(|header| is_access_token_type(header.typ.as_deref()));
+        typed_access_token && self.verify_jwks(token).await.is_allowed()
+    }
+
+    /// Issuers built on fosite (Pocket ID) never write `token_type` in
+    /// their introspection answers. Its absence is accepted only for an
+    /// interactive client's own login token: `aud` is the configured
+    /// audience (plus, optionally, the issuer itself, which Pocket ID adds
+    /// for identity scopes), the answer's `client_id` is that same client,
+    /// and that client is declared in `interactive_clients`. Client identity does not
+    /// establish token purpose; see [`Self::is_issuer_signed_access_token`].
+    fn untyped_introspection_is_own_login_token(&self, claims: &Claims) -> bool {
+        let audience = self.config.audience.as_str();
+        self.config
+            .interactive_clients
+            .iter()
+            .any(|client| client == audience)
+            && claims.client_id.as_deref() == Some(audience)
+            && audience_is_own_or_issuer(claims.aud.as_ref(), audience, &self.config.issuer)
     }
 
     /// The operator's declaration for a verified client, if any.
@@ -3431,6 +3484,140 @@ mod tests {
                 request.body,
                 b"token=opaque-token&token_type_hint=access_token"
             );
+            idp.server.verify().await;
+        }
+    }
+
+    /// Mount an untyped (fosite-shaped) active introspection answer.
+    async fn mount_untyped_introspection(idp: &TestIdp, aud: serde_json::Value, client_id: &str) {
+        Mock::given(method("POST"))
+            .and(path("/introspect"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "active": true,
+                "sub": "bob",
+                "aud": aud,
+                "exp": now_unix() + 600,
+                "client_id": client_id,
+                "realm_access": {"roles": ["ops"]},
+            })))
+            .expect(1)
+            .mount(&idp.server)
+            .await;
+    }
+
+    /// Claims of an access token the `zeroclaw` client obtained at login.
+    fn own_login_claims(idp: &TestIdp) -> serde_json::Value {
+        let mut claims = idp.good_claims();
+        claims["client_id"] = serde_json::json!("zeroclaw");
+        claims
+    }
+
+    fn own_login_client_config(idp: &TestIdp) -> OidcConfig {
+        let mut config = idp.config(OidcValidation::Introspection);
+        config.interactive_clients = vec!["zeroclaw".into()];
+        config
+    }
+
+    #[tokio::test]
+    async fn untyped_introspection_accepted_only_for_own_interactive_login_token() {
+        // fosite-based issuers (Pocket ID) omit token_type; the answer is
+        // accepted only when aud is the configured audience (optionally plus
+        // the issuer, as Pocket ID writes for identity scopes), which is also
+        // the answer's client_id and a declared interactive client.
+        // `ISSUER` stands for the test issuer's URL.
+        for (aud, client_id, interactive, allowed) in [
+            (serde_json::json!(["zeroclaw"]), "zeroclaw", true, true),
+            (
+                serde_json::json!(["zeroclaw", "ISSUER"]),
+                "zeroclaw",
+                true,
+                true,
+            ),
+            (
+                serde_json::json!(["ISSUER", "zeroclaw"]),
+                "zeroclaw",
+                true,
+                true,
+            ),
+            (serde_json::json!(["ISSUER"]), "zeroclaw", true, false),
+            (
+                serde_json::json!(["zeroclaw", "ISSUER", "other"]),
+                "zeroclaw",
+                true,
+                false,
+            ),
+            (
+                serde_json::json!(["zeroclaw", "ISSUER"]),
+                "zeroclaw",
+                false,
+                false,
+            ),
+            (serde_json::json!("zeroclaw"), "zeroclaw", true, true),
+            (serde_json::json!(["zeroclaw"]), "zeroclaw", false, false),
+            (serde_json::json!(["zeroclaw"]), "other-client", true, false),
+            (
+                serde_json::json!(["zeroclaw", "other"]),
+                "zeroclaw",
+                true,
+                false,
+            ),
+            (serde_json::json!(["other"]), "zeroclaw", true, false),
+        ] {
+            let idp = start_idp().await;
+            let aud: serde_json::Value =
+                serde_json::from_str(&aud.to_string().replace("ISSUER", &idp.issuer)).unwrap();
+            mount_untyped_introspection(&idp, aud.clone(), client_id).await;
+            let mut config = own_login_client_config(&idp);
+            if !interactive {
+                config.interactive_clients = vec!["zerocode-cli".into()];
+            }
+            let provider = OidcAuthProvider::new("test", config).unwrap();
+            // An issuer-signed RFC 9068 access token, as Pocket ID mints,
+            // carrying the same audience as the introspection answer.
+            let mut claims = own_login_claims(&idp);
+            claims["aud"] = aud.clone();
+            let token = idp.mint(claims);
+            assert_eq!(
+                provider.verify(&bearer(token)).await.is_allowed(),
+                allowed,
+                "aud={aud}, client_id={client_id}, interactive={interactive}"
+            );
+            idp.server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn untyped_introspection_denies_credentials_not_proven_access_tokens() {
+        // fosite introspection falls back to refresh-token validation and
+        // writes the same untyped answer for a refresh token issued to the
+        // same client and audience. Client identity does not establish
+        // purpose, so the credential itself must be an issuer-signed
+        // `at+jwt`.
+        let foreign = start_idp().await;
+        let untyped_header = r#"{"alg":"ES256","kid":"test-key","typ":"JWT"}"#;
+        let refresh_header = r#"{"alg":"ES256","kid":"test-key","typ":"refresh+jwt"}"#;
+        for label in [
+            "opaque refresh token",
+            "opaque token",
+            "untyped JWT",
+            "non-access JWT type",
+            "at+jwt signed by another key",
+        ] {
+            let idp = start_idp().await;
+            let token = match label {
+                // fosite HMAC refresh token shape: opaque `<key>.<signature>`.
+                "opaque refresh token" => "ory_rt_aGVsbG8.c2lnbmF0dXJl".to_string(),
+                "opaque token" => "opaque-token".to_string(),
+                "untyped JWT" => idp.mint_with_header(untyped_header, &own_login_claims(&idp)),
+                "non-access JWT type" => {
+                    idp.mint_with_header(refresh_header, &own_login_claims(&idp))
+                }
+                _ => foreign.mint(own_login_claims(&foreign)),
+            };
+            mount_untyped_introspection(&idp, serde_json::json!(["zeroclaw"]), "zeroclaw").await;
+            let provider = OidcAuthProvider::new("test", own_login_client_config(&idp)).unwrap();
+            let outcome = provider.verify(&bearer(token)).await;
+            assert!(is_bad_credential(&outcome), "{label}: {outcome:?}");
             idp.server.verify().await;
         }
     }
