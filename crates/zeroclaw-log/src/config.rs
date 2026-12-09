@@ -87,9 +87,9 @@ impl StoragePolicy {
     /// Only `Rotating` owns archives: it creates them and prunes them under
     /// `retention_max_files` / `retention_max_age_days`. Every other policy
     /// reads the active file alone. That matters most for `Rolling`, whose
-    /// contract is "the most recent `max_entries` events, older ones
-    /// discarded": if a path previously ran `Rotating`, its archives are still
-    /// on disk but explicitly unmanaged (see the storage-policy table in
+    /// contract is "keep the most recent `max_entries` events, discard older
+    /// ones in batches": if a path previously ran `Rotating`, its archives are
+    /// still on disk but explicitly unmanaged (see the storage-policy table in
     /// `docs/book/src/architecture/logging.md`). Merging them would resurrect
     /// events the rolling window is supposed to have dropped, and they would
     /// never be pruned, since no rotation runs to trigger retention.

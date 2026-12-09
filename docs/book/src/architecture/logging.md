@@ -354,7 +354,7 @@ Both entry caps count undecodable rows as nonblank. Rolling trim copies the raw 
 
 A rolling trim rewrites the whole retained window, so the writer does not run one per append. It lets the active file grow to `max_entries` plus a quarter, then cuts it back to exactly `max_entries`. A cap of 200 holds between 200 and 250 entries once it has filled; a cap under four has no slack and trims on every append past it. While one process writes the log, the newest `max_entries` entries are always on disk.
 
-The active file is the source of truth for the entry count. The worker reads it on its first append, on the first append after each trim, and after a failed write, and counts its own appends in between. An entry that another process appends in that stretch is not in the worker's count, so the file can pass the threshold by that many entries until the next read: that process's own first append, or this worker's next trim. A writer with no trim of its own, such as a second process using `full` on the same path, can grow the file until this worker's own appends reach the threshold.
+The active file is the source of truth for the entry count. The worker reads it on its first append, on the first append after each trim, and after a failed write, and counts its own appends in between. An entry that another process appends in that stretch is not in the worker's count, so the file can pass the threshold by that many entries until a worker next reads it. A writer with no trim of its own, such as a second process using `full` on the same path, can grow the file until this worker's own appends pass the threshold.
 
 ## Schema migration is an active-file rewrite
 

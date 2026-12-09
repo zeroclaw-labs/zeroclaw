@@ -89,7 +89,8 @@ const SHUTDOWN_WARN_AFTER: Duration = Duration::from_millis(500);
 /// `trim_rolling_window`.
 const ROLLING_TRIM_SLACK_DIVISOR: usize = 4;
 
-/// `WorkerState::rolling_rows` before the worker has counted the active file.
+/// `WorkerState::rolling_rows` when the worker holds no current count: at
+/// start, after a trim, and after a failed write.
 const ROLLING_ROWS_UNKNOWN: u64 = u64::MAX;
 
 /// A unit of work sent from the async runtime to the disk-persistence
@@ -793,10 +794,9 @@ fn rolling_trim_threshold(max_entries: usize) -> u64 {
 /// holding the new row, by the first append after the worker starts, after
 /// each trim and after a failed write, and counted up per append in between.
 /// A row another process appends in that stretch is not in it, so the file
-/// can pass the threshold by that much. The next read finds it: that
-/// process's own first append, or this worker's next trim. A file that a
-/// writer with no trim of its own keeps appending to is therefore cut back
-/// only as often as this worker's own appends reach the threshold.
+/// can pass the threshold by that much until a worker next reads it. A file
+/// that a writer with no trim of its own keeps appending to is therefore cut
+/// back only as often as this worker's own appends pass the threshold.
 fn trim_rolling_window(state: &Arc<WorkerState>) -> Result<()> {
     let rows = match state.rolling_rows.load(Ordering::Relaxed) {
         // The file already holds the row just appended.
@@ -1664,6 +1664,16 @@ mod tests {
         }
     }
 
+    /// Appends one event the way the worker does, on the calling thread, to a
+    /// state that is not the installed writer. A row that another test fires
+    /// through the capture layer goes to the installed writer, so it cannot
+    /// land in this state's file and shift a count the test asserts on.
+    fn append_event(state: &Arc<WorkerState>, msg: &str) {
+        let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        ev.message = Some(msg.to_string());
+        write_one(state, &serde_json::to_value(&ev).unwrap(), false).unwrap();
+    }
+
     #[test]
     fn rolling_trim_threshold_adds_a_quarter_of_the_cap() {
         // Under four there is no slack: the trim runs on every append past the cap.
@@ -1677,15 +1687,13 @@ mod tests {
     #[test]
     fn rolling_writer_trims_only_once_the_slack_is_used_up() {
         let _guard = WRITER_TEST_LOCK.lock();
-        // Every emit below also goes to the broadcast hook, if one is set.
-        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
         // A cap of 8 leaves room for two more rows before a trim.
-        install_writer(tmp.path(), 8);
-        let path = runtime_trace_path().unwrap();
+        let state = trim_state(tmp.path(), 8);
+        let path = state.policy.path.clone();
 
         for i in 0..10 {
-            emit(&format!("event-{i}"));
+            append_event(&state, &format!("event-{i}"));
             assert_eq!(
                 count_lines(&path),
                 i + 1,
@@ -1693,7 +1701,7 @@ mod tests {
             );
         }
 
-        emit("event-10");
+        append_event(&state, "event-10");
         assert_eq!(logged_messages(&path), messages("event", 3..=10));
     }
 
@@ -1701,14 +1709,12 @@ mod tests {
     fn rolling_writer_always_holds_the_newest_max_entries() {
         const CAP: usize = 8;
         let _guard = WRITER_TEST_LOCK.lock();
-        // Every emit below also goes to the broadcast hook, if one is set.
-        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
-        install_writer(tmp.path(), CAP);
-        let path = runtime_trace_path().unwrap();
+        let state = trim_state(tmp.path(), CAP);
+        let path = state.policy.path.clone();
 
         for i in 0..60 {
-            emit(&format!("event-{i}"));
+            append_event(&state, &format!("event-{i}"));
             let logged = logged_messages(&path);
             let rows = logged.len();
             assert!(rows >= (i + 1).min(CAP), "{rows} rows after event-{i}");
@@ -1727,60 +1733,67 @@ mod tests {
         // Every emit below also goes to the broadcast hook, if one is set.
         let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
-        let cfg = LogConfig {
-            log_persistence: "rolling".into(),
-            log_persistence_max_entries: 8,
-            ..LogConfig::default()
-        };
-        let path = ResolvedPolicy::from_config(&cfg, tmp.path()).path;
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::File::create(&path).unwrap();
-        // Ten rows: at the threshold, so one more has to trigger a trim.
-        append_rows_from_another_writer(&path, "seed", 10);
+        // Ten rows written under a cap that leaves them all in place.
+        install_writer(tmp.path(), 100);
+        let path = runtime_trace_path().unwrap();
+        for i in 0..10 {
+            emit(&format!("seed-{i}"));
+        }
 
-        init_from_config(&cfg, tmp.path());
+        // Reloading with a cap of 8 starts a new worker over the same file,
+        // which already sits at that worker's threshold of ten.
+        install_writer(tmp.path(), 8);
         emit("first");
 
-        let mut expected = messages("seed", 3..=9);
-        expected.push("first".to_string());
-        assert_eq!(logged_messages(&path), expected);
+        // This test runs on the installed writer, to cover the count a new
+        // worker starts with, so a row another test fires through the capture
+        // layer can land in this file too. Whichever append came first after
+        // the reload had to count the rows already there and trim, and
+        // `seed-0` has more than eight rows after it.
+        let logged: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|row| row["message"].as_str().map(str::to_string))
+            .collect();
+        assert!(!logged.iter().any(|m| m == "seed-0"), "{logged:?}");
+        assert!(logged.iter().any(|m| m == "first"), "{logged:?}");
+        assert!(count_lines(&path) as u64 <= rolling_trim_threshold(8));
     }
 
     #[test]
     fn rolling_writer_trims_back_to_the_cap_after_another_writer_appends() {
         let _guard = WRITER_TEST_LOCK.lock();
-        // Every emit below also goes to the broadcast hook, if one is set.
-        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
-        install_writer(tmp.path(), 8);
-        let path = runtime_trace_path().unwrap();
+        let state = trim_state(tmp.path(), 8);
+        let path = state.policy.path.clone();
 
         for i in 0..5 {
-            emit(&format!("event-{i}"));
+            append_event(&state, &format!("event-{i}"));
         }
         // Six rows this worker's count does not include: 11 on disk, already
         // past the threshold of 10.
         append_rows_from_another_writer(&path, "other", 6);
 
-        // The worker trims by its own count, which reaches the threshold five
-        // appends later.
+        // The worker trims by its own count, which is at the threshold five
+        // appends later and past it on the sixth.
         for i in 5..10 {
-            emit(&format!("event-{i}"));
+            append_event(&state, &format!("event-{i}"));
         }
         assert_eq!(count_lines(&path), 16);
 
         // The trim reads the file, so it finds the other writer's rows and
         // keeps the newest eight of everything.
-        emit("event-10");
+        append_event(&state, "event-10");
         let mut expected = messages("other", 4..=5);
         expected.extend(messages("event", 5..=10));
         assert_eq!(logged_messages(&path), expected);
 
         // And the count it resumes from is the real one.
-        emit("event-11");
-        emit("event-12");
+        append_event(&state, "event-11");
+        append_event(&state, "event-12");
         assert_eq!(count_lines(&path), 10);
-        emit("event-13");
+        append_event(&state, "event-13");
         assert_eq!(count_lines(&path), 8);
     }
 
@@ -1832,25 +1845,38 @@ mod tests {
     #[test]
     fn rolling_writer_rereads_the_file_after_a_failed_write() {
         let _guard = WRITER_TEST_LOCK.lock();
-        // Every emit below also goes to the broadcast hook, if one is set.
-        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
-        install_writer(tmp.path(), 8);
-        let path = runtime_trace_path().unwrap();
+        let state = trim_state(tmp.path(), 8);
+        let path = state.policy.path.clone();
+        // The worker loop itself, since that is what drops the count after a
+        // failed write, on a channel of its own rather than as the installed
+        // writer.
+        let (tx, rx) = sync_channel::<WriterJob>(4);
+        let worker = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || worker_main(rx, state))
+        };
+        // Queues one event and waits for the worker to get past it. The
+        // result is the flush's, which fails when the log cannot be opened.
+        let write = |msg: &str| -> Result<()> {
+            let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            ev.message = Some(msg.to_string());
+            tx.send(WriterJob::Write(serde_json::to_value(&ev).unwrap()))
+                .unwrap();
+            let (ack_tx, ack_rx) = sync_channel(0);
+            tx.send(WriterJob::Flush(ack_tx)).unwrap();
+            ack_rx.recv().unwrap()
+        };
 
         for i in 0..5 {
-            emit(&format!("event-{i}"));
+            write(&format!("event-{i}")).unwrap();
         }
 
         // A directory where the log should be: the next write cannot open it.
         let aside = path.with_extension("aside");
         fs::rename(&path, &aside).unwrap();
         fs::create_dir(&path).unwrap();
-        let mut lost = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
-        lost.message = Some("lost".to_string());
-        record_event(lost);
-        // The flush is queued behind the write, so both have run by now.
-        assert!(flush_for_test().is_err());
+        assert!(write("lost").is_err());
         fs::remove_dir(&path).unwrap();
         fs::rename(&aside, &path).unwrap();
 
@@ -1860,24 +1886,25 @@ mod tests {
 
         // Counting on from five would put this append at six and leave eleven
         // rows on disk. Reading the file finds eleven and trims.
-        emit("event-5");
+        write("event-5").unwrap();
         let mut expected = messages("event", 3..=4);
         expected.extend(messages("other", 0..=4));
         expected.push("event-5".to_string());
         assert_eq!(logged_messages(&path), expected);
+
+        drop(tx);
+        worker.join().unwrap();
     }
 
     #[test]
     fn rolling_writer_drops_nothing_when_the_file_shrank_under_it() {
         let _guard = WRITER_TEST_LOCK.lock();
-        // Every emit below also goes to the broadcast hook, if one is set.
-        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
-        install_writer(tmp.path(), 8);
-        let path = runtime_trace_path().unwrap();
+        let state = trim_state(tmp.path(), 8);
+        let path = state.policy.path.clone();
 
         for i in 0..10 {
-            emit(&format!("event-{i}"));
+            append_event(&state, &format!("event-{i}"));
         }
         // Something else cuts the file to its first three rows while the
         // worker's count still says ten.
@@ -1891,7 +1918,7 @@ mod tests {
 
         // The count says this append needs a trim; the trim reads four rows,
         // under the cap, and leaves them alone.
-        emit("event-10");
+        append_event(&state, "event-10");
         let mut expected = messages("event", 0..=2);
         expected.push("event-10".to_string());
         assert_eq!(logged_messages(&path), expected);
@@ -1899,10 +1926,10 @@ mod tests {
         // From there the worker counts the rows that are really in the file:
         // six more reach the threshold of ten, and the next one trims.
         for i in 11..17 {
-            emit(&format!("event-{i}"));
+            append_event(&state, &format!("event-{i}"));
         }
         assert_eq!(count_lines(&path), 10);
-        emit("event-17");
+        append_event(&state, "event-17");
         let mut expected = vec!["event-10".to_string()];
         expected.extend(messages("event", 11..=17));
         assert_eq!(logged_messages(&path), expected);
