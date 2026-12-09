@@ -1,0 +1,99 @@
+name: Docker Hub Mirror
+
+# Copies a published release's container images from GHCR to Docker Hub
+# (docker.io/zeroclawlabs). GHCR stays the canonical registry: the release
+# workflows build, sign and scan there. This workflow only copies, by digest
+# with `cosign copy`, so Docker Hub serves the same manifests with the same
+# signatures and nothing is rebuilt. scripts/ci/mirror_release_to_dockerhub.sh
+# decides which tags belong to the release, and moves a floating tag only when
+# GHCR's copy of it already points at this release.
+#
+# Docker Publish calls this after every run that pushed images. A manual
+# dispatch copies a release again (after a Docker Hub outage, or for a release
+# published before this workflow existed); it prints the plan without copying
+# unless `push` is set.
+#
+# The token is the `DOCKERHUB_TOKEN` secret of the `docker-hub` environment.
+# Each caller passes it on by name (GitHub resolves an environment secret only
+# when every caller in the chain names it). Without a token the copy is skipped
+# with a warning, so the run stays green and the summary says why.
+
+on:
+  workflow_call:
+    inputs:
+      release_ref:
+        description: "Published release tag to copy (vX.Y.Z)"
+        required: true
+        type: string
+      push:
+        description: "Copy to Docker Hub; off prints the plan"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: "Published release tag to copy (vX.Y.Z)"
+        required: true
+        type: string
+      push:
+        description: "Copy to Docker Hub; leave off to print the plan"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: Copy ${{ inputs.release_ref }} to Docker Hub
+    if: github.repository == 'zeroclaw-labs/zeroclaw'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: docker-hub
+      url: https://hub.docker.com/r/zeroclawlabs/zeroclaw
+    env:
+      DOCKERHUB_NAMESPACE: zeroclawlabs
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Check for the Docker Hub token
+        id: token
+        if: inputs.push
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Docker Hub copy skipped::The docker-hub environment has no DOCKERHUB_TOKEN, or a caller did not pass it on; nothing was copied."
+          fi
+
+      - name: Log in to Docker Hub
+        if: inputs.push && steps.token.outputs.present == 'true'
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          username: ${{ env.DOCKERHUB_NAMESPACE }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Install cosign
+        if: inputs.push && steps.token.outputs.present == 'true'
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Copy the release's images
+        if: ${{ !inputs.push || steps.token.outputs.present == 'true' }}
+        env:
+          RELEASE_REF: ${{ inputs.release_ref }}
+          PUSH: ${{ inputs.push }}
+        run: |
+          if [ "${PUSH}" = "true" ]; then
+            bash scripts/ci/mirror_release_to_dockerhub.sh "${RELEASE_REF}" --push
+          else
+            bash scripts/ci/mirror_release_to_dockerhub.sh "${RELEASE_REF}"
+          fi

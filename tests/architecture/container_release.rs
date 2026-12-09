@@ -240,6 +240,80 @@ fn manual_stable_release_calls_container_matrix_at_release_tag() {
 }
 
 #[test]
+fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
+    let publisher = workflow("docker-publish.yml");
+    let copy_call = top_level_job(&publisher, "docker-hub");
+    for required in [
+        "needs: [publish, publish-relay]",
+        "!cancelled()",
+        "(inputs.push || github.event_name == 'push')",
+        "startsWith(inputs.release_ref || github.ref_name, 'v')",
+        "uses: ./.github/workflows/docker-hub-mirror.yml",
+        "release_ref: ${{ inputs.release_ref || github.ref_name }}",
+        "\n    permissions:\n      contents: read\n    secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}",
+    ] {
+        assert!(
+            copy_call.contains(required),
+            "Docker Publish's Docker Hub call is missing invariant: {required}"
+        );
+    }
+
+    // The release passes Docker Publish exactly one secret, by name.
+    let release = workflow("release-stable-manual.yml");
+    let matrix_job = top_level_job(&release, "docker-matrix");
+    assert!(
+        matrix_job.contains("secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}\n"),
+        "the release must pass the Docker Hub token on to Docker Publish by name"
+    );
+    assert_eq!(
+        matrix_job.matches("secrets.").count(),
+        1,
+        "the release must pass Docker Publish no secret but the Docker Hub token"
+    );
+
+    let mirror = workflow("docker-hub-mirror.yml");
+    let copy_job = top_level_job(&mirror, "mirror");
+    for required in [
+        "environment:\n      name: docker-hub",
+        "if: github.repository == 'zeroclaw-labs/zeroclaw'",
+        "bash scripts/ci/mirror_release_to_dockerhub.sh \"${RELEASE_REF}\" --push",
+    ] {
+        assert!(
+            copy_job.contains(required),
+            "Docker Hub copy job is missing invariant: {required}"
+        );
+    }
+    assert!(
+        mirror.contains("permissions:\n  contents: read\n\njobs:"),
+        "Docker Hub copy needs read access to the repository only"
+    );
+    let dispatch = mirror
+        .split_once("\n  workflow_dispatch:\n")
+        .expect("Docker Hub copy must be dispatchable")
+        .1;
+    assert!(
+        dispatch.contains(
+            "      push:\n        description: \"Copy to Docker Hub; leave off to print the plan\"\n        required: false\n        type: boolean\n        default: false\n"
+        ),
+        "a manual Docker Hub copy must default to printing the plan"
+    );
+    for forbidden in ["docker/build-push-action", "cosign sign", "packages: write"] {
+        assert!(
+            !mirror.contains(forbidden),
+            "Docker Hub copy must not build, sign or publish to GHCR: found {forbidden}"
+        );
+    }
+
+    let script = repository_file("scripts/ci/mirror_release_to_dockerhub.sh");
+    assert!(
+        script.contains(
+            "cosign copy --force \"${source_registry}/${source}@${digest}\" \"${dest_registry}/${dest}:${tag}\""
+        ),
+        "Docker Hub must receive each image by digest, with its signatures"
+    );
+}
+
+#[test]
 fn scheduled_trivy_verifies_published_tag_before_scan() {
     let scheduled = workflow("trivy-scheduled.yml");
     let scan_job = top_level_job(&scheduled, "scan");

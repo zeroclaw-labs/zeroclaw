@@ -191,6 +191,18 @@ Builds, signs, and scans the generated four-variant matrix from `dev/ci/docker-t
 
 This matrix supplements rather than replaces the stable release's prebuilt `latest`, versioned, and `debian` images. The two paths use different build inputs and publish distinct tags.
 
+Every run that pushes ends with the `docker-hub` job, which calls Docker Hub Mirror for the release.
+
+### Docker Hub Mirror (`docker-hub-mirror.yml`)
+
+Copies a published release's images from GHCR to Docker Hub: `ghcr.io/zeroclaw-labs/zeroclaw` to `docker.io/zeroclawlabs/zeroclaw`, and `ghcr.io/zeroclaw-labs/zeroclaw-zerorelay` to `docker.io/zeroclawlabs/zeroclaw-zerorelay`. GHCR stays the source: nothing is built here. `scripts/ci/mirror_release_to_dockerhub.sh` copies each image by digest with `cosign copy`, so Docker Hub serves the same manifests with the same cosign signatures, already scanned on GHCR.
+
+The script copies the release's pinned tags (`vX.Y.Z`, `vX.Y.Z-debian`, `<stem>-vX.Y.Z`), and a floating tag (`latest`, `debian`, `<stem>`) only when GHCR's copy of it already points at one of those images. Docker Hub's floating tags therefore follow GHCR's, and copying an older release again cannot move them back. `scripts/ci/mirror_release_to_dockerhub.test.sh` covers that selection offline.
+
+Docker Publish calls it from its `docker-hub` job after the image jobs finish, including when one matrix leg failed, and only for a `v*` release ref. To copy a release again, for example after a Docker Hub outage, dispatch it with the release tag: it prints the plan unless `push` is set.
+
+The token lives in the `docker-hub` environment as `DOCKERHUB_TOKEN`. GitHub resolves an environment secret in a reusable workflow only when each caller passes it on by name, so `release-stable-manual.yml` passes that one secret to Docker Publish, which passes it to the mirror. Without the token, a copy is skipped with a warning annotation and the run stays green.
+
 ### Discord Release (`discord-release.yml`)
 
 Fires after a successful stable release. Posts the release notes to the community Discord.
@@ -347,10 +359,11 @@ authoritative automation.
 | `DISCORD_WEBHOOK_URL` | `discord-release.yml` |
 | `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`, `TWITTER_CONSUMER_API_KEY`, `TWITTER_CONSUMER_API_SECRET_KEY` | `tweet-release.yml` |
 | `SCOOP_BUCKET_TOKEN` | `pub-scoop.yml`, `release-stable-manual.yml`, `scoop-bucket-canary.yml`; fine-grained PAT limited to `zeroclaw-labs/scoop-zeroclaw` with Contents read/write |
+| `DOCKERHUB_TOKEN` | Environment secret of `docker-hub`, used by `docker-hub-mirror.yml` and passed on by name from `release-stable-manual.yml` and `docker-publish.yml`; a Docker Hub access token for the `zeroclawlabs` account with Read & Write access |
 | `WEBSITE_REPO_PAT` | `release-stable-manual.yml` (triggers the website repo redeploy) |
 | `GITHUB_TOKEN` (automatic) | All workflows that push commits, open PRs, or push images to GHCR |
 
-Docker images push to GHCR using the automatic `GITHUB_TOKEN`; there is no separate registry token. Store `CARGO_REGISTRY_TOKEN` as a repository secret and map only that named secret into the reusable publisher. The called workflow references it only in the irreversible publish step, whose job requires approval through the `crates-io` environment; the tokenless preflight neither references nor exports it. The preflight packages the same immutable release commit before an approver can start the publish job.
+Docker images push to GHCR using the automatic `GITHUB_TOKEN`; only the Docker Hub copy uses a separate registry token. Store `CARGO_REGISTRY_TOKEN` as a repository secret and map only that named secret into the reusable publisher. The called workflow references it only in the irreversible publish step, whose job requires approval through the `crates-io` environment; the tokenless preflight neither references nor exports it. The preflight packages the same immutable release commit before an approver can start the publish job.
 
 Release Stable calls the publisher twice through its `stage` input. The `crates-preflight` job runs `stage: preflight` beside the binary builds, with no secret. A dispatched release has no tag yet, so it verifies the run's commit directly. The GitHub Release `publish` job needs it, so a crates failure stops the release before anything is public. After the GitHub Release, the `crates` job runs `stage: publish` with the token. That stage requires the new tag to resolve to the same commit, skips re-verification, and uploads the dashboard bundle whose digest the preflight stage recorded. A manual dispatch of `pub-crates.yml` still runs both halves in one call.
 
@@ -462,9 +475,9 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 | `Swatinem/rust-cache` (`v2.9.2`) | `ci.yml` (GitHub-hosted composite path and direct Blacksmith Windows recovery), `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `desktop-check.yml`, `docs-deploy.yml` | Cargo build/dependency caching on GitHub-hosted runners and Blacksmith Windows recovery |
 | `useblacksmith/rust-cache` (`v3.0.1`) | `ci.yml` (Blacksmith path of `./.github/actions/rust-cache`) | Cargo build/dependency caching on Blacksmith sticky disk; selected by the `use-blacksmith: 'true'` input each Blacksmith compile job passes to the composite (a checked-in constant) |
 | `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Docker Buildx setup |
-| `docker/login-action` (`v3.4.0`, `v4.1.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | GHCR authentication |
+| `docker/login-action` (`v3.4.0`, `v4.1.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-hub-mirror.yml`, `trivy-scheduled.yml` | GHCR and Docker Hub authentication |
 | `docker/build-push-action` (`v6.18.0`, `v7.1.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Multi-platform image build and push |
-| `sigstore/cosign-installer` (`v3.8.1`) | `release-stable-manual.yml`, `docker-publish.yml` | Install cosign for keyless GHCR container-image signing |
+| `sigstore/cosign-installer` (`v3.8.1`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-hub-mirror.yml` | Install cosign for keyless GHCR container-image signing, and for copying signed images to Docker Hub |
 | `anchore/sbom-action` (`v0.24.0`) | `release-stable-manual.yml` | Generate SPDX + CycloneDX SBOMs for each release |
 | `aquasecurity/trivy-action` (`v0.36.0`) | `docker-image-pr.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Report-only container vulnerability scanning |
 | `github/codeql-action/upload-sarif` (`v3.36.2`) | `docker-publish.yml`, `trivy-scheduled.yml`, `ci-code-analysis.yml` | Upload Trivy and Semgrep SARIF reports to the Security tab |
