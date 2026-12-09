@@ -58,7 +58,8 @@ const DEFAULT_LOG_REL_PATH: &str = "state/runtime-trace.jsonl";
 pub enum StoragePolicy {
     /// Do not persist; in-process broadcast only.
     None,
-    /// Persist with rolling trim once `max_entries` is exceeded.
+    /// Persist the newest `max_entries` events, trimming older ones in batches
+    /// once the file runs more than a quarter past that.
     Rolling,
     /// Persist all events forever (operator manages rotation).
     Full,

@@ -82,6 +82,16 @@ const IDLE_TICK: Duration = Duration::from_millis(50);
 /// path: reload continues waiting to preserve exclusive ownership.
 const SHUTDOWN_WARN_AFTER: Duration = Duration::from_millis(500);
 
+/// How far a `Rolling` file may run past `max_entries` before it is trimmed,
+/// as a divisor of `max_entries`: 4 lets it hold a quarter more. Trimming
+/// rewrites the whole retained window, so this is what spreads one rewrite
+/// over many appends instead of paying for it on each. See
+/// `trim_rolling_window`.
+const ROLLING_TRIM_SLACK_DIVISOR: usize = 4;
+
+/// `WorkerState::rolling_rows` before the worker has counted the active file.
+const ROLLING_ROWS_UNKNOWN: u64 = u64::MAX;
+
 /// A unit of work sent from the async runtime to the disk-persistence
 /// worker. The `Value` payload is unavoidable because we serialize once
 /// on the producer side to keep the queue small.
@@ -117,6 +127,14 @@ struct WorkerState {
     /// counting the existing active file so a restart resumes the correct
     /// count instead of rotating prematurely (or too late) after reload.
     line_count: AtomicU64,
+    /// Non-empty JSONL lines in the active file under `Rolling`, as this
+    /// worker last knew it. The file is the source of truth; this is the
+    /// count read from it, advanced once per append so that an append does
+    /// not have to read the file again. `ROLLING_ROWS_UNKNOWN` when the
+    /// worker starts, after every trim, and after a failed write, so the
+    /// next append reads the file instead of trusting a count that may have
+    /// gone stale. Nothing reads it under any other policy.
+    rolling_rows: AtomicU64,
     /// Sequence number for the next archive this writer creates.
     ///
     /// Stamped into the archive name so segment order is fixed at write time
@@ -212,6 +230,7 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
             policy: policy.clone(),
             worker_dead: Arc::clone(&worker_dead),
             line_count: AtomicU64::new(initial_line_count),
+            rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
             next_archive_seq: AtomicU64::new(initial_archive_seq(&policy)),
         });
         spawn_worker(rx, worker_state);
@@ -337,6 +356,10 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                 WriterJob::Write(value) => {
                     if let Err(err) = write_one(&state, &value, check_tail) {
                         check_tail = true;
+                        // The failure may have landed part of a row, or none.
+                        state
+                            .rolling_rows
+                            .store(ROLLING_ROWS_UNKNOWN, Ordering::Relaxed);
                         tracing::warn!(
                             target: "zeroclaw_log_internal",
                             error = ?err,
@@ -452,7 +475,7 @@ fn write_one(state: &Arc<WorkerState>, value: &Value, check_tail: bool) -> Resul
         writer.flush()?;
     }
     match state.policy.storage {
-        StoragePolicy::Rolling => trim_to_last_entries(state)?,
+        StoragePolicy::Rolling => trim_rolling_window(state)?,
         StoragePolicy::Rotating => {
             state.line_count.fetch_add(1, Ordering::Relaxed);
             // Triggers are mutually exclusive per write: the first one that
@@ -746,6 +769,50 @@ fn write_jsonl_line<W: Write + ?Sized>(writer: &mut W, value: &Value) -> Result<
     serde_json::to_writer(&mut *writer, value).context("serializing log line")?;
     writer.write_all(b"\n").context("writing newline")?;
     Ok(())
+}
+
+/// Rows a `Rolling` file may hold before it is trimmed back to `max_entries`.
+fn rolling_trim_threshold(max_entries: usize) -> u64 {
+    max_entries.saturating_add(max_entries / ROLLING_TRIM_SLACK_DIVISOR) as u64
+}
+
+/// Rolling retention for the row `write_one` has just appended.
+///
+/// Keeping only the newest `max_entries` rows means rewriting the file:
+/// nothing drops rows from the front of a file in place. Doing that after
+/// every append past the cap made each event cost a read and a copy of the
+/// whole window. So the file is allowed to run past the cap by a quarter
+/// (`ROLLING_TRIM_SLACK_DIVISOR`) and is then cut back to exactly
+/// `max_entries`: one rewrite for every `max_entries / 4 + 1` appends. While
+/// this worker is the only writer and its trims succeed, the newest
+/// `max_entries` rows are on disk throughout, with up to a quarter as many
+/// older rows ahead of them until the next trim. A cap under four has no
+/// slack and still trims on every append past it.
+///
+/// The row count is this worker's own. It is read from the file, already
+/// holding the new row, by the first append after the worker starts, after
+/// each trim and after a failed write, and counted up per append in between.
+/// A row another process appends in that stretch is not in it, so the file
+/// can pass the threshold by that much. The next read finds it: that
+/// process's own first append, or this worker's next trim. A file that a
+/// writer with no trim of its own keeps appending to is therefore cut back
+/// only as often as this worker's own appends reach the threshold.
+fn trim_rolling_window(state: &Arc<WorkerState>) -> Result<()> {
+    let rows = match state.rolling_rows.load(Ordering::Relaxed) {
+        // The file already holds the row just appended.
+        ROLLING_ROWS_UNKNOWN => count_nonempty_lines(&state.policy.path)? as u64,
+        known => known.saturating_add(1),
+    };
+    if rows <= rolling_trim_threshold(state.policy.max_entries) {
+        state.rolling_rows.store(rows, Ordering::Relaxed);
+        return Ok(());
+    }
+    // The trim replaces the file, and may fail partway. Either way the next
+    // append reads what is on disk rather than a count from before it.
+    state
+        .rolling_rows
+        .store(ROLLING_ROWS_UNKNOWN, Ordering::Relaxed);
+    trim_to_last_entries(state)
 }
 
 /// Rolling trim. Streams the file line-by-line into a temp file, keeping
@@ -1477,6 +1544,7 @@ mod tests {
             policy,
             worker_dead: Arc::new(AtomicBool::new(false)),
             line_count: AtomicU64::new(0),
+            rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
             next_archive_seq: AtomicU64::new(1),
         })
     }
@@ -1565,6 +1633,279 @@ mod tests {
             .unwrap()
             .to_path_buf();
         assert_eq!(trim_temp_names(&dir), Vec::<String>::new());
+    }
+
+    /// The `message` of every row in the log at `path`, oldest first.
+    fn logged_messages(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["message"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    fn messages(prefix: &str, range: std::ops::RangeInclusive<usize>) -> Vec<String> {
+        range.map(|i| format!("{prefix}-{i}")).collect()
+    }
+
+    /// Appends rows to the log the way another process's writer would: straight
+    /// to the file, where the installed worker's own count cannot see them.
+    fn append_rows_from_another_writer(path: &Path, prefix: &str, count: usize) {
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        for i in 0..count {
+            let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            ev.message = Some(format!("{prefix}-{i}"));
+            serde_json::to_writer(&mut file, &ev).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn rolling_trim_threshold_adds_a_quarter_of_the_cap() {
+        // Under four there is no slack: the trim runs on every append past the cap.
+        assert_eq!(rolling_trim_threshold(1), 1);
+        assert_eq!(rolling_trim_threshold(3), 3);
+        assert_eq!(rolling_trim_threshold(4), 5);
+        assert_eq!(rolling_trim_threshold(200), 250);
+        assert_eq!(rolling_trim_threshold(usize::MAX), usize::MAX as u64);
+    }
+
+    #[test]
+    fn rolling_writer_trims_only_once_the_slack_is_used_up() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        // Every emit below also goes to the broadcast hook, if one is set.
+        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        // A cap of 8 leaves room for two more rows before a trim.
+        install_writer(tmp.path(), 8);
+        let path = runtime_trace_path().unwrap();
+
+        for i in 0..10 {
+            emit(&format!("event-{i}"));
+            assert_eq!(
+                count_lines(&path),
+                i + 1,
+                "no row is dropped at or under the threshold"
+            );
+        }
+
+        emit("event-10");
+        assert_eq!(logged_messages(&path), messages("event", 3..=10));
+    }
+
+    #[test]
+    fn rolling_writer_always_holds_the_newest_max_entries() {
+        const CAP: usize = 8;
+        let _guard = WRITER_TEST_LOCK.lock();
+        // Every emit below also goes to the broadcast hook, if one is set.
+        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), CAP);
+        let path = runtime_trace_path().unwrap();
+
+        for i in 0..60 {
+            emit(&format!("event-{i}"));
+            let logged = logged_messages(&path);
+            let rows = logged.len();
+            assert!(rows >= (i + 1).min(CAP), "{rows} rows after event-{i}");
+            assert!(
+                rows as u64 <= rolling_trim_threshold(CAP),
+                "{rows} rows after event-{i}"
+            );
+            // Whatever the file holds is the newest run, in order, no gaps.
+            assert_eq!(logged, messages("event", i + 1 - rows..=i));
+        }
+    }
+
+    #[test]
+    fn rolling_writer_counts_the_rows_it_starts_with() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        // Every emit below also goes to the broadcast hook, if one is set.
+        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            log_persistence: "rolling".into(),
+            log_persistence_max_entries: 8,
+            ..LogConfig::default()
+        };
+        let path = ResolvedPolicy::from_config(&cfg, tmp.path()).path;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(&path).unwrap();
+        // Ten rows: at the threshold, so one more has to trigger a trim.
+        append_rows_from_another_writer(&path, "seed", 10);
+
+        init_from_config(&cfg, tmp.path());
+        emit("first");
+
+        let mut expected = messages("seed", 3..=9);
+        expected.push("first".to_string());
+        assert_eq!(logged_messages(&path), expected);
+    }
+
+    #[test]
+    fn rolling_writer_trims_back_to_the_cap_after_another_writer_appends() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        // Every emit below also goes to the broadcast hook, if one is set.
+        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 8);
+        let path = runtime_trace_path().unwrap();
+
+        for i in 0..5 {
+            emit(&format!("event-{i}"));
+        }
+        // Six rows this worker's count does not include: 11 on disk, already
+        // past the threshold of 10.
+        append_rows_from_another_writer(&path, "other", 6);
+
+        // The worker trims by its own count, which reaches the threshold five
+        // appends later.
+        for i in 5..10 {
+            emit(&format!("event-{i}"));
+        }
+        assert_eq!(count_lines(&path), 16);
+
+        // The trim reads the file, so it finds the other writer's rows and
+        // keeps the newest eight of everything.
+        emit("event-10");
+        let mut expected = messages("other", 4..=5);
+        expected.extend(messages("event", 5..=10));
+        assert_eq!(logged_messages(&path), expected);
+
+        // And the count it resumes from is the real one.
+        emit("event-11");
+        emit("event-12");
+        assert_eq!(count_lines(&path), 10);
+        emit("event-13");
+        assert_eq!(count_lines(&path), 8);
+    }
+
+    #[test]
+    fn rolling_window_rereads_the_file_after_a_failed_trim() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        // A cap of 4 trims past 5 rows.
+        let state = trim_state(tmp.path(), 4);
+        let path = state.policy.path.clone();
+        let append = |n: usize| {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{{\"n\":{n}}}").unwrap();
+        };
+
+        write_numbered_lines(&path, 5);
+        trim_rolling_window(&state).unwrap();
+        assert_eq!(state.rolling_rows.load(Ordering::Relaxed), 5);
+
+        append(5);
+        {
+            let _armed = FailTrimRename::arm();
+            assert!(trim_rolling_window(&state).is_err());
+        }
+        assert_eq!(count_lines(&path), 6, "a failed trim drops nothing");
+        assert_eq!(
+            state.rolling_rows.load(Ordering::Relaxed),
+            ROLLING_ROWS_UNKNOWN,
+            "the count from before the failed trim must not be reused"
+        );
+
+        append(6);
+        trim_rolling_window(&state).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"n\":3}\n{\"n\":4}\n{\"n\":5}\n{\"n\":6}\n"
+        );
+        assert_eq!(
+            state.rolling_rows.load(Ordering::Relaxed),
+            ROLLING_ROWS_UNKNOWN,
+            "a trim that worked is also followed by a fresh read"
+        );
+
+        append(7);
+        trim_rolling_window(&state).unwrap();
+        assert_eq!(state.rolling_rows.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn rolling_writer_rereads_the_file_after_a_failed_write() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        // Every emit below also goes to the broadcast hook, if one is set.
+        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 8);
+        let path = runtime_trace_path().unwrap();
+
+        for i in 0..5 {
+            emit(&format!("event-{i}"));
+        }
+
+        // A directory where the log should be: the next write cannot open it.
+        let aside = path.with_extension("aside");
+        fs::rename(&path, &aside).unwrap();
+        fs::create_dir(&path).unwrap();
+        let mut lost = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        lost.message = Some("lost".to_string());
+        record_event(lost);
+        // The flush is queued behind the write, so both have run by now.
+        assert!(flush_for_test().is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+
+        // Meanwhile another writer has taken the file to the threshold.
+        append_rows_from_another_writer(&path, "other", 5);
+        assert_eq!(count_lines(&path), 10);
+
+        // Counting on from five would put this append at six and leave eleven
+        // rows on disk. Reading the file finds eleven and trims.
+        emit("event-5");
+        let mut expected = messages("event", 3..=4);
+        expected.extend(messages("other", 0..=4));
+        expected.push("event-5".to_string());
+        assert_eq!(logged_messages(&path), expected);
+    }
+
+    #[test]
+    fn rolling_writer_drops_nothing_when_the_file_shrank_under_it() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        // Every emit below also goes to the broadcast hook, if one is set.
+        let _hook_guard = crate::broadcast::HOOK_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 8);
+        let path = runtime_trace_path().unwrap();
+
+        for i in 0..10 {
+            emit(&format!("event-{i}"));
+        }
+        // Something else cuts the file to its first three rows while the
+        // worker's count still says ten.
+        let kept: String = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .take(3)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&path, kept).unwrap();
+
+        // The count says this append needs a trim; the trim reads four rows,
+        // under the cap, and leaves them alone.
+        emit("event-10");
+        let mut expected = messages("event", 0..=2);
+        expected.push("event-10".to_string());
+        assert_eq!(logged_messages(&path), expected);
+
+        // From there the worker counts the rows that are really in the file:
+        // six more reach the threshold of ten, and the next one trims.
+        for i in 11..17 {
+            emit(&format!("event-{i}"));
+        }
+        assert_eq!(count_lines(&path), 10);
+        emit("event-17");
+        let mut expected = vec!["event-10".to_string()];
+        expected.extend(messages("event", 11..=17));
+        assert_eq!(logged_messages(&path), expected);
     }
 
     #[test]
@@ -2267,6 +2608,7 @@ mod tests {
                 policy,
                 worker_dead: Arc::new(AtomicBool::new(false)),
                 line_count: AtomicU64::new(0),
+                rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
                 next_archive_seq: AtomicU64::new(1),
             });
 
