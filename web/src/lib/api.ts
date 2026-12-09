@@ -1346,6 +1346,35 @@ export interface MapKeyResponse {
   created: boolean;
 }
 
+export interface PluginTlsCredential {
+  instance: string;
+  property: string;
+  configured: boolean;
+  profiles: Record<string, string[]>;
+}
+
+const pluginTlsCredentialsPath = "/api/config/plugin-tls-credentials";
+
+export function listPluginTlsCredentials() {
+  return apiFetch<{ encryption_enabled: boolean; credentials: PluginTlsCredential[] }>(
+    pluginTlsCredentialsPath,
+  );
+}
+
+export function changePluginTlsCredential(
+  credential: Pick<PluginTlsCredential, "instance" | "property">,
+  mutation: { operation: "create" | "replace"; value: string } | { operation: "delete" },
+) {
+  return apiFetch<{ configured: boolean }>(pluginTlsCredentialsPath, {
+    method: "POST",
+    body: JSON.stringify({
+      instance: credential.instance,
+      property: credential.property,
+      ...mutation,
+    }),
+  });
+}
+
 // ── Shared workspace browse ────────────────────────────────────────
 // Hard-scoped to `<install>/shared/`. The gateway adapter at
 // `crates/zeroclaw-gateway/src/api_browse.rs` defers all containment
@@ -1516,6 +1545,19 @@ export function getCatalogModels(provider: string, alias?: string): Promise<Mode
 }
 
 // ── Config sections + picker (mirrors the TUI flow) ─────────────────
+
+export function previewCatalogModels(
+  provider: string,
+  alias: string,
+  uri: string,
+  signal: AbortSignal,
+): Promise<ModelsResponse> {
+  return apiFetch<ModelsResponse>("/api/config/catalog/models", {
+    method: "POST",
+    body: JSON.stringify({ model_provider: provider, alias: alias || undefined, uri }),
+    signal,
+  });
+}
 
 export interface SectionInfo {
   /** Stable section key — matches `Section::as_path_prefix` in zeroclaw-runtime. */
@@ -1803,6 +1845,7 @@ export interface QuickstartFieldsRequest {
 
 export interface QuickstartFieldsResult {
   fields: QuickstartFieldDescriptor[];
+  supports_catalog_uri?: boolean;
 }
 
 export function quickstartFields(

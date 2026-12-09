@@ -447,4 +447,37 @@ mod tests {
         // fetched prefix and reaches page 21.
         assert_eq!(advance_to, start + chrono::Duration::minutes(20));
     }
+
+    #[tokio::test]
+    async fn discover_repos_follows_pagination_past_first_page() {
+        let server = MockServer::start().await;
+        let next = format!("<{}/paged/repos/2>; rel=\"next\"", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/installation/repositories"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "total_count": 2,
+                        "repositories": [{"full_name": "octo/one"}],
+                    }))
+                    .insert_header("link", next.as_str()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/paged/repos/2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 2,
+                "repositories": [{"full_name": "octo/two"}],
+            })))
+            .mount(&server)
+            .await;
+
+        let repos = GithubApi::with_base(server.uri())
+            .list_installation_repos("t")
+            .await
+            .unwrap();
+        let names: Vec<String> = repos.iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["octo/one", "octo/two"]);
+    }
 }

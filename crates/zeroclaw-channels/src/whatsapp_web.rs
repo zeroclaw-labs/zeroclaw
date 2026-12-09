@@ -4944,6 +4944,25 @@ fn render_image_preview(
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("could not read image: {e}"))?;
+    // `WebPDecoder` neither enforces `Limits::max_alloc` nor reports its working
+    // planes through `total_bytes`, so the checks below cannot see what a WebP
+    // really asks for. Apply the header gate the inbound path uses: it projects
+    // the decode peak, scratch included, and refuses before anything is decoded.
+    // The gate compares against the providers crate's fixed per-image cap, not
+    // against `max_alloc`. Today that cap is below `IMAGE_PREVIEW_MAX_ALLOC`, so
+    // it is the binding limit for WebP; if the preview budget is ever set below
+    // it, compare the projection with `max_alloc` here as well.
+    // Other formats keep `Limits` and the `total_bytes` check below, which
+    // `max_alloc` still bounds: the same fixed cap would drop previews they
+    // keep today.
+    if reader.format() == Some(image::ImageFormat::WebP) {
+        zeroclaw_providers::multimodal::ensure_decode_within_per_image_cap(
+            "outgoing image preview",
+            "image/webp",
+            bytes,
+        )
+        .map_err(|e| format!("WebP refused before decoding: {e:#}"))?;
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_source_side);
     limits.max_image_height = Some(max_source_side);
@@ -5293,6 +5312,147 @@ mod tests {
             render_image_preview(&png, IMAGE_PREVIEW_MAX_SOURCE_SIDE, needed).is_ok(),
             "the same image renders when the budget covers it"
         );
+    }
+
+    /// `image-webp` sizes its working planes from the header, and neither
+    /// `Limits` nor the `total_bytes` check sees them: a 3000x3000 lossless WebP
+    /// is a few KB on disk and its output buffer fits this function's own
+    /// budget, but the gate also charges the decoder's working planes, which
+    /// puts the projected peak over the per-image cap.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_refuses_a_webp_whose_decode_peak_is_over_the_per_image_cap() {
+        let webp = encoded_image(3000, 3000, image::ImageFormat::WebP);
+        assert!(
+            webp.len() < 1024 * 1024,
+            "fixture must stay small so the declared canvas is what is refused"
+        );
+
+        let error = render_image_preview(
+            &webp,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect_err("a WebP over the per-image cap gets no preview");
+        assert!(
+            error.contains("refused before decoding") && error.contains("per-image limit"),
+            "refusal must come from the per-image cap, before decoding: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_still_renders_a_webp_inside_the_per_image_cap() {
+        let webp = encoded_image(200, 200, image::ImageFormat::WebP);
+        let preview = render_image_preview(
+            &webp,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("an in-cap WebP renders");
+        assert_eq!((preview.width, preview.height), (200, 200));
+        assert!(preview.jpeg.is_some(), "an inline preview is produced");
+    }
+
+    /// The gate is for WebP only. A 4096x4096 RGBA PNG decodes to exactly the
+    /// per-image cap, which the gate would refuse, but it is bounded by the
+    /// `total_bytes` check against this function's own budget and keeps its
+    /// preview. (A still PNG is charged its `total_bytes` and
+    /// no scratch, so a PNG the gate refuses decodes to at least the cap and
+    /// this fixture cannot be smaller.)
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_does_not_apply_the_webp_gate_to_other_formats() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4096, 4096, image::Rgba([200, 40, 60, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode test image");
+
+        let preview = render_image_preview(
+            &png.into_inner(),
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("a PNG outside the WebP gate keeps its preview");
+        assert_eq!((preview.width, preview.height), (4096, 4096));
+    }
+
+    /// A WebP chunk with the frame header the decoder reads before it sizes
+    /// its planes: 3-byte tag, start code `9d 01 2a`, 14-bit width and height.
+    #[cfg(feature = "whatsapp-web")]
+    fn vp8_header_chunk(width: u16, height: u16) -> Vec<u8> {
+        let mut chunk = vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a];
+        chunk.extend_from_slice(&width.to_le_bytes());
+        chunk.extend_from_slice(&height.to_le_bytes());
+        chunk
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+
+    /// A `VP8X` canvas of `side` x `side` around a 16x16 frame, as a few dozen
+    /// bytes on disk: animated (one `ANMF` frame) or a still with an `ALPH`.
+    #[cfg(feature = "whatsapp-web")]
+    fn large_canvas_tiny_frame_webp(side: u32, animated: bool) -> Vec<u8> {
+        let mut vp8x = vec![if animated { 0x02 } else { 0x10 }, 0, 0, 0];
+        vp8x.extend_from_slice(&(side - 1).to_le_bytes()[..3]);
+        vp8x.extend_from_slice(&(side - 1).to_le_bytes()[..3]);
+        let mut body = Vec::new();
+        riff_chunk(&mut body, b"VP8X", &vp8x);
+        if animated {
+            riff_chunk(&mut body, b"ANIM", &[0; 6]);
+            let mut frame = vec![0u8; 16];
+            frame[6..9].copy_from_slice(&15u32.to_le_bytes()[..3]);
+            frame[9..12].copy_from_slice(&15u32.to_le_bytes()[..3]);
+            riff_chunk(&mut frame, b"VP8 ", &vp8_header_chunk(16, 16));
+            riff_chunk(&mut body, b"ANMF", &frame);
+        } else {
+            riff_chunk(&mut body, b"ALPH", &[0u8; 1 + 16 * 16]);
+            riff_chunk(&mut body, b"VP8 ", &vp8_header_chunk(16, 16));
+        }
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(&body);
+        webp
+    }
+
+    /// The decoder sizes its planes from the canvas, not from the frame, so a
+    /// file that is a few dozen bytes on disk can still declare a large decode.
+    /// Both shapes are refused before the decoder runs.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_refuses_a_large_canvas_around_a_tiny_frame() {
+        for (name, animated) in [("animated", true), ("still with ALPH", false)] {
+            let webp = large_canvas_tiny_frame_webp(2000, animated);
+            assert!(webp.len() < 1024, "{name}: the file itself is tiny");
+
+            let error = render_image_preview(
+                &webp,
+                IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+                IMAGE_PREVIEW_MAX_ALLOC,
+            )
+            .expect_err(name);
+            assert!(
+                error.contains("refused before decoding"),
+                "{name}: the gate, not the decoder, must refuse it: {error}"
+            );
+        }
+    }
+
+    /// The send path treats `None` as "send the image without a preview".
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn image_preview_is_none_for_an_over_cap_webp() {
+        let webp = encoded_image(3000, 3000, image::ImageFormat::WebP);
+        assert!(image_preview(webp).await.is_none());
     }
 
     #[test]

@@ -83,6 +83,8 @@ const UPLOAD_MEDIA_TYPE_FILE: u32 = 3;
 
 /// Shared max size for inbound/outbound media handling.
 const WECHAT_MEDIA_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// Cap on the error body echoed back when a remote attachment download fails.
+const WECHAT_ERROR_BODY_MAX_BYTES: u64 = 4 * 1024;
 
 type Aes128EcbEnc = ecb::Encryptor<aes::Aes128>;
 type Aes128EcbDec = ecb::Decryptor<aes::Aes128>;
@@ -1615,7 +1617,10 @@ impl WeChatChannel {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::util::read_response_body_truncated(resp, WECHAT_ERROR_BODY_MAX_BYTES)
+                .await
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
             anyhow::bail!("attachment download failed ({status}): {body}");
         }
 
@@ -1633,9 +1638,9 @@ impl WeChatChannel {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let bytes = resp.bytes().await?.to_vec();
-
-        if bytes.len() as u64 > WECHAT_MEDIA_MAX_BYTES {
+        let (bytes, oversized) =
+            crate::util::read_response_body_capped(resp, WECHAT_MEDIA_MAX_BYTES).await?;
+        if oversized {
             anyhow::bail!(
                 "attachment exceeds {} MB limit",
                 WECHAT_MEDIA_MAX_BYTES / (1024 * 1024)
