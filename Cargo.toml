@@ -6,6 +6,8 @@ members = [
   "crates/zeroclaw-rpc-proto",
   "crates/zeroclaw-rpc-client",
   "crates/zeroclaw-infra",
+  "crates/zeroclaw-observability",
+  "crates/zeroclaw-i18n",
   "crates/zeroclaw-config",
   "crates/zeroclaw-dist",
   "crates/zeroclaw-log",
@@ -62,6 +64,8 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.0" }
 zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.0" }
 zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.0" }
+zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.0" }
+zeroclaw-observability = { path = "crates/zeroclaw-observability", version = "0.9.0" }
 zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.0", default-features = false }
 zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.0" }
 zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.0" }
@@ -139,6 +143,7 @@ zeroclaw-buildinfo.workspace = true
 zeroclaw-api.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-i18n = { workspace = true, optional = true }
 zeroclaw-config = { workspace = true, features = ["clap"] }
 zeroclaw-log.workspace = true
 zeroclaw-providers.workspace = true
@@ -173,7 +178,7 @@ serde_json = { version = "1.0", default-features = false, features = ["std"] }
 directories = "6.0"
 toml = "1.0"
 
-# Version precedence for the `plugin update` notice about an older version
+# Version precedence for binary and plugin updates
 semver = { version = "1.0", optional = true }
 
 # JSON Schema generation for config export
@@ -350,6 +355,7 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
+    "dep:zeroclaw-i18n",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
@@ -358,6 +364,7 @@ agent-runtime = [
     "dep:rustls",
     "dep:base64",
     "dep:ring",
+    "dep:semver",
 ]
 
 # Lean channel bundle included in `default`. These channels cover local/editor

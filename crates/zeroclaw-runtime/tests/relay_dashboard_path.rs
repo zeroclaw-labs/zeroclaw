@@ -27,42 +27,6 @@ use zeroclaw_runtime::relay_dashboard::{DashboardIngress, DashboardOrigin};
 
 const DOMAIN: &str = "relay.test";
 
-#[derive(Debug)]
-struct NoServerVerify;
-impl rustls::client::danger::ServerCertVerifier for NoServerVerify {
-    fn verify_server_cert(
-        &self,
-        _e: &rustls::pki_types::CertificateDer<'_>,
-        _i: &[rustls::pki_types::CertificateDer<'_>],
-        _n: &rustls::pki_types::ServerName<'_>,
-        _o: &[u8],
-        _t: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 /// The relay's outer TLS identity: one self-signed certificate for its own
 /// name and the dashboard wildcard.
 fn relay_acceptor() -> TlsAcceptor {
@@ -201,7 +165,7 @@ async fn browse(relay_addr: std::net::SocketAddr, server_name: &str) -> String {
     .with_safe_default_protocol_versions()
     .unwrap()
     .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoServerVerify))
+    .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
     .with_no_client_auth();
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let tcp = tokio::net::TcpStream::connect(relay_addr).await.unwrap();

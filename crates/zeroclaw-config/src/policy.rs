@@ -502,6 +502,28 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "~/.gnupg".into(),
         "~/.aws".into(),
         "~/.config".into(),
+        "~/Library/Keychains".into(),
+        "~/Library/Cookies".into(),
+        "~/Library/Application Support".into(),
+        "~/Library/Group Containers".into(),
+        "~/Library/Containers".into(),
+        "~/Library/Messages".into(),
+        "~/Library/Safari".into(),
+        "~/Library/Mail".into(),
+        "~/Library/LaunchAgents".into(),
+        "~/.netrc".into(),
+        "~/.git-credentials".into(),
+        "~/.npmrc".into(),
+        "~/.docker".into(),
+        "~/.kube".into(),
+        "~/.cargo/credentials.toml".into(),
+        "~/.cargo/credentials".into(),
+        "~/.pypirc".into(),
+        "~/.gem".into(),
+        "~/.terraform.d".into(),
+        "~/.azure".into(),
+        "~/.zsh_history".into(),
+        "~/.bash_history".into(),
     ]
 }
 
@@ -803,17 +825,23 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
-    if path == "~"
-        && let Some(home) = home_dir()
-    {
-        return home;
+fn expand_user_path_with_home(path: &str, home: &Path) -> PathBuf {
+    if path == "~" {
+        return home.to_path_buf();
     }
 
-    if let Some(stripped) = path.strip_prefix("~/")
+    if let Some(stripped) = path.strip_prefix("~/") {
+        return home.join(stripped);
+    }
+
+    PathBuf::from(path)
+}
+
+fn expand_user_path(path: &str) -> PathBuf {
+    if (path == "~" || path.starts_with("~/"))
         && let Some(home) = home_dir()
     {
-        return home.join(stripped);
+        return expand_user_path_with_home(path, &home);
     }
 
     PathBuf::from(path)
@@ -8516,6 +8544,96 @@ mod tests {
         assert!(!p.is_path_allowed("~/.gnupg/pubring.kbx"));
     }
 
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn credential_paths_blocked_under_home_allowed_root() {
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/.netrc",
+            "~/.git-credentials",
+            "~/.npmrc",
+            "~/.docker/config.json",
+            "~/.kube/config",
+            "~/.cargo/credentials.toml",
+            "~/.cargo/credentials",
+            "~/.pypirc",
+            "~/.gem/credentials",
+            "~/.terraform.d/credentials.tfrc.json",
+            "~/.azure/profile.json",
+            "~/.zsh_history",
+            "~/.bash_history",
+        ] {
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
+        }
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn macos_library_secret_paths_blocked_under_home_allowed_root() {
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/Library/Keychains/login.keychain-db",
+            "~/Library/Cookies/Cookies.binarycookies",
+            "~/Library/Application Support/example/token.json",
+            "~/Library/Group Containers/example/container.plist",
+            "~/Library/Containers/example/Data/container.plist",
+            "~/Library/Messages/chat.db",
+            "~/Library/Safari/History.db",
+            "~/Library/Mail/V10/MailData/Envelope Index",
+            "~/Library/LaunchAgents/com.example.agent.plist",
+        ] {
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
+        }
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
+    }
+
     // ── deny-before-allow with most-specific-match wins ─────────────────
     //
     // `forbidden_paths` must apply even when a path also falls under the
@@ -12175,6 +12293,35 @@ mod tests {
                 assert!(
                     p.forbidden_paths.iter().any(|f| f == dir),
                     "Default forbidden_paths must include {dir} on Unix"
+                );
+            }
+            for path in [
+                "~/Library/Keychains",
+                "~/Library/Cookies",
+                "~/Library/Application Support",
+                "~/Library/Group Containers",
+                "~/Library/Containers",
+                "~/Library/Messages",
+                "~/Library/Safari",
+                "~/Library/Mail",
+                "~/Library/LaunchAgents",
+                "~/.netrc",
+                "~/.git-credentials",
+                "~/.npmrc",
+                "~/.docker",
+                "~/.kube",
+                "~/.cargo/credentials.toml",
+                "~/.cargo/credentials",
+                "~/.pypirc",
+                "~/.gem",
+                "~/.terraform.d",
+                "~/.azure",
+                "~/.zsh_history",
+                "~/.bash_history",
+            ] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == path),
+                    "Default forbidden_paths must include {path} on Unix"
                 );
             }
         }

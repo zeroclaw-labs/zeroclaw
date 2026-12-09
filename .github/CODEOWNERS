@@ -58,7 +58,8 @@
 /src/daemon/**            @tidux @Audacity88
 /src/doctor/**            @tidux @Audacity88
 /src/hooks/**             @tidux @Audacity88
-/src/observability/**     @tidux @Audacity88
+/src/observability/**             @tidux @Audacity88
+/crates/zeroclaw-observability/** @tidux @Audacity88
 /src/peripherals/**       @tidux @Audacity88
 /src/rag/**               @tidux @Audacity88
 /src/routines/**          @tidux @Audacity88
@@ -125,13 +126,13 @@
 # ---------------------------------------------------------------------------
 /locales.toml                       @tidux
 /src/i18n.rs                        @tidux
-/crates/zeroclaw-runtime/locales/** @tidux
+/crates/zeroclaw-i18n/locales/** @tidux
 /tools/fill-translations/**         @tidux
 /TRANSLATIONS.md                    @tidux
 
 # Explicit i18n files Audacity flagged on PR #6537. Would otherwise resolve
 # to their broader area without the i18n specialist on them.
-/crates/zeroclaw-runtime/src/i18n.rs @Audacity88 @tidux
+/crates/zeroclaw-i18n/src/lib.rs @Audacity88 @tidux
 /web/src/lib/i18n.ts                 @JordanTheJet @IftekharUddin
 
 # ---------------------------------------------------------------------------
