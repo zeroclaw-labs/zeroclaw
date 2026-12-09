@@ -238,12 +238,12 @@ pub struct AuditLogger {
     signing_key: Option<Vec<u8>>,
     /// Remaining [`AuditLogger::log`] calls to honour before every further one
     /// fails. Test-only; see [`AuditLogger::fail_writes_after_for_test`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     write_budget: Mutex<Option<usize>>,
     /// Remaining durable appends to honour before every further one fails at
     /// the file-write step. Test-only; see
     /// [`AuditLogger::fail_durable_write_after_for_test`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     durable_write_budget: Mutex<Option<usize>>,
 }
 
@@ -334,9 +334,9 @@ impl AuditLogger {
             config,
             chain: Mutex::new(chain_state),
             signing_key,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             write_budget: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             durable_write_budget: Mutex::new(None),
         })
     }
@@ -370,14 +370,14 @@ impl AuditLogger {
     /// use [`AuditLogger::fail_durable_write_after_for_test`]. Both leave the
     /// hash chain consistent with the file for the caller's retry, because
     /// [`AuditLogger::log`] commits the chain state only after `sync_all`.
-    #[cfg(test)]
-    pub(crate) fn fail_writes_after_for_test(&self, successes: usize) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_writes_after_for_test(&self, successes: usize) {
         *self.write_budget.lock() = Some(successes);
     }
 
     /// Undo [`AuditLogger::fail_writes_after_for_test`].
-    #[cfg(test)]
-    pub(crate) fn clear_write_failure_for_test(&self) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn clear_write_failure_for_test(&self) {
         *self.write_budget.lock() = None;
     }
 
@@ -393,14 +393,14 @@ impl AuditLogger {
     /// failure there must leave the chain state exactly as it was, so the
     /// retry reuses the same sequence and `prev_hash` and the file stays
     /// verifiable. See `chain_state_survives_a_failed_durable_append`.
-    #[cfg(test)]
-    pub(crate) fn fail_durable_write_after_for_test(&self, successes: usize) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_durable_write_after_for_test(&self, successes: usize) {
         *self.durable_write_budget.lock() = Some(successes);
     }
 
     /// Undo [`AuditLogger::fail_durable_write_after_for_test`].
-    #[cfg(test)]
-    pub(crate) fn clear_durable_write_failure_for_test(&self) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn clear_durable_write_failure_for_test(&self) {
         *self.durable_write_budget.lock() = None;
     }
 
@@ -459,7 +459,7 @@ impl AuditLogger {
         // Check log size and rotate if needed
         self.rotate_if_needed()?;
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         {
             let mut budget = self.write_budget.lock();
             if let Some(remaining) = budget.as_mut() {
@@ -484,7 +484,7 @@ impl AuditLogger {
         let mut line = serde_json::to_string(&chained)?.into_bytes();
         line.push(b'\n');
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         {
             let mut budget = self.durable_write_budget.lock();
             if let Some(remaining) = budget.as_mut() {
@@ -533,7 +533,6 @@ impl AuditLogger {
     }
 
     /// Backward-compatible helper to log a command execution event.
-    #[allow(clippy::too_many_arguments)]
     pub fn log_command(
         &self,
         channel: &str,
@@ -1002,7 +1001,7 @@ mod tests {
         let event = AuditEvent::new(AuditEventType::CommandExecution);
         logger.log(&event)?;
 
-        let rotated = format!("{}.1.log", log_path.display().to_string());
+        let rotated = format!("{}.1.log", log_path.display());
         assert!(
             std::path::Path::new(&rotated).exists(),
             "rotation must create .1.log backup"
