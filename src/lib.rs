@@ -597,6 +597,11 @@ pub enum MigrateCommands {
         #[arg(long)]
         source: Option<std::path::PathBuf>,
 
+        /// Agent whose memory receives the imported entries (defaults to the
+        /// only configured agent)
+        #[arg(long)]
+        agent: Option<String>,
+
         /// Validate and preview migration without writing any data
         #[arg(long)]
         dry_run: bool,
