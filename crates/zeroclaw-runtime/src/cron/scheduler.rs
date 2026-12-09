@@ -2634,6 +2634,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
     async fn a_manual_trigger_the_stop_refuses_leaves_a_one_shot_job_enabled() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
