@@ -349,7 +349,6 @@ impl PostgresMemory {
                 ",
             );
 
-            #[allow(clippy::cast_possible_wrap)]
             let limit_i64 = limit as i64;
 
             let rows = match (since_ref, until_ref) {
@@ -365,7 +364,6 @@ impl PostgresMemory {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn recall_for_agents_filtered(
         &self,
         allowed_agent_ids: &[&str],
@@ -424,7 +422,6 @@ impl PostgresMemory {
                 ",
             );
 
-            #[allow(clippy::cast_possible_wrap)]
             let limit_i64 = limit as i64;
 
             let rows = match (since_ref, until_ref) {
