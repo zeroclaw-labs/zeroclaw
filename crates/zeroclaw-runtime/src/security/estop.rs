@@ -130,7 +130,8 @@ pub struct EstopSnapshot {
     pub state: EstopState,
     pub revision: u64,
     /// `false` when the state is live in memory but the state file could not
-    /// be written: a restart would lose it.
+    /// be written: a restart may lose it (a failed directory sync can leave
+    /// the file already holding the new state).
     pub durable: bool,
     /// Why the state file write failed, when `durable` is `false`.
     pub persist_error: Option<String>,
