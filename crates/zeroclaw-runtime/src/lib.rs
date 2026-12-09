@@ -15,7 +15,11 @@ pub use zeroclaw_infra::util;
 
 pub mod agent;
 pub mod agent_lifecycle;
-pub mod approval;
+// Re-export approval and security from zeroclaw-security crate.
+// The `approval` and `security` modules now live in `crates/zeroclaw-security`;
+// re-exports here preserve existing `crate::approval::*` / `crate::security::*`
+// paths so internal code and open PRs don't churn on move days.
+pub use zeroclaw_security::approval;
 pub mod browse;
 pub mod calendar;
 pub mod composition;
@@ -48,7 +52,7 @@ pub mod relay_dashboard;
 pub mod restart;
 pub mod routines;
 pub mod rpc;
-pub mod security;
+pub use zeroclaw_security::security;
 pub mod service;
 pub mod skills;
 pub mod sop;
