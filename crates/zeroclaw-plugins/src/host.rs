@@ -25,6 +25,11 @@ pub struct PluginHost {
     loaded: HashMap<String, LoadedPlugin>,
     signature_mode: SignatureMode,
     trusted_publisher_keys: Vec<String>,
+    /// Separate allowlist of builder keys explicitly trusted to attest native
+    /// Wasmtime-precompiled `.cwasm` artifacts (distinct from ordinary plugin
+    /// publisher keys). Empty by default so runtime-only builds fail closed on
+    /// `.cwasm` deserialization unless native compiler provenance is configured.
+    trusted_native_builder_keys: Vec<String>,
 }
 
 struct LoadedPlugin {
@@ -47,12 +52,27 @@ struct LoadedPlugin {
 #[derive(Clone)]
 pub struct AdmittedComponent {
     bytes: Arc<[u8]>,
+    #[cfg(all(
+        feature = "plugins-wasmtime",
+        any(test, not(feature = "plugins-wasm-cranelift"))
+    ))]
+    trusted_native_builder: bool,
 }
 
 impl AdmittedComponent {
-    fn new(bytes: Vec<u8>) -> Self {
+    fn new(bytes: Vec<u8>, trusted_native_builder: bool) -> Self {
+        #[cfg(not(all(
+            feature = "plugins-wasmtime",
+            any(test, not(feature = "plugins-wasm-cranelift"))
+        )))]
+        let _ = trusted_native_builder;
         Self {
             bytes: Arc::from(bytes),
+            #[cfg(all(
+                feature = "plugins-wasmtime",
+                any(test, not(feature = "plugins-wasm-cranelift"))
+            ))]
+            trusted_native_builder,
         }
     }
 
@@ -60,12 +80,25 @@ impl AdmittedComponent {
         &self.bytes
     }
 
+    /// True only when this artifact was cryptographically signed by a key
+    /// explicitly authorized in `trusted_native_builder_keys` (separate from
+    /// ordinary plugin publisher keys) and matched the signed `wasm_sha256`
+    /// digest — establishing Wasmtime compiler provenance before native
+    /// `Component::deserialize`.
+    #[cfg(all(
+        feature = "plugins-wasmtime",
+        any(test, not(feature = "plugins-wasm-cranelift"))
+    ))]
+    pub(crate) fn has_trusted_native_builder_provenance(&self) -> bool {
+        self.trusted_native_builder
+    }
+
     // Gated exactly like its callers: every use lives in a `tests` module
     // inside a `plugins-wasmtime` module, so under default features the
     // helper would otherwise be dead code and fail the deny-warnings check.
     #[cfg(all(test, feature = "plugins-wasmtime"))]
     pub(crate) fn test_component(bytes: &[u8]) -> Self {
-        Self::new(bytes.to_vec())
+        Self::new(bytes.to_vec(), false)
     }
 }
 
@@ -241,15 +274,69 @@ impl PluginHost {
             std::fs::create_dir_all(plugins_dir)?;
         }
 
+        Self::discover_with_filter(plugins_dir, signature_mode, trusted_publisher_keys, |_| {
+            true
+        })
+    }
+
+    /// Admit only the requested package names under the normal discovery policy.
+    /// Other packages' manifests can be read to identify them, but their
+    /// components are neither read nor retained.
+    pub fn from_selected_plugins(
+        plugins_dir: &Path,
+        signature_mode: SignatureMode,
+        trusted_publisher_keys: Vec<String>,
+        packages: &HashSet<&str>,
+    ) -> Result<Self, PluginError> {
+        Self::discover_with_filter(
+            plugins_dir,
+            signature_mode,
+            trusted_publisher_keys,
+            |name| packages.contains(name),
+        )
+    }
+
+    fn discover_with_filter(
+        plugins_dir: &Path,
+        signature_mode: SignatureMode,
+        trusted_publisher_keys: Vec<String>,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Self, PluginError> {
         let mut host = Self {
             plugins_dir: plugins_dir.to_path_buf(),
             recovery_root: std::sync::OnceLock::new(),
             loaded: HashMap::new(),
             signature_mode,
             trusted_publisher_keys,
+            trusted_native_builder_keys: Vec::new(),
         };
 
-        host.discover()?;
+        host.loaded = host.discovered_matching(include)?;
+        Ok(host)
+    }
+
+    /// [`Self::from_plugins_dir_with_security`] with an explicit allowlist of
+    /// native-artifact builder keys that may attest Wasmtime-precompiled
+    /// `.cwasm` payloads in runtime-only builds.
+    pub fn from_plugins_dir_with_native_builders(
+        plugins_dir: &Path,
+        signature_mode: SignatureMode,
+        trusted_publisher_keys: Vec<String>,
+        trusted_native_builder_keys: Vec<String>,
+    ) -> Result<Self, PluginError> {
+        if !plugins_dir.exists() {
+            std::fs::create_dir_all(plugins_dir)?;
+        }
+
+        let mut host = Self {
+            plugins_dir: plugins_dir.to_path_buf(),
+            recovery_root: std::sync::OnceLock::new(),
+            loaded: HashMap::new(),
+            signature_mode,
+            trusted_publisher_keys,
+            trusted_native_builder_keys,
+        };
+        host.loaded = host.discovered()?;
         Ok(host)
     }
 
@@ -295,25 +382,15 @@ impl PluginHost {
         })
     }
 
-    /// Discover plugins in the plugins directory.
-    fn discover(&mut self) -> Result<(), PluginError> {
-        self.loaded = self.discovered()?;
-        Ok(())
-    }
-
     /// The packages discovery admits from the plugins directory as it is now.
     fn discovered(&self) -> Result<HashMap<String, LoadedPlugin>, PluginError> {
-        self.discovered_named(None)
+        self.discovered_matching(|_| true)
     }
 
-    /// What [`Self::discovered`] admits, restricted to the entries whose
-    /// manifest names `only` when it is given. Every check after a manifest is
-    /// read is keyed by that manifest's name, so skipping the other names
-    /// leaves the outcome for `only` as full discovery decides it, without
-    /// reading any other package's component.
-    fn discovered_named(
+    /// Filter by manifest name before reading or verifying a component.
+    fn discovered_matching(
         &self,
-        only: Option<&str>,
+        include: impl Fn(&str) -> bool,
     ) -> Result<HashMap<String, LoadedPlugin>, PluginError> {
         let mut loaded = HashMap::new();
         if !self.plugins_dir.exists() {
@@ -336,7 +413,7 @@ impl PluginHost {
                 if manifest_path.exists()
                     && let Ok((manifest, manifest_toml)) = self.load_manifest(&manifest_path)
                 {
-                    if only.is_some_and(|only| manifest.name != only) {
+                    if !include(&manifest.name) {
                         continue;
                     }
                     if let Err(e) = validate_manifest_shape(&manifest, &path) {
@@ -347,7 +424,7 @@ impl PluginHost {
                     // Verify the manifest, then retain the executable bytes that
                     // match its declared package policy.
                     match self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest) {
-                        Ok(()) => {
+                        Ok(signature_verified) => {
                             if let Err(e) = validate_manifest_config(&manifest) {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": format!("{}", e)})), "skipping plugin due to invalid config schema");
                                 continue;
@@ -375,8 +452,12 @@ impl PluginHost {
                             }
                             #[cfg(all(test, unix))]
                             discovery_step(DiscoveryStep::BeforeComponentAdmission);
-                            let component = match admit_component(&path, &manifest, &manifest_toml)
-                            {
+                            let component = match admit_component(
+                                &path,
+                                &manifest,
+                                &manifest_toml,
+                                signature_verified,
+                            ) {
                                 Ok(component) => component,
                                 Err(e) => {
                                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": format!("{}", e)})), "skipping plugin due to executable artifact admission failure");
@@ -408,7 +489,9 @@ impl PluginHost {
     /// now, judged as discovery would judge it, without reading any other
     /// package. [`set_loaded`] records it.
     fn rediscovered(&self, name: &str) -> Result<Option<LoadedPlugin>, PluginError> {
-        Ok(self.discovered_named(Some(name))?.remove(name))
+        Ok(self
+            .discovered_matching(|candidate| candidate == name)?
+            .remove(name))
     }
 
     fn load_manifest(&self, path: &Path) -> Result<(PluginManifest, String), PluginError> {
@@ -418,13 +501,17 @@ impl PluginHost {
     }
 
     /// Verify a plugin's signature against configured policy.
+    /// Returns `Ok(true)` only when the manifest signature verified against a
+    /// key explicitly listed in `trusted_native_builder_keys` (establishing
+    /// Wasmtime compiler provenance, separate from ordinary publisher trust)
+    /// AND `wasm_sha256` is present on the payload.
     fn verify_plugin_signature(
         &self,
         name: &str,
         manifest_toml: &str,
         manifest: &PluginManifest,
-    ) -> Result<(), PluginError> {
-        signature::enforce_signature_policy(
+    ) -> Result<bool, PluginError> {
+        let verification = signature::enforce_signature_policy(
             name,
             manifest_toml,
             manifest.signature.as_deref(),
@@ -438,7 +525,17 @@ impl PluginHost {
         {
             return Err(PluginError::PayloadDigestRequired(name.to_string()));
         }
-        Ok(())
+        let trusted_native_builder = match verification {
+            signature::VerificationResult::Valid { publisher_key } => {
+                manifest.wasm_sha256.is_some()
+                    && self
+                        .trusted_native_builder_keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(&publisher_key))
+            }
+            _ => false,
+        };
+        Ok(trusted_native_builder)
     }
 
     /// List all discovered plugins.
@@ -588,9 +685,10 @@ impl PluginHost {
             }
             AdmissionTarget::NewPackage | AdmissionTarget::Replacement(_) => {}
         }
-        self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest)?;
+        let signature_verified =
+            self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest)?;
         validate_manifest_config(&manifest)?;
-        let component = admit_component_in(dir, &manifest)?;
+        let component = admit_component_in(dir, &manifest, signature_verified)?;
         Ok((manifest, manifest_toml, component))
     }
 
@@ -1744,7 +1842,8 @@ impl PluginHost {
         if !same_manifest {
             return Err(changed());
         }
-        let component = admit_component_in(&claimed, &loaded.manifest).map_err(|_| changed())?;
+        let component =
+            admit_component_in(&claimed, &loaded.manifest, false).map_err(|_| changed())?;
         if component.as_ref().map(AdmittedComponent::bytes)
             != loaded.component.as_ref().map(AdmittedComponent::bytes)
         {
@@ -1979,6 +2078,7 @@ fn admit_component(
     plugin_dir: &Path,
     manifest: &PluginManifest,
     manifest_toml: &str,
+    signature_verified: bool,
 ) -> Result<Option<AdmittedComponent>, PluginError> {
     let Some(relative) = manifest.wasm_path.as_deref() else {
         return Ok(None);
@@ -2001,7 +2101,7 @@ fn admit_component(
     if let Some(expected) = manifest.wasm_sha256.as_deref() {
         signature::verify_payload_digest(&bytes, expected)?;
     }
-    Ok(Some(AdmittedComponent::new(bytes)))
+    Ok(Some(AdmittedComponent::new(bytes, signature_verified)))
 }
 
 /// Admit the component of the package `dir` holds, reading it through that
@@ -2013,6 +2113,7 @@ fn admit_component(
 fn admit_component_in(
     dir: &Dir,
     manifest: &PluginManifest,
+    signature_verified: bool,
 ) -> Result<Option<AdmittedComponent>, PluginError> {
     manifest
         .wasm_path
@@ -2030,7 +2131,7 @@ fn admit_component_in(
             if let Some(expected) = manifest.wasm_sha256.as_deref() {
                 signature::verify_payload_digest(&bytes, expected)?;
             }
-            Ok(AdmittedComponent::new(bytes))
+            Ok(AdmittedComponent::new(bytes, signature_verified))
         })
         .transpose()
 }
@@ -4532,6 +4633,22 @@ capabilities = ["tool"]
     }
 
     #[test]
+    fn selected_discovery_admits_only_requested_packages() {
+        let dir = tempdir().unwrap();
+        write_unsigned_tool_plugin(dir.path(), "requested");
+        write_unsigned_tool_plugin(dir.path(), "unrelated");
+        let host = PluginHost::from_selected_plugins(
+            dir.path(),
+            SignatureMode::Disabled,
+            Vec::new(),
+            &HashSet::from(["requested"]),
+        )
+        .unwrap();
+        assert!(host.admitted_component("requested").is_some());
+        assert!(host.manifest("unrelated").is_none());
+    }
+
+    #[test]
     fn from_plugins_dir_with_security_strict_drops_unsigned_plugin() {
         let dir = tempdir().unwrap();
         write_unsigned_tool_plugin(dir.path(), "unsigned-tool");
@@ -6327,7 +6444,7 @@ capabilities = ["tool"]
             "the replacement must publish another manifest"
         );
 
-        let admitted = admit_component(&package, &manifest, &manifest_toml);
+        let admitted = admit_component(&package, &manifest, &manifest_toml, false);
 
         assert!(
             matches!(admitted, Err(PluginError::NamespaceChanged(_))),
@@ -6346,7 +6463,7 @@ capabilities = ["tool"]
         let manifest_toml = std::fs::read_to_string(package.join("manifest.toml")).unwrap();
         let manifest: PluginManifest = toml::from_str(&manifest_toml).unwrap();
 
-        let admitted = admit_component(&package, &manifest, &manifest_toml)
+        let admitted = admit_component(&package, &manifest, &manifest_toml, false)
             .unwrap()
             .expect("the package names a component");
 

@@ -1,4 +1,3 @@
-use super::embeddings::EmbeddingProvider;
 use super::traits::{
     ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, StoreOptions,
     is_recent_recall_query,
@@ -17,6 +16,7 @@ use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
+use zeroclaw_api::embedding::EmbeddingProvider;
 use zeroclaw_api::memory_traits::PrincipalScope;
 use zeroclaw_api::session_keys::sanitize_session_key;
 use zeroclaw_config::schema::SearchMode;
@@ -40,6 +40,8 @@ pub struct SqliteMemory {
     keyword_weight: f32,
     cache_max: usize,
     search_mode: SearchMode,
+    /// Prepended to a recall query, never to stored content, before embedding.
+    query_prefix: Option<String>,
 }
 
 impl SqliteMemory {
@@ -47,7 +49,7 @@ impl SqliteMemory {
         Self::with_embedder(
             alias,
             workspace_dir,
-            Arc::new(super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             10_000,
@@ -63,11 +65,14 @@ impl SqliteMemory {
         Ok(Self {
             alias: alias.to_string(),
             conn: Arc::new(Mutex::new(conn)),
-            embedder: Arc::new(RwLock::new(Arc::new(super::embeddings::NoopEmbedding))),
+            embedder: Arc::new(RwLock::new(Arc::new(
+                zeroclaw_providers::embedding::NoopEmbedding,
+            ))),
             vector_weight: 0.7,
             keyword_weight: 0.3,
             cache_max: 10_000,
             search_mode: SearchMode::default(),
+            query_prefix: None,
         })
     }
 
@@ -92,7 +97,17 @@ impl SqliteMemory {
             keyword_weight,
             cache_max,
             search_mode,
+            query_prefix: None,
         })
+    }
+
+    /// Embed recall queries with `prefix` in front, for instruction-tuned
+    /// embedding models that expect the query side to carry an instruction.
+    /// Stored content is embedded unchanged.
+    #[must_use]
+    pub fn with_query_prefix(mut self, prefix: Option<String>) -> Self {
+        self.query_prefix = prefix.filter(|prefix| !prefix.is_empty());
+        self
     }
 
     /// Open and initialize a memory database using the canonical startup
@@ -557,7 +572,7 @@ impl SqliteMemory {
 
     pub fn stored_embedding_identity(
         &self,
-    ) -> anyhow::Result<Option<super::embeddings::EmbeddingIdentity>> {
+    ) -> anyhow::Result<Option<zeroclaw_api::embedding::EmbeddingIdentity>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT key, value FROM memory_meta WHERE key IN \
@@ -579,7 +594,7 @@ impl SqliteMemory {
         }
         Ok(match (provider, model, dimensions) {
             (Some(provider), Some(model), Some(dimensions)) => {
-                Some(super::embeddings::EmbeddingIdentity {
+                Some(zeroclaw_api::embedding::EmbeddingIdentity {
                     provider,
                     model,
                     dimensions,
@@ -594,7 +609,7 @@ impl SqliteMemory {
     /// tracking, and after a match check confirms nothing changed.
     pub fn record_embedding_identity(
         &self,
-        identity: &super::embeddings::EmbeddingIdentity,
+        identity: &zeroclaw_api::embedding::EmbeddingIdentity,
     ) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
@@ -605,7 +620,7 @@ impl SqliteMemory {
 
     pub fn invalidate_embeddings_for_identity_change(
         &self,
-        new_identity: &super::embeddings::EmbeddingIdentity,
+        new_identity: &zeroclaw_api::embedding::EmbeddingIdentity,
     ) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
@@ -621,7 +636,7 @@ impl SqliteMemory {
 
     fn write_identity_rows(
         conn: &Connection,
-        identity: &super::embeddings::EmbeddingIdentity,
+        identity: &zeroclaw_api::embedding::EmbeddingIdentity,
     ) -> anyhow::Result<()> {
         let mut stmt =
             conn.prepare("INSERT OR REPLACE INTO memory_meta (key, value) VALUES (?1, ?2)")?;
@@ -791,9 +806,7 @@ impl SqliteMemory {
         }
 
         let _ = write!(sql, " ORDER BY score LIMIT ?{param_idx}");
-        #[allow(clippy::cast_possible_wrap)]
-        let limit_i64 = limit as i64;
-        param_values.push(Box::new(limit_i64));
+        param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(AsRef::as_ref).collect();
 
@@ -1011,8 +1024,7 @@ impl SqliteMemory {
                 idx += 1;
             }
             let _ = write!(sql, " ORDER BY m.updated_at DESC LIMIT ?{idx}");
-            #[allow(clippy::cast_possible_wrap)]
-            param_values.push(Box::new(limit as i64));
+            param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
 
             let mut stmt = conn.prepare(&sql)?;
             let params_ref: Vec<&dyn rusqlite::types::ToSql> =
@@ -1084,11 +1096,30 @@ impl SqliteMemory {
                 .collect());
         }
 
-        // Compute query embedding only when needed (skip for BM25-only mode)
-        let query_embedding = if self.search_mode == SearchMode::Bm25 {
-            None
-        } else {
-            self.get_or_compute_embedding(query).await?
+        // Compute query embedding only when needed (skip for BM25-only mode).
+        // In hybrid mode a failing embedder costs the vector stage, not the
+        // keyword results: recall carries on as BM25-only, the same path a
+        // deployment without an embedder takes.
+        let embedding_text =
+            super::embeddings::query_embedding_text(self.query_prefix.as_deref(), query);
+        let query_embedding = match self.search_mode {
+            SearchMode::Bm25 => None,
+            SearchMode::Embedding => self.get_or_compute_embedding(&embedding_text).await?,
+            SearchMode::Hybrid => match self.get_or_compute_embedding(&embedding_text).await {
+                Ok(embedding) => embedding,
+                Err(e) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error": format!("{e}"),
+                            })),
+                        "memory recall: query embedding failed; using keyword results only"
+                    );
+                    None
+                }
+            },
         };
 
         let conn = self.conn.clone();
@@ -1116,6 +1147,8 @@ impl SqliteMemory {
             // (stock `embedding_provider = "none"` => Noop embedder, and
             // explicit `search_mode = "bm25"`) keeps its strict session filter.
             let vector_live = query_embedding.is_some();
+            // Runtime profiles use usize::MAX for unlimited recall.
+            let candidate_limit = limit.saturating_mul(2);
 
             // FTS5 BM25 keyword search (skip for embedding-only mode)
             let keyword_results = if search_mode == SearchMode::Embedding {
@@ -1125,20 +1158,20 @@ impl SqliteMemory {
                     Self::fts5_search_for_session_and_agents(
                         &conn,
                         &query,
-                        limit * 2,
+                        candidate_limit,
                         session_ref,
                         agent_filter,
                     )
                     .unwrap_or_default()
                 } else {
-                    Self::fts5_search_scoped(&conn, &query, limit * 2, None, Some(agent_filter))
+                    Self::fts5_search_scoped(&conn, &query, candidate_limit, None, Some(agent_filter))
                         .unwrap_or_default()
                 }
             } else if vector_live {
-                Self::fts5_search_for_session(&conn, &query, limit * 2, session_ref)
+                Self::fts5_search_for_session(&conn, &query, candidate_limit, session_ref)
                     .unwrap_or_default()
             } else {
-                Self::fts5_search(&conn, &query, limit * 2).unwrap_or_default()
+                Self::fts5_search(&conn, &query, candidate_limit).unwrap_or_default()
             };
 
             // Vector similarity search (skip for BM25-only mode)
@@ -1146,10 +1179,10 @@ impl SqliteMemory {
                 Vec::new()
             } else if let Some(ref qe) = query_embedding {
                 if let Some(agent_filter) = agent_filter {
-                    Self::vector_search_for_agents(&conn, qe, limit * 2, None, session_ref, agent_filter)
+                    Self::vector_search_for_agents(&conn, qe, candidate_limit, None, session_ref, agent_filter)
                         .unwrap_or_default()
                 } else {
-                    Self::vector_search(&conn, qe, limit * 2, None, session_ref).unwrap_or_default()
+                    Self::vector_search(&conn, qe, candidate_limit, None, session_ref).unwrap_or_default()
                 }
             } else {
                 Vec::new()
@@ -1196,23 +1229,16 @@ impl SqliteMemory {
             // instead of N round-trips (N+1 pattern).
             let mut results = Vec::new();
             if !merged.is_empty() {
-                let placeholders: String = (1..=merged.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!(
+                // Bind one JSON array so large result sets fit SQLite's parameter limit.
+                let ids: Vec<_> = merged.iter().map(|scored| scored.id.as_str()).collect();
+                let ids_json = serde_json::to_string(&ids)?;
+                let mut stmt = conn.prepare(
                     "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                      FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND m.id IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let id_params: Vec<Box<dyn rusqlite::types::ToSql>> = merged
-                    .iter()
-                    .map(|s| Box::new(s.id.clone()) as Box<dyn rusqlite::types::ToSql>)
-                    .collect();
-                let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                    id_params.iter().map(AsRef::as_ref).collect();
-                let rows = stmt.query_map(params_ref.as_slice(), |row| {
+                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL \
+                       AND m.id IN (SELECT value FROM json_each(?1))"
+                )?;
+                let rows = stmt.query_map([ids_json], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1397,8 +1423,7 @@ impl SqliteMemory {
                             param_values.push(Box::new(agent_id.clone()));
                         }
                     }
-                    #[allow(clippy::cast_possible_wrap)]
-                    param_values.push(Box::new(sql_limit as i64));
+                    param_values.push(Box::new(i64::try_from(sql_limit).unwrap_or(i64::MAX)));
                     let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                         param_values.iter().map(AsRef::as_ref).collect();
                     let rows = stmt.query_map(params_ref.as_slice(), |row| {
@@ -1632,7 +1657,7 @@ impl Memory for SqliteMemory {
         // provider state is duplicated into a separate cache — the endpoint/key
         // come from the canonical config via the runtime resolver.
         let embedder: Arc<dyn EmbeddingProvider> =
-            Arc::from(super::embeddings::create_embedding_provider(
+            Arc::from(zeroclaw_providers::embedding::create_embedding_provider(
                 model_provider,
                 api_key,
                 model,
@@ -2439,21 +2464,35 @@ impl Memory for SqliteMemory {
         .await??;
 
         let mut count = 0;
-        for (id, content) in &entries {
-            if let Ok(Some(emb)) = self.get_or_compute_embedding(content).await {
+        for (id, content) in entries {
+            let embedding = match self.get_or_compute_embedding(&content).await {
+                Ok(embedding) => embedding,
+                Err(_) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error_key": "memory.reindex_embedding_failed",
+                                "memory_id": id,
+                            })),
+                        "memory reindex: embedding failed; leaving row without a vector for retry"
+                    );
+                    continue;
+                }
+            };
+            if let Some(emb) = embedding {
                 let bytes = vector::vec_to_bytes(&emb);
                 let conn = self.conn.clone();
-                let id = id.clone();
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let conn = conn.lock();
-                    conn.execute(
-                        "UPDATE memories SET embedding = ?1 WHERE id = ?2",
-                        params![bytes, id],
-                    )?;
-                    Ok(())
+                // The row may have been edited or filled while inference was in flight.
+                count += tokio::task::spawn_blocking(move || {
+                    conn.lock().execute(
+                        "UPDATE memories SET embedding = ?1
+                         WHERE id = ?2 AND content = ?3 AND embedding IS NULL",
+                        params![bytes, id, content],
+                    )
                 })
                 .await??;
-                count += 1;
             }
         }
 
@@ -2673,6 +2712,48 @@ impl Memory for SqliteMemory {
             agent_id,
         )
         .await
+    }
+
+    async fn supersede_for_agent(
+        &self,
+        superseded_ids: &[String],
+        replacement: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<()> {
+        if superseded_ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.clone();
+        let ids = superseded_ids.to_vec();
+        let replacement = replacement.to_owned();
+        let agent_id = agent_id.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut conn = conn.lock();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // query_one also rejects a key which is another owned row's ID.
+            let winner: String = tx
+                .query_one(
+                    "SELECT id FROM memories WHERE agent_id = ?1 AND principal_id IS NULL
+                 AND superseded_by IS NULL AND (id = ?2 OR key = ?2)",
+                    params![agent_id, replacement],
+                    |row| row.get(0),
+                )
+                .context("expected one active replacement in the agent's shared memory")?;
+            for id in ids {
+                let changed = tx.execute(
+                    "UPDATE memories SET superseded_by = ?1 WHERE id = ?2 AND id != ?1
+                     AND agent_id = ?3 AND principal_id IS NULL AND superseded_by IS NULL",
+                    params![winner, id, agent_id],
+                )?;
+                anyhow::ensure!(
+                    changed == 1,
+                    "expected a distinct active predecessor in the agent's shared memory"
+                );
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?
     }
 
     async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
@@ -3930,7 +4011,7 @@ mod tests {
     #[test]
     fn open_with_timeout_succeeds_when_fast() {
         let tmp = TempDir::new().unwrap();
-        let embedder = Arc::new(super::super::embeddings::NoopEmbedding);
+        let embedder = Arc::new(zeroclaw_providers::embedding::NoopEmbedding);
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
@@ -3954,7 +4035,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
@@ -3982,7 +4063,7 @@ mod tests {
     struct FailingEmbedding;
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for FailingEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for FailingEmbedding {
         fn name(&self) -> &str {
             "failing"
         }
@@ -4026,6 +4107,57 @@ mod tests {
         assert_eq!(entry.content, "this content must be retained");
     }
 
+    #[tokio::test]
+    async fn hybrid_recall_keeps_keyword_results_when_embedding_fails() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(FailingEmbedding),
+            0.7,
+            0.3,
+            1000,
+            None,
+            SearchMode::Hybrid,
+        )
+        .unwrap();
+        mem.store(
+            "budget",
+            "the quarterly budget review is on Friday",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let hits = mem
+            .recall("budget review", 5, None, None, None)
+            .await
+            .expect("recall must not fail when only the embedder does");
+        assert!(
+            hits.iter().any(|entry| entry.key == "budget"),
+            "keyword match must survive an embedder failure: {hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedding_only_recall_still_reports_an_embedder_failure() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(FailingEmbedding),
+            0.7,
+            0.3,
+            1000,
+            None,
+            SearchMode::Embedding,
+        )
+        .unwrap();
+
+        assert!(mem.recall("anything", 5, None, None, None).await.is_err());
+    }
+
     // ── Embedder hot-swap────────────────────────────────
 
     /// A working embedder double that returns a fixed-length vector (each
@@ -4048,7 +4180,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for StubEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for StubEmbedding {
         fn name(&self) -> &str {
             "stub"
         }
@@ -4060,6 +4192,88 @@ mod tests {
                 .fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
             Ok(texts.iter().map(|_| vec![self.fill; self.dims]).collect())
         }
+    }
+
+    /// Records every text it is asked to embed, so a test can see exactly
+    /// which strings reach the embedding model.
+    struct RecordingEmbedding {
+        texts: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_api::embedding::EmbeddingProvider for RecordingEmbedding {
+        fn name(&self) -> &str {
+            "recording"
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+        async fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            self.texts
+                .lock()
+                .extend(texts.iter().map(|text| (*text).to_string()));
+            Ok(texts.iter().map(|_| vec![0.5_f32; 4]).collect())
+        }
+    }
+
+    fn recording_sqlite(
+        dir: &Path,
+        prefix: Option<&str>,
+    ) -> (SqliteMemory, Arc<Mutex<Vec<String>>>) {
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let mem = SqliteMemory::with_embedder(
+            "test",
+            dir,
+            Arc::new(RecordingEmbedding {
+                texts: Arc::clone(&texts),
+            }),
+            0.7,
+            0.3,
+            1000,
+            None,
+            SearchMode::Hybrid,
+        )
+        .unwrap()
+        .with_query_prefix(prefix.map(str::to_string));
+        (mem, texts)
+    }
+
+    #[tokio::test]
+    async fn query_prefix_reaches_the_query_and_never_stored_content() {
+        let tmp = TempDir::new().unwrap();
+        let (mem, texts) = recording_sqlite(tmp.path(), Some("query: "));
+
+        mem.store("car", "red car", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.recall("red car", 5, None, None, None).await.unwrap();
+
+        // The stored memory is embedded as written; the query carries the
+        // prefix, and because the cache keys on the embedded text it is a
+        // fresh embedding rather than the stored memory's vector.
+        assert_eq!(
+            *texts.lock(),
+            vec!["red car".to_string(), "query: red car".to_string()]
+        );
+
+        // A repeated query is served from the cache under its prefixed text.
+        mem.recall("red car", 5, None, None, None).await.unwrap();
+        assert_eq!(texts.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_a_query_prefix_query_and_content_share_the_cache() {
+        let tmp = TempDir::new().unwrap();
+        let (mem, texts) = recording_sqlite(tmp.path(), Some(""));
+
+        mem.store("car", "red car", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.recall("red car", 5, None, None, None).await.unwrap();
+
+        // Unchanged behaviour: an empty prefix is no prefix, and the query
+        // reuses the cached vector of identical stored text.
+        assert_eq!(*texts.lock(), vec!["red car".to_string()]);
     }
 
     #[tokio::test]
@@ -4163,7 +4377,7 @@ mod tests {
     struct KeyedEmbedding;
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for KeyedEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for KeyedEmbedding {
         fn name(&self) -> &str {
             "keyed"
         }
@@ -4205,7 +4419,7 @@ mod tests {
     struct MissingModalityEmbedding;
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for MissingModalityEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for MissingModalityEmbedding {
         fn name(&self) -> &str {
             "missing-modality"
         }
@@ -4572,7 +4786,7 @@ mod tests {
     #[test]
     fn with_embedder_noop() {
         let tmp = TempDir::new().unwrap();
-        let embedder = Arc::new(super::super::embeddings::NoopEmbedding);
+        let embedder = Arc::new(zeroclaw_providers::embedding::NoopEmbedding);
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
@@ -4608,6 +4822,190 @@ mod tests {
         assert_eq!(results.len(), 2);
     }
 
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn reindex_logs_empty_embedding_responses_and_preserves_rows_for_retry() {
+        struct EmptyEmbedding;
+
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for EmptyEmbedding {
+            fn name(&self) -> &str {
+                "empty"
+            }
+            fn dimensions(&self) -> usize {
+                4
+            }
+            async fn embed(&self, _texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let (_tmp, mem) = temp_sqlite();
+        mem.store("retry", "retained content", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let entry = mem.get("retry").await.unwrap().unwrap();
+        mem.swap_embedder(Arc::new(EmptyEmbedding));
+
+        assert_eq!(mem.reindex().await.unwrap(), 0);
+        let mut diagnostic = None;
+        while let Ok(event) = events.try_recv() {
+            if event["attributes"]["error_key"] == "memory.reindex_embedding_failed"
+                && event["attributes"]["memory_id"] == entry.id
+            {
+                diagnostic = Some(event);
+                break;
+            }
+        }
+        let diagnostic =
+            diagnostic.expect("reindex must report a skipped empty embedding response");
+        assert_eq!(diagnostic["severity_text"], "WARN");
+        assert_eq!(
+            mem.get("retry").await.unwrap().unwrap().content,
+            entry.content
+        );
+
+        mem.swap_embedder(Arc::new(FixedEmbedding(4)));
+        assert_eq!(mem.reindex().await.unwrap(), 1);
+        assert_eq!(mem.reindex().await.unwrap(), 0);
+    }
+
+    const OLD_TEXT: &str = "orbital draft";
+
+    #[derive(Default)]
+    struct PausedKeyedEmbedding {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for PausedKeyedEmbedding {
+        fn name(&self) -> &str {
+            KeyedEmbedding.name()
+        }
+        fn dimensions(&self) -> usize {
+            KeyedEmbedding.dimensions()
+        }
+        async fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            if texts.contains(&OLD_TEXT) {
+                self.started.notify_one();
+                self.resume.notified().await;
+            }
+            KeyedEmbedding.embed(texts).await
+        }
+    }
+
+    async fn reindex_during_write(
+        mem: &SqliteMemory,
+        write: impl Future<Output = anyhow::Result<()>>,
+    ) -> usize {
+        let embedder = Arc::new(PausedKeyedEmbedding::default());
+        mem.swap_embedder(embedder.clone());
+        let concurrent_write = async {
+            embedder.started.notified().await;
+            write.await.unwrap();
+            embedder.resume.notify_one();
+        };
+        let (repaired, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(mem.reindex(), concurrent_write)
+        })
+        .await
+        .expect("the write must finish while repair inference is paused");
+        repaired.unwrap()
+    }
+
+    #[tokio::test]
+    async fn reindex_preserves_concurrent_edit_and_repairs_unchanged_row() {
+        let (tmp, mem) = temp_sqlite(); // Noop embedder: both rows start without vectors.
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store("control", "garden path", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let id = mem.get("note").await.unwrap().unwrap().id;
+
+        let repaired = reindex_during_write(
+            &mem,
+            mem.store("note", "oak grove", MemoryCategory::Core, None),
+        )
+        .await;
+        drop(mem);
+
+        let reopened = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(KeyedEmbedding),
+            1.0,
+            0.0,
+            1000,
+            None,
+            SearchMode::Embedding,
+        )
+        .unwrap();
+        let note = reopened.get("note").await.unwrap().unwrap();
+        assert_eq!(note.id, id);
+        assert_eq!(note.content, "oak grove");
+        // Probe the two orthogonal axes without keyword matches. The untouched
+        // control must now have a vector, and neither row should hit the old axis.
+        let current = reopened
+            .recall("woodland", 10, None, None, None)
+            .await
+            .unwrap();
+        assert!(current.iter().any(|entry| entry.key == "control"));
+        assert!(current.iter().any(|entry| entry.id == id));
+        assert!(
+            reopened
+                .recall("orbital probe", 10, None, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(repaired, 1, "only the untouched control was repaired");
+    }
+
+    #[tokio::test]
+    async fn reindex_skips_changed_text_even_if_embedding_is_still_null() {
+        let (tmp, mem) = temp_sqlite();
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let noop_writer = SqliteMemory::new("test", tmp.path()).unwrap();
+        let repaired = reindex_during_write(
+            &mem,
+            noop_writer.store("note", "oak grove", MemoryCategory::Core, None),
+        )
+        .await;
+        assert_eq!(repaired, 0);
+        assert_eq!(
+            count_scalar(
+                &mem,
+                "SELECT COUNT(*) FROM memories WHERE embedding IS NULL"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn reindex_skips_already_filled_row_even_if_text_is_unchanged() {
+        let (tmp, mem) = temp_sqlite();
+        mem.store("note", OLD_TEXT, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let writer = SqliteMemory::new("test", tmp.path()).unwrap();
+        writer.swap_embedder(Arc::new(KeyedEmbedding));
+        let repaired = reindex_during_write(
+            &mem,
+            writer.store("note", OLD_TEXT, MemoryCategory::Core, None),
+        )
+        .await;
+        assert_eq!(repaired, 0);
+    }
+
     // ── Embedding identity primitives──────────────
 
     /// Embedder that returns a fixed vector, so store() persists real
@@ -4615,7 +5013,7 @@ mod tests {
     struct FixedEmbedding(usize);
 
     #[async_trait::async_trait]
-    impl super::super::embeddings::EmbeddingProvider for FixedEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for FixedEmbedding {
         fn name(&self) -> &str {
             "fixed"
         }
@@ -4631,8 +5029,8 @@ mod tests {
         provider: &str,
         model: &str,
         dimensions: usize,
-    ) -> super::super::embeddings::EmbeddingIdentity {
-        super::super::embeddings::EmbeddingIdentity {
+    ) -> zeroclaw_api::embedding::EmbeddingIdentity {
+        zeroclaw_api::embedding::EmbeddingIdentity {
             provider: provider.into(),
             model: model.into(),
             dimensions,
@@ -4808,7 +5206,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
@@ -4834,7 +5232,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
@@ -6136,7 +6534,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,
@@ -6171,7 +6569,7 @@ mod tests {
         let mem = SqliteMemory::with_embedder(
             "test",
             tmp.path(),
-            Arc::new(super::super::embeddings::NoopEmbedding),
+            Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
             0.7,
             0.3,
             1000,

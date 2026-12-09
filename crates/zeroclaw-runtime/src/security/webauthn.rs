@@ -190,6 +190,9 @@ pub struct WebAuthnManager {
     secret_store: Arc<SecretStore>,
     credentials_path: PathBuf,
     rng: ring::rand::SystemRandom,
+    /// Serializes read-modify-write transactions on `credentials_path` so
+    /// concurrent registrations, counter updates, and removals never lose writes.
+    store_lock: parking_lot::Mutex<()>,
 }
 
 impl WebAuthnManager {
@@ -202,6 +205,7 @@ impl WebAuthnManager {
             secret_store,
             credentials_path: storage_dir.join("webauthn_credentials.json"),
             rng: ring::rand::SystemRandom::new(),
+            store_lock: parking_lot::Mutex::new(()),
         }
     }
 
@@ -396,12 +400,14 @@ impl WebAuthnManager {
             "Credential ID not in allowed list"
         );
 
-        // 2. Load the credential
+        // 2. Load the credential scoped strictly to the authenticating user under
+        // the shared store lock so signature verification, clone-detection counter
+        // comparison, and counter persistence execute atomically.
+        let _guard = self.store_lock.lock();
         let mut all_credentials = self.load_all_credentials()?;
         let credential = all_credentials
-            .values()
-            .flatten()
-            .find(|c| c.credential_id == response.id)
+            .get(&auth_state.user_id)
+            .and_then(|creds| creds.iter().find(|c| c.credential_id == response.id))
             .cloned()
             .ok_or_else(|| {
                 ::zeroclaw_log::record!(
@@ -491,6 +497,7 @@ impl WebAuthnManager {
 
     /// Remove a credential by ID.
     pub fn remove_credential(&self, user_id: &str, credential_id: &str) -> Result<()> {
+        let _guard = self.store_lock.lock();
         let mut all = self.load_all_credentials()?;
         if let Some(user_creds) = all.get_mut(user_id) {
             let before = user_creds.len();
@@ -522,12 +529,23 @@ impl WebAuthnManager {
     }
 
     fn load_credentials_for_user(&self, user_id: &str) -> Result<Vec<WebAuthnCredential>> {
+        let _guard = self.store_lock.lock();
         let all = self.load_all_credentials()?;
         Ok(all.get(user_id).cloned().unwrap_or_default())
     }
 
     fn store_credential(&self, credential: &WebAuthnCredential) -> Result<()> {
+        let _guard = self.store_lock.lock();
         let mut all = self.load_all_credentials()?;
+        let duplicate = all
+            .values()
+            .flatten()
+            .any(|existing| existing.credential_id == credential.credential_id);
+        anyhow::ensure!(
+            !duplicate,
+            "Credential '{}' is already registered",
+            credential.credential_id
+        );
         all.entry(credential.user_id.clone())
             .or_default()
             .push(credential.clone());
@@ -558,27 +576,45 @@ impl WebAuthnManager {
         &self,
         credentials: &HashMap<String, Vec<WebAuthnCredential>>,
     ) -> Result<()> {
+        use std::io::Write;
         let json = serde_json::to_string(credentials).context("Failed to serialize credentials")?;
         let encrypted = self
             .secret_store
             .encrypt(&json)
             .context("Failed to encrypt WebAuthn credentials")?;
 
-        if let Some(parent) = self.credentials_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.credentials_path, &encrypted)
-            .context("Failed to write WebAuthn credentials file")?;
+        let parent = self
+            .credentials_path
+            .parent()
+            .context("WebAuthn credentials path must have a parent directory")?;
+        std::fs::create_dir_all(parent)?;
 
-        // Set restrictive permissions on the credentials file
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                &self.credentials_path,
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .context("Failed to set credentials file permissions")?;
+        let tmp_path = parent.join(format!(
+            ".webauthn_credentials.tmp-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let write_result: Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .context("Failed to create temporary WebAuthn credentials file")?;
+            file.write_all(encrypted.as_bytes())
+                .context("Failed to write temporary WebAuthn credentials file")?;
+            file.sync_all()
+                .context("Failed to sync temporary WebAuthn credentials file")?;
+            drop(file);
+            std::fs::rename(&tmp_path, &self.credentials_path)
+                .context("Failed to atomically replace WebAuthn credentials file")
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
         Ok(())
@@ -1443,5 +1479,70 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.rp_id, "localhost");
         assert_eq!(config.rp_name, "ZeroClaw");
+    }
+
+    #[test]
+    fn concurrent_distinct_registrations_survive_and_duplicate_accepted_at_most_once() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(SecretStore::new(dir.path(), true));
+        let mgr = Arc::new(WebAuthnManager::new(
+            WebAuthnConfig::default(),
+            store,
+            dir.path(),
+        ));
+
+        let make_cred = |user: &str, id: &str| WebAuthnCredential {
+            credential_id: id.to_string(),
+            public_key: URL_SAFE_NO_PAD.encode([0x04u8; 65]),
+            sign_count: 0,
+            label: "test-key".to_string(),
+            registered_at: "2026-11-28T00:00:00Z".to_string(),
+            algorithm: COSE_ALG_ES256,
+            user_id: user.to_string(),
+        };
+
+        // Two distinct credentials stored concurrently must both survive.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let m1 = Arc::clone(&mgr);
+        let b1 = Arc::clone(&barrier);
+        let c1 = make_cred("alice", "cred-alice-1");
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            m1.store_credential(&c1)
+        });
+        let m2 = Arc::clone(&mgr);
+        let b2 = Arc::clone(&barrier);
+        let c2 = make_cred("bob", "cred-bob-1");
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            m2.store_credential(&c2)
+        });
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        assert_eq!(mgr.list_credentials("alice").unwrap().len(), 1);
+        assert_eq!(mgr.list_credentials("bob").unwrap().len(), 1);
+
+        // Two threads racing to register the exact same credential_id: exactly one wins.
+        let dup_barrier = Arc::new(std::sync::Barrier::new(2));
+        let m3 = Arc::clone(&mgr);
+        let b3 = Arc::clone(&dup_barrier);
+        let d1 = make_cred("alice", "cred-race-dup");
+        let t3 = std::thread::spawn(move || {
+            b3.wait();
+            m3.store_credential(&d1)
+        });
+        let m4 = Arc::clone(&mgr);
+        let b4 = Arc::clone(&dup_barrier);
+        let d2 = make_cred("bob", "cred-race-dup");
+        let t4 = std::thread::spawn(move || {
+            b4.wait();
+            m4.store_credential(&d2)
+        });
+        let outcomes = [t3.join().unwrap().is_ok(), t4.join().unwrap().is_ok()];
+        assert_eq!(
+            outcomes.into_iter().filter(|ok| *ok).count(),
+            1,
+            "duplicate credential ID must be accepted at most once"
+        );
     }
 }

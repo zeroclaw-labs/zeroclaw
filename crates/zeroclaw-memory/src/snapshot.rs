@@ -20,7 +20,7 @@ const SNAPSHOT_HEADER: &str = "# 🧠 ZeroClaw Memory Snapshot\n\n\
     > This file is the \"soul\" of your agent — if `brain.db` is lost, start the agent\n\
     > in this workspace and it will auto-hydrate from this file.\n\n";
 
-/// Export all `Core` memories from SQLite → `MEMORY_SNAPSHOT.md`.
+/// Export active, non-private `Core` memories from SQLite → `MEMORY_SNAPSHOT.md`.
 /// Returns the number of entries exported.
 pub fn export_snapshot(workspace_dir: &Path) -> Result<usize> {
     let db_path = workspace_dir.join("memory").join("brain.db");
@@ -36,28 +36,23 @@ pub fn export_snapshot(workspace_dir: &Path) -> Result<usize> {
     let conn = Connection::open(&db_path)?;
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
 
-    // Private principal rows never enter the snapshot. The column arrived
-    // with private principal memory; a database written before it has no
-    // private rows to exclude and no column to name, so the predicate is
-    // applied only where the column exists.
-    let has_principal_column = conn
+    // Older databases may lack one or both of these visibility markers.
+    let columns = conn
         .prepare("PRAGMA table_info(memories)")?
         .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|column| column == "principal_id");
-    let sql = if has_principal_column {
-        "SELECT key, content, created_at, updated_at
-         FROM memories
-         WHERE category = 'core' AND principal_id IS NULL
-         ORDER BY updated_at DESC"
-    } else {
-        "SELECT key, content, created_at, updated_at
-         FROM memories
-         WHERE category = 'core'
-         ORDER BY updated_at DESC"
-    };
-    let mut stmt = conn.prepare(sql)?;
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut sql = String::from(
+        "SELECT key, content, created_at, updated_at FROM memories WHERE category = 'core'",
+    );
+    if columns.iter().any(|column| column == "principal_id") {
+        sql.push_str(" AND principal_id IS NULL");
+    }
+    if columns.iter().any(|column| column == "superseded_by") {
+        // Hydration restores each exported row as active.
+        sql.push_str(" AND superseded_by IS NULL");
+    }
+    sql.push_str(" ORDER BY updated_at DESC");
+    let mut stmt = conn.prepare(&sql)?;
 
     let rows: Vec<(String, String, String, String)> = stmt
         .query_map([], |row| {
@@ -240,13 +235,8 @@ fn parse_snapshot(input: &str) -> Vec<(String, String)> {
 
         // Match: ### 🔑 `key_name`
         if trimmed.starts_with("### 🔑 `") && trimmed.ends_with('`') {
-            // Save previous entry
-            if let Some(key) = current_key.take() {
-                let content = current_content.trim().to_string();
-                if !content.is_empty() {
-                    entries.push((key, content));
-                }
-            }
+            push_snapshot_entry(&mut entries, current_key.take(), &current_content);
+            current_content.clear();
 
             // Extract new key
             let key = trimmed
@@ -257,32 +247,38 @@ fn parse_snapshot(input: &str) -> Vec<(String, String)> {
 
             if !key.is_empty() {
                 current_key = Some(key);
-                current_content = String::new();
             }
         } else if current_key.is_some() {
-            // Skip metadata lines and separators
-            if trimmed.starts_with("*Created:") || trimmed == "---" {
-                continue;
-            }
-            // Accumulate content
-            if !current_content.is_empty() || !trimmed.is_empty() {
-                if !current_content.is_empty() {
-                    current_content.push('\n');
-                }
-                current_content.push_str(line);
-            }
+            current_content.push_str(line);
+            current_content.push('\n');
         }
     }
 
-    // Don't forget the last entry
-    if let Some(key) = current_key {
-        let content = current_content.trim().to_string();
-        if !content.is_empty() {
-            entries.push((key, content));
-        }
-    }
-
+    push_snapshot_entry(&mut entries, current_key, &current_content);
     entries
+}
+
+fn push_snapshot_entry(entries: &mut Vec<(String, String)>, key: Option<String>, content: &str) {
+    let Some(key) = key else { return };
+    let content = content.trim_end();
+    // Only consume the exporter metadata when it sits next to the final
+    // separator. The note itself can contain horizontal rules and dates.
+    let body = content
+        .strip_suffix("\n---")
+        .map(|before_rule| {
+            let before_rule = before_rule.trim_end();
+            before_rule.rsplit_once('\n').unwrap_or(("", before_rule))
+        })
+        .filter(|(_, metadata)| {
+            metadata.starts_with("*Created: ")
+                && metadata.contains(" | Updated: ")
+                && metadata.ends_with('*')
+        })
+        .map_or(content, |(body, _)| body)
+        .trim();
+    if !body.is_empty() {
+        entries.push((key, body.to_owned()));
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +354,58 @@ Rule 3: Protect the user.
         let tmp = TempDir::new().unwrap();
         let count = export_snapshot(tmp.path()).unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn unicode_core_memory_survives_export_and_fresh_workspace_recovery() {
+        use crate::{Memory, MemoryCategory};
+
+        let source = TempDir::new().unwrap();
+        let recovered = TempDir::new().unwrap();
+        let key = "preference_中文🦀";
+        let content = "中文 e\u{301}\n\nsecond paragraph 🦀";
+        let memory = SqliteMemory::new("default", source.path()).unwrap();
+        memory
+            .store(key, content, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        memory
+            .store(
+                "conversation",
+                "not exported",
+                MemoryCategory::Conversation,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(memory.count().await.unwrap(), 2);
+        drop(memory);
+
+        assert_eq!(export_snapshot(source.path()).unwrap(), 1);
+        let snapshot = fs::read_to_string(snapshot_path(source.path())).unwrap();
+        assert!(snapshot.contains(key));
+        assert!(snapshot.contains(content));
+        assert!(!snapshot.contains("not exported"));
+        fs::copy(
+            snapshot_path(source.path()),
+            snapshot_path(recovered.path()),
+        )
+        .unwrap();
+        assert!(should_hydrate(recovered.path()));
+        assert_eq!(hydrate_from_snapshot(recovered.path()).unwrap(), 1);
+
+        let conn = Connection::open(recovered.path().join("memory/brain.db")).unwrap();
+        let row: (String, String, String) = conn
+            .query_row("SELECT key, content, category FROM memories", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, (key.into(), content.into(), "core".into()));
+        let count: usize = conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(!should_hydrate(recovered.path()));
     }
 
     #[test]
