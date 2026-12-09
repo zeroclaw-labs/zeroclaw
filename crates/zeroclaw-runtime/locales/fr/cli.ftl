@@ -969,7 +969,7 @@ cli-config-retired-reason-identity = l’identité se définit par agent ; dépl
 cli-config-retired-reason-pairing-max-pending = la passerelle ne garde qu’un seul code d’appairage en attente à la fois, et émettre un nouveau code annule le précédent
 cli-config-retired-value-replaced = avertissement : la valeur obsolète de la clé de configuration `{$key}` de {$path} a été remplacée par `{$replacement}` : {$reason}
 cli-config-retired-reason-lucid = le backend mémoire Lucid a été supprimé ; ses mémoires se trouvent déjà dans le stockage SQLite que lit `memory.backend = "sqlite"`
-cli-config-retired-reason-lucid-backend = le backend mémoire Lucid a été supprimé, donc la mémoire à long terme est désactivée ; les mémoires enregistrées par Lucid sont toujours dans le stockage SQLite, et sélectionner `sqlite` les rétablit
+cli-config-retired-reason-lucid-backend = le backend mémoire Lucid a été supprimé ; il enregistrait chaque mémoire dans le stockage SQLite que lit `sqlite`, donc toutes sont conservées, et seuls les résultats de rappel issus de l’index Lucid externe n’apparaissent plus
 cli-config-migration-inferred-v3 = avertissement : {$path} n’a pas de `schema_version`, mais ses sections sont au format V3 ; il a donc été lu comme schéma V3 et migré à partir de là. Exécutez `zeroclaw config migrate` pour écrire le `schema_version` actuel dans le fichier.
 cli-config-env-override-retired = avertissement : `{$variable}` a été ignorée, car elle définit une clé de configuration obsolète : {$reason}
 cli-config-migration-pending = avertissement : ces modifications ne s’appliquent qu’à cette exécution. Lancez `zeroclaw config migrate` pour les écrire dans {$path}.

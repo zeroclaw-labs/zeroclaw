@@ -24746,8 +24746,8 @@ impl Config {
                 InvalidEnumVariant,
                 "memory.backend",
                 "memory.backend = {:?} selects the Lucid memory backend, which was removed; set \
-                 memory.backend = \"none\" to run without long-term memory, or \"sqlite\" to \
-                 use the memories Lucid stored",
+                 memory.backend = \"sqlite\": the SQLite store Lucid wrote to already holds its \
+                 memories",
                 self.memory.backend
             );
         }
@@ -35479,7 +35479,7 @@ connect_timeout_secs = 12
 
     /// Load replaces a Lucid backend, so one that reaches validation was set
     /// afterwards (an environment override, a config edit). It is refused at
-    /// `memory.backend`, naming `none` and `sqlite`, in every spelling of the kind; the
+    /// `memory.backend`, naming `sqlite`, in every spelling of the kind; the
     /// live backends still validate.
     #[test]
     async fn validate_rejects_a_lucid_backend_set_after_load() {
@@ -35503,9 +35503,7 @@ connect_timeout_secs = 12
                 "{retired:?}"
             );
             assert!(
-                structured.message.contains("removed")
-                    && structured.message.contains("\"none\"")
-                    && structured.message.contains("\"sqlite\""),
+                structured.message.contains("removed") && structured.message.contains("sqlite"),
                 "{retired:?}: {}",
                 structured.message
             );
@@ -46913,7 +46911,7 @@ channel = "notion"
     }
 
     /// Both saves carry the retired Lucid backend out of the file: the values
-    /// that selected it say `none`, the Lucid table is gone, and a reload
+    /// that selected it say `sqlite`, the Lucid table is gone, and a reload
     /// has nothing left to change. The incremental save edits in place, so
     /// the replaced values keep their comments and an unrelated commented
     /// key keeps its bytes.
@@ -46952,8 +46950,8 @@ channel = "notion"
             if !full {
                 for kept in [
                     "locale = \"en\" # operator locale\n",
-                    "[memory]\nbackend = \"none\" # chosen at quickstart\n",
-                    "[agents.alpha.memory]\nbackend = \"none\" # alpha's store\n",
+                    "[memory]\nbackend = \"sqlite\" # chosen at quickstart\n",
+                    "[agents.alpha.memory]\nbackend = \"sqlite\" # alpha's store\n",
                 ] {
                     assert!(written.contains(kept), "`{kept}` must survive:\n{written}");
                 }
@@ -46965,7 +46963,7 @@ channel = "notion"
                 reloaded.notices
             );
             assert!(reloaded.dropped.is_empty(), "full={full}");
-            assert_eq!(reloaded.config.memory.backend, "none", "full={full}");
+            assert_eq!(reloaded.config.memory.backend, "sqlite", "full={full}");
         }
     }
 

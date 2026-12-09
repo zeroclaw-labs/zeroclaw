@@ -155,8 +155,8 @@ fn refuse_retired_backend(backend: &str) -> anyhow::Result<()> {
     if zeroclaw_config::migration::is_retired_memory_backend(backend) {
         anyhow::bail!(
             "memory backend {backend:?} selects the Lucid memory backend, which was removed; set \
-             memory.backend = \"none\" to run without long-term memory, or \"sqlite\" to use \
-             the memories Lucid stored"
+             memory.backend = \"sqlite\": the SQLite store Lucid wrote to already holds its \
+             memories"
         );
     }
     Ok(())
@@ -2075,8 +2075,8 @@ url = "http://localhost:6333"
     /// A Lucid backend that reaches the factory came after load, which
     /// replaces it in the file: an environment override or an edit applied
     /// without validation. Every entry point refuses it with an error naming
-    /// `none` and `sqlite`, instead of the Markdown fallback an unknown
-    /// backend gets, which would quietly move the operator to another store.
+    /// `sqlite`, instead of the Markdown fallback an unknown backend gets,
+    /// which would hide the operator's memories behind an empty store.
     #[tokio::test]
     async fn every_factory_refuses_a_lucid_backend_instead_of_falling_back() {
         for backend in ["lucid", "Lucid", " lucid ", "lucid.selected", "LUCID.x"] {
@@ -2125,10 +2125,8 @@ url = "http://localhost:6333"
                     })
                     .to_string();
                 assert!(
-                    message.contains("Lucid")
-                        && message.contains("\"none\"")
-                        && message.contains("\"sqlite\""),
-                    "{entry}({backend:?}) must name the removal, none and sqlite: {message}"
+                    message.contains("Lucid") && message.contains("\"sqlite\""),
+                    "{entry}({backend:?}) must name the removal and sqlite: {message}"
                 );
             }
         }

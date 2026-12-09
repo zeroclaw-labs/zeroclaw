@@ -965,7 +965,7 @@ cli-config-retired-reason-identity = 身份按代理设置；请将其移至 `[a
 cli-config-retired-reason-pairing-max-pending = 网关同一时间只保留一个待用配对码，签发新码会使之前的配对码失效
 cli-config-retired-value-replaced = 警告：已将 {$path} 中配置键 `{$key}` 的已停用值替换为 `{$replacement}`：{$reason}
 cli-config-retired-reason-lucid = Lucid 记忆后端已移除；其记忆已存储在 `memory.backend = "sqlite"` 读取的 SQLite 存储中
-cli-config-retired-reason-lucid-backend = Lucid 记忆后端已移除，因此长期记忆已关闭；Lucid 存储的记忆仍在 SQLite 存储中，选择 `sqlite` 即可恢复
+cli-config-retired-reason-lucid-backend = Lucid 记忆后端已移除；它将每条记忆都存入了 `sqlite` 读取的 SQLite 存储，因此所有记忆都会保留，只有来自外部 Lucid 索引的召回结果不再出现
 cli-config-migration-inferred-v3 = 警告：{$path} 没有 `schema_version`，但其配置段为 V3 格式，因此按 V3 架构读取并从 V3 开始迁移。请运行 `zeroclaw config migrate`，将当前的 `schema_version` 写入文件。
 cli-config-env-override-retired = 警告：已忽略 `{$variable}`，因为它设置的是已停用的配置键：{$reason}
 cli-config-migration-pending = 警告：这些更改仅对本次运行生效。运行 `zeroclaw config migrate` 将其写入 {$path}。
