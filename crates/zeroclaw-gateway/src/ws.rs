@@ -3643,6 +3643,9 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             };
             config.memory.backend = "none".to_string();
             config.memory.auto_save = false;
+            // Off unless a test turns it on: a stored title sends its own
+            // frame, which the frame-order assertions do not expect.
+            config.gateway.session_titles = false;
             config.reliability.provider_retries = 0;
             config.providers.models.anthropic.insert(
                 "fixture".to_string(),
