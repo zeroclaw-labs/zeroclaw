@@ -16520,19 +16520,19 @@ impl Default for SchedulerConfig {
 #[application = "model_provider_refresh"]
 pub struct ModelRouteConfig {
     /// Task hint name (e.g. "reasoning", "fast", "code", "summarize")
-    /// `#[serde(default)]` lets the `create_map_key` macro default-construct
-    /// from `{}` before the hint gets injected via `set_prop`. Empty strings
-    /// are rejected by `Config::validate()`.
+    // `#[serde(default)]` lets the `create_map_key` macro default-construct
+    // from `{}` before the hint gets injected via `set_prop`. Empty strings
+    // are rejected by `Config::validate()`.
     #[serde(default)]
     pub hint: String,
     /// Dotted provider profile ref to route to (must resolve to `providers.models.<type>.<alias>`)
-    /// `#[serde(default)]` is required for `Default` + `create_map_key` construction.
-    /// Empty strings are rejected by `Config::validate()`.
+    // `#[serde(default)]` is required for `Default` + `create_map_key` construction.
+    // Empty strings are rejected by `Config::validate()`.
     #[serde(default)]
     pub model_provider: String,
     /// Provider-local model identifier to use with that provider profile
-    /// `#[serde(default)]` is required for `Default` + `create_map_key` construction.
-    /// Empty strings are rejected by `Config::validate()`.
+    // `#[serde(default)]` is required for `Default` + `create_map_key` construction.
+    // Empty strings are rejected by `Config::validate()`.
     #[serde(default)]
     pub model: String,
     /// Optional API key override for this route's model provider
@@ -16578,19 +16578,19 @@ pub struct ModelCacheEntry {
 #[prefix = "embedding_routes"]
 pub struct EmbeddingRouteConfig {
     /// Route hint name (e.g. "semantic", "archive", "faq")
-    /// `#[serde(default)]` lets the `create_map_key` macro default-construct
-    /// from `{}` before the hint gets injected via `set_prop`. Empty strings
-    /// are rejected by `Config::validate()`.
+    // `#[serde(default)]` lets the `create_map_key` macro default-construct
+    // from `{}` before the hint gets injected via `set_prop`. Empty strings
+    // are rejected by `Config::validate()`.
     #[serde(default)]
     pub hint: String,
     /// Dotted embedding-capable provider profile ref
-    /// `#[serde(default)]` is required for `Default` + `create_map_key` construction.
-    /// Empty strings are rejected by `Config::validate()`.
+    // `#[serde(default)]` is required for `Default` + `create_map_key` construction.
+    // Empty strings are rejected by `Config::validate()`.
     #[serde(default)]
     pub model_provider: String,
     /// Provider-local embedding model identifier to use with that provider profile
-    /// `#[serde(default)]` is required for `Default` + `create_map_key` construction.
-    /// Empty strings are rejected by `Config::validate()`.
+    // `#[serde(default)]` is required for `Default` + `create_map_key` construction.
+    // Empty strings are rejected by `Config::validate()`.
     #[serde(default)]
     pub model: String,
     /// Optional embedding dimension override for this route
@@ -19030,11 +19030,11 @@ pub struct MatrixConfig {
     /// Matrix server name or homeserver URL (e.g. `"matrix.org"` or
     /// `"https://matrix.example.org"`). Server names use standard
     /// `/.well-known/matrix/client` discovery.
-    ///
-    /// `#[serde(default)]` so a freshly created alias whose empty value is
-    /// stripped by `prune_empty_leaves` still deserializes instead of being
-    /// dropped. An enabled alias must still carry a real value; see
-    /// `Config::validate`.
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[tab(Connection)]
     #[serde(default)]
     pub homeserver: String,
@@ -20691,18 +20691,18 @@ pub struct LarkConfig {
     #[serde(default)]
     pub enabled: bool,
     /// App ID from Lark/Feishu developer console
-    ///
-    /// `#[serde(default)]` so a freshly created alias whose empty value is
-    /// stripped by `prune_empty_leaves` before the incremental write still
-    /// deserializes, instead of failing with `missing field 'app_id'` and
-    /// being dropped by the resilient salvage pass. An enabled alias must
-    /// still carry a real value; see `Config::validate`.
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` before the incremental write still
+    // deserializes, instead of failing with `missing field 'app_id'` and
+    // being dropped by the resilient salvage pass. An enabled alias must
+    // still carry a real value; see `Config::validate`.
     #[tab(Connection)]
     #[serde(default)]
     pub app_id: String,
     /// App Secret from Lark/Feishu developer console
-    ///
-    /// Same `prune_empty_leaves` accommodation as `app_id`.
+    //
+    // Same `prune_empty_leaves` accommodation as `app_id`.
     #[secret]
     #[tab(Connection)]
     #[serde(default)]
@@ -21409,11 +21409,11 @@ pub struct DingTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Client ID (AppKey) from DingTalk developer console
-    ///
-    /// `#[serde(default)]` so a freshly created alias whose empty value is
-    /// stripped by `prune_empty_leaves` still deserializes instead of being
-    /// dropped. An enabled alias must still carry a real value; see
-    /// `Config::validate`.
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[tab(Connection)]
     #[serde(default)]
     pub client_id: String,
@@ -21458,11 +21458,11 @@ pub struct WeComConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Webhook key from WeCom Bot configuration
-    ///
-    /// `#[serde(default)]` so a freshly created alias whose empty value is
-    /// stripped by `prune_empty_leaves` still deserializes instead of being
-    /// dropped. An enabled alias must still carry a real value; see
-    /// `Config::validate`.
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[secret]
     #[tab(Connection)]
     #[serde(default)]
@@ -21512,11 +21512,11 @@ pub struct WeComWsConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Bot ID for WeCom WebSocket subscription.
-    ///
-    /// `#[serde(default)]` so a freshly created alias whose empty value is
-    /// stripped by `prune_empty_leaves` still deserializes instead of being
-    /// dropped. An enabled alias must still carry a real value; see
-    /// `Config::validate`.
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[serde(default)]
     pub bot_id: String,
     /// Secret for WeCom WebSocket subscription authentication.
@@ -21641,11 +21641,11 @@ pub struct QQConfig {
     #[serde(default)]
     pub enabled: bool,
     /// App ID from QQ Bot developer console
-    ///
-    /// `#[serde(default)]` so a freshly created alias whose empty value is
-    /// stripped by `prune_empty_leaves` still deserializes instead of being
-    /// dropped. An enabled alias must still carry a real value; see
-    /// `Config::validate`.
+    //
+    // `#[serde(default)]` so a freshly created alias whose empty value is
+    // stripped by `prune_empty_leaves` still deserializes instead of being
+    // dropped. An enabled alias must still carry a real value; see
+    // `Config::validate`.
     #[tab(Connection)]
     #[serde(default)]
     pub app_id: String,

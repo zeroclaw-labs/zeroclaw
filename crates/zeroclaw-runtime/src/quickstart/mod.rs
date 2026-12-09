@@ -3231,6 +3231,22 @@ mod tests {
     }
 
     #[test]
+    fn channel_credential_help_is_operator_facing() {
+        for channel_type in ["lark", "qq", "dingtalk", "wecom", "wecom_ws", "matrix"] {
+            for row in super::field_shape(super::FieldSection::Channel, channel_type) {
+                for leak in ["prune_empty_leaves", "serde(default)", "Config::validate"] {
+                    assert!(
+                        !row.help.contains(leak),
+                        "{channel_type}.{} help leaks `{leak}`: {}",
+                        row.key,
+                        row.help
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn channel_quickstart_fields_include_required_credentials() {
         let cases: &[(&str, &[&str])] = &[
             ("lark", &["app_id", "app_secret", "use_feishu"]),
