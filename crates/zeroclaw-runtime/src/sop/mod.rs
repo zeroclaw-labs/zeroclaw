@@ -1737,85 +1737,130 @@ fn render_step_failure(failure: &StepFailure) -> String {
 }
 
 fn render_step_bullets(step: &SopStep) -> Vec<String> {
+    // Destructured without `..`: a field added to `SopStep`, or to the
+    // routing, schema and scope types, does not compile until it is rendered
+    // here or bound to `_` as one SOP.md does not carry. A field bound by name
+    // but never rendered fails the unused-variable lint.
+    let SopStep {
+        // Written on the numbered line by `render_steps`.
+        number: _,
+        title: _,
+        body: _,
+        // Canvas coordinates live in SOP.toml `[[positions]]`.
+        pos: _,
+        suggested_tools,
+        requires_confirmation,
+        kind,
+        schema,
+        scope,
+        routing,
+        on_failure,
+        mode,
+        calls,
+        agent,
+        capability,
+        capability_input,
+        policy,
+        gate_prompt,
+        edit,
+        decide,
+        unless_decided,
+    } = step;
+    let StepRouting {
+        when,
+        next,
+        terminal,
+        depends_on,
+        switch,
+    } = routing;
     let mut bullets = Vec::new();
 
-    if !step.suggested_tools.is_empty() {
-        bullets.push(format!("tools: {}", step.suggested_tools.join(", ")));
+    if !suggested_tools.is_empty() {
+        bullets.push(format!("tools: {}", suggested_tools.join(", ")));
     }
-    if let Some(scope) = &step.scope {
-        if let Some(allow) = &scope.allow {
+    if let Some(StepToolScope { allow, deny }) = scope {
+        if let Some(allow) = allow {
             bullets.push(format!("allow-tools: {}", allow.join(", ")));
         }
-        if !scope.deny.is_empty() {
-            bullets.push(format!("deny-tools: {}", scope.deny.join(", ")));
+        if !deny.is_empty() {
+            bullets.push(format!("deny-tools: {}", deny.join(", ")));
         }
     }
-    if step.requires_confirmation {
+    if *requires_confirmation {
         bullets.push("requires_confirmation: true".to_string());
     }
-    if step.kind == SopStepKind::Checkpoint {
-        bullets.push("kind: checkpoint".to_string());
+    if *kind != SopStepKind::Execute {
+        bullets.push(format!("kind: {kind}"));
     }
-    if let Some(schema) = &step.schema {
-        if let Some(input) = &schema.input {
+    if let Some(id) = capability {
+        bullets.push(format!("capability: {id}"));
+    }
+    if let Some(input) = capability_input {
+        // Compact JSON, which `parse_value_fragment` reads back first.
+        bullets.push(format!("with: {input}"));
+    }
+    if let Some(StepSchema { input, output }) = schema {
+        if let Some(input) = input {
             bullets.push(format!("input: {input}"));
         }
-        if let Some(output) = &schema.output {
+        if let Some(output) = output {
             bullets.push(format!("output: {output}"));
         }
     }
-    if let Some(when) = &step.routing.when {
+    if let Some(when) = when {
         bullets.push(format!("when: {when}"));
     }
-    if let Some(next) = step.routing.next {
+    if let Some(next) = next {
         bullets.push(format!("next: {next}"));
     }
-    if step.routing.terminal {
+    if *terminal {
         bullets.push("terminal: true".to_string());
     }
-    if !step.routing.depends_on.is_empty() {
-        let csv = step
-            .routing
-            .depends_on
+    if !depends_on.is_empty() {
+        let csv = depends_on
             .iter()
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(", ");
         bullets.push(format!("depends_on: {csv}"));
     }
-    if !step.routing.switch.is_empty() {
-        let rendered = step
-            .routing
-            .switch
+    if !switch.is_empty() {
+        let rendered = switch
             .iter()
-            .map(|rule| {
-                let when = rule.when.as_deref().unwrap_or("");
-                let goto = rule.goto.map(|g| g.to_string()).unwrap_or_default();
-                format!("{}>{}>{}", rule.name, when, goto)
+            .map(|SwitchRule { name, when, goto }| {
+                let when = when.as_deref().unwrap_or("");
+                let goto = goto.map(|g| g.to_string()).unwrap_or_default();
+                format!("{name}>{when}>{goto}")
             })
             .collect::<Vec<_>>()
             .join("; ");
         bullets.push(format!("switch: {rendered}"));
     }
-    if !step.on_failure.is_fail() {
-        bullets.push(format!(
-            "on_failure: {}",
-            render_step_failure(&step.on_failure)
-        ));
+    if !on_failure.is_fail() {
+        bullets.push(format!("on_failure: {}", render_step_failure(on_failure)));
     }
-    if let Some(mode) = step.mode {
+    if let Some(mode) = mode {
         bullets.push(format!("mode: {mode}"));
     }
-    if let Some(agent) = &step.agent {
+    if let Some(agent) = agent {
         bullets.push(format!("agent: {agent}"));
     }
-    if let Some(question) = &step.decide {
+    if let Some(policy) = policy {
+        bullets.push(format!("policy: {policy}"));
+    }
+    if let Some(prompt) = gate_prompt {
+        bullets.push(format!("prompt: {prompt}"));
+    }
+    if let Some(field) = edit {
+        bullets.push(format!("edit: {field}"));
+    }
+    if let Some(question) = decide {
         bullets.push(format!("decide: {question}"));
     }
-    if let Some(n) = step.unless_decided {
+    if let Some(n) = unless_decided {
         bullets.push(format!("unless_decided: {n}"));
     }
-    for call in &step.calls {
+    for call in calls {
         if let Ok(rendered) = serde_json::to_string(call) {
             bullets.push(format!("call: {rendered}"));
         }
@@ -1825,8 +1870,13 @@ fn render_step_bullets(step: &SopStep) -> Vec<String> {
 }
 
 /// Render steps back to `SOP.md` markdown, the inverse of `parse_steps`.
-/// Every contract field (tools, scope, schema, routing, failure policy,
-/// mode) becomes a sub-bullet, so render -> parse is lossless.
+///
+/// Every field `parse_steps` reads is written: the numbered line carries the
+/// title and the body, and `render_step_bullets` writes one sub-bullet per
+/// set field. A step `validate_sop_strict` accepts therefore parses back to
+/// the same step, up to whitespace (values and body lines are trimmed, blank
+/// body lines dropped, and an empty value reads back as unset). Canvas
+/// positions are the one exception; they are stored in `SOP.toml`.
 pub fn render_steps(steps: &[SopStep]) -> String {
     let mut out = String::from("## Steps\n\n");
     for step in steps {
@@ -1843,6 +1893,29 @@ pub fn render_steps(steps: &[SopStep]) -> String {
         }
     }
     out
+}
+
+/// Line breaks in a value `render_steps` writes on one line of SOP.md: the
+/// title, or the value of any `- key: value` bullet. The text after the break
+/// would load back as body text, another bullet, or another step.
+fn single_line_value_problems(step: &SopStep) -> Vec<String> {
+    let mut problems = Vec::new();
+    if step.title.contains('\n') {
+        problems.push(format!(
+            "Step {}: the title spans more than one line, but SOP.md stores it on one line",
+            step.number
+        ));
+    }
+    for bullet in render_step_bullets(step) {
+        if bullet.contains('\n') {
+            let key = bullet.split(':').next().unwrap_or_default();
+            problems.push(format!(
+                "Step {}: `{key}` spans more than one line, but SOP.md stores it on one line",
+                step.number
+            ));
+        }
+    }
+    problems
 }
 
 /// Persist an SOP to `<sops_dir>/<name>/` as `SOP.toml` + `SOP.md`.
@@ -2117,7 +2190,9 @@ impl SopValidation {
 
 /// Authoring-gate validation: empty name, empty step titles, and duplicate
 /// step numbers block, as do graph projection errors (dangling `next` /
-/// `depends_on` / switch / goto targets, unsatisfiable required inputs).
+/// `depends_on` / switch / goto targets, unsatisfiable required inputs),
+/// capability steps the loader would reject, and a line break in a value
+/// SOP.md stores on one line (the title or any `- key: value` bullet).
 /// Graph warnings and the legacy `validate_sop` findings are advisory.
 pub fn validate_sop_strict(sop: &Sop) -> SopValidation {
     let mut blocking = Vec::new();
@@ -2149,6 +2224,18 @@ pub fn validate_sop_strict(sop: &Sop) -> SopValidation {
     }
     if let Err(e) = decision::validate_parts(sop) {
         blocking.push(e.to_string());
+    }
+    // The loader also rejects a capability step it cannot run (unknown id,
+    // missing id, invalid authored input); since a save writes capability
+    // steps to SOP.md, saving one would make the SOP disappear on reload.
+    if let Err(e) = capability::SopCapabilityRegistry::with_builtins().validate_sop(sop) {
+        blocking.push(format!("{e:#}"));
+    }
+    // A save writes each step to SOP.md, which the loader reads in preference
+    // to SOP.toml. Text that would load back as other structure is refused
+    // rather than silently rewritten into different steps or settings.
+    for step in &sop.steps {
+        blocking.extend(single_line_value_problems(step));
     }
 
     let mut warnings = Vec::new();
@@ -4033,5 +4120,347 @@ mod tests {
             crate::sop::types::SopAdmissionPolicy::Drop
         );
         assert_eq!(sop.max_pending_approvals, 1);
+    }
+
+    // ── SOP.md round trip ───────────────────────────────────────────
+    //
+    // `save_sop` writes every step to SOP.md with `render_steps`, and
+    // `load_sop` reads steps back with `parse_steps` whenever SOP.md exists.
+    // A step that does not survive that trip is silently rewritten by any
+    // save, from the dashboard, the TUI or the API.
+
+    /// Steps that between them set every `SopStep` field to a non-default
+    /// value, including both non-default kinds. Struct literals with no `..`,
+    /// so a field added to `SopStep` or to the routing, schema, scope and
+    /// switch types does not compile here until the round-trip tests cover it.
+    fn every_field_steps() -> Vec<SopStep> {
+        vec![
+            SopStep {
+                number: 1,
+                title: "Gate".into(),
+                body: "Confirm the release.\nCheck the changelog first.".into(),
+                suggested_tools: vec!["read_file".into(), "shell".into()],
+                requires_confirmation: true,
+                kind: SopStepKind::Checkpoint,
+                schema: Some(StepSchema {
+                    input: Some(json!({"type": "object", "required": ["version"]})),
+                    output: Some(json!({"type": "object"})),
+                }),
+                scope: Some(StepToolScope {
+                    allow: Some(vec!["fs".into()]),
+                    deny: vec!["shell".into()],
+                }),
+                routing: StepRouting {
+                    when: Some("$.event.ok == true".into()),
+                    next: None,
+                    terminal: false,
+                    depends_on: Vec::new(),
+                    switch: vec![
+                        SwitchRule {
+                            name: "ship".into(),
+                            when: Some("$.event.ship".into()),
+                            goto: Some(2),
+                        },
+                        SwitchRule {
+                            name: "hold".into(),
+                            when: None,
+                            goto: Some(3),
+                        },
+                    ],
+                },
+                on_failure: StepFailure::Retry { max: 2 },
+                mode: Some(SopExecutionMode::StepByStep),
+                calls: vec![PlannedToolCall {
+                    tool: "http_request".into(),
+                    args: json!({"url": "https://example.com"}),
+                    pinned: Some(json!({"status": 200})),
+                }],
+                // Canvas coordinates are stored in SOP.toml, not SOP.md; the
+                // save-then-load test sets one.
+                pos: None,
+                agent: Some("release_bot".into()),
+                capability: None,
+                capability_input: None,
+                policy: Some("prod".into()),
+                gate_prompt: Some("Ship {{version}} to production?".into()),
+                edit: Some("body".into()),
+                decide: None,
+                unless_decided: None,
+            },
+            SopStep {
+                number: 2,
+                title: "Status".into(),
+                body: "Check the repository.".into(),
+                suggested_tools: Vec::new(),
+                requires_confirmation: false,
+                kind: SopStepKind::Capability,
+                schema: None,
+                scope: None,
+                routing: StepRouting {
+                    when: None,
+                    next: Some(4),
+                    terminal: false,
+                    depends_on: vec![1],
+                    switch: Vec::new(),
+                },
+                on_failure: StepFailure::Goto { step: 1 },
+                mode: None,
+                calls: Vec::new(),
+                pos: None,
+                agent: None,
+                capability: Some("git.status".into()),
+                capability_input: Some(json!({"require_clean": true})),
+                policy: None,
+                gate_prompt: None,
+                edit: None,
+                decide: None,
+                unless_decided: None,
+            },
+            SopStep {
+                number: 3,
+                title: "Hold".into(),
+                body: "Draft a scope comment.".into(),
+                suggested_tools: Vec::new(),
+                requires_confirmation: false,
+                kind: SopStepKind::Execute,
+                schema: None,
+                scope: None,
+                routing: StepRouting {
+                    when: None,
+                    next: None,
+                    terminal: true,
+                    depends_on: Vec::new(),
+                    switch: Vec::new(),
+                },
+                on_failure: StepFailure::Fail,
+                mode: None,
+                calls: Vec::new(),
+                pos: None,
+                agent: None,
+                capability: None,
+                capability_input: None,
+                policy: None,
+                gate_prompt: None,
+                edit: None,
+                decide: Some("Does this add a feature outside the roadmap?".into()),
+                unless_decided: None,
+            },
+            SopStep {
+                number: 4,
+                title: "Review".into(),
+                body: "Review the change.".into(),
+                suggested_tools: Vec::new(),
+                requires_confirmation: false,
+                kind: SopStepKind::Execute,
+                schema: None,
+                scope: None,
+                routing: StepRouting {
+                    when: None,
+                    next: None,
+                    terminal: false,
+                    depends_on: Vec::new(),
+                    switch: Vec::new(),
+                },
+                on_failure: StepFailure::Fail,
+                mode: None,
+                calls: Vec::new(),
+                pos: None,
+                agent: None,
+                capability: None,
+                capability_input: None,
+                policy: None,
+                gate_prompt: None,
+                edit: None,
+                decide: None,
+                unless_decided: Some(3),
+            },
+        ]
+    }
+
+    /// The audit repro (tables-mirror-M1): a hand-written SOP.md with an
+    /// approval gate and a capability step, rendered back the way a save does.
+    #[test]
+    fn render_steps_round_trips_gate_and_capability_bullets() {
+        let steps = parse_steps(
+            r#"
+## Steps
+1. **Gate** - Requires the release group.
+   - kind: checkpoint
+   - policy: prod
+   - prompt: Ship {{version}} to production?
+   - edit: body
+2. **Status** - Check the repository.
+   - kind: capability
+   - capability: git.status
+   - with: { require_clean = true }
+"#,
+        );
+        assert_eq!(steps[0].policy.as_deref(), Some("prod"));
+        assert_eq!(
+            steps[0].gate_prompt.as_deref(),
+            Some("Ship {{version}} to production?")
+        );
+        assert_eq!(steps[0].edit.as_deref(), Some("body"));
+        assert_eq!(steps[1].kind, SopStepKind::Capability);
+        assert_eq!(steps[1].capability.as_deref(), Some("git.status"));
+
+        let reparsed = parse_steps(&render_steps(&steps));
+        assert_eq!(reparsed[0].policy, steps[0].policy, "approval policy lost");
+        assert_eq!(
+            reparsed[0].gate_prompt, steps[0].gate_prompt,
+            "gate prompt lost"
+        );
+        assert_eq!(reparsed[0].edit, steps[0].edit, "edit opt-in lost");
+        assert_eq!(reparsed[1].kind, steps[1].kind, "capability kind lost");
+        assert_eq!(
+            reparsed[1].capability, steps[1].capability,
+            "capability lost"
+        );
+        assert_eq!(reparsed, steps);
+    }
+
+    /// The invariant `render_steps` documents: render -> parse is lossless for
+    /// every field a step carries in SOP.md.
+    #[test]
+    fn render_parse_roundtrip_preserves_every_step_field() {
+        let steps = every_field_steps();
+        let rendered = render_steps(&steps);
+        assert_eq!(parse_steps(&rendered), steps, "SOP.md written:\n{rendered}");
+    }
+
+    /// The same invariant through the files every authoring surface writes:
+    /// what `save_sop` writes, `load_sop_by_name` reads back unchanged.
+    #[test]
+    fn save_then_load_preserves_every_step_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut steps = every_field_steps();
+        steps[1].pos = Some(types::StepPos { x: 120.5, y: -8.0 });
+        let mut sop = authoring_sop(steps);
+        // Step 3's `decide` question needs a decision model to save and load.
+        sop.decision = Some(serde_json::from_value(json!({"model": "triage"})).unwrap());
+
+        save_sop(dir.path(), &sop).unwrap();
+        assert!(
+            dir.path().join("authoring/SOP.md").exists(),
+            "the loader must read the steps from SOP.md"
+        );
+        let loaded =
+            load_sop_by_name(dir.path(), "authoring", SopExecutionMode::Supervised).unwrap();
+
+        assert_eq!(loaded.steps, sop.steps);
+    }
+
+    /// A save must never refuse, or change, a SOP that was loaded from SOP.md:
+    /// the parser cannot produce a step that the authoring checks reject or
+    /// that renders differently.
+    #[test]
+    fn steps_parsed_from_sop_md_pass_strict_validation_and_round_trip() {
+        let steps = parse_steps(
+            r#"
+## Steps
+
+1. **Collect** - 2. the first line may look like a list item
+   Gather context.
+   - open the ticket
+   - Input: a capitalised key is text
+   -tools: no space after the dash is text
+   1) read the log
+   # a level-one heading
+   ### a level-three heading
+   - tools: read_file, shell
+2. Plain title without bold
+   - kind: capability
+   - capability: git.status
+   - with: { require_clean = true }
+3. **Gate**
+   - kind: approval
+   - policy: prod
+   - prompt: Ship {{version}}?
+   - edit: body
+
+## Notes
+Not part of any step.
+"#,
+        );
+        assert_eq!(steps.len(), 3);
+        assert_eq!(
+            steps[0].body.lines().count(),
+            8,
+            "body: {:?}",
+            steps[0].body
+        );
+
+        let sop = authoring_sop(steps);
+        let validation = validate_sop_strict(&sop);
+        assert!(validation.is_ok(), "{:?}", validation.blocking);
+        assert_eq!(parse_steps(&render_steps(&sop.steps)), sop.steps);
+    }
+
+    /// A value SOP.md keeps on one line (the title, or any `- key: value`
+    /// bullet) cannot hold a line break: the text after it would load back as
+    /// body text, a bullet, or a new step.
+    #[test]
+    fn strict_save_blocks_line_breaks_in_single_line_step_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gate = titled_step(1, "Gate");
+        gate.kind = SopStepKind::Checkpoint;
+        gate.gate_prompt = Some("Ship it?\n- agent: release_bot".into());
+        let report = titled_step(2, "Report\n3. **Extra**");
+        let sop = authoring_sop(vec![gate, report]);
+
+        let reparsed = parse_steps(&render_steps(&sop.steps));
+        assert_ne!(reparsed.len(), 2, "the fixture must corrupt on reload");
+
+        let validation = validate_sop_strict(&sop);
+        assert!(
+            validation
+                .blocking
+                .iter()
+                .any(|b| b.starts_with("Step 1:") && b.contains("`prompt`")),
+            "{:?}",
+            validation.blocking
+        );
+        assert!(
+            validation
+                .blocking
+                .iter()
+                .any(|b| b.starts_with("Step 2:") && b.contains("title")),
+            "{:?}",
+            validation.blocking
+        );
+        let err = save_sop(dir.path(), &sop).unwrap_err();
+        assert!(err.to_string().contains("SOP rejected"), "{err}");
+        assert!(!dir.path().join("authoring").exists());
+    }
+
+    /// The loader rejects a capability step it cannot run, so a save that
+    /// wrote one would make the SOP disappear on the next reload.
+    #[test]
+    fn strict_save_blocks_capability_steps_the_loader_rejects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut unknown = titled_step(1, "Status");
+        unknown.kind = SopStepKind::Capability;
+        unknown.capability = Some("git.stauts".into());
+        let mut unnamed = titled_step(2, "Wait");
+        unnamed.kind = SopStepKind::Capability;
+        let sop = authoring_sop(vec![unknown, unnamed]);
+
+        let validation = validate_sop_strict(&sop);
+        assert!(
+            validation
+                .blocking
+                .iter()
+                .any(|b| b.contains("unknown capability 'git.stauts'")),
+            "{:?}",
+            validation.blocking
+        );
+        let err = save_sop(dir.path(), &sop).unwrap_err();
+        assert!(err.to_string().contains("SOP rejected"), "{err}");
+        assert!(!dir.path().join("authoring").exists());
+
+        let mut known = titled_step(1, "Status");
+        known.kind = SopStepKind::Capability;
+        known.capability = Some("git.status".into());
+        assert!(validate_sop_strict(&authoring_sop(vec![known])).is_ok());
     }
 }
