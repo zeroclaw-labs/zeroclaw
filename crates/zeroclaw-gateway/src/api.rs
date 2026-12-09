@@ -429,17 +429,16 @@ pub async fn handle_api_status(
     let agent_alias = query.agent.as_deref().filter(|s| !s.trim().is_empty());
     let (model_provider, model, temperature, memory_backend) =
         match agent_alias.and_then(|alias| config.agent(alias).map(|a| (alias, a))) {
-            Some((alias, agent)) => {
+            Some((alias, _)) => {
                 let AgentModel {
                     provider_ref,
                     model,
                     temperature,
                 } = agent_model(&config, alias).unwrap_or_default();
-                let backend_kind = agent.memory.backend;
-                let backend = serde_json::to_value(backend_kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_else(|| format!("{backend_kind:?}").to_lowercase());
+                // Report the effective backend, not the per-agent selector:
+                // only markdown and none override the install-wide
+                // `[memory].backend`.
+                let backend = zeroclaw_memory::configured_memory_backend(&config, Some(alias));
                 (provider_ref, model, temperature, backend)
             }
             None => (
@@ -516,9 +515,13 @@ pub async fn handle_api_tools(
     let tools: Vec<serde_json::Value> = registry
         .iter()
         .map(|spec| {
+            let display_description =
+                zeroclaw_tools::mcp_context::unwrap_mcp_tool_description_for_display(
+                    &spec.description,
+                );
             let mut tool = serde_json::json!({
                 "name": spec.name,
-                "description": spec.description,
+                "description": display_description,
                 "parameters": spec.parameters,
             });
             if let Some(output) = &spec.output {
@@ -3424,6 +3427,90 @@ pub(crate) mod tests {
         assert!(json["restart_hint"].as_str().is_some());
     }
 
+    #[tokio::test]
+    async fn api_status_reports_the_effective_memory_backend_for_an_agent() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "postgres.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
+        // Only markdown and none override the install-wide backend; every
+        // SQL/vector selector inherits `[memory].backend`. The install-wide
+        // value varies per case so postgres and lucid cannot pass by matching
+        // their own selector.
+        for (install_wide, selector, expected) in [
+            ("postgres.default", MemoryBackendKind::Sqlite, "postgres"),
+            ("postgres.default", MemoryBackendKind::Qdrant, "postgres"),
+            ("sqlite.default", MemoryBackendKind::Postgres, "sqlite"),
+            ("sqlite.default", MemoryBackendKind::Lucid, "sqlite"),
+            ("postgres.default", MemoryBackendKind::Markdown, "markdown"),
+            ("postgres.default", MemoryBackendKind::None, "none"),
+        ] {
+            config.memory.backend = install_wide.into();
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} under {install_wide} must report the effective backend"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_status_reports_markdown_for_an_unknown_install_wide_memory_backend() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "custom.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
+        for (selector, expected) in [
+            (MemoryBackendKind::Sqlite, "markdown"),
+            (MemoryBackendKind::Markdown, "markdown"),
+            (MemoryBackendKind::None, "none"),
+        ] {
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} must resolve the unknown install-wide kind"
+            );
+        }
+    }
+
     #[test]
     fn integration_entry_json_derives_category_label_from_category() {
         let entry = zeroclaw_runtime::integrations::IntegrationEntry {
@@ -3619,6 +3706,36 @@ pub(crate) mod tests {
             tool_names(state.clone(), Some("   ")).await,
             vec!["default_tool".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn handle_api_tools_unwraps_mcp_description_fence_for_dashboard_display() {
+        use zeroclaw_api::tool::ToolSpec;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.require_pairing = false;
+        let mut state = test_state(config);
+
+        let wrapped = zeroclaw_tools::mcp_context::wrap_mcp_tool_description(
+            "fs__list_dir",
+            Some("List <dir> & files"),
+        );
+        state.tools_registry = Arc::new(vec![
+            ToolSpec::new("fs__list_dir", wrapped, serde_json::json!({})),
+            ToolSpec::new("shell", "Run shell command", serde_json::json!({})),
+        ]);
+
+        let response = handle_api_tools(
+            State(state),
+            HeaderMap::new(),
+            Query(ToolsQuery { agent: None }),
+        )
+        .await
+        .into_response();
+        let body = response_json(response).await;
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["description"], "List <dir> & files");
+        assert_eq!(tools[1]["description"], "Run shell command");
     }
 
     #[test]
