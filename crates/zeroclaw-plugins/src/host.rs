@@ -45,6 +45,46 @@ struct LoadedPlugin {
     component: Option<AdmittedComponent>,
 }
 
+/// A package discovery found but the signature policy refused.
+///
+/// The refusal is produced by discovery itself. Callers that need a current
+/// answer resolve it through [`PluginHost::discover_signature_refusal`] or
+/// [`PluginHost::discover_signature_refusals`] rather than a retained snapshot,
+/// because package operations can change the plugins directory after a host
+/// was constructed.
+#[derive(Debug, Clone)]
+pub struct PluginSignatureRefusal {
+    info: PluginInfo,
+    reason: String,
+}
+
+impl PluginSignatureRefusal {
+    fn new(manifest: &PluginManifest, plugin_dir: &Path, reason: String) -> Self {
+        Self {
+            info: plugin_info_from_manifest(manifest, plugin_dir, false),
+            reason,
+        }
+    }
+
+    /// The refused package's manifest metadata. `loaded` is always false.
+    #[must_use]
+    pub fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    /// Admission's own reason for refusing the package.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryOutcome {
+    loaded: HashMap<String, LoadedPlugin>,
+    signature_refusals: HashMap<String, PluginSignatureRefusal>,
+}
+
 /// Exact executable bytes that passed package confinement and digest policy.
 ///
 /// Runtime adapters consume this artifact instead of reopening a manifest
@@ -311,7 +351,7 @@ impl PluginHost {
             trusted_native_builder_keys: Vec::new(),
         };
 
-        host.loaded = host.discovered_matching(include)?;
+        host.loaded = host.discovered_matching(include)?.loaded;
         Ok(host)
     }
 
@@ -336,7 +376,7 @@ impl PluginHost {
             trusted_publisher_keys,
             trusted_native_builder_keys,
         };
-        host.loaded = host.discovered()?;
+        host.loaded = host.discovered()?.loaded;
         Ok(host)
     }
 
@@ -383,7 +423,7 @@ impl PluginHost {
     }
 
     /// The packages discovery admits from the plugins directory as it is now.
-    fn discovered(&self) -> Result<HashMap<String, LoadedPlugin>, PluginError> {
+    fn discovered(&self) -> Result<DiscoveryOutcome, PluginError> {
         self.discovered_matching(|_| true)
     }
 
@@ -391,10 +431,11 @@ impl PluginHost {
     fn discovered_matching(
         &self,
         include: impl Fn(&str) -> bool,
-    ) -> Result<HashMap<String, LoadedPlugin>, PluginError> {
+    ) -> Result<DiscoveryOutcome, PluginError> {
         let mut loaded = HashMap::new();
+        let mut signature_refusals = HashMap::new();
         if !self.plugins_dir.exists() {
-            return Ok(loaded);
+            return Ok(DiscoveryOutcome::default());
         }
 
         let mut ambiguous_packages = HashSet::new();
@@ -464,6 +505,7 @@ impl PluginHost {
                                     continue;
                                 }
                             };
+                            signature_refusals.remove(&manifest.name);
                             loaded.insert(
                                 manifest.name.clone(),
                                 LoadedPlugin {
@@ -475,23 +517,43 @@ impl PluginHost {
                             );
                         }
                         Err(e) => {
-                            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": format!("{}", e)})), "skipping plugin due to signature verification failure");
+                            let error = e.to_string();
+                            if first_signature_skip_sighting(
+                                &self.plugins_dir,
+                                &path,
+                                self.signature_mode,
+                                &self.trusted_publisher_keys,
+                                &manifest_toml,
+                                &error,
+                            ) {
+                                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": error.as_str()})), "skipping plugin due to signature verification failure");
+                            }
+                            if !loaded.contains_key(&manifest.name)
+                                && !ambiguous_packages.contains(&manifest.name)
+                            {
+                                signature_refusals.insert(
+                                    manifest.name.clone(),
+                                    PluginSignatureRefusal::new(&manifest, &path, error),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
 
-        Ok(loaded)
+        Ok(DiscoveryOutcome {
+            loaded,
+            signature_refusals,
+        })
     }
 
     /// What discovery admits under `name` from the plugins directory as it is
     /// now, judged as discovery would judge it, without reading any other
     /// package. [`set_loaded`] records it.
     fn rediscovered(&self, name: &str) -> Result<Option<LoadedPlugin>, PluginError> {
-        Ok(self
-            .discovered_matching(|candidate| candidate == name)?
-            .remove(name))
+        let mut discovery = self.discovered_matching(|candidate| candidate == name)?;
+        Ok(discovery.loaded.remove(name))
     }
 
     fn load_manifest(&self, path: &Path) -> Result<(PluginManifest, String), PluginError> {
@@ -553,6 +615,32 @@ impl PluginHost {
     /// Get info about a specific plugin.
     pub fn get_plugin(&self, name: &str) -> Option<PluginInfo> {
         self.loaded.get(name).map(plugin_info_from_loaded)
+    }
+
+    /// Resolve whether the plugins directory currently holds `name` as a
+    /// package the signature policy refuses. This reruns discovery's own
+    /// manifest and signature checks for that name instead of retaining a
+    /// verdict that package operations could make stale. Component bytes are
+    /// not read for non-matching packages.
+    pub fn discover_signature_refusal(
+        &self,
+        name: &str,
+    ) -> Result<Option<PluginSignatureRefusal>, PluginError> {
+        let mut discovery = self.discovered_matching(|candidate| candidate == name)?;
+        Ok(discovery.signature_refusals.remove(name))
+    }
+
+    /// Resolve every package currently present but refused by signature
+    /// policy, sorted by package name. This is a fresh discovery report, not a
+    /// snapshot retained beside [`Self::list_plugins`].
+    pub fn discover_signature_refusals(&self) -> Result<Vec<PluginSignatureRefusal>, PluginError> {
+        let mut refusals: Vec<_> = self
+            .discovered()?
+            .signature_refusals
+            .into_values()
+            .collect();
+        refusals.sort_by(|a, b| a.info().name.cmp(&b.info().name));
+        Ok(refusals)
     }
 
     /// Return the admitted manifest that owns a plugin's runtime contract.
@@ -1768,7 +1856,7 @@ impl PluginHost {
             // Judged from the plugins directory under the lock, not from this
             // host's earlier view, as recovery judges it.
             if current.is_none() {
-                current = Some(self.discovered()?);
+                current = Some(self.discovered()?.loaded);
             }
             if current
                 .as_ref()
@@ -2043,25 +2131,63 @@ mod replace_hook {
     }
 }
 
+type SignatureSkipKey = (PathBuf, PathBuf, SignatureMode, Vec<String>, String, String);
+
+/// Whether this exact strict-policy skip is the first one reported in the
+/// process. The key carries every input to the decision: plugins root, package
+/// path, policy, trusted keys, signed manifest bytes, and the refusal. Several
+/// subsystem hosts often scan the same unchanged directory during one daemon
+/// startup; their repeated scans are the same decision, not new information.
+fn first_signature_skip_sighting(
+    plugins_dir: &Path,
+    plugin_dir: &Path,
+    mode: SignatureMode,
+    trusted_publisher_keys: &[String],
+    manifest_toml: &str,
+    error: &str,
+) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<SignatureSkipKey>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    let key = (
+        plugins_dir.to_path_buf(),
+        plugin_dir.to_path_buf(),
+        mode,
+        trusted_publisher_keys.to_vec(),
+        signature::sha256_hex(manifest_toml.as_bytes()),
+        error.to_string(),
+    );
+    seen.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key)
+}
+
+fn plugin_info_from_manifest(
+    manifest: &PluginManifest,
+    plugin_dir: &Path,
+    loaded: bool,
+) -> PluginInfo {
+    PluginInfo {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        description: manifest.description.clone(),
+        capabilities: manifest.capabilities.clone(),
+        permissions: manifest.permissions.clone(),
+        wasm_path: manifest
+            .wasm_path
+            .as_deref()
+            .map(|relative| plugin_dir.join(relative)),
+        loaded,
+    }
+}
+
 fn plugin_info_from_loaded(p: &LoadedPlugin) -> PluginInfo {
     let loaded = match &p.component {
         Some(_) => true,
         // Skill-only plugins are "loaded" if their skills/ subtree exists.
         None => p.plugin_dir.join(SKILLS_SUBDIR).is_dir(),
     };
-    PluginInfo {
-        name: p.manifest.name.clone(),
-        version: p.manifest.version.clone(),
-        description: p.manifest.description.clone(),
-        capabilities: p.manifest.capabilities.clone(),
-        permissions: p.manifest.permissions.clone(),
-        wasm_path: p
-            .manifest
-            .wasm_path
-            .as_deref()
-            .map(|relative| p.plugin_dir.join(relative)),
-        loaded,
-    }
+    plugin_info_from_manifest(&p.manifest, &p.plugin_dir, loaded)
 }
 
 /// Admit the component of the package at `plugin_dir`, and prove that the
@@ -5884,6 +6010,82 @@ capabilities = ["tool"]
             "{err}"
         );
         assert!(later.path().join("late-tool/plugin.wasm").is_file());
+    }
+
+    /// Strict discovery drops the package from the loaded set, but the scan's
+    /// admission report resolves the refusal: the CLI can tell "present but
+    /// refused by policy" apart from "not on disk".
+    #[test]
+    fn strict_discovery_reports_a_signature_refusal_for_a_package_it_did_not_load() {
+        let dir = tempdir().unwrap();
+        write_unsigned_tool_plugin(dir.path(), "unsigned-tool");
+
+        let strict = PluginHost::from_plugins_dir_with_security(
+            dir.path(),
+            SignatureMode::Strict,
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert!(strict.get_plugin("unsigned-tool").is_none());
+        let refusal = strict
+            .discover_signature_refusal("unsigned-tool")
+            .expect("the package scan succeeds")
+            .expect("the strict scan reports its refusal");
+        assert_eq!(refusal.info().name, "unsigned-tool");
+        assert_eq!(refusal.info().version, "0.1.0");
+        assert!(!refusal.info().loaded);
+        assert!(
+            refusal.reason().contains("unsigned")
+                && refusal
+                    .reason()
+                    .contains("signature verification is required"),
+            "{}",
+            refusal.reason()
+        );
+        assert_eq!(strict.discover_signature_refusals().unwrap().len(), 1);
+    }
+
+    /// Several subsystem hosts can scan one plugins directory in a single
+    /// daemon startup. The first scan warns about a strict signature refusal;
+    /// later scans of the unchanged package do not repeat the identical warning.
+    #[test]
+    fn strict_signature_skip_warning_is_not_repeated_for_an_unchanged_package() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let dir = tempdir().unwrap();
+        write_unsigned_tool_plugin(dir.path(), "skip-warning-fixture");
+        for _ in 0..2 {
+            let _ = PluginHost::from_plugins_dir_with_security(
+                dir.path(),
+                SignatureMode::Strict,
+                Vec::new(),
+            )
+            .unwrap();
+        }
+
+        let mut warnings = 0;
+        while let Ok(event) = rx.try_recv() {
+            let is_skip = event
+                .get("message")
+                .and_then(|message| message.as_str())
+                .is_some_and(|message| {
+                    message.contains("skipping plugin due to signature verification failure")
+                });
+            let is_fixture = event
+                .get("attributes")
+                .and_then(|attributes| attributes.get("plugin"))
+                .and_then(|plugin| plugin.as_str())
+                .is_some_and(|plugin| plugin.contains("skip-warning-fixture"));
+            if is_skip && is_fixture {
+                warnings += 1;
+            }
+        }
+        assert_eq!(warnings, 1, "two strict scans of one unchanged package");
     }
 
     /// Discovery loads a package under the name its manifest declares, from
