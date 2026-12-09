@@ -535,6 +535,13 @@ impl StreamEvent {
     }
 }
 
+/// Native protocol coordinates, distinct from final response array indices.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProviderContentPosition {
+    pub output_index: u64,
+    pub content_index: Option<u64>,
+}
+
 /// Options for streaming chat requests.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamOptions {
