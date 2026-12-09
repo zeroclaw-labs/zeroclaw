@@ -249,18 +249,10 @@ fn roles(roles: &[&str]) -> Vec<String> {
 
 // ── Characterization ────────────────────────────────────────────────────────
 
-/// Regression test: every entry point already resolves the recall limit this
-/// way, and the convergence must not flip it.
-///
-/// Memory recall limit: the channel turn's memory injector asks for the
-/// runtime profile's `memory_recall_limit`
-/// (`Config::effective_memory_recall_limit`), as A, B and D do. A message
-/// outside a group makes one request per session scope, in this order: the
-/// conversation history key, then the sanitized sender; A, B and D make one
-/// per turn. The recorder observes the injector's requests, not what a
-/// storage backend would fetch for them.
-#[tokio::test]
-async fn channel_memory_recall_limit_reaches_every_session_scope() {
+/// The (session scope, limit) of each memory recall request one channel turn
+/// makes with `memory_recall_limit = 9`, in order. The recorder observes the
+/// injector's requests, not what a storage backend would fetch for them.
+async fn recall_requests_for_one_turn() -> (usize, Vec<(Option<String>, usize)>) {
     let h = Harness::new(
         Script::Reply,
         RuntimeProfileConfig {
@@ -273,20 +265,45 @@ async fn channel_memory_recall_limit_reaches_every_session_scope() {
     h.turn(&ctx, "char-1", "hello").await;
 
     let recalls = h.recalls.lock().clone();
-    let recalls: Vec<(Option<&str>, usize)> = recalls
-        .iter()
-        .map(|(scope, limit)| (scope.as_deref(), *limit))
-        .collect();
+    (h.config.effective_memory_recall_limit(AGENT), recalls)
+}
+
+/// Regression test: every entry point already resolves the recall limit this
+/// way, and the convergence must not flip it.
+///
+/// Memory recall limit: every request the channel turn's memory injector makes
+/// asks for the runtime profile's `memory_recall_limit`
+/// (`Config::effective_memory_recall_limit`), as A, B and D do.
+#[tokio::test]
+async fn channel_memory_recall_limit_reaches_every_session_scope() {
+    let (configured, recalls) = recall_requests_for_one_turn().await;
+
+    let mut limits: Vec<usize> = recalls.iter().map(|(_, limit)| *limit).collect();
+    limits.dedup();
     assert_eq!(
-        (h.config.effective_memory_recall_limit(AGENT), recalls),
-        (
-            9,
-            vec![
-                (Some("char-channel_char-room_char_sender"), 9),
-                (Some("char_sender"), 9),
-            ]
-        ),
-        "configured memory_recall_limit, and the (session scope, limit) of each recall C requested, in order"
+        (configured, limits),
+        (9, vec![9]),
+        "configured memory_recall_limit, and the distinct limits of the recalls C requested"
+    );
+}
+
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
+///
+/// Memory recall scopes: a channel message outside a group makes one recall
+/// request per session scope, in this order: the conversation history key,
+/// then the sanitized sender. A, B and D make one request per turn.
+#[tokio::test]
+async fn characterize_channel_memory_recall_scopes() {
+    let (_, recalls) = recall_requests_for_one_turn().await;
+
+    let scopes: Vec<Option<&str>> = recalls.iter().map(|(scope, _)| scope.as_deref()).collect();
+    assert_eq!(
+        scopes,
+        [
+            Some("char-channel_char-room_char_sender"),
+            Some("char_sender"),
+        ],
+        "session scope of each recall C requested, in order"
     );
 }
 
