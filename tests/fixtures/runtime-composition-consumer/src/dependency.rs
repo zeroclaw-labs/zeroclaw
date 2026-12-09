@@ -128,6 +128,20 @@ fn dependency_boundary() {
             "retained {kind} policy drift"
         );
     }
+    // The extracted policy owner must not close a cycle through runtime or
+    // gain access to concrete storage, provider, channel, or tool factories.
+    for dependency in package("zeroclaw-kernel")["dependencies"]
+        .as_array()
+        .unwrap()
+    {
+        let name = dependency["name"].as_str().unwrap();
+        if name.starts_with("zeroclaw-") && dependency["kind"] != "dev" {
+            assert!(
+                matches!(name, "zeroclaw-api" | "zeroclaw-config"),
+                "kernel imported implementation crate {name}"
+            );
+        }
+    }
     let forbidden = [
         "tools::all_tools_",
         "zeroclaw_providers::create_",

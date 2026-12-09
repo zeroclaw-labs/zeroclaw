@@ -1282,10 +1282,7 @@ mod tests {
             "model".into(),
         );
 
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "use tools".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("use tools".to_string())];
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -1313,10 +1310,7 @@ mod tests {
             vec![("reasoning", "smart", "claude-opus")],
         );
 
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "reason about this".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("reason about this".to_string())];
         let tools = vec![serde_json::json!({"type": "function", "function": {"name": "test"}})];
 
         let result = router
