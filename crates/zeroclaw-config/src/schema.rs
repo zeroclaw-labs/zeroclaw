@@ -28085,6 +28085,8 @@ impl Config {
             &self.onepassword_reference_snapshots,
             &self.dirty_paths,
         )?;
+        // Checked before encryption, which makes equal secrets compare unequal.
+        refuse_changes_to_unread_sections(&config_path, &config_to_save)?;
         let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
 
         // Encrypt all #[secret]-annotated fields via Configurable derive
@@ -28153,7 +28155,13 @@ impl Config {
             } else {
                 crate::migration::use_written_spellings(doc.as_table_mut())?;
             }
+            // The snapshot holds a section its load could not read only as
+            // its default, so the sync would delete the file's copy of it.
+            // Keep that copy as written, as `save_dirty` keeps every section
+            // it does not edit.
+            let unread = take_unread_sections(&config_path, self, &on_disk, &doc, &mut new_table)?;
             crate::migration::sync_table(doc.as_table_mut(), &new_table);
+            restore_unread_sections(doc.as_table_mut(), unread)?;
             (doc, retired)
         };
 
@@ -28407,6 +28415,186 @@ pub async fn keep_pre_upgrade_backup(config_path: &Path, version: u32) -> Result
         );
     }
     Ok(())
+}
+
+/// Each section the load of `config` could not read and reset to its default
+/// (`degraded_security`, then `degraded_sections`), as a dotted path.
+fn unread_sections(config: &Config) -> impl Iterator<Item = &str> {
+    config
+        .degraded_security
+        .iter()
+        .chain(&config.degraded_sections)
+        .map(String::as_str)
+}
+
+/// The refusal of a full save that cannot keep the file's copy of `section`,
+/// a section the load could not read, for `reason`.
+fn unread_section_refusal(config_path: &Path, section: &str, reason: &str) -> anyhow::Error {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "error_key": "config.save_refused_unread_section",
+                "path": config_path.display().to_string(),
+                "section": section,
+            })),
+        "refusing a full save that cannot keep a config section the load could not read"
+    );
+    anyhow::Error::msg(format!(
+        "refusing to save over {}: the load could not read `{section}` and holds only its \
+         default, and {reason}. Repair `{section}` in the file (`zeroclaw config migrate` \
+         shows the exact error), then retry",
+        config_path.display()
+    ))
+}
+
+/// Refuse a full save of `snapshot` that changes a section its load could
+/// not read. The save keeps the file's copy of such a section, which would
+/// drop the change; writing the change instead would replace settings that
+/// were never read. `snapshot` is the value being saved, before its secrets
+/// are encrypted.
+fn refuse_changes_to_unread_sections(config_path: &Path, snapshot: &Config) -> Result<()> {
+    if unread_sections(snapshot).next().is_none() {
+        return Ok(());
+    }
+    let held: toml::Table = toml::Value::try_from(snapshot)
+        .context("Failed to serialize config to TOML value")?
+        .try_into()
+        .context("Serialized config is not a TOML table")?;
+    // The resilient load resets a section it cannot read to the value the
+    // section takes when the file omits it.
+    let omitted: Config = toml::Value::Table(toml::Table::new())
+        .try_into()
+        .context("An empty config does not deserialize")?;
+    let reset: toml::Table = toml::Value::try_from(&omitted)
+        .context("Failed to serialize the empty config to TOML value")?
+        .try_into()
+        .context("Serialized empty config is not a TOML table")?;
+    for section in unread_sections(snapshot) {
+        let path: Vec<&str> = section.split('.').collect();
+        if lookup_path_in_table(&held, &path) != lookup_path_in_table(&reset, &path) {
+            return Err(unread_section_refusal(
+                config_path,
+                section,
+                "this config changed it since, which would replace the file's copy with \
+                 settings never read from it",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A section the load could not read, as the file holds it.
+struct UnreadSection {
+    path: Vec<String>,
+    item: toml_edit::Item,
+}
+
+/// Take the file's copy of each section the load of `config` could not read
+/// from `doc`, before a full save syncs `new_table` onto it. Each copy's value
+/// also goes into `new_table`, so the sync keeps its key and position; then
+/// [`restore_unread_sections`] puts the copy itself back, as written.
+///
+/// Refused when a copy cannot be kept as written: the file is in an older
+/// layout, which the save rewrites in the current one, or it does not hold
+/// the section under the path the load reported.
+fn take_unread_sections(
+    config_path: &Path,
+    config: &Config,
+    on_disk: &OnDiskConfig,
+    doc: &toml_edit::DocumentMut,
+    new_table: &mut toml::Table,
+) -> Result<Vec<UnreadSection>> {
+    let mut sections = unread_sections(config).peekable();
+    if sections.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    if let (Some(section), OnDiskConfig::NeedsStructuralMigration) = (sections.peek(), on_disk) {
+        return Err(unread_section_refusal(
+            config_path,
+            section,
+            "the file is in an older schema layout, which a full save rewrites, so its copy \
+             cannot be kept as written",
+        ));
+    }
+    let written: toml::Table = doc
+        .to_string()
+        .parse()
+        .context("Failed to read back the existing config")?;
+    let mut kept = Vec::new();
+    for section in sections {
+        let path: Vec<&str> = section.split('.').collect();
+        let (Some(item), Some(value)) = (
+            item_in_doc(doc.as_table(), &path),
+            lookup_path_in_table(&written, &path),
+        ) else {
+            return Err(unread_section_refusal(
+                config_path,
+                section,
+                "the file does not hold it under that name, so its copy cannot be kept as \
+                 written",
+            ));
+        };
+        insert_path_in_table(new_table, &path, value.clone())?;
+        kept.push(UnreadSection {
+            path: path.iter().map(ToString::to_string).collect(),
+            item: item.clone(),
+        });
+    }
+    Ok(kept)
+}
+
+/// Put back each section [`take_unread_sections`] took, as the file held it.
+fn restore_unread_sections(root: &mut toml_edit::Table, kept: Vec<UnreadSection>) -> Result<()> {
+    for UnreadSection { path, item } in kept {
+        let segs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let slot = item_in_doc_mut(root, &segs).with_context(|| {
+            format!(
+                "`{}` is missing from the config after syncing it",
+                path.join(".")
+            )
+        })?;
+        *slot = item;
+    }
+    Ok(())
+}
+
+/// Put `value` at `path` in `root`, adding any missing parent table.
+fn insert_path_in_table(root: &mut toml::Table, path: &[&str], value: toml::Value) -> Result<()> {
+    let Some((last, parents)) = path.split_last() else {
+        return Ok(());
+    };
+    let mut cursor = root;
+    for seg in parents {
+        cursor = cursor
+            .entry((*seg).to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .with_context(|| format!("`{seg}` is not a table in the serialized config"))?;
+    }
+    cursor.insert((*last).to_string(), value);
+    Ok(())
+}
+
+/// The item at `path` in `root`, through standard and inline tables alike
+/// (see [`lookup_table_in_doc`]), or `None`.
+fn item_in_doc<'a>(root: &'a toml_edit::Table, path: &[&str]) -> Option<&'a toml_edit::Item> {
+    let (last, parents) = path.split_last()?;
+    lookup_table_in_doc(root, parents)?.get(last)
+}
+
+/// [`item_in_doc`], mutable.
+fn item_in_doc_mut<'a>(
+    root: &'a mut toml_edit::Table,
+    path: &[&str],
+) -> Option<&'a mut toml_edit::Item> {
+    let (last, parents) = path.split_last()?;
+    let mut cursor: &mut dyn toml_edit::TableLike = root;
+    for seg in parents {
+        cursor = cursor.get_mut(seg)?.as_table_like_mut()?;
+    }
+    cursor.get_mut(last)
 }
 
 /// Log what the structural migration of an older file changed, when an
@@ -42435,6 +42623,178 @@ name = "weather-tool"
             unsafe { std::env::remove_var("HOME") };
         }
         let _ = fs::remove_dir_all(temp_home).await;
+    }
+
+    /// A fresh install whose config file holds `raw`, with `HOME` and
+    /// `ZEROCLAW_WORKSPACE` pointed at it until [`Self::remove`], so a test
+    /// loads and saves it as one CLI command would. Hold
+    /// `env_override_lock` for its whole life.
+    struct InstallWithConfig {
+        temp_home: PathBuf,
+        config_path: PathBuf,
+        original_home: Option<String>,
+    }
+
+    impl InstallWithConfig {
+        async fn new(raw: &str) -> Self {
+            let temp_home =
+                std::env::temp_dir().join(format!("zeroclaw_test_home_{}", uuid::Uuid::new_v4()));
+            let workspace_dir = temp_home.join("profile-a");
+            let config_path = workspace_dir.join("config.toml");
+            fs::create_dir_all(&workspace_dir).await.unwrap();
+            fs::write(&config_path, raw).await.unwrap();
+            let original_home = std::env::var("HOME").ok();
+            // SAFETY: test-only, guarded by env_override_lock.
+            unsafe { std::env::set_var("HOME", &temp_home) };
+            // SAFETY: test-only, guarded by env_override_lock.
+            unsafe { std::env::set_var("ZEROCLAW_WORKSPACE", &workspace_dir) };
+            Self {
+                temp_home,
+                config_path,
+                original_home,
+            }
+        }
+
+        async fn remove(self) {
+            // SAFETY: test-only, guarded by env_override_lock.
+            unsafe { std::env::remove_var("ZEROCLAW_WORKSPACE") };
+            if let Some(home) = self.original_home {
+                // SAFETY: test-only, guarded by env_override_lock.
+                unsafe { std::env::set_var("HOME", home) };
+            } else {
+                // SAFETY: test-only, guarded by env_override_lock.
+                unsafe { std::env::remove_var("HOME") };
+            }
+            let _ = fs::remove_dir_all(self.temp_home).await;
+        }
+    }
+
+    /// A section the load could not read is held only as its default. A full
+    /// save synced that default onto the file and deleted the operator's
+    /// section, leaving no backup. It must keep each such section exactly as
+    /// written and still save the rest of the snapshot.
+    #[test]
+    async fn full_save_keeps_each_section_the_load_could_not_read() {
+        let _env_guard = env_override_lock().await;
+        for (unread, section) in [
+            (
+                "gateway",
+                "[gateway]\n# The LAN address.\nport = \"8O80\" # typo\nhost = '10.1.2.3'\n",
+            ),
+            (
+                "channels.telegram.default",
+                "[channels.telegram.default]\nenabled = true\nbot_token = 42\n",
+            ),
+            (
+                "security",
+                "[security]\naudit = \"should-be-a-table-not-a-string\"\n",
+            ),
+        ] {
+            let raw =
+                format!("schema_version = 4\n\n{section}\n[observability]\nbackend = \"log\"\n");
+            let install = InstallWithConfig::new(&raw).await;
+            let mut config = Box::pin(Config::load_or_init()).await.unwrap();
+            assert!(
+                unread_sections(&config).any(|path| path == unread),
+                "precondition: the load could not read `{unread}`: {:?} / {:?}",
+                config.degraded_sections,
+                config.degraded_security
+            );
+
+            config.observability.backend = ObservabilityBackend::Otel;
+            let saved = config.save().await;
+            let written = fs::read_to_string(&install.config_path).await.unwrap();
+            install.remove().await;
+            saved.unwrap();
+
+            assert!(
+                written.contains(section),
+                "a full save must keep `{unread}` as written; got:\n{written}"
+            );
+            assert!(
+                written.contains("backend = \"otel\""),
+                "the rest of the snapshot is still saved; got:\n{written}"
+            );
+        }
+    }
+
+    /// A change to a section the load could not read cannot be saved whole:
+    /// keeping the file's copy would drop the change, and writing the change
+    /// would replace settings that were never read. The save is refused,
+    /// names the section, and leaves the file byte for byte.
+    #[test]
+    async fn full_save_refuses_a_change_to_a_section_the_load_could_not_read() {
+        let _env_guard = env_override_lock().await;
+        let raw = "schema_version = 4\n\n[gateway]\nport = \"8O80\"\nhost = \"10.1.2.3\"\n";
+        let install = InstallWithConfig::new(raw).await;
+        let mut config = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(config.degraded_sections, vec!["gateway".to_string()]);
+
+        config.gateway.port = 8080;
+        let saved = config.save().await;
+        let written = fs::read_to_string(&install.config_path).await.unwrap();
+        install.remove().await;
+
+        let error = saved.unwrap_err();
+        assert!(format!("{error:#}").contains("`gateway`"), "{error:#}");
+        assert_eq!(written, raw);
+    }
+
+    /// A full save rewrites an older file in the current layout, where its
+    /// copy of a section the load could not read cannot be kept as written.
+    /// Such a save is refused and the file left byte for byte.
+    #[test]
+    async fn full_save_refuses_an_older_file_holding_a_section_the_load_could_not_read() {
+        let _env_guard = env_override_lock().await;
+        let raw = "schema_version = 2\n\n[gateway]\nport = \"8O80\"\nhost = \"10.1.2.3\"\n";
+        let install = InstallWithConfig::new(raw).await;
+        let mut config = Box::pin(Config::load_or_init()).await.unwrap();
+        assert!(
+            config
+                .degraded_sections
+                .iter()
+                .any(|path| path == "gateway"),
+            "precondition: {:?}",
+            config.degraded_sections
+        );
+
+        config.observability.backend = ObservabilityBackend::Otel;
+        let saved = config.save().await;
+        let written = fs::read_to_string(&install.config_path).await.unwrap();
+        install.remove().await;
+
+        let error = saved.unwrap_err();
+        assert!(format!("{error:#}").contains("`gateway`"), "{error:#}");
+        assert_eq!(written, raw);
+    }
+
+    /// The load reports a section under the spelling the file uses, and the
+    /// save renames it to the one the schema writes (`channels_config` to
+    /// `channels`). The file then holds no section under the reported name,
+    /// so the save cannot keep it; it is refused rather than deleting it.
+    #[test]
+    async fn full_save_refuses_a_section_the_load_could_not_read_under_another_name() {
+        let _env_guard = env_override_lock().await;
+        let raw = "schema_version = 4\n\n[channels_config.telegram.default]\nenabled = true\n\
+                   bot_token = 42\n";
+        let install = InstallWithConfig::new(raw).await;
+        let mut config = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(
+            config.degraded_sections,
+            vec!["channels_config".to_string()]
+        );
+
+        config.observability.backend = ObservabilityBackend::Otel;
+        let saved = config.save().await;
+        let written = fs::read_to_string(&install.config_path).await.unwrap();
+        install.remove().await;
+
+        let error = saved.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("`channels_config`"),
+            "{error:#}"
+        );
+        assert_eq!(written, raw);
     }
 
     #[test]
