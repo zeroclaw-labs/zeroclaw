@@ -486,7 +486,7 @@ volume governor for genuine errors.
   projection for Prometheus / OTel consumers.
 - `crates/zeroclaw-log/src/export_bridge.rs`: nonblocking canonical-event
   bridge used by the native OTLP log exporter.
-- `crates/zeroclaw-runtime/src/observability/otel_logs.rs`: OTel Logs Data
+- `crates/zeroclaw-observability/src/observability/otel_logs.rs`: OTel Logs Data
   Model mapping and OTLP/HTTP protobuf exporter.
 - `crates/zeroclaw-gateway/src/api_logs.rs`: the HTTP adapter.
 

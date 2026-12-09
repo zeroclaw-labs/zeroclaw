@@ -42,6 +42,8 @@ use crate::theme;
 use crate::turn_status::TurnStatus;
 
 mod context_menu;
+#[cfg(all(test, not(windows)))]
+use context_menu::PATH_CONTEXT_ACTIONS;
 #[cfg(test)]
 use context_menu::{
     CHARACTER_SELECTION_CONTEXT_ACTIONS, QUEUE_CONTEXT_ACTIONS, TRANSCRIPT_CONTEXT_ACTIONS,
@@ -777,6 +779,14 @@ pub(crate) struct Chat {
     git_branch_rx: mpsc::Receiver<GitStatusUpdate>,
     /// In-flight git_branch refresh; gates repeat fetches until result arrives.
     git_branch_inflight: bool,
+    /// Last `path_open::path_links_generation` seen; a change means a path's
+    /// link status resolved in the background and the transcript must restyle.
+    path_links_generation: u64,
+    /// Outcomes of path opens/reveals. Their filesystem checks run off the
+    /// event loop (a slow mount must not freeze input), so any notice they
+    /// raise comes back here for the session that asked.
+    path_open_tx: mpsc::Sender<PathOpenNotice>,
+    path_open_rx: mpsc::Receiver<PathOpenNotice>,
     /// Background model-catalog fetch result, routed back so the Loading
     /// picker can swap to the populated list without blocking the draw loop.
     model_fetch_tx: mpsc::Sender<ModelFetchResult>,
@@ -989,6 +999,10 @@ struct LagReattach {
     /// `zc-queue-dispatch-failed` notice after the reload that consumes this
     /// carrier clears the info bar. `None` when the response was `Ok`.
     prompt_error: Option<String>,
+    /// The turn took an accepted steer and its terminal frame said it ended
+    /// early, so the `zc-steer-ended-early` warning that frame set must be
+    /// re-applied after the terminal reload clears the info bar.
+    steer_ended_early: bool,
 }
 
 /// Only the native running-turn window: a second lag or cancellation can
@@ -1343,10 +1357,53 @@ fn should_retry_on_entry(phase: &ChatPhase) -> bool {
     matches!(phase, ChatPhase::Error(_) | ChatPhase::PickAgent { .. })
 }
 
+/// What a `session/steer` call tells the client about delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerOutcome {
+    /// The daemon took the message into the running turn.
+    Accepted,
+    /// The daemon answered and did not take it (refusal or an error reply,
+    /// including an older daemon without the method). Safe to queue.
+    Refused,
+    /// No daemon answer: a timeout, or the connection dropped while the
+    /// request was out. The daemon may still have taken it.
+    Unknown,
+}
+
+impl SteerOutcome {
+    /// `transport_down` is whether the connection was lost by the time the
+    /// reply resolved. Only an error reply the daemon itself sent counts as a
+    /// refusal; client-side failures (closed transport, dropped request,
+    /// undecodable reply) leave delivery unknown so the text is never queued
+    /// for a second run.
+    fn from_reply(
+        reply: anyhow::Result<crate::client::SessionSteerResult>,
+        transport_down: bool,
+    ) -> Self {
+        match reply {
+            Ok(result) if result.accepted => Self::Accepted,
+            Ok(_) => Self::Refused,
+            Err(_) if transport_down => Self::Unknown,
+            Err(error) => match error.downcast_ref::<crate::jsonrpc::JsonRpcError>() {
+                // The client synthesizes INTERNAL_ERROR for a closed or
+                // dropped transport; the daemon's steer refusals use
+                // specific codes.
+                Some(rpc_error)
+                    if rpc_error.code != crate::jsonrpc::error_codes::INTERNAL_ERROR =>
+                {
+                    Self::Refused
+                }
+                _ => Self::Unknown,
+            },
+        }
+    }
+}
+
 impl Chat {
     pub(crate) fn new(rpc: Arc<RpcClient>, pane_kind: PaneKind) -> Self {
         let (git_branch_tx, git_branch_rx) = mpsc::channel(4);
         let (model_fetch_tx, model_fetch_rx) = mpsc::channel(4);
+        let (path_open_tx, path_open_rx) = mpsc::channel(4);
         let (session_reattach_tx, session_reattach_rx) =
             mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
         let (session_resync_tx, session_resync_rx) = mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
@@ -1361,6 +1418,9 @@ impl Chat {
             git_branch_tx,
             git_branch_rx,
             git_branch_inflight: false,
+            path_links_generation: crate::path_open::path_links_generation(),
+            path_open_tx,
+            path_open_rx,
             model_fetch_tx,
             model_fetch_rx,
             session_reattach_tx,
@@ -3606,6 +3666,7 @@ impl Chat {
                     generation,
                     carried: None,
                     prompt_error,
+                    steer_ended_early: false,
                 });
             }
             settled = true;
@@ -3941,6 +4002,8 @@ impl Chat {
                         } else {
                             None
                         };
+                        let steer_ended_early =
+                            terminal_followup && lag.as_ref().is_some_and(|l| l.steer_ended_early);
                         let prompt_error = lag.and_then(|l| l.prompt_error);
                         let notice = if terminal_followup {
                             ResyncNotice::TurnFinished
@@ -3957,6 +4020,7 @@ impl Chat {
                             notice,
                             carried,
                             prompt_error,
+                            steer_ended_early,
                         );
                         state.message_count = snapshot.message_count;
                         if let Some(plan) = snapshot.plan {
@@ -4322,6 +4386,19 @@ impl Chat {
     }
 
     async fn execute_context_menu_request(&mut self, request: ChatContextMenuRequest) {
+        if self.rpc.transport() != crate::client::Transport::Local
+            && match &request {
+                ChatContextMenuRequest::OpenUrl(target)
+                | ChatContextMenuRequest::CopyUrl(target) => {
+                    crate::path_open::is_path_target(target)
+                }
+                ChatContextMenuRequest::RevealPath(_)
+                | ChatContextMenuRequest::AddPathToChat(_) => true,
+                _ => false,
+            }
+        {
+            return;
+        }
         match request {
             ChatContextMenuRequest::AddToChat(target) => {
                 let ChatPhase::Active(ref mut state) = self.phase else {
@@ -4354,14 +4431,36 @@ impl Chat {
                 }
             }
             ChatContextMenuRequest::OpenUrl(url) => {
-                let result = crate::url_open::open(&url).await;
+                let session_id = self.active_session_id_for_notice();
+                let notice = open_link_target(
+                    &url,
+                    self.rpc.transport() == crate::client::Transport::Local,
+                    &session_id,
+                    &self.path_open_tx,
+                )
+                .await;
                 if let ChatPhase::Active(ref mut state) = self.phase
-                    && let Err(error) = result
+                    && let Some(notice) = notice
                 {
-                    state.set_info_notice(crate::i18n::t_args(
-                        "zc-chat-open-link-failed",
-                        &[("error", &error.to_string())],
-                    ));
+                    state.set_info_notice(notice);
+                }
+            }
+            ChatContextMenuRequest::RevealPath(path) => {
+                let session_id = self.active_session_id_for_notice();
+                spawn_path_action(
+                    PathAction::Reveal,
+                    path,
+                    session_id,
+                    self.path_open_tx.clone(),
+                );
+            }
+            ChatContextMenuRequest::AddPathToChat(path) => {
+                let ChatPhase::Active(ref mut state) = self.phase else {
+                    return;
+                };
+                let span = crate::path_open::markdown_code_span(&path);
+                if state.input_bar.append_text_at_end(&span) {
+                    state.mark_dirty_full();
                 }
             }
             ChatContextMenuRequest::CopyUrl(url) => {
@@ -4413,7 +4512,12 @@ impl Chat {
                         state.delete_queued_by_id(id);
                     }
                 }
-                ChatContextMenuAction::OpenLink | ChatContextMenuAction::CopyLink => {}
+                ChatContextMenuAction::OpenLink
+                | ChatContextMenuAction::CopyLink
+                | ChatContextMenuAction::OpenPath
+                | ChatContextMenuAction::RevealPath
+                | ChatContextMenuAction::CopyPath
+                | ChatContextMenuAction::AddPathToChat => {}
             },
         }
     }
@@ -4735,6 +4839,42 @@ impl Chat {
         self.drain_session_reattach_results();
         self.answer_withdrawn_elicitations();
         self.maybe_refresh_git_branch();
+        self.refresh_resolved_path_links();
+        self.drain_path_open_notices();
+    }
+
+    fn refresh_resolved_path_links(&mut self) {
+        let generation = crate::path_open::path_links_generation();
+        if generation == self.path_links_generation {
+            return;
+        }
+        self.path_links_generation = generation;
+        if let ChatPhase::Active(ref mut state) = self.phase {
+            // Only link styling and hit regions change; the text does not,
+            // so a selection, open menu or half-finished click survives.
+            state.mark_path_links_restyle();
+        }
+        // Mark parked sessions too: a path check finishing while another
+        // session is active leaves them with stale cached lines, and
+        // switching back restores that cache without marking dirty.
+        for state in &mut self.background {
+            state.mark_path_links_restyle();
+        }
+    }
+
+    fn drain_path_open_notices(&mut self) {
+        while let Ok(result) = self.path_open_rx.try_recv() {
+            if let Some(state) = self.state_for_session_mut(&result.session_id) {
+                state.set_info_notice(result.notice);
+            }
+        }
+    }
+
+    fn active_session_id_for_notice(&self) -> String {
+        match &self.phase {
+            ChatPhase::Active(state) => state.session_id.clone(),
+            _ => String::new(),
+        }
     }
 
     /// Send the `cancel` every withdrawn elicitation still owes the daemon,
@@ -4782,6 +4922,7 @@ impl Chat {
             || !self.prompt_completion_rx.is_empty()
             || !self.session_resync_rx.is_empty()
             || !self.session_reattach_rx.is_empty()
+            || !self.path_open_rx.is_empty()
             || !self.session_refresh_rx.is_empty()
     }
 
@@ -4873,7 +5014,14 @@ impl Chat {
                 explorer.render(frame, area);
             }
             ChatPhase::Active(state) => {
-                render_with_plan_placement(frame, state, area, self.pane_kind, plan_placement);
+                render_with_plan_placement(
+                    frame,
+                    state,
+                    area,
+                    self.pane_kind,
+                    plan_placement,
+                    self.rpc.transport() == crate::client::Transport::Local,
+                );
             }
             ChatPhase::Error(msg) => {
                 draw_error(frame, area, msg, &self.pane_kind.name());
@@ -5455,6 +5603,47 @@ impl Chat {
                     state.clear_info_notice();
                     state.resume_queue();
                     let prompt = text.unwrap_or_default();
+                    // While a turn runs, a text-only message with nothing
+                    // queued ahead of it goes into that turn instead of
+                    // waiting for it to end. Anything the daemon does not
+                    // take (turn just ended, steering full, older daemon)
+                    // falls back to the queue unchanged.
+                    if state.can_steer_running_turn(&prompt, &attachments) {
+                        let session_id = state.session_id.clone();
+                        let reply = self.rpc.session_steer(&session_id, &prompt).await;
+                        let transport_down = matches!(
+                            self.rpc.connection_state(),
+                            crate::client::ConnectionState::Disconnected { .. }
+                        );
+                        let outcome = SteerOutcome::from_reply(reply, transport_down);
+                        let steered = outcome == SteerOutcome::Accepted;
+                        if let ChatPhase::Active(ref mut state) = self.phase
+                            && state.session_id == session_id
+                        {
+                            if steered {
+                                state.push_steered_user_message(prompt);
+                                return false;
+                            }
+                            if outcome == SteerOutcome::Unknown {
+                                // The daemon may have taken it; queueing would
+                                // risk sending it twice. Hand it back instead.
+                                state.input_bar.insert_text(&prompt);
+                                state.set_info_notice(crate::i18n::t("zc-steer-unconfirmed"));
+                                return false;
+                            }
+                            let enq = state.enqueue_message(prompt, attachments);
+                            self.after_enqueue(enq);
+                            return false;
+                        }
+                        // Unreachable while the blocking await holds `&mut self`.
+                        // The async key-action follow-up must restore or flag
+                        // non-accepted text here without sending it to a different
+                        // session's queue.
+                        if !steered {
+                            let _ = cleanup_attachment_temps(&attachments);
+                        }
+                        return false;
+                    }
                     let enq = state.enqueue_message(prompt, attachments);
                     self.after_enqueue(enq);
                     return false;
@@ -6607,12 +6796,16 @@ impl Chat {
             if state.in_browse_mode() {
                 match state.handle_url_pointer(&mouse.kind, mouse.modifiers, col, row) {
                     UrlPointerAction::Open(url) => {
-                        match crate::url_open::open(&url).await {
-                            Ok(()) => {}
-                            Err(error) => state.set_info_notice(crate::i18n::t_args(
-                                "zc-chat-open-link-failed",
-                                &[("error", &error.to_string())],
-                            )),
+                        let session_id = state.session_id.clone();
+                        if let Some(notice) = open_link_target(
+                            &url,
+                            self.rpc.transport() == crate::client::Transport::Local,
+                            &session_id,
+                            &self.path_open_tx,
+                        )
+                        .await
+                        {
+                            state.set_info_notice(notice);
                         }
                         return;
                     }
@@ -6695,12 +6888,16 @@ impl Chat {
                     MouseEventKind::Up(MouseButton::Left) => {
                         match state.handle_url_pointer(&mouse.kind, mouse.modifiers, col, row) {
                             UrlPointerAction::Open(url) => {
-                                match crate::url_open::open(&url).await {
-                                    Ok(()) => {}
-                                    Err(error) => state.set_info_notice(crate::i18n::t_args(
-                                        "zc-chat-open-link-failed",
-                                        &[("error", &error.to_string())],
-                                    )),
+                                let session_id = state.session_id.clone();
+                                if let Some(notice) = open_link_target(
+                                    &url,
+                                    self.rpc.transport() == crate::client::Transport::Local,
+                                    &session_id,
+                                    &self.path_open_tx,
+                                )
+                                .await
+                                {
+                                    state.set_info_notice(notice);
                                 }
                             }
                             UrlPointerAction::Consumed => {}
@@ -7478,7 +7675,7 @@ enum PlanPlacement {
 
 #[cfg(test)]
 fn render(f: &mut Frame, state: &mut ChatState, area: Rect, pane_kind: PaneKind) {
-    render_with_plan_placement(f, state, area, pane_kind, PlanPlacement::Legacy);
+    render_with_plan_placement(f, state, area, pane_kind, PlanPlacement::Legacy, false);
 }
 
 fn render_with_plan_placement(
@@ -7487,6 +7684,7 @@ fn render_with_plan_placement(
     area: Rect,
     pane_kind: PaneKind,
     plan_placement: PlanPlacement,
+    path_links: bool,
 ) {
     // The shell owns the dock split in production. Keep the old in-pane carve
     // only for narrow widget tests that exercise the tracker in isolation.
@@ -7596,7 +7794,7 @@ fn render_with_plan_placement(
         conv_area
     };
 
-    render_conversation(f, state, actual_conv);
+    render_conversation_with_path_links(f, state, actual_conv, path_links);
     #[cfg(test)]
     if matches!(plan_placement, PlanPlacement::Legacy) {
         render_context_menu(f, state);
@@ -8705,6 +8903,13 @@ fn context_menu_action_label(
         ChatContextMenuAction::AddToChat => "zc-chat-context-menu-add-to-chat",
         ChatContextMenuAction::OpenLink => "zc-chat-context-menu-open-link",
         ChatContextMenuAction::CopyLink => "zc-chat-context-menu-copy-link",
+        ChatContextMenuAction::OpenPath => "zc-chat-context-menu-open-path",
+        ChatContextMenuAction::RevealPath if cfg!(target_os = "macos") => {
+            "zc-chat-context-menu-reveal-path-finder"
+        }
+        ChatContextMenuAction::RevealPath => "zc-chat-context-menu-reveal-path",
+        ChatContextMenuAction::CopyPath => "zc-chat-context-menu-copy-path",
+        ChatContextMenuAction::AddPathToChat => "zc-chat-context-menu-add-path-to-chat",
         ChatContextMenuAction::Edit => "zc-chat-context-menu-edit",
         ChatContextMenuAction::Delete => "zc-chat-context-menu-delete",
     };
@@ -8800,7 +9005,16 @@ fn fenced_text(_lang: Option<&str>, body: &str) -> String {
     body.to_string()
 }
 
+#[cfg(test)]
 fn url_line_regions_for_lines(lines: &[Line<'static>], width: u16) -> Vec<UrlLineRegion> {
+    url_line_regions_with_path_links(lines, width, true)
+}
+
+fn url_line_regions_with_path_links(
+    lines: &[Line<'static>],
+    width: u16,
+    path_links: bool,
+) -> Vec<UrlLineRegion> {
     use ratatui::style::Color;
 
     if width == 0 {
@@ -8810,7 +9024,7 @@ fn url_line_regions_for_lines(lines: &[Line<'static>], width: u16) -> Vec<UrlLin
     let mut screen_row = 0u16;
     for line in lines {
         let rows = wrapped_rows(line, width);
-        let (text, urls) = actionable_url_ranges(line);
+        let (text, urls) = actionable_url_ranges(line, path_links);
         if !urls.is_empty() {
             // Private color tags carry occurrence identity through Paragraph's
             // actual wrapping and alignment; these colors are never displayed.
@@ -8841,8 +9055,13 @@ fn url_line_regions_for_lines(lines: &[Line<'static>], width: u16) -> Vec<UrlLin
     regions
 }
 
-fn finalize_url_line_regions(lines: &mut [Line<'static>], width: u16) -> Vec<UrlLineRegion> {
-    let regions = url_line_regions_for_lines(lines, width);
+fn finalize_url_line_regions(
+    lines: &mut [Line<'static>],
+    width: u16,
+    path_links: bool,
+) -> Vec<UrlLineRegion> {
+    style_recognized_links(lines, path_links);
+    let regions = url_line_regions_with_path_links(lines, width, path_links);
     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
         if disables_url_actions(span) {
             span.style.underline_color = None;
@@ -9155,10 +9374,20 @@ type ConversationRenderResult = ConversationRenderWork;
 #[cfg(not(test))]
 type ConversationRenderResult = ();
 
+#[cfg(test)]
 fn render_conversation(
     f: &mut Frame,
     state: &mut ChatState,
     area: Rect,
+) -> ConversationRenderResult {
+    render_conversation_with_path_links(f, state, area, false)
+}
+
+fn render_conversation_with_path_links(
+    f: &mut Frame,
+    state: &mut ChatState,
+    area: Rect,
+    path_links: bool,
 ) -> ConversationRenderResult {
     state.refresh_title_hit_rects(area);
     state.expire_copy_feedback();
@@ -9168,13 +9397,23 @@ fn render_conversation(
     let inner_width = area.width.saturating_sub(2);
 
     // ── Rebuild cached lines only when entries changed ────────
+    let width_changed = state.transcript_layout.view().cached_render_width != inner_width;
+    let path_links_changed = state.transcript_layout.view().cached_path_links != path_links;
     if state.transcript_layout.view().dirty != LinesDirty::Clean
-        || state.transcript_layout.view().cached_render_width != inner_width
+        || width_changed
+        || path_links_changed
     {
         // Selection endpoints belong to one stable rendered-content geometry.
-        // Viewport movement preserves them, but a cache rebuild does not.
-        state.clear_transcript_selection_for_render_change();
-        state.rebuild_lines(inner_width);
+        // Viewport movement preserves them, but a cache rebuild does not. A
+        // link restyle keeps text and geometry, so it keeps them too; the
+        // snapshot comparison below still clears them if the text moved.
+        let restyle_only = state.transcript_layout.view().dirty == LinesDirty::Restyle
+            && !width_changed
+            && !path_links_changed;
+        if !restyle_only {
+            state.clear_transcript_selection_for_render_change();
+        }
+        state.rebuild_lines_with_path_links(inner_width, path_links);
     }
 
     // Determine transient overlays (live streaming / approval) up front from
@@ -9237,7 +9476,7 @@ fn render_conversation(
         Vec::new()
     };
     let transient_url_regions = if transient {
-        let mut regions = finalize_url_line_regions(&mut overlay_lines, inner_width);
+        let mut regions = finalize_url_line_regions(&mut overlay_lines, inner_width, path_links);
         offset_url_line_regions(
             &mut regions,
             state.transcript_layout.view().cached_total_rows,
@@ -10342,9 +10581,97 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
     ranges
 }
 
+/// A path open/reveal outcome to show on the session that asked for it.
+#[derive(Debug)]
+struct PathOpenNotice {
+    session_id: String,
+    notice: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathAction {
+    Open,
+    Reveal,
+}
+
+/// Run a path open/reveal in the background. Its canonicalize, metadata and
+/// bundle checks can block on a slow or disconnected mount, so the event
+/// loop never waits on them; a notice, if any, comes back on `notices`.
+fn spawn_path_action(
+    action: PathAction,
+    path: String,
+    session_id: String,
+    notices: mpsc::Sender<PathOpenNotice>,
+) {
+    tokio::spawn(async move {
+        let failed = |error: anyhow::Error| {
+            crate::i18n::t_args("zc-chat-open-path-failed", &[("error", &error.to_string())])
+        };
+        let notice = match action {
+            PathAction::Open => match crate::path_open::open(&path).await {
+                Ok(crate::path_open::OpenOutcome::Opened) => None,
+                Ok(crate::path_open::OpenOutcome::Revealed) => {
+                    Some(crate::i18n::t("zc-chat-path-revealed-instead"))
+                }
+                Err(error) => Some(failed(error)),
+            },
+            PathAction::Reveal => crate::path_open::reveal(&path).await.err().map(failed),
+        };
+        if let Some(notice) = notice {
+            let _ = notices.send(PathOpenNotice { session_id, notice }).await;
+        }
+    });
+}
+
+/// Open a transcript link target and return the notice to show, if any.
+/// Paths that could run code when opened are revealed instead. Paths are
+/// handled in the background (see [`spawn_path_action`]), so their notice
+/// arrives later on `path_notices` rather than in the return value.
+async fn open_link_target(
+    target: &str,
+    path_links: bool,
+    session_id: &str,
+    path_notices: &mpsc::Sender<PathOpenNotice>,
+) -> Option<String> {
+    if crate::path_open::is_path_target(target) {
+        if path_links {
+            spawn_path_action(
+                PathAction::Open,
+                target.to_string(),
+                session_id.to_string(),
+                path_notices.clone(),
+            );
+        }
+        None
+    } else {
+        crate::url_open::open(target).await.err().map(|error| {
+            crate::i18n::t_args("zc-chat-open-link-failed", &[("error", &error.to_string())])
+        })
+    }
+}
+
+/// HTTP(S) URLs plus existing local file paths, ordered by start. Both kinds
+/// share one hit map; path targets are absolute and start with `/`, URL
+/// targets carry their scheme, so consumers can tell them apart.
+fn recognized_link_ranges(text: &str, path_links: bool) -> Vec<(usize, usize, String)> {
+    let mut ranges = recognized_url_ranges(text);
+    if path_links && text.contains('/') {
+        let paths = crate::path_open::recognized_path_ranges(text, &ranges);
+        if !paths.is_empty() {
+            ranges.extend(paths);
+            ranges.sort_by_key(|(start, _, _)| *start);
+        }
+    }
+    ranges
+}
+
 fn style_recognized_urls(lines: &mut [Line<'static>]) {
+    style_recognized_links(lines, false);
+}
+
+fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
     for line in lines {
-        let (_, ranges) = actionable_url_ranges(line);
+        let (_, ranges) = actionable_url_ranges(line, path_links);
         if ranges.is_empty() {
             continue;
         }
@@ -10400,7 +10727,10 @@ fn disabled_url_actions_style() -> Style {
     }
 }
 
-fn actionable_url_ranges(line: &Line<'static>) -> (String, Vec<(usize, usize, String)>) {
+fn actionable_url_ranges(
+    line: &Line<'static>,
+    path_links: bool,
+) -> (String, Vec<(usize, usize, String)>) {
     let text = line
         .spans
         .iter()
@@ -10415,7 +10745,7 @@ fn actionable_url_ranges(line: &Line<'static>) -> (String, Vec<(usize, usize, St
         }
         offset = end;
     }
-    let urls = recognized_url_ranges(&text)
+    let urls = recognized_link_ranges(&text, path_links)
         .into_iter()
         .filter(|(start, end, _)| {
             !disabled_ranges
@@ -11060,6 +11390,7 @@ struct UrlLineRegion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UrlHitRegion {
     rect: Rect,
+    /// An HTTP(S) URL, or an absolute local path (see `path_open`).
     url: String,
     occurrence: UrlOccurrenceId,
 }
@@ -11198,6 +11529,9 @@ pub struct ChatState {
     turn_had_streaming_text: bool,
     /// The first Goal turn after reattaching can already be in progress.
     goal_join_state: GoalJoinState,
+    /// The daemon accepted steering for this turn, but has not confirmed
+    /// consumption. Owned here so an early terminal outcome can warn the user.
+    turn_took_accepted_steer: bool,
     /// Agent-message entry committed by prompt-response fallback while its
     /// terminal notification may still be in flight. Continuation chunks for
     /// the same local generation extend this entry instead of creating a
@@ -11364,6 +11698,7 @@ impl ChatState {
             optimistic_user_message: None,
             turn_had_streaming_text: false,
             goal_join_state: GoalJoinState::Inactive,
+            turn_took_accepted_steer: false,
             prompt_settled_stream_entry: None,
             turn_had_tool_calls: false,
             turn_status: TurnStatus::Idle,
@@ -11479,6 +11814,13 @@ impl ChatState {
     fn mark_dirty_full(&mut self) {
         self.invalidate_url_interactions();
         self.transcript_layout.invalidate_full();
+    }
+
+    /// A background path check changed which transcript paths are links.
+    /// Rebuild the cached lines for the new styling and hit regions, but keep
+    /// the selection, menu and pending click: the rendered text is unchanged.
+    fn mark_path_links_restyle(&mut self) {
+        self.transcript_layout.invalidate_restyle();
     }
 
     fn clear_transcript_selection(&mut self) {
@@ -12277,7 +12619,14 @@ impl ChatState {
     }
 
     fn rebuild_lines(&mut self, width: u16) {
-        if self.transcript_layout.view().cached_render_width != width {
+        // Geometry-only callers have no transport context and must not probe files.
+        self.rebuild_lines_with_path_links(width, false);
+    }
+
+    fn rebuild_lines_with_path_links(&mut self, width: u16, path_links: bool) {
+        if self.transcript_layout.view().cached_render_width != width
+            || self.transcript_layout.view().cached_path_links != path_links
+        {
             self.pending_url_activation = None;
         }
         let range = self.transcript_layout.render_range(
@@ -12318,8 +12667,13 @@ impl ChatState {
                         disclosure,
                     }
                 });
-        self.transcript_layout
-            .rebuild(width, range.clone(), self.show_thoughts, inputs);
+        self.transcript_layout.rebuild(
+            width,
+            range.clone(),
+            self.show_thoughts,
+            path_links,
+            inputs,
+        );
     }
 
     /// Resolve the ordered cached-entry indices whose screen rows overlap the
@@ -13382,6 +13736,7 @@ impl ChatState {
                         );
                     }
                     TurnEndOutcome::Cancelled | TurnEndOutcome::Failed => {
+                        let took_accepted_steer = self.turn_took_accepted_steer;
                         if outcome == TurnEndOutcome::Failed {
                             self.last_error = Some(classify_turn_failure(&content));
                         }
@@ -13389,6 +13744,9 @@ impl ChatState {
                         // Otherwise commit_turn flushes the partial response after its error row.
                         self.commit_turn(String::new(), false);
                         self.present_turn_error(&content);
+                        if took_accepted_steer {
+                            self.set_info_notice(crate::i18n::t("zc-steer-ended-early"));
+                        }
                     }
                 }
             }
@@ -13503,6 +13861,7 @@ impl ChatState {
             self.mark_dirty_append();
         }
         self.turn_had_streaming_text = false;
+        self.turn_took_accepted_steer = false;
         self.turn_had_tool_calls = false;
         // A terminal notification resolves the earlier uncertainty, but the
         // queued backlog still waits for the user's deliberate resume.
@@ -13529,7 +13888,7 @@ impl ChatState {
             self.freeze_prompt_settled_stream();
         }
         // Preserve per-turn provenance for a delayed terminal notification;
-        // the next turn resets both flags when its user message is committed.
+        // the next turn resets it when its user message is committed.
         self.mark_dirty_append();
         self.settle_turn_lifecycle(false, pause_reason);
     }
@@ -13621,6 +13980,7 @@ impl ChatState {
         self.optimistic_user_message =
             Some((self.turn_generation, entry_index, prior_message_count));
         self.turn_had_streaming_text = false;
+        self.turn_took_accepted_steer = false;
         self.turn_had_tool_calls = false;
         // Start a fresh status + animation anchor. We're `Working` until the
         // first chunk (thought / message / tool-call) tells us otherwise.
@@ -13715,6 +14075,45 @@ impl ChatState {
 
     fn next_dispatch_index(&self) -> Option<usize> {
         self.message_queue.next_dispatch_index(self.turn_in_flight)
+    }
+
+    /// Whether a message submitted now can be steered into the running turn
+    /// (`session/steer`) instead of queued behind it. Text only (the method
+    /// carries no attachments), and only with an empty queue: steering past
+    /// earlier queued messages would reorder what the user sent.
+    pub(crate) fn can_steer_running_turn(
+        &self,
+        text: &str,
+        attachments: &[PendingAttachment],
+    ) -> bool {
+        self.turn_in_flight
+            && !matches!(self.turn_status, TurnStatus::Cancelling)
+            && self.pending_approval().is_none()
+            && attachments.is_empty()
+            && !text.trim().is_empty()
+            && self.message_queue.is_empty()
+    }
+
+    /// Record a message the daemon accepted into the running turn. Unlike
+    /// [`Self::push_user_message`] this starts no turn: the generation,
+    /// in-flight flag and error state belong to the turn being steered. Text
+    /// streamed so far is committed first so the message sits where it was
+    /// sent. Acceptance does not confirm that the daemon consumed the text.
+    pub(crate) fn push_steered_user_message(&mut self, text: String) {
+        self.turn_took_accepted_steer = true;
+        self.flush_streaming_thought();
+        if self.flush_streaming_text() {
+            self.turn_had_streaming_text = true;
+        }
+        if self.first_message.is_none() && !text.trim().is_empty() {
+            self.first_message = Some(text.clone());
+        }
+        self.entries.push(ChatEntry::UserMessage {
+            text: Some(Arc::<str>::from(text)),
+            attachments: vec![],
+        });
+        self.mark_dirty_append();
+        self.message_count = self.message_count.saturating_add(1);
     }
 
     pub fn take_next_dispatchable(&mut self) -> Option<QueuedMessage> {
@@ -14062,6 +14461,7 @@ impl ChatState {
         self.turn_in_flight = false;
         self.optimistic_user_message = None;
         self.turn_had_streaming_text = false;
+        self.turn_took_accepted_steer = false;
         self.turn_had_tool_calls = false;
         self.turn_status = TurnStatus::Idle;
         self.cancel_started_at = None;
@@ -14098,6 +14498,7 @@ impl ChatState {
             generation: self.turn_generation,
             carried: None,
             prompt_error: None,
+            steer_ended_early: false,
         });
         self.mark_dirty_append();
     }
@@ -14127,12 +14528,14 @@ impl ChatState {
             } => Some((*outcome, content.clone())),
             _ => None,
         };
+        let took_accepted_steer = self.turn_took_accepted_steer;
         self.apply_update_with_reply_membership(update, represented, None);
         if let Some((outcome, content)) = terminal
             && outcome != crate::client::TurnEndOutcome::Completed
             && let Some(lag) = self.lag_reattach.as_mut()
         {
             lag.carried = Some((outcome, Arc::<str>::from(content.as_str())));
+            lag.steer_ended_early = took_accepted_steer;
         }
     }
 
@@ -14156,6 +14559,7 @@ impl ChatState {
         notice: ResyncNotice,
         carried: Option<(crate::client::TurnEndOutcome, Arc<str>)>,
         prompt_error: Option<String>,
+        steer_ended_early: bool,
     ) {
         self.entries.clear();
         self.first_message = None;
@@ -14218,6 +14622,12 @@ impl ChatState {
                 }
                 crate::client::TurnEndOutcome::Completed => {}
             }
+        }
+        // The steer warning the carried terminal frame raised: the info bar
+        // was cleared above, so raise it again. Set before the prompt error
+        // so the order matches the live path (frame first, then response).
+        if steer_ended_early {
+            self.set_info_notice(crate::i18n::t("zc-steer-ended-early"));
         }
         // The prompt-response error recorded on the carrier by
         // `drain_prompt_completions`: this reload's own notices cleared the
@@ -14434,7 +14844,12 @@ impl ChatState {
             self.mark_dirty_full();
         }
         if self.transcript_layout.view().cached_render_width != 0 {
-            self.rebuild_lines(self.transcript_layout.view().cached_render_width);
+            // Rebuild under the link policy of the last draw. A different
+            // policy forces a full restyled rebuild, and the next draw would
+            // switch back and drop the selection this refresh just remapped.
+            let view = self.transcript_layout.view();
+            let (width, path_links) = (view.cached_render_width, view.cached_path_links);
+            self.rebuild_lines_with_path_links(width, path_links);
             self.last_total_rows = self.transcript_layout.view().cached_total_rows;
             let ranges = &self.transcript_layout.view().cached_screen_ranges;
             let new_row = |index: usize, intra: u16| {
@@ -14630,6 +15045,7 @@ impl ChatState {
         self.turn_in_flight = false;
         self.message_count = 0;
         self.turn_generation = self.turn_generation.wrapping_add(1);
+        self.turn_took_accepted_steer = false;
         self.prompt_settled_stream_entry = None;
         self.turn_status = TurnStatus::Idle;
         self.cancel_started_at = None;
@@ -15263,6 +15679,308 @@ mod tests {
                 assert_eq!(incremental, full);
             }
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn wrapped_path_with_space_is_one_link_on_every_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("Work SSD").join("worktree");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        let file = folder.join("pr-11622-01-transcript-times.png");
+        std::fs::write(&file, b"png").expect("write");
+        let path = file.to_str().expect("utf8 path").to_string();
+
+        let lines = vec![Line::from(format!("Image: {path}. It's committed."))];
+        let width = 24;
+        // Existence is checked off the draw path; the first render schedules it.
+        let _ = url_line_regions_for_lines(&lines, width);
+        crate::path_open::wait_for_path_checks();
+        let regions = url_line_regions_for_lines(&lines, width);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].urls.len(), 1);
+        assert_eq!(regions[0].urls[0].2, path, "the full path, space included");
+
+        let rows = wrapped_rows(&lines[0], width);
+        let body = Rect::new(0, 0, width, rows);
+        let hits = project_url_hit_regions(&regions, 0, body);
+        let hit_rows: std::collections::BTreeSet<u16> = hits.iter().map(|hit| hit.rect.y).collect();
+        assert!(
+            hit_rows.len() >= 3,
+            "path wraps over several rows: {hits:?}"
+        );
+        assert!(hits.iter().all(|hit| hit.url == path));
+        let occurrence = hits[0].occurrence;
+        assert!(hits.iter().all(|hit| hit.occurrence == occurrence));
+
+        let mut state = state();
+        state.url_hit_regions = hits.clone();
+        let last = hits.last().expect("hit");
+        assert_eq!(
+            state.handle_url_pointer(
+                &MouseEventKind::Down(MouseButton::Left),
+                crossterm::event::KeyModifiers::NONE,
+                last.rect.x,
+                last.rect.y,
+            ),
+            UrlPointerAction::Consumed
+        );
+        assert_eq!(
+            state.handle_url_pointer(
+                &MouseEventKind::Up(MouseButton::Left),
+                crossterm::event::KeyModifiers::NONE,
+                last.rect.x,
+                last.rect.y,
+            ),
+            UrlPointerAction::Open(path.clone()),
+            "a click on the continuation row opens the whole path"
+        );
+
+        let target = ChatContextMenuTarget::Url(last.clone());
+        assert_eq!(target.actions(), PATH_CONTEXT_ACTIONS);
+        for (step, expected) in [
+            (0, ChatContextMenuRequest::OpenUrl(path.clone())),
+            (1, ChatContextMenuRequest::RevealPath(path.clone())),
+            (2, ChatContextMenuRequest::CopyUrl(path.clone())),
+            (3, ChatContextMenuRequest::AddPathToChat(path.clone())),
+        ] {
+            let menu = ChatContextMenu {
+                rect: Rect::new(0, 0, 30, 6),
+                target: target.clone(),
+                selected: step,
+            };
+            assert_eq!(menu.into_request(), Some(expected));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn remote_transcripts_keep_local_paths_plain_and_urls_actionable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote-document.md");
+        std::fs::write(&file, "document").unwrap();
+        let path = file.to_str().unwrap().to_string();
+        let url = "https://example.com/docs";
+        let text = format!("{path} {url}");
+        // Warm the shared existence cache as a preceding local pane could.
+        let lines = vec![Line::from(text.clone())];
+        let _ = url_line_regions_for_lines(&lines, 100);
+        crate::path_open::wait_for_path_checks();
+
+        for transport in [
+            crate::client::Transport::Local,
+            crate::client::Transport::Wss,
+        ] {
+            let (mut chat, _rx) = test_chat_with_transport(transport);
+            let mut active = state();
+            active.push_user_message(Some(text.clone()), Vec::new());
+            active.streaming_text = text.clone();
+            chat.phase = ChatPhase::Active(Box::new(active));
+            let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    chat.draw(frame, area);
+                })
+                .unwrap();
+            let ChatPhase::Active(active) = &chat.phase else {
+                panic!("active");
+            };
+            assert!(active.url_hit_regions.iter().any(|hit| hit.url == url));
+            assert_eq!(
+                active.url_hit_regions.iter().any(|hit| hit.url == path),
+                transport == crate::client::Transport::Local,
+                "path actions must follow the pane's live transport",
+            );
+            assert!(
+                active
+                    .transcript_layout
+                    .view()
+                    .cached_url_regions
+                    .iter()
+                    .flat_map(|region| &region.urls)
+                    .all(
+                        |(_, _, target)| transport == crate::client::Transport::Local
+                            || target == url
+                    )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_context_menu_rejects_local_path_actions() {
+        let (mut chat, _rx) = test_chat_with_transport(crate::client::Transport::Wss);
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.execute_context_menu_request(ChatContextMenuRequest::AddPathToChat(
+            "/tmp/document.md".to_string(),
+        ))
+        .await;
+        let ChatPhase::Active(active) = &chat.phase else {
+            panic!("active");
+        };
+        assert!(active.input_bar.input().is_empty());
+        assert_eq!(
+            open_link_target("/tmp/document.md", false, "sess-1", &chat.path_open_tx).await,
+            None
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), chat.path_open_rx.recv())
+                .await
+                .is_err(),
+            "a remote pane must not touch the local path at all"
+        );
+    }
+
+    /// A path click returns at once; the filesystem checks and any failure
+    /// notice finish in the background and land on the session that asked.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn path_open_failures_arrive_off_the_event_loop() {
+        let (mut chat, _rx) = test_chat_with_transport(crate::client::Transport::Local);
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        let missing = "/definitely/not/a/real/zc-path-open";
+        assert_eq!(
+            open_link_target(missing, true, "sess-1", &chat.path_open_tx).await,
+            None,
+            "the click handler does not wait for the filesystem"
+        );
+        chat.execute_context_menu_request(ChatContextMenuRequest::RevealPath(missing.to_string()))
+            .await;
+        for _ in 0..2 {
+            let result = tokio::time::timeout(Duration::from_secs(5), chat.path_open_rx.recv())
+                .await
+                .expect("the background check reports back")
+                .expect("channel open");
+            assert_eq!(result.session_id, "sess-1");
+            let ChatPhase::Active(state) = &mut chat.phase else {
+                panic!("active");
+            };
+            state.set_info_notice(result.notice);
+            let notice = state.info_message.as_ref().map(|n| n.text.clone());
+            assert!(notice.is_some_and(|text| !text.is_empty()));
+        }
+        // A notice for a session this pane no longer has is dropped.
+        chat.path_open_tx
+            .send(PathOpenNotice {
+                session_id: "gone".to_string(),
+                notice: "stale".to_string(),
+            })
+            .await
+            .unwrap();
+        chat.drain_path_open_notices();
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("active");
+        };
+        assert_ne!(
+            state.info_message.as_ref().map(|n| n.text.as_str()),
+            Some("stale")
+        );
+    }
+
+    /// A background path check finishing must not wipe the user's
+    /// selection: only link styling changed, not the text.
+    #[tokio::test]
+    async fn path_link_restyle_keeps_the_transcript_selection() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut chat, _rx) = test_chat_with_transport(crate::client::Transport::Local);
+        let mut active = state();
+        active.push_user_message(Some("Quokkaword stays selected".to_string()), Vec::new());
+        chat.phase = ChatPhase::Active(Box::new(active));
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, chat: &mut Chat| {
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    chat.draw(frame, area);
+                })
+                .unwrap();
+        };
+        draw(&mut terminal, &mut chat);
+        let buffer = terminal.backend().buffer().clone();
+        let body = {
+            let ChatPhase::Active(state) = &chat.phase else {
+                panic!("active");
+            };
+            state.transcript_snapshot.as_ref().expect("captured").area
+        };
+        // The header also shows the first message; pick the transcript copy.
+        let (col, row) = (body.y..body.bottom())
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                x + 5 <= buffer.area.width
+                    && (0..5)
+                        .map(|i| buffer[(x + i, y)].symbol())
+                        .collect::<String>()
+                        == "Quokk"
+            })
+            .expect("the message is drawn");
+        {
+            let ChatPhase::Active(state) = &mut chat.phase else {
+                panic!("active");
+            };
+            assert!(state.select_transcript_word(col, row));
+        }
+
+        crate::path_open::increment_path_links_generation();
+        chat.refresh_resolved_path_links();
+        {
+            let ChatPhase::Active(state) = &chat.phase else {
+                panic!("active");
+            };
+            assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Restyle);
+        }
+        draw(&mut terminal, &mut chat);
+        {
+            let ChatPhase::Active(state) = &mut chat.phase else {
+                panic!("active");
+            };
+            assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Clean);
+            assert!(
+                state.transcript_selection.is_some(),
+                "a link restyle keeps the selection"
+            );
+            // Control: a real content invalidation still clears it.
+            state.mark_dirty_full();
+        }
+        draw(&mut terminal, &mut chat);
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("active");
+        };
+        assert!(state.transcript_selection.is_none());
+    }
+
+    #[test]
+    fn missing_paths_stay_plain_text() {
+        let lines = vec![Line::from(
+            "See /definitely/not/a/real/zc-path and and/or prose.",
+        )];
+        assert!(url_line_regions_for_lines(&lines, 80).is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_path_to_chat_appends_a_code_span() {
+        let mut chat = active_chat();
+        chat.execute_context_menu_request(ChatContextMenuRequest::AddPathToChat(
+            "/Volumes/Work SSD/a.png".to_string(),
+        ))
+        .await;
+        let ChatPhase::Active(ref state) = chat.phase else {
+            panic!("active");
+        };
+        assert_eq!(state.input_bar.input(), "`/Volumes/Work SSD/a.png`");
+
+        let mut chat = active_chat();
+        chat.execute_context_menu_request(ChatContextMenuRequest::AddPathToChat(
+            "/tmp/a`b.txt".to_string(),
+        ))
+        .await;
+        let ChatPhase::Active(ref state) = chat.phase else {
+            panic!("active");
+        };
+        assert_eq!(state.input_bar.input(), "``/tmp/a`b.txt``");
     }
 
     #[test]
@@ -20963,6 +21681,262 @@ mod tests {
     }
 
     #[test]
+    fn steering_is_offered_only_for_a_plain_message_into_a_running_turn() {
+        let mut s = state();
+        assert!(
+            !s.can_steer_running_turn("hi", &[]),
+            "idle: an ordinary prompt, not a steer"
+        );
+        s.push_user_message(Some("first".into()), Vec::new());
+        assert!(s.can_steer_running_turn("follow-up", &[]));
+        assert!(!s.can_steer_running_turn("   ", &[]), "blank text");
+        let attachment = PendingAttachment {
+            path: std::path::PathBuf::from("/nonexistent/a.txt"),
+            mime_type: "text/plain".to_string(),
+            filename: "a.txt".to_string(),
+            size_bytes: 1,
+            source: crate::attachment::AttachmentSource::File,
+        };
+        assert!(
+            !s.can_steer_running_turn("with file", std::slice::from_ref(&attachment)),
+            "session/steer carries no attachments"
+        );
+        s.enqueue_message("queued earlier".into(), Vec::new())
+            .unwrap();
+        assert!(
+            !s.can_steer_running_turn("later", &[]),
+            "steering past a queued message would reorder what the user sent"
+        );
+        s.message_queue.clear();
+        s.enter_cancelling();
+        assert!(
+            !s.can_steer_running_turn("too late", &[]),
+            "a cancelling turn will not read it"
+        );
+    }
+
+    #[test]
+    fn a_steered_message_joins_the_running_turn_without_starting_one() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        let generation = s.turn_generation;
+        s.apply_update(SessionUpdate::AgentMessageChunk {
+            session_id: "sess-1".to_string(),
+            text: "partial answer".to_string(),
+            presentation_only: false,
+        });
+        let count_before = s.message_count;
+
+        s.push_steered_user_message("actually, also do X".into());
+
+        assert!(s.turn_in_flight, "the steered turn is still running");
+        assert_eq!(
+            s.turn_generation, generation,
+            "a steer must not start a new client turn generation"
+        );
+        assert_eq!(s.message_count, count_before + 1);
+        let tail: Vec<String> = s
+            .entries
+            .iter()
+            .rev()
+            .take(2)
+            .map(|entry| match entry {
+                ChatEntry::AgentMessage(text) => format!("agent:{text}"),
+                ChatEntry::UserMessage { text, .. } => {
+                    format!("user:{}", text.as_deref().unwrap_or(""))
+                }
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                "user:actually, also do X".to_string(),
+                "agent:partial answer".to_string(),
+            ],
+            "text streamed before the steer is committed above it"
+        );
+        assert!(s.streaming_text.is_empty());
+
+        // The turn's own completion still settles it.
+        s.apply_update(turn_complete("sess-1", TurnEndOutcome::Completed, "done"));
+        assert!(!s.turn_in_flight);
+    }
+
+    #[test]
+    fn an_accepted_steer_then_cancelled_turn_shows_delivery_notice() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.push_steered_user_message("also X".into());
+
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Cancelled,
+            "[interrupted by user]",
+        ));
+
+        assert!(!s.turn_in_flight);
+        assert!(!s.turn_took_accepted_steer);
+        assert_eq!(
+            s.info_message.as_ref().map(|notice| notice.text.as_str()),
+            Some(crate::i18n::t("zc-steer-ended-early").as_str()),
+        );
+        assert_eq!(s.queue_len(), 0, "uncertain delivery must not resend");
+    }
+
+    #[test]
+    fn an_accepted_steer_then_failed_turn_shows_delivery_notice() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.push_steered_user_message("also X".into());
+
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Failed,
+            "Provider request failed",
+        ));
+
+        assert!(!s.turn_in_flight);
+        assert!(!s.turn_took_accepted_steer);
+        assert!(s.last_error.is_some());
+        assert_eq!(
+            s.info_message.as_ref().map(|notice| notice.text.as_str()),
+            Some(crate::i18n::t("zc-steer-ended-early").as_str()),
+        );
+    }
+
+    #[test]
+    fn an_accepted_steer_then_completed_turn_has_no_delivery_notice() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.push_steered_user_message("also X".into());
+
+        s.apply_update(turn_complete("sess-1", TurnEndOutcome::Completed, "done"));
+
+        assert!(!s.turn_in_flight);
+        assert!(!s.turn_took_accepted_steer);
+        assert!(s.info_message.is_none());
+    }
+
+    #[test]
+    fn a_turn_after_cancelled_steering_starts_without_delivery_uncertainty() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.push_steered_user_message("also X".into());
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Cancelled,
+            "[interrupted by user]",
+        ));
+        assert!(s.info_message.is_some());
+
+        // Submit clears the previous notice before dispatching a fresh turn.
+        s.clear_info_notice();
+        s.push_user_message(Some("next".into()), Vec::new());
+        assert!(!s.turn_took_accepted_steer);
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Cancelled,
+            "[interrupted by user]",
+        ));
+        assert!(s.info_message.is_none(), "no steer belongs to this turn");
+    }
+
+    #[test]
+    fn a_steer_on_the_last_output_does_not_repeat_the_answer_at_completion() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.apply_update(SessionUpdate::AgentMessageChunk {
+            session_id: "sess-1".to_string(),
+            text: "the answer".to_string(),
+            presentation_only: false,
+        });
+        s.push_steered_user_message("also X".into());
+        // No further chunk: the turn ends with its final text.
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Completed,
+            "the answer",
+        ));
+        let answers = s
+            .entries
+            .iter()
+            .filter(
+                |entry| matches!(entry, ChatEntry::AgentMessage(text) if &**text == "the answer"),
+            )
+            .count();
+        assert_eq!(answers, 1, "streamed text must not be appended again");
+    }
+
+    #[test]
+    fn a_steer_timeout_is_not_treated_as_a_refusal() {
+        let timeout = anyhow::Error::new(crate::client::DaemonRpcTimeout {
+            method: "session/steer".to_string(),
+            timeout: std::time::Duration::from_secs(5),
+        });
+        assert_eq!(
+            SteerOutcome::from_reply(Err(timeout), false),
+            SteerOutcome::Unknown
+        );
+        let refusal = anyhow::Error::new(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::METHOD_NOT_FOUND,
+            message: "Unknown method".to_string(),
+            data: None,
+        });
+        assert_eq!(
+            SteerOutcome::from_reply(Err(refusal), false),
+            SteerOutcome::Refused
+        );
+    }
+
+    #[test]
+    fn a_steer_lost_to_a_dropped_connection_is_not_treated_as_a_refusal() {
+        // What `fail_pending` hands a request that was in flight when the
+        // transport closed, wrapped the way `RpcClient::call` wraps it.
+        let closed = || {
+            let error = crate::jsonrpc::JsonRpcError {
+                code: crate::jsonrpc::error_codes::INTERNAL_ERROR,
+                message: "Connection closed: eof".to_string(),
+                data: None,
+            };
+            let message = format!("RPC session/steer: {} ({})", error.message, error.code);
+            anyhow::Error::new(error).context(message)
+        };
+        assert_eq!(
+            SteerOutcome::from_reply(Err(closed()), true),
+            SteerOutcome::Unknown
+        );
+        // Even if the state already flipped back, the synthesized code alone
+        // keeps it unknown.
+        assert_eq!(
+            SteerOutcome::from_reply(Err(closed()), false),
+            SteerOutcome::Unknown
+        );
+        // A real daemon refusal that arrives as the link drops is still not
+        // safe to queue: the connection loss wins.
+        let busy = anyhow::Error::new(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::METHOD_NOT_FOUND,
+            message: "Unknown method".to_string(),
+            data: None,
+        });
+        assert_eq!(
+            SteerOutcome::from_reply(Err(busy), true),
+            SteerOutcome::Unknown
+        );
+        // A daemon refusal wrapped by `RpcClient::call` still reads as one.
+        let wrapped = anyhow::Error::new(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::METHOD_NOT_FOUND,
+            message: "Unknown method".to_string(),
+            data: None,
+        })
+        .context("RPC session/steer: Unknown method (-32601)");
+        assert_eq!(
+            SteerOutcome::from_reply(Err(wrapped), false),
+            SteerOutcome::Refused
+        );
+    }
+
+    #[test]
     fn last_error_follows_turn_completion_outcomes() {
         let mut s = state();
         s.turn_in_flight = true;
@@ -21135,6 +22109,7 @@ mod tests {
             ResyncNotice::Idle,
             None,
             None,
+            false,
         );
         assert_eq!(failed.last_error, Some(SessionError::TurnFailed));
         assert_eq!(failed.sidebar_status(), SidebarStatus::Errored);
@@ -21147,6 +22122,7 @@ mod tests {
             ResyncNotice::Idle,
             None,
             None,
+            false,
         );
         assert_eq!(unreconciled.last_error, None);
         assert_eq!(unreconciled.sidebar_status(), SidebarStatus::Ready);
@@ -22370,6 +23346,7 @@ mod tests {
             ResyncNotice::Idle,
             None,
             None,
+            false,
         );
         chat.phase = ChatPhase::Active(Box::new(state));
         for (id, ordinary, goal) in [
@@ -22457,6 +23434,7 @@ mod tests {
                 ResyncNotice::Idle,
                 None,
                 None,
+                false,
             );
             let texts: Vec<_> = state
                 .entries
@@ -22674,6 +23652,108 @@ mod tests {
             writer_rx.try_recv().is_err(),
             "a session-lost turn must not dispatch a new prompt before re-attaching"
         );
+    }
+
+    /// A kept-running turn that took an accepted steer and then ends early:
+    /// the steer delivery warning its terminal frame raised must survive the
+    /// terminal reload, which otherwise clears the info bar.
+    #[tokio::test]
+    async fn lag_reattach_keeps_steer_warning_across_terminal_reload() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut running = state_for("sess-1", "myagent");
+        running.push_user_message(Some("kept running".to_string()), Vec::new());
+        running.push_steered_user_message("also X".into());
+        chat.phase = ChatPhase::Active(Box::new(running));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        for _ in 0..65 {
+            chat.rpc
+                .push_notification_for_test("session/update", serde_json::Value::Null);
+        }
+        chat.drain_notifications();
+        for _ in 0..2 {
+            let frame = next_rpc_request(&mut writer_rx, "resync reloads the session").await;
+            match frame.get("method").and_then(serde_json::Value::as_str) {
+                Some(method::SESSION_STATE) => respond_ok(
+                    &outbound,
+                    &frame,
+                    serde_json::json!({ "session_id": "sess-1", "state": "running", "turn_id": "9" }),
+                ),
+                Some(method::SESSION_MESSAGES) => respond_ok(
+                    &outbound,
+                    &frame,
+                    serde_json::json!({
+                        "messages": [{ "role": "user", "content": "kept running" }],
+                        "total": 1
+                    }),
+                ),
+                other => panic!("unexpected resync frame: {other:?}"),
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first resync should finish");
+        chat.tick_transport_events();
+
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "turn_complete",
+                "session_id": "sess-1",
+                "outcome": "cancelled",
+                "content": "[interrupted by user]",
+                "client_turn_generation": 1,
+            }),
+        );
+        chat.tick_transport_events();
+
+        let idle = next_rpc_request(&mut writer_rx, "terminal frame triggers reload").await;
+        assert_eq!(idle["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &idle,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let reconciled =
+            next_rpc_request(&mut writer_rx, "terminal reload fetches the transcript").await;
+        assert_eq!(reconciled["method"], method::SESSION_MESSAGES);
+        respond_ok(
+            &outbound,
+            &reconciled,
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": "kept running" }]
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload should finish");
+        chat.tick_transport_events();
+
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("session remains active after the terminal reload");
+        };
+        assert!(state.lag_reattach.is_none());
+        assert!(!state.turn_in_flight);
+        assert_eq!(
+            state
+                .info_message
+                .as_ref()
+                .map(|notice| notice.text.as_str()),
+            Some(crate::i18n::t("zc-steer-ended-early").as_str()),
+            "the steer warning must outlive the terminal reload"
+        );
+        assert_eq!(state.queue_len(), 0, "uncertain delivery must not resend");
     }
 
     /// A kept-running turn that completes cleanly: the intercepted terminal
@@ -39349,6 +40429,151 @@ mod tests {
         }
     }
 
+    /// Enter while a turn runs sends `session/steer`. Accepted: the message
+    /// is in the transcript and nothing is queued. Refused (no active turn on
+    /// the daemon, or a daemon without the method): it lands in the queue as
+    /// before, so nothing typed is lost.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_during_a_running_turn_steers_and_falls_back_to_the_queue() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+
+        for (reply, expect_steered) in [
+            (
+                Some(serde_json::json!({"session_id": "sess-1", "accepted": true})),
+                true,
+            ),
+            (None, false),
+        ] {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+            let mut chat = Chat::new(client, PaneKind::Acp);
+            let mut active = state();
+            active.push_user_message(Some("first".into()), Vec::new());
+            active.input_bar.insert_text("also do X");
+            chat.phase = ChatPhase::Active(Box::new(active));
+            let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+                crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                },
+            )
+            .unwrap();
+
+            let responder = {
+                let rpc = rpc.clone();
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    // Bounded: if Submit never sends (steering not attempted),
+                    // fail here instead of hanging the whole test binary.
+                    let line = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                        .await
+                        .expect("Enter during a running turn must send session/steer")
+                        .expect("submit must send a request");
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(req["method"], "session/steer");
+                    assert_eq!(req["params"]["content"], "also do X");
+                    let id = req["id"].as_str().unwrap().to_string();
+                    match reply {
+                        Some(result) => rpc.dispatch_response(&id, Some(result), None),
+                        None => rpc.dispatch_response(
+                            &id,
+                            None,
+                            Some(crate::jsonrpc::JsonRpcError {
+                                code: -32001,
+                                message: "No active turn for this session".to_string(),
+                                data: None,
+                            }),
+                        ),
+                    }
+                    rx
+                })
+            };
+            chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                .await;
+            let mut rx = tokio::time::timeout(std::time::Duration::from_secs(5), responder)
+                .await
+                .expect("responder must finish")
+                .expect(
+                    "responder must not panic: Enter during a running turn must send session/steer",
+                );
+
+            let state = active_state(&mut chat);
+            let last_user = state.entries.iter().rev().find_map(|entry| match entry {
+                ChatEntry::UserMessage { text, .. } => text.as_deref().map(str::to_owned),
+                _ => None,
+            });
+            if expect_steered {
+                assert_eq!(last_user.as_deref(), Some("also do X"));
+                assert_eq!(state.queue_len(), 0, "a steered message is not queued");
+            } else {
+                assert_eq!(
+                    last_user.as_deref(),
+                    Some("first"),
+                    "a refused steer must not appear as sent"
+                );
+                assert_eq!(
+                    state.queue_len(),
+                    1,
+                    "a refused steer falls back to the queue"
+                );
+            }
+            assert!(state.turn_in_flight);
+            assert!(
+                rx.try_recv().is_err(),
+                "no session/prompt while the turn is still running"
+            );
+        }
+    }
+
+    /// A steer that times out may still have reached the turn, so it is not
+    /// queued (that could send it twice); the text goes back to the input.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_steer_returns_the_text_to_the_input_instead_of_queueing() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.push_user_message(Some("first".into()), Vec::new());
+        active.input_bar.insert_text("also do X");
+        chat.phase = ChatPhase::Active(Box::new(active));
+        let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+            crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+            },
+        )
+        .unwrap();
+
+        // Never answers: the client's request timeout decides.
+        chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await;
+        let line = rx.try_recv().expect("Enter must send session/steer");
+        assert!(line.contains("session/steer"));
+
+        let state = active_state(&mut chat);
+        assert_eq!(
+            state.queue_len(),
+            0,
+            "an unconfirmed steer must not be queued"
+        );
+        assert_eq!(state.input_bar.input(), "also do X");
+        assert!(rx.try_recv().is_err(), "no session/prompt either");
+    }
+
     #[test]
     fn connected_composer_copy_feedback_reaches_chat_and_code_info_bar() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -39907,6 +41132,55 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "the pane must not answer requests behind the app router"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_resolved_path_links_marks_parked_sessions_for_restyle() {
+        use crate::chat::transcript_layout::LinesDirty;
+
+        let (mut chat, _rx) = test_chat();
+
+        // Set up active session
+        let mut active_state = state();
+        active_state.session_id = "active-session".to_string();
+        active_state.transcript_layout.fixture_mut().dirty = LinesDirty::Clean;
+
+        // Set up parked session in background
+        let mut parked_state = state();
+        parked_state.session_id = "parked-session".to_string();
+        parked_state.transcript_layout.fixture_mut().dirty = LinesDirty::Clean;
+
+        chat.phase = ChatPhase::Active(Box::new(active_state));
+        chat.background.push(parked_state);
+
+        // Record initial generation
+        let initial_gen = crate::path_open::path_links_generation();
+        chat.path_links_generation = initial_gen;
+
+        // Simulate a path check completing (increments generation)
+        crate::path_open::increment_path_links_generation();
+
+        // Refresh should mark both active and parked sessions
+        chat.refresh_resolved_path_links();
+
+        // Verify active session was marked
+        if let ChatPhase::Active(state) = &chat.phase {
+            assert_ne!(
+                state.transcript_layout.view().dirty,
+                LinesDirty::Clean,
+                "active session must be marked for restyle after path check"
+            );
+        } else {
+            panic!("expected Active phase");
+        }
+
+        // Verify parked session was also marked
+        assert_eq!(chat.background.len(), 1, "parked session must still exist");
+        assert_ne!(
+            chat.background[0].transcript_layout.view().dirty,
+            LinesDirty::Clean,
+            "parked session must be marked for restyle so switching back shows clickable paths"
         );
     }
 }
