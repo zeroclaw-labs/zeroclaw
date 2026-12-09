@@ -389,7 +389,7 @@ fn scoped_validate(
 /// Map a config-commit admission/allocate failure (generation closing,
 /// exhausted revision space) to the HTTP error surface. Refused before
 /// any disk state changed, so the message says exactly that.
-fn config_commit_admission_error(
+pub(crate) fn config_commit_admission_error(
     error: zeroclaw_runtime::live_config_authority::ConfigCommitError,
 ) -> ConfigApiError {
     ConfigApiError::new(
@@ -1000,6 +1000,349 @@ pub(crate) async fn try_compute_drift(
 }
 
 // ── Handlers ────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct PluginTlsCredential {
+    instance: String,
+    property: String,
+    configured: bool,
+    profiles: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+type PluginTlsSlots = std::collections::HashMap<(String, String), serde_json::Value>;
+
+#[cfg_attr(not(feature = "plugins-wasm"), allow(clippy::unused_async))]
+async fn admitted_plugin_tls_slots(
+    config: &zeroclaw_config::schema::Config,
+    only_instance: Option<&str>,
+) -> Option<PluginTlsSlots> {
+    #[cfg(not(feature = "plugins-wasm"))]
+    {
+        let _ = (config, only_instance);
+        Some(PluginTlsSlots::new())
+    }
+    #[cfg(feature = "plugins-wasm")]
+    {
+        use zeroclaw_plugins::{host::PluginHost, instance::PluginInstanceId};
+
+        static DISCOVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(2), DISCOVERY.acquire())
+            .await
+            .ok()?
+            .ok()?;
+        let directory = config.plugins.resolved_plugins_dir();
+        let mode = PluginHost::resolve_signature_mode(&config.plugins.security.signature_mode);
+        let keys = config.plugins.security.trusted_publisher_keys.clone();
+        let instances: Vec<_> = config
+            .plugins
+            .entries
+            .iter()
+            .filter(|entry| {
+                !entry.tls_profiles.is_empty() && only_instance.is_none_or(|key| key == entry.name)
+            })
+            .filter_map(|entry| {
+                Some((
+                    entry.name.clone(),
+                    PluginInstanceId::from_config_entry_key(&entry.name)?,
+                ))
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if instances.is_empty() || !directory.try_exists().ok()? {
+                return Some(PluginTlsSlots::new());
+            }
+            let packages = instances.iter().map(|(_, id)| id.package()).collect();
+            let host = PluginHost::from_selected_plugins(&directory, mode, keys, &packages).ok()?;
+            let mut slots = PluginTlsSlots::new();
+            for (key, id) in instances {
+                let Some(manifest) = host.manifest(id.package()) else {
+                    continue;
+                };
+                if !matches!(
+                    id.capability(),
+                    zeroclaw_plugins::PluginCapability::Tool
+                        | zeroclaw_plugins::PluginCapability::Channel
+                ) || !manifest.capabilities.contains(&id.capability())
+                {
+                    continue;
+                }
+                if let Some(properties) = manifest
+                    .config_schema
+                    .as_ref()
+                    .and_then(|schema| schema.get("properties"))
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (name, schema) in properties {
+                        if schema.get("x-secret").and_then(serde_json::Value::as_bool) == Some(true)
+                        {
+                            slots.insert(
+                                (key.clone(), name.clone()),
+                                manifest.config_schema.clone()?,
+                            );
+                        }
+                    }
+                }
+            }
+            Some(slots)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+fn plugin_tls_credentials(
+    config: &zeroclaw_config::schema::Config,
+    slots: &PluginTlsSlots,
+) -> Vec<PluginTlsCredential> {
+    let mut credentials = std::collections::BTreeMap::new();
+    for entry in &config.plugins.entries {
+        for profile in &entry.tls_profiles {
+            for property in [
+                &profile.custom_ca_secret,
+                &profile.client_certificate_secret,
+                &profile.client_private_key_secret,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !slots.contains_key(&(entry.name.clone(), property.clone())) {
+                    continue;
+                }
+                let credential = credentials
+                    .entry((&entry.name, property))
+                    .or_insert_with(|| PluginTlsCredential {
+                        instance: entry.name.clone(),
+                        property: property.clone(),
+                        configured: entry
+                            .config
+                            .get(property)
+                            .is_some_and(|value| !value.is_empty()),
+                        profiles: Default::default(),
+                    });
+                credential
+                    .profiles
+                    .insert(profile.name.clone(), profile.hosts.clone());
+            }
+        }
+    }
+    credentials.into_values().collect()
+}
+
+fn credential_no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub async fn list_plugin_tls_credentials(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+) -> Response {
+    let response = async {
+        let Ok(guard) = state.begin_config_commit().await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard) {
+            return denied.into_response();
+        }
+        let config = guard.current_config();
+        let revision = guard.published_revision();
+        drop(guard);
+        let Some(slots) = admitted_plugin_tls_slots(&config, None).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(guard) = state.begin_config_commit().await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if guard.published_revision() != revision {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard) {
+            return denied.into_response();
+        }
+        Json(serde_json::json!({
+            "encryption_enabled": config.secrets.encrypt,
+            "credentials": plugin_tls_credentials(&config, &slots)
+        }))
+        .into_response()
+    }
+    .await;
+    credential_no_store(response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginTlsCredentialMutation {
+    instance: String,
+    property: String,
+    operation: PluginTlsCredentialOperation,
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PluginTlsCredentialOperation {
+    Create,
+    Replace,
+    Delete,
+}
+
+pub async fn mutate_plugin_tls_credential(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    body: axum::body::Bytes,
+) -> Response {
+    let response = mutate_plugin_tls_credential_inner(&state, &principal, &body).await;
+    credential_no_store(response)
+}
+
+async fn mutate_plugin_tls_credential_inner(
+    state: &AppState,
+    principal: &RequestPrincipal,
+    body: &[u8],
+) -> Response {
+    let Ok(guard) = state.begin_config_commit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(denied) = crate::principal_gate::require_config_operator(principal, &guard) {
+        return denied.into_response();
+    }
+    let Ok(mutation) = serde_json::from_slice::<PluginTlsCredentialMutation>(body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut config = guard.current_config();
+    if !config.secrets.encrypt {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    let revision = guard.published_revision();
+    drop(guard);
+    let Some(slots) = admitted_plugin_tls_slots(&config, Some(&mutation.instance)).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(guard) = state.begin_config_commit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(denied) = crate::principal_gate::require_config_operator(principal, &guard) {
+        return denied.into_response();
+    }
+    if guard.published_revision() != revision {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let Some(_schema) = slots.get(&(mutation.instance.clone(), mutation.property.clone())) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(entry) = config
+        .plugins
+        .entries
+        .iter_mut()
+        .find(|entry| entry.name == mutation.instance)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let bound = entry.tls_profiles.iter().any(|profile| {
+        [
+            profile.custom_ca_secret.as_deref(),
+            profile.client_certificate_secret.as_deref(),
+            profile.client_private_key_secret.as_deref(),
+        ]
+        .contains(&Some(mutation.property.as_str()))
+    });
+    if !bound {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let present = entry
+        .config
+        .get(&mutation.property)
+        .is_some_and(|value| !value.is_empty());
+    let (operation, value, configured, verb) = match (mutation.operation, mutation.value) {
+        (PluginTlsCredentialOperation::Create, Some(value)) if !present => {
+            ("create", Some(value), true, Verb::Create)
+        }
+        (PluginTlsCredentialOperation::Replace, Some(value)) if present => {
+            ("replace", Some(value), true, Verb::Update)
+        }
+        (PluginTlsCredentialOperation::Delete, None) if present => {
+            ("delete", None, false, Verb::Delete)
+        }
+        (PluginTlsCredentialOperation::Delete, Some(_))
+        | (PluginTlsCredentialOperation::Create | PluginTlsCredentialOperation::Replace, None) => {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        _ => return StatusCode::CONFLICT.into_response(),
+    };
+    // A single dirty leaf preserves neighboring values and their references.
+    if mutation.instance.contains('.') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = format!(
+        "plugins.entries.{}.config.{}",
+        mutation.instance, mutation.property
+    );
+    if let Some(value) = value {
+        if value.trim().is_empty()
+            || value.len() > 32 * 1024
+            || reject_masked_secret_value("", true, &value).is_err()
+            || zeroclaw_config::secrets::SecretStore::is_encrypted(&value)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        #[cfg(feature = "plugins-wasm")]
+        if !zeroclaw_plugins::config::validate_secret_property(_schema, &mutation.property, &value)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        entry.config.insert(mutation.property.clone(), value);
+    } else {
+        entry.config.remove(&mutation.property);
+    }
+    // Keep key provisioning out of the credential editor. Recreating a missing
+    // key here would orphan ciphertext already stored under the old key.
+    let Some(config_dir) = config.config_path.parent() else {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    };
+    if !tokio::fs::metadata(config_dir.join(".secret_key"))
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    if config.validate().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    config.mark_dirty(&path);
+    let authorization = match authorize_config_write(
+        principal,
+        ConfigWriteSet::default().with(path, verb),
+        &guard,
+    ) {
+        Ok(authorization) => authorization,
+        Err(denied) => return denied.into_response(),
+    };
+    let saved = persist_and_swap(state, authorization, config, guard)
+        .await
+        .is_ok();
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+            serde_json::json!({
+                "actor": crate::principal_gate::request_principal_id(principal),
+                "consumer": mutation.instance,
+                "credential": mutation.property,
+                "operation": operation,
+                "saved": saved
+            })
+        ),
+        "Plugin TLS credential mutation"
+    );
+    if saved {
+        Json(serde_json::json!({ "configured": configured })).into_response()
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
+}
 
 pub async fn handle_prop_get(
     State(state): State<AppState>,
@@ -4694,6 +5037,10 @@ mod tests {
                 .is_some_and(|message| message.contains("strict validation")),
             "the refusal must come from strict validation, not parse or hydration: {body}"
         );
+        assert!(
+            body["message"].as_str().unwrap().contains("input_per_mtok"),
+            "{body}"
+        );
         // The original file is untouched — no replacement happened.
         assert_eq!(
             std::fs::read(&config_path).unwrap(),
@@ -4768,7 +5115,11 @@ mod tests {
     async fn patch_enabling_an_opt_in_tool_follows_whether_the_build_carries_it() {
         use zeroclaw_config::opt_in_tools::OptInTool;
         let tmp = tempfile::tempdir().unwrap();
-        let config = temp_config(&tmp);
+        let mut config = temp_config(&tmp);
+        // `[web_search]` defaults to enabled and reports its own
+        // tool_compiled_out line in lean builds; this test counts the
+        // microsoft365 warning only.
+        config.web_search.enabled = false;
         config.save().await.unwrap();
         let state = test_state(config);
         let (status, json) = response_json(
@@ -4805,6 +5156,133 @@ mod tests {
                 .collect();
             assert_eq!(compiled_out.len(), 1, "{json}");
             assert_eq!(compiled_out[0]["path"], "microsoft365.enabled");
+        }
+    }
+
+    /// A string that `str::parse` reads as infinity or NaN is refused for a
+    /// float field with the field named, the whole patch is refused (an
+    /// earlier op in it is not applied), and the stored values are unchanged
+    /// in memory and on disk. A finite string still stores. Covers a plain
+    /// float (`memory.vector_weight`) and an optional one
+    /// (`runtime.docker.cpu_limit`).
+    #[tokio::test]
+    async fn patch_refuses_non_finite_float_text_and_keeps_the_stored_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        let (vector_weight, keyword_weight, cpu_limit) = (
+            config.memory.vector_weight,
+            config.memory.keyword_weight,
+            config.runtime.docker.cpu_limit,
+        );
+        let state = test_state(config);
+        let patch = |ops: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                response_json(
+                    handle_patch(State(state), None, HeaderMap::new(), axum::Json(ops)).await,
+                )
+                .await
+            }
+        };
+
+        for text in [
+            "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
+        ] {
+            for (pointer, prop) in [
+                ("/memory/vector_weight", "memory.vector_weight"),
+                ("/runtime/docker/cpu_limit", "runtime.docker.cpu_limit"),
+            ] {
+                let (status, json) = patch(serde_json::json!([
+                    {"op": "replace", "path": "/memory/keyword_weight", "value": 0.5},
+                    {"op": "replace", "path": pointer, "value": text}
+                ]))
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{text} {prop}: {json}");
+                assert_eq!(json["code"], "value_type_mismatch", "{text} {prop}: {json}");
+                assert_eq!(json["path"], prop, "{text}: {json}");
+                assert_eq!(json["op_index"], 1, "{text} {prop}: {json}");
+                {
+                    let live = state.config.read();
+                    assert_eq!(
+                        live.memory.vector_weight.to_bits(),
+                        vector_weight.to_bits(),
+                        "{text} {prop}"
+                    );
+                    assert_eq!(
+                        live.memory.keyword_weight.to_bits(),
+                        keyword_weight.to_bits(),
+                        "{text} {prop}"
+                    );
+                    assert_eq!(live.runtime.docker.cpu_limit, cpu_limit, "{text} {prop}");
+                }
+                assert_eq!(
+                    std::fs::read_to_string(&config_path).unwrap(),
+                    saved,
+                    "{text} {prop}"
+                );
+            }
+        }
+
+        let (status, json) = patch(serde_json::json!([
+            {"op": "replace", "path": "/memory/vector_weight", "value": "0.6"},
+            {"op": "replace", "path": "/runtime/docker/cpu_limit", "value": "2.5"}
+        ]))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(state.config.read().memory.vector_weight, 0.6);
+        assert_eq!(state.config.read().runtime.docker.cpu_limit, Some(2.5));
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(written.contains("vector_weight = 0.6"), "{written}");
+        assert!(written.contains("cpu_limit = 2.5"), "{written}");
+    }
+
+    /// `energy_threshold` is an `f32`. `1e39` is finite as an `f64`, so it
+    /// passes coercion, but the field would store infinity. As a JSON string
+    /// or a JSON number it is refused with the same code as other text that
+    /// is not a usable number, and the stored value is kept.
+    #[tokio::test]
+    async fn patch_refuses_a_value_too_large_for_an_f32_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.voice_wake.insert(
+            "test".to_string(),
+            zeroclaw_config::schema::VoiceWakeConfig::default(),
+        );
+        config.save().await.unwrap();
+        let before = config.channels.voice_wake["test"].energy_threshold;
+        let state = test_state(config);
+
+        for value in [serde_json::json!("1e39"), serde_json::json!(1e39)] {
+            let (status, json) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    axum::Json(serde_json::json!([{
+                        "op": "replace",
+                        "path": "/channels/voice_wake/test/energy_threshold",
+                        "value": value
+                    }])),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}: {json}");
+            assert_eq!(json["code"], "value_type_mismatch", "{value}: {json}");
+            assert_eq!(
+                json["path"], "channels.voice_wake.test.energy_threshold",
+                "{value}: {json}"
+            );
+            assert_eq!(
+                state.config.read().channels.voice_wake["test"]
+                    .energy_threshold
+                    .to_bits(),
+                before.to_bits(),
+                "{value}"
+            );
         }
     }
 
@@ -5867,6 +6345,80 @@ mod tests {
         // is_secret marker must be present so the dashboard can render it as locked.
         assert_eq!(obj.get("is_secret"), Some(&serde_json::Value::Bool(true)));
         assert_eq!(obj.get("populated"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn openrouter_balance_settings_are_editable_without_reading_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.providers.models.openrouter.insert(
+            "primary".into(),
+            zeroclaw_config::schema::OpenRouterModelProviderConfig {
+                management_api_key: Some("test-management-credential".into()),
+                ..Default::default()
+            },
+        );
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_list(
+                State(state.clone()),
+                Query(ListQuery {
+                    prefix: Some("providers.models.openrouter.primary".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = json["entries"].as_array().unwrap();
+        let key = entries
+            .iter()
+            .find(|e| e["path"] == "providers.models.openrouter.primary.management_api_key")
+            .unwrap();
+        assert_eq!(key["is_secret"], true);
+        assert_eq!(key["populated"], true);
+        assert_eq!(key["tab"], "Connection");
+        assert!(key.get("value").is_none());
+        assert!(!json.to_string().contains("test-management-credential"));
+        let toggle = entries
+            .iter()
+            .find(|e| e["path"] == "providers.models.openrouter.primary.credit_balance_enabled")
+            .unwrap();
+        assert_eq!(toggle["kind"], "bool");
+        assert_eq!(toggle["value"], "false");
+        assert_eq!(toggle["tab"], "Connection");
+
+        for enabled in [true, false] {
+            let (status, _) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    Json(serde_json::json!([{
+                        "op": "replace",
+                        "path": "providers.models.openrouter.primary.credit_balance_enabled",
+                        "value": enabled
+                    }])),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let saved = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let saved: toml::Value = toml::from_str(&saved).unwrap();
+            let provider = &saved["providers"]["models"]["openrouter"]["primary"];
+            assert_eq!(provider["credit_balance_enabled"].as_bool(), Some(enabled));
+            assert_ne!(
+                provider["management_api_key"].as_str(),
+                Some("test-management-credential")
+            );
+            assert_eq!(
+                state.config.read().providers.models.openrouter["primary"]
+                    .management_api_key
+                    .as_deref(),
+                Some("test-management-credential")
+            );
+        }
     }
 
     #[test]

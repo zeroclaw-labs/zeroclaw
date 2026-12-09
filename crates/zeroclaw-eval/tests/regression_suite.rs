@@ -73,6 +73,45 @@ async fn missing_argument_fixture_fails_when_the_dispatch_is_silently_repaired()
     );
 }
 
+#[tokio::test]
+async fn three_echo_fixture_requires_each_dispatched_argument_and_result_in_order() {
+    let path = regression_dir().join("multi_tool_chain.json");
+    let trace = LlmTrace::from_file(&path).expect("the committed fixture must load");
+    let mut record = run_case(&trace).await.expect("the fixture must replay");
+    let passes = |run: &RunRecord| {
+        evaluate_expects(&trace.expects, run)
+            .iter()
+            .all(|g| g.passed)
+    };
+    assert!(passes(&record));
+    let calls = record.tool_calls.clone();
+    assert_eq!(calls.len(), 3);
+    for (call, word) in calls.iter().zip(["first", "second", "third"]) {
+        assert_eq!(call.result, word);
+        let arguments: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(arguments, serde_json::json!({"message": word}));
+    }
+
+    // Retain the scripted final reply in every counterexample.
+    for index in 0..calls.len() {
+        record.tool_calls.clone_from(&calls);
+        record.tool_calls.remove(index);
+        assert!(!passes(&record), "missing dispatch {index}");
+        record.tool_calls.clone_from(&calls);
+        record.tool_calls[index].arguments = r#"{"message":"wrong"}"#.into();
+        assert!(!passes(&record), "wrong argument at dispatch {index}");
+        record.tool_calls.clone_from(&calls);
+        record.tool_calls[index].result = "wrong".into();
+        assert!(!passes(&record), "wrong result at dispatch {index}");
+    }
+    record.tool_calls = calls;
+    record.tool_calls.swap(0, 1);
+    assert!(!passes(&record), "swapped first and second dispatches");
+    record.tool_calls.swap(0, 1);
+    record.tool_calls.push(record.tool_calls[0].clone());
+    assert!(!passes(&record), "unexpected fourth dispatch");
+}
+
 /// Every gated case must be falsifiable by the absence of behavior.
 ///
 /// Fixture admission rejects a case that declares no assertion, but a case can

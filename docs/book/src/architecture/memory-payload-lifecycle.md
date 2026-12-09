@@ -96,8 +96,8 @@ after fallback. Existing storage, policy, retention,
 deduplication, conflict resolution, and typed-memory controls still apply.
 
 Providers that cannot enforce the allowance decline extraction before submitting
-generation requests. CLI adapters and directly constructed native Ollama or GLM
-providers use the history-only fallback and return a fixed-context error.
+generation requests. CLI adapters and the directly constructed native Ollama
+adapter use the history-only fallback and return a fixed-context error.
 Configured Ollama and GLM routes use Compatible and support bounded extraction.
 
 There is no persisted migration. Reverting the extraction change restores the

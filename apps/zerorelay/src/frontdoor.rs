@@ -576,7 +576,10 @@ fn http_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
     response
 }
 
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "tungstenite's accept_hdr_async callback must return its ErrorResponse by value"
+)]
 fn select_subprotocol(
     req: &tokio_tungstenite::tungstenite::handshake::server::Request,
     mut resp: tokio_tungstenite::tungstenite::handshake::server::Response,
