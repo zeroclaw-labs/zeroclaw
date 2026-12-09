@@ -23589,8 +23589,15 @@ pub fn peer_deny_marker(identity: &str) -> String {
     )
 }
 
-/// The `peer_groups` table as it is on disk right now, or `None` when the file
-/// does not exist yet and the in-memory copy is all there is.
+/// The `peer_groups` table the load reads from the file right now, or `None`
+/// when the file does not exist yet and the in-memory copy is all there is.
+///
+/// A V1 or V2 file has no `[peer_groups]` of the current shape: the load
+/// derives the groups from the channels' old allowlists through the migration
+/// chain, and the daemon leaves the file as it is. Such a file is read through
+/// that chain, as `save_dirty` reads it before editing it, so a writer that
+/// refreshes its groups from here gets the groups the load holds rather than
+/// none. A current file is read as written.
 ///
 /// Only the policy table is taken. Reloading the whole `Config` would pull the
 /// secret, env-override and 1Password snapshot state that `save` depends on
@@ -23613,9 +23620,29 @@ pub async fn persisted_peer_groups(
     let raw = tokio::fs::read_to_string(config_path)
         .await
         .with_context(|| format!("Failed to read {}", config_path.display()))?;
-    let doc: toml::Table = raw
-        .parse()
-        .with_context(|| format!("Failed to parse {}", config_path.display()))?;
+    let mut doc = toml::Value::Table(
+        raw.parse()
+            .with_context(|| format!("Failed to parse {}", config_path.display()))?,
+    );
+    let version = crate::migration::detect_version(&doc).with_context(|| {
+        format!(
+            "Failed to read the schema version of {}",
+            config_path.display()
+        )
+    })?;
+    if version < crate::migration::FIRST_RETIREMENT_ONLY_VERSION
+        && let Some(migrated) = crate::migration::migrate_file(&raw).with_context(|| {
+            format!(
+                "Failed to migrate {} to read its peer groups",
+                config_path.display()
+            )
+        })?
+    {
+        let migrated: toml::Table = migrated
+            .parse()
+            .with_context(|| format!("Failed to parse the migrated {}", config_path.display()))?;
+        doc = toml::Value::Table(migrated);
+    }
     let Some(table) = doc.get("peer_groups") else {
         // The file exists and declares no groups, which is a policy of "none"
         // and must not be confused with "could not read it".
@@ -49236,6 +49263,141 @@ channel = "notion"
                 .contains("[identity]"),
             "the V2 original is kept before it is rewritten"
         );
+    }
+
+    /// Older files with channel allowlists and no `[peer_groups]` of the
+    /// current shape: the load derives the groups through the migration chain
+    /// and the daemon leaves the file as it is. The V2 file also holds a group
+    /// in the V2 shape, whose bridge agent the chain renames.
+    const V2_FILE_WITH_CHANNEL_ALLOWLISTS: &str = "schema_version = 2\n\n\
+        [channels.discord]\nenabled = true\nbot_token = \"tok\"\nguild_id = \"123\"\n\
+        allowed_users = [\"111\", \"222\"]\n\n\
+        [channels.telegram]\nenabled = true\nbot_token = \"123:abc\"\n\n\
+        [peer_groups.ops]\nchannel = \"telegram\"\nagents = [\"default\"]\n\
+        external_peers = [\"carol\"]\n";
+    const V1_FILE_WITH_CHANNEL_ALLOWLISTS: &str = "schema_version = 1\n\n\
+        [channels_config.discord]\nenabled = true\nbot_token = \"tok\"\nguild_id = \"123\"\n\
+        allowed_users = [\"111\", \"222\"]\n";
+
+    /// `persisted_peer_groups` must report the groups the canonical load
+    /// holds for the same file. Read raw, an older file has none, and every
+    /// writer that refreshes `peer_groups` from it before saving deleted all
+    /// the allowlists the chain derived.
+    #[test]
+    async fn persisted_peer_groups_reads_an_older_file_through_the_migration_chain() {
+        for raw in [
+            V2_FILE_WITH_CHANNEL_ALLOWLISTS,
+            V1_FILE_WITH_CHANNEL_ALLOWLISTS,
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, raw).unwrap();
+            let loaded = crate::migration::migrate_to_current(raw)
+                .expect("the file loads, migrated in memory");
+            assert!(
+                loaded.peer_groups.contains_key("discord_default"),
+                "precondition: the chain folds allowed_users into a group; got {:?}",
+                loaded.peer_groups.keys().collect::<Vec<_>>()
+            );
+
+            let persisted = persisted_peer_groups(&config_path)
+                .await
+                .unwrap()
+                .expect("the file exists");
+            assert_eq!(
+                toml::Value::try_from(&persisted).unwrap(),
+                toml::Value::try_from(&loaded.peer_groups).unwrap(),
+                "persisted_peer_groups must report the groups the load holds for:\n{raw}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                raw,
+                "reading the policy leaves the file as it is"
+            );
+        }
+    }
+
+    /// A current file is read as it is written: its own `[peer_groups]`, or
+    /// no groups when it declares none, and `None` when there is no file.
+    #[test]
+    async fn persisted_peer_groups_reads_a_current_file_as_written() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        assert!(persisted_peer_groups(&config_path).await.unwrap().is_none());
+
+        std::fs::write(&config_path, "schema_version = 4\n").unwrap();
+        let none = persisted_peer_groups(&config_path).await.unwrap();
+        assert!(none.is_some_and(|groups| groups.is_empty()));
+
+        std::fs::write(
+            &config_path,
+            "schema_version = 4\n\n[peer_groups.ops]\nchannel = \"telegram\"\n\
+             agents = [\"coder\"]\nexternal_peers = [\"carol\"]\n",
+        )
+        .unwrap();
+        let groups = persisted_peer_groups(&config_path)
+            .await
+            .unwrap()
+            .expect("the file exists");
+        assert_eq!(groups.keys().collect::<Vec<_>>(), vec!["ops"]);
+        let peers: Vec<&str> = groups["ops"]
+            .external_peers
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(peers, vec!["carol"]);
+        let agents: Vec<&str> = groups["ops"].agents.iter().map(|a| a.as_str()).collect();
+        assert_eq!(agents, vec!["coder"]);
+    }
+
+    /// The write every peer-group writer makes (the in-chat bind, a pairing,
+    /// `POST /api/channels/bind`): refresh `peer_groups` from the file, add
+    /// one peer, save the table incrementally, publish. Over an older file it
+    /// must keep the groups of every other channel, in memory and on disk.
+    #[test]
+    async fn peer_group_write_over_an_older_file_keeps_the_other_channels_groups() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, V2_FILE_WITH_CHANNEL_ALLOWLISTS).unwrap();
+        let mut live = crate::migration::migrate_to_current(V2_FILE_WITH_CHANNEL_ALLOWLISTS)
+            .expect("the V2 file loads, migrated in memory");
+        live.config_path = config_path.clone();
+        live.loaded_from = Some(config_path.clone());
+        live.secrets.encrypt = false;
+
+        let mut snapshot = live.clone();
+        if let Some(persisted) = persisted_peer_groups(&snapshot.config_path).await.unwrap() {
+            snapshot.peer_groups = persisted;
+        }
+        let group: crate::multi_agent::PeerGroupConfig =
+            toml::from_str("channel = \"telegram.default\"\nexternal_peers = [\"bob\"]\n").unwrap();
+        snapshot
+            .peer_groups
+            .insert("telegram_default".to_string(), group);
+        snapshot.mark_dirty("peer_groups");
+        snapshot.save_dirty().await.unwrap();
+
+        for name in ["discord_default", "ops", "telegram_default"] {
+            assert!(
+                snapshot.peer_groups.contains_key(name),
+                "the published config lost `{name}`: {:?}",
+                snapshot.peer_groups.keys().collect::<Vec<_>>()
+            );
+        }
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        let reloaded = crate::migration::migrate_to_current(&written).expect("it reloads");
+        for name in ["discord_default", "ops", "telegram_default"] {
+            assert!(
+                reloaded.peer_groups.contains_key(name),
+                "config.toml lost `{name}`:\n{written}"
+            );
+        }
+        let discord: Vec<&str> = reloaded.peer_groups["discord_default"]
+            .external_peers
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(discord, vec!["111", "222"]);
     }
 
     /// A file whose version the load could not determine (so the running
