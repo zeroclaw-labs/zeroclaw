@@ -450,7 +450,7 @@ Options:
   --list-features      Print all available features and exit
   --prefix PATH        Install everything under PATH (default: \$HOME)
                        Sets CARGO_HOME, RUSTUP_HOME, source checkout, config
-  --dry-run            Show what would happen without building or installing
+  --dry-run            Preview installation or removal without changing files
   --no-modify-path     Don't add ZeroClaw to PATH in your shell profile; just
                        print the line to add manually
   --skip-quickstart       Skip the post-install quickstart prompt
@@ -481,6 +481,13 @@ EOF
 # ── Uninstall ─────────────────────────────────────────────────────
 
 do_uninstall() {
+  if [ "$DRY_RUN" = true ]; then
+    info "[dry-run] Would uninstall the service and remove binaries from $CARGO_HOME/bin"
+    info "[dry-run] Would offer to remove config and data at $PREFIX/.zeroclaw in an interactive shell"
+    info "[dry-run] Would remove the installer PATH block from $(detect_shell_profile) if present"
+    exit 0
+  fi
+
   echo
   printf "%s\n" "$(bold "Uninstalling ZeroClaw")"
   echo
@@ -1015,13 +1022,21 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
     INSTALL_DIR="$(pwd)"
     info "Building from $(pwd)"
   elif [ -d "$INSTALL_DIR/.git" ]; then
-    info "Updating source in $INSTALL_DIR"
-    git -C "$INSTALL_DIR" pull --ff-only --quiet 2>/dev/null || {
-      warn "Fast-forward pull failed — resetting to origin/master"
-      git -C "$INSTALL_DIR" fetch origin master --quiet
-      git -C "$INSTALL_DIR" reset --hard origin/master --quiet
-    }
+    if [ "$DRY_RUN" = true ]; then
+      info "[dry-run] Would update source in $INSTALL_DIR before building"
+    else
+      info "Updating source in $INSTALL_DIR"
+      git -C "$INSTALL_DIR" pull --ff-only --quiet 2>/dev/null || {
+        warn "Fast-forward pull failed — resetting to origin/master"
+        git -C "$INSTALL_DIR" fetch origin master --quiet
+        git -C "$INSTALL_DIR" reset --hard origin/master --quiet
+      }
+    fi
     cd "$INSTALL_DIR"
+  elif [ "$DRY_RUN" = true ]; then
+    info "[dry-run] Would clone $REPO_URL into $INSTALL_DIR"
+    info "[dry-run] Would build from that checkout and install to $CARGO_HOME/bin"
+    exit 0
   else
     info "Cloning into $INSTALL_DIR"
     mkdir -p "$(dirname "$INSTALL_DIR")"
@@ -1101,6 +1116,12 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
     case "$CARGO_FLAGS" in
     *--no-default-features*) USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}gateway" ;;
     esac
+  fi
+
+  # Resolving these presets through Cargo can compile the registry tool.
+  if [ "$DRY_RUN" = true ] && { [ "$PRESET" = "full" ] || [ "$PRESET" = "cli-only" ]; }; then
+    info "[dry-run] Would resolve the $PRESET feature preset before building and installing to $CARGO_HOME/bin"
+    exit 0
   fi
 
   # `--preset full` must actually deliver the broad bundle the installer
