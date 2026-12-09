@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
+use zeroclaw_api::embedding::EmbeddingProvider;
 use zeroclaw_api::model_provider::{ChatMessage, ChatRequest, ModelProvider};
 use zeroclaw_config::schema::SkillCreationConfig;
-use zeroclaw_memory::embeddings::EmbeddingProvider;
 use zeroclaw_memory::vector::cosine_similarity;
 
 use super::document::SkillDocument;
@@ -154,15 +154,28 @@ impl SkillCreator {
             return Ok(None);
         }
 
-        // Enforce LRU limit before writing a new skill.
-        self.enforce_lru_limit().await?;
-
-        let skill_dir = self.skills_dir().join(&slug);
-        tokio::fs::create_dir_all(&skill_dir)
-            .await
-            .with_context(|| {
-                format!("Failed to create skill directory: {}", skill_dir.display())
-            })?;
+        let skills_dir = self.skills_dir();
+        tokio::fs::create_dir_all(&skills_dir).await?;
+        let skill_dir = skills_dir.join(&slug);
+        // A workspace can already contain an operator-installed skill with this name.
+        match tokio::fs::create_dir(&skill_dir).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // An attempt that stopped after reserving the directory leaves it
+                // empty. Reuse only that; a directory with anything in it is kept.
+                if !is_empty_dir(&skill_dir).await {
+                    return Ok(None);
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to create {}", skill_dir.display()));
+            }
+        }
+        if let Err(err) = self.enforce_lru_limit().await {
+            tokio::fs::remove_dir(&skill_dir).await?;
+            return Err(err);
+        }
 
         Ok(Some((slug, skill_dir)))
     }
@@ -438,10 +451,16 @@ impl SkillCreator {
             };
 
             let content = tokio::fs::read_to_string(&manifest).await?;
-            // The auto marker appears as `author = "zeroclaw-auto"` in TOML and
-            // `author: zeroclaw-auto` in reflected `SKILL.md`; match the bare
-            // token so both formats are evicted.
-            if content.contains("zeroclaw-auto") || content.contains("auto-generated") {
+            let author = if manifest.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                SkillDocument::parse(&content)
+                    .ok()
+                    .and_then(|doc| doc.frontmatter.author)
+            } else {
+                toml::from_str::<super::SkillManifest>(&content)
+                    .ok()
+                    .and_then(|doc| doc.skill.author)
+            };
+            if author.as_deref() == Some("zeroclaw-auto") {
                 let modified = tokio::fs::metadata(&manifest)
                     .await?
                     .modified()
@@ -511,6 +530,22 @@ fn skill_manifest_path(skill_dir: &std::path::Path) -> Option<PathBuf> {
         return Some(md_path);
     }
     None
+}
+
+/// True when `path` is a directory, not a link to one, and has no entries:
+/// what an attempt leaves behind when it stops between reserving the skill
+/// directory and writing the manifest.
+async fn is_empty_dir(path: &std::path::Path) -> bool {
+    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    let Ok(mut entries) = tokio::fs::read_dir(path).await else {
+        return false;
+    };
+    matches!(entries.next_entry().await, Ok(None))
 }
 
 /// Extract a skill's description from a manifest, dispatching on file type:
@@ -587,22 +622,24 @@ pub fn extract_tool_calls_from_history(
             && let Some(tool_calls) = value.get("tool_calls").and_then(|v| v.as_array())
         {
             for call in tool_calls {
-                if let Some(function) = call.get("function") {
-                    let name = function
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let args_str = function
-                        .get("arguments")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("{}");
-                    let args = serde_json::from_str(args_str).unwrap_or_default();
-                    if !name.is_empty() {
-                        records.push(ToolCallRecord { name, args });
-                    }
-                }
+                let function = call.get("function").unwrap_or(call);
+                let Some(name) = function
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .filter(|n| !n.is_empty())
+                else {
+                    continue;
+                };
+                let arguments = function
+                    .get("arguments")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("{}");
+                records.push(ToolCallRecord {
+                    name: name.to_owned(),
+                    args: serde_json::from_str(arguments).unwrap_or_default(),
+                });
             }
+            continue;
         }
 
         // Also try XML tool call format: <tool_name>...</tool_name>
@@ -657,7 +694,8 @@ pub fn extract_tool_calls_from_history(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use zeroclaw_memory::embeddings::{EmbeddingProvider, NoopEmbedding};
+    use zeroclaw_api::embedding::EmbeddingProvider;
+    use zeroclaw_providers::embedding::NoopEmbedding;
 
     fn set_test_modified_time(path: &std::path::Path, ordinal: u64) {
         const TEST_MTIME_BASE_SECS: u64 = 1_000_000_000;
@@ -1075,6 +1113,109 @@ tags = ["auto-generated"]
     }
 
     #[tokio::test]
+    async fn workspace_creation_preserves_installed_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let creator = SkillCreator::new(
+            tmp.path().to_owned(),
+            SkillCreationConfig {
+                enabled: true,
+                max_skills: 1,
+                ..Default::default()
+            },
+        );
+        let installed = tmp.path().join("skills").join("installed");
+        tokio::fs::create_dir_all(&installed).await.unwrap();
+        let manifest = installed.join("SKILL.md");
+        let text =
+            "---\nname: installed\ndescription: Manage auto-generated files\n---\nInstructions.\n";
+        tokio::fs::write(&manifest, text).await.unwrap();
+        assert_eq!(
+            creator
+                .create_from_execution("installed", &two_calls(), None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            creator
+                .create_from_execution("new skill", &two_calls(), None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("new-skill")
+        );
+        assert_eq!(tokio::fs::read_to_string(&manifest).await.unwrap(), text);
+        assert!(!installed.join("SKILL.toml").exists());
+    }
+
+    fn enabled_creator(workspace: &std::path::Path) -> SkillCreator {
+        SkillCreator::new(
+            workspace.to_owned(),
+            SkillCreationConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn empty_leftover_directory_does_not_block_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let creator = enabled_creator(tmp.path());
+        // An earlier attempt reserved the directory and stopped before the manifest.
+        let leftover = tmp.path().join("skills").join("new-skill");
+        tokio::fs::create_dir_all(&leftover).await.unwrap();
+        assert_eq!(
+            creator
+                .create_from_execution("new skill", &two_calls(), None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("new-skill")
+        );
+        assert!(leftover.join("SKILL.toml").exists());
+    }
+
+    #[tokio::test]
+    async fn directory_holding_other_files_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let creator = enabled_creator(tmp.path());
+        let notes = tmp.path().join("skills").join("notes-only");
+        tokio::fs::create_dir_all(&notes).await.unwrap();
+        tokio::fs::write(notes.join("README.txt"), "mine")
+            .await
+            .unwrap();
+        assert_eq!(
+            creator
+                .create_from_execution("notes only", &two_calls(), None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(!notes.join("SKILL.toml").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn link_to_an_empty_directory_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let creator = enabled_creator(tmp.path());
+        let outside = tmp.path().join("outside");
+        let skills = tmp.path().join("skills");
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        tokio::fs::create_dir_all(&skills).await.unwrap();
+        std::os::unix::fs::symlink(&outside, skills.join("linked-skill")).unwrap();
+        assert_eq!(
+            creator
+                .create_from_execution("linked skill", &two_calls(), None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(!outside.join("SKILL.toml").exists());
+    }
+
+    #[tokio::test]
     async fn create_from_execution_with_dedup() {
         let dir = tempfile::tempdir().unwrap();
         let config = SkillCreationConfig {
@@ -1121,6 +1262,26 @@ tags = ["auto-generated"]
     }
 
     // ── Tool call extraction from history ────────────────────────
+
+    #[test]
+    fn extracts_flat_and_wrapped_calls_without_reinterpreting_json_as_xml() {
+        let history = [ChatMessage::assistant(
+            serde_json::json!({
+                "content": "<example>{\"count\": 3}</example>",
+                "tool_calls": [
+                    {"name": "first", "arguments": "{\"count\":1}"},
+                    {"function": {"name": "second", "arguments": "{\"count\":2}"}}
+                ]
+            })
+            .to_string(),
+        )];
+        let calls = extract_tool_calls_from_history(&history);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "first");
+        assert_eq!(calls[0].args["count"], 1);
+        assert_eq!(calls[1].name, "second");
+        assert_eq!(calls[1].args["count"], 2);
+    }
 
     #[test]
     fn extract_from_empty_history() {

@@ -7,6 +7,7 @@ import { AUTH_EVENTS, getToken } from '@/lib/auth';
 import { routeSessionClose } from '@/lib/ws';
 import { Badge, Button, Card, PageHeader } from '@/components/ui';
 import { t } from '@/lib/i18n';
+import { canvasHtmlDocument } from './canvasHtmlDocument';
 
 interface CanvasFrame {
   frame_id: string;
@@ -182,7 +183,7 @@ export default function Canvas() {
     // object-src would otherwise fall back to * and allow <object>,
     // <embed>, and <applet> to load external content from these frames.
     const noScriptCsp =
-      '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'; object-src \'none\'">';
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; script-src \'none\'; object-src \'none\'">';
 
     // Inert placeholder document.  Used for `eval` (where iframe rendering
     // is intentionally a no-op and execution happens out of band) and as
@@ -197,16 +198,13 @@ export default function Canvas() {
     }
 
     if (currentFrame.content_type === 'svg') {
-      // Strip <script> tags and event-handler attributes from SVG to prevent XSS.
-      // Run the matched-pair strip first; then strip any remaining <script ...>
-      // opener so the void-element / unclosed form (`<script src="..."/>` or
-      // `<script src="...">` with no closing tag) does not survive. The \b
-      // word boundary keeps the patterns from matching tag names that merely
-      // start with "script" (e.g. <scriptlet>, should one ever exist).
+      // Strip active SVG elements (<script>, <foreignObject>, <animate*>, <set>, <handler>)
+      // and event-handler attributes to prevent script execution / HTML embedding.
       const sanitized = currentFrame.content
-        .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-        .replace(/<script\b[^>]*\/?>/gi, '')
-        .replace(/\bon\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]*)/gi, '');
+        .replace(/<(script|foreignObject|iframe|object|embed|handler)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+        .replace(/<(script|foreignObject|iframe|object|embed|handler|animate\w*|set)\b[^>]*\/?>/gi, '')
+        .replace(/\bon\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]*)/gi, '')
+        .replace(/\b(?:xlink:)?href\s*=\s*("[\s]*javascript:[^"]*"|'[\s]*javascript:[^']*'|javascript:[^\s>]*)/gi, '');
       return `<!DOCTYPE html><html><head>${noScriptCsp}<style>body{margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:${bgBase};}</style></head><body>${sanitized}</body></html>`;
     }
 
@@ -227,8 +225,7 @@ export default function Canvas() {
     }
 
     if (currentFrame.content_type === 'html') {
-      // Scripts allowed but still sandboxed (no same-origin).
-      return currentFrame.content;
+      return canvasHtmlDocument(currentFrame.content);
     }
 
     // Unrecognised content_type — render inert rather than defaulting to
@@ -292,7 +289,6 @@ export default function Canvas() {
 
   return (
     <div className="p-6 space-y-4 h-full flex flex-col">
-      {/* Header */}
       <PageHeader
         title={
           <span className="inline-flex items-center gap-2.5">
@@ -347,7 +343,6 @@ export default function Canvas() {
         </div>
       )}
 
-      {/* Canvas selector */}
       <div className="flex items-center gap-2 flex-wrap">
         <input
           type="text"
@@ -389,13 +384,11 @@ export default function Canvas() {
         )}
       </div>
 
-      {/* Main content area */}
       <div className="flex-1 flex gap-4 min-h-0">
-        {/* Canvas viewer */}
         <div className="flex-1 rounded-[var(--radius-lg)] border border-pc-border bg-pc-base overflow-hidden shadow-[var(--pc-shadow-sm)]">
           {currentFrame ? (
             <iframe
-              sandbox="allow-scripts"
+              sandbox={currentFrame.content_type === 'html' ? 'allow-scripts' : ''}
               srcDoc={srcdoc}
               className="w-full h-full border-0"
               title={`${t('canvas.iframe_title_prefix')}${canvasId}`}
@@ -416,7 +409,6 @@ export default function Canvas() {
           )}
         </div>
 
-        {/* History panel */}
         {showHistory && (
           <Card padded={false} className="w-64 overflow-y-auto">
             <div className="px-3 py-2 border-b border-pc-border text-[11px] font-medium uppercase tracking-wide text-pc-text-faint sticky top-0 bg-pc-surface">
@@ -460,7 +452,6 @@ export default function Canvas() {
         )}
       </div>
 
-      {/* Frame info bar */}
       {currentFrame && (
         <div className="flex items-center justify-between px-3 py-2 rounded-[var(--radius-md)] text-xs bg-pc-elevated border border-pc-border text-pc-text-muted">
           <span>

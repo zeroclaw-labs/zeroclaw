@@ -68,9 +68,7 @@ impl ::zeroclaw_api::attribution::Attributable for AgentAttribution<'_> {
     }
 }
 
-#[allow(unused_imports)]
 pub use agent::{Agent, AgentBuilder, TurnEvent};
-#[allow(unused_imports)]
 pub use loop_::{
     process_message, process_message_with_capabilities, process_message_with_live_config, run,
     run_with_capabilities,
@@ -81,3 +79,6 @@ mod tests;
 
 #[cfg(test)]
 mod qwen_video_tests;
+
+#[cfg(test)]
+mod turn_characterization;

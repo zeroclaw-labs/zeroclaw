@@ -1,4 +1,4 @@
-//! Fuzz the relay control-frame parser (A12): `Control::from_json` must never
+//! Fuzz the relay control-frame parser: `Control::from_json` must never
 //! panic on arbitrary input, and any frame it accepts must round-trip through
 //! `to_json` -> `from_json` to the same value (no parse/serialize asymmetry an
 //! attacker could exploit to smuggle a different frame past one side).

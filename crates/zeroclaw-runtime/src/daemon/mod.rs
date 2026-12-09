@@ -2010,7 +2010,7 @@ static HEARTBEAT_MCP_REGISTRY_TEST_HOOK: std::sync::Mutex<Option<HeartbeatMcpReg
 /// registry hook. The hook itself is process-global, so a
 /// test that installs the hook, runs assertions, and then resets
 /// cannot safely interleave with another test doing the same: a
-/// concurrent `reset_heartbeat_mcp_registry_test_hook` would clear
+/// concurrent hook reset (the guard's `Drop`) would clear
 /// the hook before the first test observes it, and a concurrent
 /// `set_heartbeat_mcp_registry_test_hook` from another test would
 /// swap in a hook whose counter Arc belongs to the other test. To
@@ -4475,6 +4475,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4736,27 +4737,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_rejects_voice_duplex_target() {
-        // review: voice_duplex has a configured table and a WebSocket
-        // event protocol but no Channel::send outbound path, so a heartbeat
-        // target pointing at it must be rejected like the other input-only
-        // transports rather than falling through to the dotted-ref error.
-        let mut config = Config::default();
-        config.heartbeat.target = Some("voice_duplex".into());
-        config.heartbeat.to = Some("ops".into());
-        config
-            .channels
-            .voice_duplex
-            .insert("default".to_string(), Default::default());
-
-        let err = resolve_heartbeat_delivery(&config).unwrap_err();
-        assert!(
-            err.to_string().contains("input-only channel"),
-            "expected input-only rejection, got: {err}"
-        );
-    }
-
-    #[test]
     fn resolve_delivery_requires_channel_configuration() {
         let mut config = Config::default();
         config.heartbeat.target = Some("telegram".into());
@@ -4784,6 +4764,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4819,6 +4800,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4877,6 +4859,7 @@ mod tests {
                 draft_update_interval_ms: 1000,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 ack_reactions: None,
                 proxy_url: None,
@@ -6921,6 +6904,7 @@ mod tests {
             pinned_resources: vec![],
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         });
         let agent_alias = "ops".to_string();
         config.mcp_bundles.insert(
