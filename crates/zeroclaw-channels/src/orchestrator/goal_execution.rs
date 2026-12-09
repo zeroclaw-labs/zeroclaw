@@ -12116,6 +12116,7 @@ mod tests {
                     Box::new(GoalTimeoutExecutingTool {
                         calls: tool_calls.clone(),
                         inline_timeout: None,
+                        executing_child: false,
                     }),
                 ]),
             );
@@ -15855,9 +15856,17 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum GoalTimeoutToolCase {
+        ExecutingTool,
+        BetweenTools,
+        ExecutingChild,
+    }
+
     struct GoalTimeoutExecutingTool {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         inline_timeout: Option<TimeoutFixtureToken>,
+        executing_child: bool,
     }
 
     impl zeroclaw_api::attribution::Attributable for GoalTimeoutExecutingTool {
@@ -15872,7 +15881,19 @@ mod tests {
     #[async_trait]
     impl zeroclaw_runtime::tools::Tool for GoalTimeoutExecutingTool {
         fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
-            args["slot"] == 2
+            self.executing_child || args["slot"] == 2
+        }
+
+        async fn execute_with_context(
+            &self,
+            args: serde_json::Value,
+            context: &zeroclaw_api::tool::ToolExecutionContext,
+        ) -> Result<zeroclaw_runtime::tools::ToolResult> {
+            if self.executing_child {
+                context.scope_only(self.execute(args)).await
+            } else {
+                context.run(self.execute(args)).await
+            }
         }
 
         fn name(&self) -> &str {
@@ -15889,6 +15910,19 @@ mod tests {
             args: serde_json::Value,
         ) -> Result<zeroclaw_runtime::tools::ToolResult> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.executing_child {
+                let context = zeroclaw_api::tool::ToolExecutionContext::current().unwrap();
+                assert!(context.is_goal_foreground());
+                let token = context.cancellation_token().unwrap();
+                assert!(!token.is_cancelled());
+                token.cancelled().await;
+                // Model the typed error returned by an admitted agentic delegate
+                // after it observes the inherited parent deadline cancellation.
+                return Err(
+                    anyhow::Error::new(zeroclaw_runtime::agent::loop_::ToolLoopCancelled)
+                        .context(zeroclaw_api::tool::GoalChildOperationError),
+                );
+            }
             if let Some(slot) = &self.inline_timeout {
                 assert_eq!(args["slot"], 0, "the expired tail must not execute");
                 let token = expire_fixture_deadline_inline().await;
@@ -15906,19 +15940,27 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_timeout_checkpoints_interrupted_tool_batch_before_pause() {
-        assert_matrix_goal_timeout_checkpoints_tool_batch(false).await;
+        assert_matrix_goal_timeout_checkpoints_tool_batch(GoalTimeoutToolCase::ExecutingTool).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn matrix_goal_timeout_between_tools_before_timer_checkpoints_the_tail() {
-        assert_matrix_goal_timeout_checkpoints_tool_batch(true).await;
+        assert_matrix_goal_timeout_checkpoints_tool_batch(GoalTimeoutToolCase::BetweenTools).await;
     }
 
-    async fn assert_matrix_goal_timeout_checkpoints_tool_batch(expire_inline: bool) {
+    #[tokio::test]
+    async fn matrix_goal_timeout_checkpoints_cancelled_child_before_pause_and_resume() {
+        assert_matrix_goal_timeout_checkpoints_tool_batch(GoalTimeoutToolCase::ExecutingChild)
+            .await;
+    }
+
+    async fn assert_matrix_goal_timeout_checkpoints_tool_batch(case: GoalTimeoutToolCase) {
         use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
         use zeroclaw_goal::GoalAccountingState;
         use zeroclaw_runtime::control_plane::{ControlPlaneHandle, TaskStatus};
 
+        let expire_inline = matches!(case, GoalTimeoutToolCase::BetweenTools);
+        let executing_child = matches!(case, GoalTimeoutToolCase::ExecutingChild);
         let tmp = tempfile::tempdir().unwrap();
         let control_plane = ControlPlaneHandle::open(tmp.path()).unwrap();
         let store = control_plane.goal_store().unwrap();
@@ -15947,6 +15989,7 @@ mod tests {
                 GoalTimeoutExecutingTool {
                     calls: tool_calls.clone(),
                     inline_timeout: timer_token.clone(),
+                    executing_child,
                 },
             )]),
         );
@@ -16008,7 +16051,7 @@ mod tests {
         let accounting = Arc::new(
             RuntimeGoalOperationAccountingFactory::new(
                 store.clone(),
-                tracker,
+                tracker.clone(),
                 "test",
                 Arc::new(ModelProviderGoalUsagePricer::new(Arc::default())),
             )
@@ -16051,6 +16094,7 @@ mod tests {
             zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout");
         assert_eq!(provider.0.requests.lock().unwrap().len(), 1);
         assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(verifier.received_requests().await.unwrap().is_empty());
         if let Some(token) = timer_token {
             assert!(!token.lock().unwrap().as_ref().unwrap().is_cancelled());
         }
@@ -16074,13 +16118,29 @@ mod tests {
         assert!(goal.pending_tool_epoch.is_none());
         assert!(goal.pending_call_id.is_none());
         assert!(goal.pending_call_epoch.is_none());
+        let summary = tracker.get_summary_for_task(&task.id).unwrap();
+        assert_eq!(summary.request_count, 1);
+        assert_eq!(summary.total_tokens, 12);
         let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
         let interrupted =
             zeroclaw_runtime::i18n::get_required_cli_string("turn-tool-interrupted-before-result");
+        let completed_child_result = format!(
+            "Error executing echo: {}",
+            zeroclaw_api::tool::GoalChildOperationError
+        );
+        let expected_result = if executing_child {
+            assert!(rows.iter().all(|row| !row.content.contains(&interrupted)));
+            &completed_child_result
+        } else {
+            &interrupted
+        };
         let tool_results: Vec<_> = rows
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| row.content.contains(&interrupted).then_some(index))
+            .filter_map(|(index, row)| {
+                (row.role == "tool" && row.content.contains(expected_result.as_str()))
+                    .then_some(index)
+            })
             .collect();
         assert_eq!(tool_results.len(), if expire_inline { 2 } else { 1 });
         let first_tool_result = tool_results[0];
@@ -16203,7 +16263,7 @@ mod tests {
                 })
                 .count(),
             1,
-            "resume must carry the paired interrupted tool work once",
+            "resume must carry the checkpointed tool work once",
         );
         assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }

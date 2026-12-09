@@ -2067,6 +2067,17 @@ fn root_goal_turn() -> bool {
         .is_some_and(|context| context.depth() == 0)
 }
 
+fn is_direct_goal_child_cancellation(error: &anyhow::Error) -> bool {
+    use zeroclaw_api::tool::{GoalChildOperationError, ToolExecutionCancelled};
+
+    // The child transport marker may wrap cancellation, but a further cause
+    // can carry a child deadline, accounting failure, or failed settlement.
+    error.chain().count() == 2
+        && error.is::<GoalChildOperationError>()
+        && (error.root_cause().is::<ToolLoopCancelled>()
+            || error.root_cause().is::<ToolExecutionCancelled>())
+}
+
 fn run_tool_call_loop_impl<'a>(
     p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
@@ -2320,6 +2331,31 @@ mod goal_settlement_phase_tests {
         assert!(!goal_operation_stop(&anyhow::Error::msg(
             "Goal ordinary spend refusal"
         )));
+    }
+
+    #[test]
+    fn goal_child_deadline_recovery_accepts_only_direct_cancellation() {
+        use zeroclaw_api::tool::{GoalChildOperationError, ToolExecutionCancelled};
+
+        let loop_cancelled = || anyhow::Error::new(ToolLoopCancelled);
+        let tool_cancelled = anyhow::Error::new(ToolExecutionCancelled);
+        assert!(!is_direct_goal_child_cancellation(&loop_cancelled()));
+        for cause in [loop_cancelled(), tool_cancelled] {
+            assert!(is_direct_goal_child_cancellation(
+                &cause.context(GoalChildOperationError)
+            ));
+        }
+        let deadline = TurnStop::recoverable(TurnStopCode::TurnTimeout, "child deadline");
+        for cause in [
+            loop_cancelled().context(deadline),
+            loop_cancelled().context(GoalToolPhaseIntegrityError("unpaired child tool result")),
+            loop_cancelled().context("child settlement failed"),
+            anyhow::anyhow!("Tool loop cancelled"),
+        ] {
+            assert!(!is_direct_goal_child_cancellation(
+                &cause.context(GoalChildOperationError)
+            ));
+        }
     }
 
     #[test]
@@ -4953,22 +4989,31 @@ async fn run_tool_call_loop_body<'a>(
             .into());
         }
 
-        // Pair the completed prefix and abandon only its unexecuted tail before
-        // returning the owned child failure. It cannot become a parent retry.
-        if let Some(error) = child_terminal_error {
-            return Err(
-                if crate::goal_accounting::GoalForegroundContext::is_participating() {
-                    let pending = std::collections::VecDeque::from(
-                        crate::sop::executor::drain_live_actions(&live_sop_queue),
-                    );
-                    stop_goal_live_sop_actions(None, &pending, error)
-                } else {
-                    error
-                },
-            );
-        }
         let root_deadline_elapsed =
             crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed();
+        // Return the owned child error after pairing the completed prefix.
+        // Recognize a clean parent deadline only here, where the real child
+        // result has been staged for the checkpoint rather than synthesized.
+        if let Some(error) = child_terminal_error {
+            if !crate::goal_accounting::GoalForegroundContext::is_participating() {
+                return Err(error);
+            }
+            let pending = std::collections::VecDeque::from(
+                crate::sop::executor::drain_live_actions(&live_sop_queue),
+            );
+            if root_deadline_elapsed
+                && dispatch_drains_goal_root_stop
+                && cancellation_token
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+                && goal_phase.is_some_and(GoalToolPhase::clean)
+                && pending.is_empty()
+                && is_direct_goal_child_cancellation(&error)
+            {
+                return Err(ToolLoopCancelled.into());
+            }
+            return Err(stop_goal_live_sop_actions(None, &pending, error));
+        }
         if root_deadline_elapsed {
             let pending = std::collections::VecDeque::from(
                 crate::sop::executor::drain_live_actions(&live_sop_queue),

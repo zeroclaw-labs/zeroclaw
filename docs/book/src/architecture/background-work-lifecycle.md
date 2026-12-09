@@ -319,7 +319,9 @@ still follow the normal failure paths.
   separate step timeout. A final answer received during
   that drain is used normally. Otherwise, a clean stop shows the ordinary
   timeout once and pauses as `turn_timeout` after saving paired work and
-  confirming complete accounting. An authorized `/goal resume` is required.
+  confirming complete accounting. This includes a foreground delegate that
+  stops because of the parent deadline, once its outcome and tool result have
+  settled. An authorized `/goal resume` is required.
   Independent provider, step or child failures and incomplete settlement still
   fail closed. ZeroCode Goal parent turns have no wall-clock limit, like
   ordinary ZeroCode turns.
