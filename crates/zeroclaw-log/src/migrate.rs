@@ -127,8 +127,9 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
     // parseable row and migrate if any row still has legacy shape. Malformed
     // rows are opaque data: migration preserves them but cannot repair them.
     //
-    // This runs each time a process starts the writer, over the whole active
-    // file, so a row is parsed only when `LegacyRowProbe` cannot rule it out.
+    // This runs each time the writer is initialized, at process start and on
+    // a config reload, and reads to the end of a file that holds no legacy
+    // row. So a row is parsed only when `LegacyRowProbe` cannot rule it out.
     let file = File::open(path)
         .with_context(|| format!("opening log for schema check: {}", path.display()))?;
     let mut reader = BufReader::new(file);
@@ -147,6 +148,8 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
         if trimmed.is_empty() || !probe.may_be_legacy(trimmed) {
             continue;
         }
+        #[cfg(test)]
+        ROWS_PARSED.with(|rows| rows.set(rows.get() + 1));
         if let Ok(v) = serde_json::from_slice::<Value>(trimmed)
             && is_legacy_shape(&v)
         {
@@ -154,6 +157,14 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+// Test seam: how many rows `file_needs_migration` has parsed on this thread.
+// Skipping a row changes nothing the scan returns, so a count is the only way
+// a test can tell that the probe is in use.
+#[cfg(test)]
+thread_local! {
+    static ROWS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Rules a row out of [`is_legacy_shape`] from its raw bytes, without parsing.
@@ -165,8 +176,9 @@ fn file_needs_migration(path: &Path) -> Result<bool> {
 /// parse to a legacy row, whatever else is in it.
 ///
 /// The probe only ever says "cannot be legacy". A row it does not rule out
-/// (the key inside a nested payload, an unrelated `\u` escape) still goes
-/// through the full parse, so the schema check's answer is unchanged.
+/// (the key inside a nested payload, an unrelated `\u` escape, an escaped
+/// backslash followed by `u`) still goes through the full parse, so the
+/// schema check's answer is unchanged.
 struct LegacyRowProbe {
     key: memmem::Finder<'static>,
     unicode_escape: memmem::Finder<'static>,
@@ -533,6 +545,25 @@ mod tests {
         assert_eq!(migrated["@timestamp"], "2026-05-15T19:01:00Z");
         assert_eq!(migrated["event"]["action"], "agent_end");
         assert_eq!(migrated["schema_version"], LogEvent::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn schema_check_parses_only_rows_the_probe_cannot_rule_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        let current =
+            r#"{"@timestamp":"2026-01-01T00:00:00Z","schema_version":2,"message":"plain"}"#;
+        // Not legacy, but the key's bytes are in a nested payload.
+        let mentions_key = r#"{"@timestamp":"2026-01-01T00:00:00Z","schema_version":2,"attributes":{"event_type":"nested"}}"#;
+        write_jsonl(&path, &[current, current, mentions_key, current]);
+
+        ROWS_PARSED.with(|rows| rows.set(0));
+        assert!(!file_needs_migration(&path).unwrap());
+        assert_eq!(
+            ROWS_PARSED.with(std::cell::Cell::get),
+            1,
+            "only the row that mentions the key needs a parse"
+        );
     }
 
     #[test]
