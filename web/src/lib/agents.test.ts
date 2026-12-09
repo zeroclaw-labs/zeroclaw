@@ -4,7 +4,7 @@ import test, { type TestContext } from 'node:test';
 process.env.TZ = 'America/Los_Angeles';
 Object.assign(globalThis, { window: {} });
 
-const { loadAgentSummaries } = await import('./agents.ts');
+const { loadAgentSummaries, memoryBackendDisplay } = await import('./agents.ts');
 const { formatUsd } = await import('./format.ts');
 
 function mockDashboard(t: TestContext, {
@@ -89,4 +89,112 @@ test('an unavailable cost response does not show zero spend', async (t) => {
 test('agent spend keeps recorded amounts when the tracking configuration is unavailable', async (t) => {
   mockDashboard(t, { configUnavailable: true });
   assert.deepEqual((await loadAgentSummaries()).map((agent) => agent.monthCostUsd), [2, null]);
+});
+
+test('memory backend label marks inherited and inert backends', () => {
+  assert.deepEqual(memoryBackendDisplay('sqlite', 'postgres.default', 'inherited'), {
+    state: 'inherit',
+    selector: 'sqlite',
+    owns: false,
+    effective: 'postgres',
+    label: 'postgres (inherited)',
+  });
+  assert.deepEqual(memoryBackendDisplay(' qdrant ', 'postgres.work', 'inherited'), {
+    state: 'inert',
+    selector: 'qdrant',
+    owns: false,
+    effective: 'postgres',
+    label: 'postgres (inherited)',
+  });
+});
+
+test('memory backend label keeps the markdown and none overrides', () => {
+  for (const selector of ['markdown', 'none', ' Markdown ']) {
+    const normalized = selector.trim().toLowerCase();
+    assert.deepEqual(memoryBackendDisplay(selector, 'postgres.default', 'inherited'), {
+      state: 'override',
+      selector: normalized,
+      owns: true,
+      effective: normalized,
+      label: normalized,
+    });
+  }
+});
+
+test('memory backend label shows only the inherited marker when the value is unknown', () => {
+  assert.deepEqual(memoryBackendDisplay('', '', 'inherited'), {
+    state: 'unknown',
+    selector: null,
+    owns: false,
+    effective: null,
+    label: 'inherited',
+  });
+  assert.deepEqual(memoryBackendDisplay('sqlite', '', 'inherited'), {
+    state: 'unknown',
+    selector: 'sqlite',
+    owns: false,
+    effective: null,
+    label: 'inherited',
+  });
+});
+
+test('memory backend label mirrors the daemon fallback for an unknown install-wide kind', () => {
+  assert.deepEqual(memoryBackendDisplay('sqlite', 'custom.default', 'inherited'), {
+    state: 'inherit',
+    selector: 'sqlite',
+    owns: false,
+    effective: 'markdown',
+    label: 'markdown (inherited)',
+  });
+});
+
+test('memory backend label treats every inert selector as inherited', () => {
+  for (const selector of ['postgres', 'qdrant', 'lucid']) {
+    assert.deepEqual(memoryBackendDisplay(selector, 'postgres.default', 'inherited'), {
+      state: 'inert',
+      selector,
+      owns: false,
+      effective: 'postgres',
+      label: 'postgres (inherited)',
+    });
+  }
+});
+
+test('memory backend label treats unset and sqlite selectors as inherited', () => {
+  for (const selector of ['', 'sqlite']) {
+    assert.deepEqual(memoryBackendDisplay(selector, 'postgres.default', 'inherited'), {
+      state: 'inherit',
+      selector: selector || null,
+      owns: false,
+      effective: 'postgres',
+      label: 'postgres (inherited)',
+    });
+  }
+});
+
+test('memory backend label prefers unknown over an inert selector', () => {
+  assert.deepEqual(memoryBackendDisplay('qdrant', '', 'inherited'), {
+    state: 'unknown',
+    selector: 'qdrant',
+    owns: false,
+    effective: null,
+    label: 'inherited',
+  });
+});
+
+test('memory backend label keeps overrides without an install-wide backend', () => {
+  assert.deepEqual(memoryBackendDisplay('markdown', '', 'inherited'), {
+    state: 'override',
+    selector: 'markdown',
+    owns: true,
+    effective: 'markdown',
+    label: 'markdown',
+  });
+  assert.deepEqual(memoryBackendDisplay('none', 'custom.default', 'inherited'), {
+    state: 'override',
+    selector: 'none',
+    owns: true,
+    effective: 'none',
+    label: 'none',
+  });
 });
