@@ -13,12 +13,12 @@ cargo web build         # production bundle into web/dist/
 cargo web dev           # vite dev server with HMR
 cargo web check         # typecheck only (gen-api + tsc -b)
 cargo web gen-api       # regenerate web/src/lib/api-generated.ts
-cargo web install       # npm install in web/
+cargo web install       # npm ci --ignore-scripts in web/
 ```
 
 </div>
 
-`cargo web` is an alias for `cargo run -p xtask --bin web --` (defined in the cargo config). Every subcommand auto-runs `npm install` if `web/node_modules/` is missing.
+`cargo web` is an alias for `cargo run -p xtask --bin web --` (defined in the cargo config). Every subcommand auto-runs `npm ci --ignore-scripts` if `web/node_modules/` is missing or older than `web/package-lock.json`. It installs exactly what the lockfile pins and runs no dependency install scripts. After editing `web/package.json`, run `npm install --ignore-scripts` in `web/` to update the lockfile; `npm ci` refuses a lockfile that does not match `package.json`.
 
 ## What gets generated
 
