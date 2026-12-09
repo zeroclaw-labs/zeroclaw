@@ -29,7 +29,10 @@ pub enum GuardAction {
 }
 
 impl GuardAction {
-    #[allow(clippy::should_implement_trait)]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "returns Result<Self, String> with a custom config validation error"
+    )]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "block" => Self::Block,
