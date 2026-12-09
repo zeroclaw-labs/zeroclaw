@@ -2889,6 +2889,11 @@ mod inbound {
         // the ordinary pipeline, marked `edited`.
         let mut edited = false;
         let mut edit_timestamp: Option<u64> = None;
+        // For a replacement event the conversation identity is the ORIGINAL
+        // event: the reply anchor, the seen-thread bookkeeping, and the
+        // interruption scope must root on it, while the message id keeps the
+        // replacement id for delivery identity.
+        let mut edit_original: Option<OwnedEventId> = None;
         let mut raw = raw;
         let body = match inbound::classify_replacement(&raw) {
             inbound::ReplacementClass::NotAReplacement => body,
@@ -2989,6 +2994,10 @@ mod inbound {
                 );
                 edited = true;
                 edit_timestamp = Some(original_ts);
+                // The anchor/seen/scope bookkeeping roots on the original
+                // event id; a non-parseable id falls back to the replacement
+                // id below (the old behavior).
+                edit_original = original.parse::<OwnedEventId>().ok();
                 // The rest of handle_message reads `raw`; rebuild it as the
                 // corrected content grafted onto the original's relation
                 // context so thread anchoring, reply-parent media, and the
@@ -3212,14 +3221,19 @@ mod inbound {
         }
         let attachments: Vec<MediaAttachment> = Vec::new();
 
-        let outbound_anchor =
-            resolve_outbound_anchor(thread_id.as_ref(), &ev.event_id, ctx.config.reply_in_thread);
+        let anchor_event_id = edit_original.as_ref().unwrap_or(&ev.event_id);
+        let outbound_anchor = resolve_outbound_anchor(
+            thread_id.as_ref(),
+            anchor_event_id,
+            ctx.config.reply_in_thread,
+        );
         // When the bot is the one starting the thread, mark its root seen
         // so the next inbound that lands inside it does not re-fetch and
         // re-inject a root preamble (the agent already saw the root in this
-        // same turn).
+        // same turn). For an edit the root is the original message, not the
+        // replacement event.
         if thread_id.is_none() && ctx.config.reply_in_thread {
-            ctx_mod::mark_seen(&ctx.threads_seen, ev.event_id.clone()).await;
+            ctx_mod::mark_seen(&ctx.threads_seen, anchor_event_id.clone()).await;
         }
 
         let interruption_scope =
@@ -9453,6 +9467,58 @@ mod tests {
             let msg = recv_forwarded(&mut inbound_rx).await;
             assert_eq!(msg.content, "corrected text");
             assert!(msg.edited, "enabled edits must be marked for the runtime");
+            assert_eq!(
+                msg.thread_ts.as_deref(),
+                Some("$orig:localhost"),
+                "a top-level edit must root the reply thread on the ORIGINAL event, not on the replacement"
+            );
+            assert_eq!(
+                msg.interruption_scope_id.as_deref(),
+                Some("$orig:localhost"),
+                "the interruption scope must follow the original event, not the replacement"
+            );
+        }
+
+        #[tokio::test]
+        async fn sync_ingress_skips_reply_anchor_for_top_level_edit_when_threads_disabled() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+            mount_parent_event(
+                &matrix,
+                original_event(
+                    "@operator:localhost",
+                    now_ms() - 60_000,
+                    serde_json::json!(null),
+                ),
+                1,
+            )
+            .await;
+            let (tx, mut inbound_rx) = mpsc::channel(4);
+            let ctx = test_ctx(
+                tx,
+                MatrixConfig {
+                    allowed_rooms: vec![test_room().to_string()],
+                    edited_messages: true,
+                    reply_in_thread: false,
+                    ..MatrixConfig::default()
+                },
+            );
+            let _guards = register_event_handlers(&client, &ctx);
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(
+                        &replacement_event("m.text", "corrected text"),
+                    )),
+                )
+                .await;
+            let msg = recv_forwarded(&mut inbound_rx).await;
+            assert_eq!(msg.content, "corrected text");
+            assert!(
+                msg.thread_ts.is_none(),
+                "with reply_in_thread disabled a top-level edit must not open a thread anchor"
+            );
         }
 
         #[tokio::test]
