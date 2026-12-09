@@ -1051,12 +1051,9 @@ mod tests {
             }
         }
 
-        #[expect(
-            clippy::await_holding_lock,
-            reason = "the fixture holds the global logging locks until async capture completes"
-        )]
         #[tokio::test]
         async fn terminal_extraction_failures_log_bounded_reasons_without_payloads() {
+            // Serialize changes to the global logging hooks until capture completes.
             let _writer_guard = zeroclaw_log::__private_test_writer_lock();
             let _hook_guard = zeroclaw_log::__private_test_hook_lock();
             zeroclaw_log::try_install_capture_subscriber();

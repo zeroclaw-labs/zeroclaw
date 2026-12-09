@@ -147,7 +147,8 @@ thinking_passthrough = true
 uses one internal `extract_consolidation` tool as an output envelope. It never
 dispatches that tool as an action. Forced extraction currently uses the native
 Anthropic path on factory-verified endpoints for models that accept forced tool
-choice, with native thinking omitted and server-side model fallbacks disabled.
+choice, using the adapter's default thinking settings with server-side model
+fallbacks disabled.
 Other models, providers, and unverified custom endpoints use prompt-guided
 extraction, even when they support ordinary native tools. An unwired tool-choice
 override does not establish forcing support.
