@@ -352,6 +352,9 @@ pub struct SecurityPolicy {
     pub block_high_risk_commands: bool,
     pub shell_env_passthrough: Vec<String>,
     pub shell_timeout_secs: u64,
+    /// Native subprocess resident-memory threshold in MiB; zero disables it.
+    /// Carried from the runtime profile alongside the shell timeout.
+    pub shell_max_memory_mb: u64,
     /// Tool name allowlist. `None` is unrestricted (default for agents
     /// without an explicit `risk_profile.allowed_tools` setting).
     /// `Some(vec![])` denies every tool. `Some(list)` admits only the
@@ -502,6 +505,28 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "~/.gnupg".into(),
         "~/.aws".into(),
         "~/.config".into(),
+        "~/Library/Keychains".into(),
+        "~/Library/Cookies".into(),
+        "~/Library/Application Support".into(),
+        "~/Library/Group Containers".into(),
+        "~/Library/Containers".into(),
+        "~/Library/Messages".into(),
+        "~/Library/Safari".into(),
+        "~/Library/Mail".into(),
+        "~/Library/LaunchAgents".into(),
+        "~/.netrc".into(),
+        "~/.git-credentials".into(),
+        "~/.npmrc".into(),
+        "~/.docker".into(),
+        "~/.kube".into(),
+        "~/.cargo/credentials.toml".into(),
+        "~/.cargo/credentials".into(),
+        "~/.pypirc".into(),
+        "~/.gem".into(),
+        "~/.terraform.d".into(),
+        "~/.azure".into(),
+        "~/.zsh_history".into(),
+        "~/.bash_history".into(),
     ]
 }
 
@@ -685,6 +710,8 @@ pub enum EscalationViolation {
     /// ceiling. The shell budget is a runaway-process guard; raising
     /// it on the child side defeats the parent's intent.
     ShellTimeoutExceeded { child: u64, parent: u64 },
+    /// Child raises or disables an enabled subprocess memory threshold.
+    ShellMemoryExceeded { child: u64, parent: u64 },
     /// Child flips `block_high_risk_commands` from `true` (parent) to
     /// `false`, opening the high-risk command surface the parent
     /// closed.
@@ -741,6 +768,10 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent shell_timeout_secs={child} exceeds parent's {parent}"
             ),
+            Self::ShellMemoryExceeded { child, parent } => write!(
+                f,
+                "subagent shell_max_memory_mb={child} raises or disables parent's {parent} MiB threshold"
+            ),
             Self::BlockHighRiskCommandsDisabledByChild => write!(
                 f,
                 "subagent attempts to set block_high_risk_commands=false but the parent enforces it"
@@ -776,6 +807,7 @@ impl Default for SecurityPolicy {
             block_high_risk_commands: true,
             shell_env_passthrough: vec![],
             shell_timeout_secs: 60,
+            shell_max_memory_mb: 0,
             allowed_tools: None,
             excluded_tools: None,
             auto_approve: vec![],
@@ -803,17 +835,23 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
-    if path == "~"
-        && let Some(home) = home_dir()
-    {
-        return home;
+fn expand_user_path_with_home(path: &str, home: &Path) -> PathBuf {
+    if path == "~" {
+        return home.to_path_buf();
     }
 
-    if let Some(stripped) = path.strip_prefix("~/")
+    if let Some(stripped) = path.strip_prefix("~/") {
+        return home.join(stripped);
+    }
+
+    PathBuf::from(path)
+}
+
+fn expand_user_path(path: &str) -> PathBuf {
+    if (path == "~" || path.starts_with("~/"))
         && let Some(home) = home_dir()
     {
-        return home.join(stripped);
+        return expand_user_path_with_home(path, &home);
     }
 
     PathBuf::from(path)
@@ -5160,9 +5198,14 @@ impl SecurityPolicy {
             // any `Some`, and guessing which later command runs is the bypass.
             return Some("unreadable heredoc delimiter".into());
         }
+        // A token that contains `://` gets no exemption as a URL. It is judged
+        // like every other token: `x://../../outside` is an ordinary relative
+        // path once a directory named `x:` exists, and `C://Windows` is a drive
+        // path. A real URL read as a relative path stays inside the workspace
+        // unless it has a `..` segment.
         let forbidden_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
-            if candidate.is_empty() || candidate.contains("://") {
+            if candidate.is_empty() {
                 return None;
             }
             if !looks_like_path_for_shell(candidate, dialect) {
@@ -5205,11 +5248,16 @@ impl SecurityPolicy {
         };
         let forbidden_non_redirect_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
-            if candidate.is_empty() || candidate.contains("://") {
+            if candidate.is_empty() {
                 return None;
             }
             if candidate.starts_with('-') {
-                if let Some((_, value)) = candidate.split_once('=')
+                // A `=` that follows `://` belongs to a URL's query string
+                // (`-Lhttps://host/?next=/home`), not to an option assignment.
+                let assignment = candidate
+                    .split_once('=')
+                    .filter(|(name, _)| !name.contains("://"));
+                if let Some((_, value)) = assignment
                     && let Some(blocked) = forbidden_candidate(value)
                 {
                     return Some(blocked);
@@ -5284,10 +5332,6 @@ impl SecurityPolicy {
                     if let Some(blocked) = forbidden_candidate(candidate) {
                         return Some(blocked);
                     }
-                    continue;
-                }
-
-                if candidate.contains("://") {
                     continue;
                 }
 
@@ -6133,6 +6177,15 @@ impl SecurityPolicy {
                 parent: parent.shell_timeout_secs,
             });
         }
+        if parent.shell_max_memory_mb > 0
+            && (self.shell_max_memory_mb == 0
+                || self.shell_max_memory_mb > parent.shell_max_memory_mb)
+        {
+            return Err(EscalationViolation::ShellMemoryExceeded {
+                child: self.shell_max_memory_mb,
+                parent: parent.shell_max_memory_mb,
+            });
+        }
         if parent.block_high_risk_commands && !self.block_high_risk_commands {
             return Err(EscalationViolation::BlockHighRiskCommandsDisabledByChild);
         }
@@ -6205,6 +6258,7 @@ impl SecurityPolicy {
             block_high_risk_commands: risk_profile.block_high_risk_commands,
             shell_env_passthrough: risk_profile.shell_env_passthrough.clone(),
             shell_timeout_secs: runtime.shell_timeout_secs,
+            shell_max_memory_mb: runtime.shell_max_memory_mb,
             allowed_tools: risk_profile.effective_allowed_tools(),
             excluded_tools: if risk_profile.excluded_tools.is_empty() {
                 None
@@ -6787,18 +6841,17 @@ mod tests {
             level: AutonomyLevel::Supervised,
             ..crate::schema::RiskProfileConfig::default()
         };
-        let runtime = RuntimeProfileConfig {
-            max_actions_per_hour: 99,
-            max_cost_per_day_cents: 1234,
-            shell_timeout_secs: 300,
-            ..RuntimeProfileConfig::default()
-        };
+        let runtime: RuntimeProfileConfig = toml::from_str(
+            "max_actions_per_hour = 99\nmax_cost_per_day_cents = 1234\nshell_timeout_secs = 300\nshell_max_memory_mb = 768",
+        )
+        .unwrap();
 
         let policy = SecurityPolicy::from_profiles(&risk, Some(&runtime), Path::new("/ws"));
 
         assert_eq!(policy.max_actions_per_hour, 99);
         assert_eq!(policy.max_cost_per_day_cents, 1234);
         assert_eq!(policy.shell_timeout_secs, 300);
+        assert_eq!(policy.shell_max_memory_mb, 768);
     }
 
     #[test]
@@ -6815,6 +6868,7 @@ mod tests {
         assert_eq!(policy.max_actions_per_hour, 20);
         assert_eq!(policy.max_cost_per_day_cents, 500);
         assert_eq!(policy.shell_timeout_secs, 60);
+        assert_eq!(policy.shell_max_memory_mb, 0);
     }
 
     fn unix_forbidden_path_policy() -> SecurityPolicy {
@@ -8508,6 +8562,96 @@ mod tests {
         assert!(!p.is_path_allowed(&tp_sys_sub("root/.bashrc")));
         assert!(!p.is_path_allowed("~/.ssh/id_rsa"));
         assert!(!p.is_path_allowed("~/.gnupg/pubring.kbx"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn credential_paths_blocked_under_home_allowed_root() {
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/.netrc",
+            "~/.git-credentials",
+            "~/.npmrc",
+            "~/.docker/config.json",
+            "~/.kube/config",
+            "~/.cargo/credentials.toml",
+            "~/.cargo/credentials",
+            "~/.pypirc",
+            "~/.gem/credentials",
+            "~/.terraform.d/credentials.tfrc.json",
+            "~/.azure/profile.json",
+            "~/.zsh_history",
+            "~/.bash_history",
+        ] {
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
+        }
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn macos_library_secret_paths_blocked_under_home_allowed_root() {
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/Library/Keychains/login.keychain-db",
+            "~/Library/Cookies/Cookies.binarycookies",
+            "~/Library/Application Support/example/token.json",
+            "~/Library/Group Containers/example/container.plist",
+            "~/Library/Containers/example/Data/container.plist",
+            "~/Library/Messages/chat.db",
+            "~/Library/Safari/History.db",
+            "~/Library/Mail/V10/MailData/Envelope Index",
+            "~/Library/LaunchAgents/com.example.agent.plist",
+        ] {
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
+        }
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
     }
 
     // ── deny-before-allow with most-specific-match wins ─────────────────
@@ -12171,6 +12315,35 @@ mod tests {
                     "Default forbidden_paths must include {dir} on Unix"
                 );
             }
+            for path in [
+                "~/Library/Keychains",
+                "~/Library/Cookies",
+                "~/Library/Application Support",
+                "~/Library/Group Containers",
+                "~/Library/Containers",
+                "~/Library/Messages",
+                "~/Library/Safari",
+                "~/Library/Mail",
+                "~/Library/LaunchAgents",
+                "~/.netrc",
+                "~/.git-credentials",
+                "~/.npmrc",
+                "~/.docker",
+                "~/.kube",
+                "~/.cargo/credentials.toml",
+                "~/.cargo/credentials",
+                "~/.pypirc",
+                "~/.gem",
+                "~/.terraform.d",
+                "~/.azure",
+                "~/.zsh_history",
+                "~/.bash_history",
+            ] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == path),
+                    "Default forbidden_paths must include {path} on Unix"
+                );
+            }
         }
         #[cfg(target_os = "windows")]
         {
@@ -12278,6 +12451,139 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A token that contains `://` gets the same path checks as any other
+    /// token. With a directory named `x:` in the workspace, `x://../../outside`
+    /// is an ordinary relative path that leaves it, and `x://link/o.txt` leaves
+    /// it through a symlink. A URL read as a relative path stays inside the
+    /// workspace, so ordinary URL arguments still pass.
+    #[cfg(unix)]
+    #[test]
+    fn forbidden_path_argument_judges_url_like_tokens_as_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "zeroclaw_test_shell_url_like_token_{}",
+            std::process::id()
+        ));
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(workspace.join("x:")).unwrap();
+        std::fs::create_dir_all(workspace.join("secret")).unwrap();
+        std::fs::create_dir_all(outside.join("y:")).unwrap();
+        // `x:/link` and `s:` are symlinks that leave the workspace.
+        symlink(&outside, workspace.join("x:").join("link")).unwrap();
+        symlink(&outside, workspace.join("s:")).unwrap();
+
+        let policy = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        };
+
+        // Traversal: refused by both scans.
+        let through_workspace = format!("cat {}/x://../../outside/o.txt", workspace.display());
+        let outside_absolute = format!("cat {}/y://o.txt", outside.display());
+        for command in [
+            "cat x://../../outside/o.txt",
+            "echo hi > x://../../outside/new.txt",
+            "echo hi >x://../../outside/new.txt",
+            "grep --file=x://../../outside/o.txt needle ok.txt",
+            "grep -fx://../../outside/o.txt needle ok.txt",
+            through_workspace.as_str(),
+            outside_absolute.as_str(),
+        ] {
+            assert!(
+                policy.forbidden_workspace_path_argument(command).is_some(),
+                "a path outside the workspace must be blocked behind `://`: {command}"
+            );
+            assert!(
+                policy.forbidden_path_argument(command).is_some(),
+                "the scan that does not resolve symlinks must block it too: {command}"
+            );
+        }
+
+        // Symlinks: refused by the scan that resolves them.
+        for command in [
+            "cat x://link/o.txt",
+            "cat s://o.txt",
+            "grep --file=x://link/o.txt needle ok.txt",
+            "grep -fx://link/o.txt needle ok.txt",
+        ] {
+            assert!(
+                policy.forbidden_workspace_path_argument(command).is_some(),
+                "a symlink that leaves the workspace must be followed behind `://`: {command}"
+            );
+        }
+
+        let forbidding = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            forbidden_paths: vec![workspace.join("secret").display().to_string()],
+            ..SecurityPolicy::default()
+        };
+        assert!(
+            forbidding
+                .forbidden_workspace_path_argument("cat x://../secret/s.txt")
+                .is_some(),
+            "a forbidden directory reached behind `://` must be blocked"
+        );
+
+        // Ordinary URL arguments still pass both scans.
+        for command in [
+            "git clone https://example.invalid/owner/repo.git dst",
+            "git clone https://example.invalid/~user/repo dst",
+            "git fetch ssh://git@example.invalid/owner/repo.git",
+            "curl --url=https://example.invalid/a/b -o out.txt",
+            "curl -Lhttps://example.invalid/login?next=/home",
+            "pip install git+https://example.invalid/owner/repo.git@main",
+            "scp host://etc/motd .",
+        ] {
+            assert_eq!(
+                policy.forbidden_workspace_path_argument(command),
+                None,
+                "a URL without a `..` segment must still pass: {command}"
+            );
+            assert_eq!(
+                policy.forbidden_path_argument(command),
+                None,
+                "a URL without a `..` segment must still pass: {command}"
+            );
+        }
+        assert_eq!(
+            policy
+                .forbidden_workspace_path_argument("curl https://example.invalid/a/../b")
+                .as_deref(),
+            Some("https://example.invalid/a/../b"),
+            "a URL with a `..` segment is refused like any path with one"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Under the Windows dialects `C://Windows/win.ini` is a drive path
+    /// spelled with two slashes, not a URL.
+    #[test]
+    fn windows_dialect_path_guard_blocks_drive_path_with_two_slashes() {
+        let policy = SecurityPolicy {
+            workspace_dir: tp_ws(),
+            workspace_only: true,
+            ..SecurityPolicy::default()
+        };
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell(
+                "cat C://Windows/win.ini",
+                ShellDialect::PowerShell,
+            ),
+            Some("C://Windows/win.ini".to_string())
+        );
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell(
+                "curl https://example.invalid/a/b",
+                ShellDialect::PowerShell,
+            ),
+            None
+        );
     }
 
     /// Regression for the shell workspace-boundary bypass: a direct path-shaped
@@ -12977,6 +13283,41 @@ mod tests {
             EscalationViolation::ShellTimeoutExceeded { child, parent }
             if child == 600 && parent == 30
         ));
+    }
+
+    #[test]
+    fn ensure_no_escalation_enforces_shell_memory_threshold() {
+        let parent = SecurityPolicy {
+            shell_max_memory_mb: 512,
+            ..parent_policy_for_escalation_tests()
+        };
+        for threshold in [0, 513] {
+            let child = SecurityPolicy {
+                shell_max_memory_mb: threshold,
+                ..parent.clone()
+            };
+            assert!(matches!(
+                child.ensure_no_escalation_beyond(&parent),
+                Err(EscalationViolation::ShellMemoryExceeded { child, parent })
+                    if child == threshold && parent == 512
+            ));
+        }
+        for threshold in [256, 512] {
+            let child = SecurityPolicy {
+                shell_max_memory_mb: threshold,
+                ..parent.clone()
+            };
+            assert!(child.ensure_no_escalation_beyond(&parent).is_ok());
+        }
+        let unbounded_parent = SecurityPolicy {
+            shell_max_memory_mb: 0,
+            ..parent.clone()
+        };
+        assert!(
+            parent
+                .ensure_no_escalation_beyond(&unbounded_parent)
+                .is_ok()
+        );
     }
 
     #[test]

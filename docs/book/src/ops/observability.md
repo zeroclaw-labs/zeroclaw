@@ -446,12 +446,15 @@ Span fields are visible inline.
 
 ## Schema migration
 
-On startup, if `log_persistence` is enabled and the file exists, the
-writer streams any schema-1 rows through an in-place migration to
-schema-2 before the first append. Pure streaming, bounded by a
-single line's allocation regardless of file size. The migrated file is
-atomically renamed into place. Files already at v2 are left untouched. A
-migration (or a `rolling` trim) cut short by a kill can leave its temp file
+On startup, if `log_persistence` is enabled and the active file exists,
+the writer scans the file for schema-1 rows, including rows after v2 or
+malformed entries. If it finds legacy rows, it streams the file one line
+at a time, converts those rows to schema-2, and atomically replaces the
+active file. Malformed rows remain in the file and trigger a warning
+during the rewrite. With no legacy rows, the file stays untouched.
+See [Logging architecture](../architecture/logging.md#schema-migration-is-an-active-file-rewrite) for the detection and rewrite details.
+
+A migration (or a `rolling` trim) cut short by a kill can leave its temp file
 in the `.zeroclaw-log-staging` directory inside the log directory; a start (or
 a config reload) removes it once it is at least 30 minutes old and no live
 process holds it, as described in
@@ -491,7 +494,7 @@ volume governor for genuine errors.
   projection for Prometheus / OTel consumers.
 - `crates/zeroclaw-log/src/export_bridge.rs`: nonblocking canonical-event
   bridge used by the native OTLP log exporter.
-- `crates/zeroclaw-runtime/src/observability/otel_logs.rs`: OTel Logs Data
+- `crates/zeroclaw-observability/src/observability/otel_logs.rs`: OTel Logs Data
   Model mapping and OTLP/HTTP protobuf exporter.
 - `crates/zeroclaw-gateway/src/api_logs.rs`: the HTTP adapter.
 

@@ -22,8 +22,6 @@ ALLOWED = (
     "vendor/",  # vendored dependency, other platforms' sources
     "crates/zeroclaw-channels/src/voice_wake.rs",  # voice-wake feature, built by the build job
     "crates/zeroclaw-config/src/secrets/windows_key_file.rs",  # Windows only
-    "crates/zeroclaw-gateway/src/voice_duplex.rs",  # gateway-voice-duplex feature, enabled by no job
-    "crates/zeroclaw-providers/src/glm.rs",  # known orphan, its module declaration was removed
     "crates/zeroclaw-runtime/src/security/seatbelt.rs",  # macOS only
 )
 
