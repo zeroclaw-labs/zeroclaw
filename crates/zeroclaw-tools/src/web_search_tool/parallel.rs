@@ -155,10 +155,12 @@ fn format_response(query: &str, max_results: usize, result: &Value) -> anyhow::R
             format!("{}. {}", index + 1, title),
             format!("   {}", hit.url),
         ];
+        // Excerpts share one line, like every other result field; the
+        // separator keeps their boundaries visible.
         if !hit.excerpts.is_empty() {
             block.push(format!(
                 "   {}",
-                cap_result_content(&hit.excerpts.join("\n"))
+                cap_result_content(&hit.excerpts.join(" … "))
             ));
         }
         blocks.push(block);
@@ -424,7 +426,7 @@ mod tests {
         ]}});
         let output = format_response("q", 1, &hits).unwrap();
         assert!(
-            output.contains("First") && output.contains("one\ntwo") && !output.contains("second")
+            output.contains("First") && output.contains("one … two") && !output.contains("second")
         );
         assert_eq!(
             format_response("q", 1, &json!({"structuredContent":{"results":[]}})).unwrap(),

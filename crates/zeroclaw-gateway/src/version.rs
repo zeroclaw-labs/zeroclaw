@@ -258,12 +258,11 @@ pub async fn handle_version_check(
     }
 
     let use_cache = !q.force && q.version.is_none();
-    if use_cache {
-        if let Some((ts, cached)) = lock_recover(&CHECK_CACHE).as_ref() {
-            if ts.elapsed() < CHECK_CACHE_TTL {
-                return Json(VersionCheckResponse::from(cached)).into_response();
-            }
-        }
+    if use_cache
+        && let Some((ts, cached)) = lock_recover(&CHECK_CACHE).as_ref()
+        && ts.elapsed() < CHECK_CACHE_TTL
+    {
+        return Json(VersionCheckResponse::from(cached)).into_response();
     }
 
     match run_cli_check(q.version.as_deref()).await {
@@ -429,10 +428,10 @@ pub async fn handle_version_upgrade(
 
     // One upgrade at a time.
     let mut slot = lock_recover(&UPGRADE);
-    if let Some(existing) = slot.as_ref() {
-        if !lock_recover(existing).state.is_terminal() {
-            return json_error(StatusCode::CONFLICT, "an upgrade is already in progress");
-        }
+    if let Some(existing) = slot.as_ref()
+        && !lock_recover(existing).state.is_terminal()
+    {
+        return json_error(StatusCode::CONFLICT, "an upgrade is already in progress");
     }
 
     let handoff_id = uuid::Uuid::new_v4().to_string();
@@ -540,10 +539,10 @@ pub async fn handle_version_upgrade_status(
         .into_response();
     };
     let p = lock_recover(progress);
-    if let Some(id) = q.handoff_id.as_deref() {
-        if id != p.handoff_id {
-            return json_error(StatusCode::NOT_FOUND, "unknown handoff_id");
-        }
+    if let Some(id) = q.handoff_id.as_deref()
+        && id != p.handoff_id
+    {
+        return json_error(StatusCode::NOT_FOUND, "unknown handoff_id");
     }
     Json(UpgradeStatusResponse {
         handoff_id: Some(p.handoff_id.clone()),
