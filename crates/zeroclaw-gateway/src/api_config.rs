@@ -482,10 +482,6 @@ pub(crate) async fn persist_and_swap(
         reason = "the error carries an axum Response so callers can forward its status and body"
     )
 )]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "credential audit receives the request actor and mutation metadata"
-)]
 async fn persist_and_swap_retaining(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
