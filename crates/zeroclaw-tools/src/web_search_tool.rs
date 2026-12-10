@@ -1255,7 +1255,11 @@ impl WebSearchTool {
             Some(key) => request.bearer_auth(key),
             None => request,
         };
-        let response = request.json(&body).send().await?;
+        let response = request
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| transport_search_failure("anysearch", "request", &err))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1263,7 +1267,12 @@ impl WebSearchTool {
         }
 
         let response_body =
-            response_body::read_bounded(response, Some(ANYSEARCH_RESPONSE_LIMIT_BYTES)).await?;
+            response_body::read_bounded(response, Some(ANYSEARCH_RESPONSE_LIMIT_BYTES))
+                .await
+                .map_err(|err| match err.downcast_ref::<reqwest::Error>() {
+                    Some(err) => transport_search_failure("anysearch", "response", err),
+                    None => bounded_body_search_failure("anysearch", "body"),
+                })?;
         if response_body.overflowed {
             let limit = ANYSEARCH_RESPONSE_LIMIT_BYTES.to_string();
             return Err(anyhow::Error::msg(get_required_tool_string_with_args(
@@ -1663,7 +1672,10 @@ impl WebSearchTool {
             request = request.header("X-API-Key", key);
         }
 
-        let response = request.send().await?;
+        let response = request
+            .send()
+            .await
+            .map_err(|err| transport_search_failure("keenable", "request", &err))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1679,7 +1691,11 @@ impl WebSearchTool {
             response,
             Some(KEENABLE_MAX_RESPONSE_BYTES),
         )
-        .await?;
+        .await
+        .map_err(|err| match err.downcast_ref::<reqwest::Error>() {
+            Some(err) => transport_search_failure("keenable", "response", err),
+            None => bounded_body_search_failure("keenable", "body"),
+        })?;
         if body.overflowed {
             ::zeroclaw_log::record!(
                 ERROR,
@@ -2352,13 +2368,22 @@ fn no_results_message(query: &str) -> String {
 /// Trimming happens at whole-result granularity so the model never receives a
 /// result cut off mid-field. Shared by all ten provider parsers — the cap must
 /// not depend on which provider answered.
+///
+/// Every block line is flattened with [`single_line`] here, for the same
+/// reason: titles and snippets are provider-controlled, and a line break in
+/// one would split a result block or fake a numbered result line.
 fn render_results(header: String, blocks: Vec<Vec<String>>) -> String {
     let mut out = header;
     let mut used = out.chars().count();
     let mut trimmed = false;
 
     for (index, block) in blocks.into_iter().enumerate() {
-        let rendered = block.join("\n");
+        let rendered = block
+            .iter()
+            .map(String::as_str)
+            .map(single_line)
+            .collect::<Vec<_>>()
+            .join("\n");
         let cost = rendered.chars().count() + 1; // + the joining newline
         // The first result is always emitted: a bare header is strictly less
         // useful than one oversized result, and the hard cap below still
@@ -2686,6 +2711,15 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Flatten one rendered result line onto a single physical line. The leading
+/// spaces are the renderer's own indent and are kept; everything after them
+/// has its whitespace collapsed, so no line break survives.
+fn single_line(line: &str) -> String {
+    let text = line.trim_start_matches(' ');
+    let indent = &line[..line.len() - text.len()];
+    format!("{indent}{}", collapse_whitespace(text))
+}
+
 /// Structured attributes for the Firecrawl config-parse failure record: the
 /// path, the stable error code, and the derived line. No parser output.
 fn firecrawl_config_parse_attrs(config_path: &Path, line: Option<usize>) -> serde_json::Value {
@@ -2749,13 +2783,20 @@ impl Tool for WebSearchTool {
             anyhow::bail!("Search query cannot be empty");
         }
 
+        let resolution = resolve_web_search_provider(&self.model_provider);
+        // The query is tool input, which the operator's tool I/O logging
+        // policy and denylist govern, so this record carries its length and
+        // never its text.
         ::zeroclaw_log::record!(
             INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            &format!("Searching web for: {}", query)
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "search_provider": resolution.canonical_provider,
+                    "query_chars": query.chars().count(),
+                })
+            ),
+            "web_search: searching"
         );
-
-        let resolution = resolve_web_search_provider(&self.model_provider);
         if resolution.used_fallback {
             ::zeroclaw_log::record!(
                 WARN,
@@ -4477,7 +4518,10 @@ mod tests {
         let rendered = tool
             .parse_anysearch_results(&indented_response, "rust")
             .unwrap();
-        assert!(rendered.contains(&format!("   {indented_content}")));
+        assert!(
+            rendered.contains("   alpha beta\n") || rendered.ends_with("   alpha beta"),
+            "multi-line content must render on one line: {rendered}"
+        );
 
         for invalid_result in [
             serde_json::json!({"title": "title", "url": 123}),
@@ -4633,8 +4677,9 @@ mod tests {
             .unwrap_err();
         assert!(
             error
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(reqwest::Error::is_timeout)
+                .to_string()
+                .contains("search_status=unavailable, transport=timeout, stage=request"),
+            "{error}"
         );
     }
 
@@ -4686,6 +4731,49 @@ mod tests {
         .expect("bounded reader must reject overflow before the server closes")
         .unwrap_err();
         assert!(result.to_string().contains("1048576 byte size limit"));
+    }
+
+    /// A loopback address with nothing listening, so a send fails with a
+    /// deterministic connection-refused error.
+    fn closed_loopback_address() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("test should reserve a task-owned loopback port");
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        address
+    }
+
+    #[tokio::test]
+    async fn anysearch_connection_failure_is_tagged_and_url_free() {
+        let address = closed_loopback_address();
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[web_search]\n").unwrap();
+        let tool = anysearch_tool(config_path, false);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client builder should succeed without a proxy");
+
+        let err = tool
+            .search_anysearch_with_client(
+                &client,
+                &format!("http://{address}/v1/search"),
+                "private query",
+            )
+            .await
+            .expect_err("a closed port must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with(
+                "anysearch search failed (search_status=unavailable, transport=connect, stage=request)"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("Provider may be transiently unavailable"));
+        assert!(!message.contains("http://"), "{message}");
+        assert!(!message.contains("private query"), "{message}");
     }
 
     // ── Serply transport-error boundary ──────────────────────────────────
@@ -5489,6 +5577,49 @@ mod tests {
         assert!(msg.contains("http=429"), "{msg}");
     }
 
+    /// The search record names the provider and the query length, never the
+    /// query text.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn search_record_carries_query_length_not_text() {
+        const QUERY: &str = "private DISTINCTIVE query 多字节";
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        // No SearXNG instance is configured, so the search fails before any
+        // request is sent; the record is written before dispatch.
+        let tool = WebSearchTool::new("searxng".to_string(), None, None, 5, 15);
+        let _ = tool.execute(serde_json::json!({"query": QUERY})).await;
+
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(event) = rx.recv().await
+                    && event.get("message").and_then(|value| value.as_str())
+                        == Some("web_search: searching")
+                {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("expected the search record before timeout");
+        let serialized = event.to_string();
+        assert!(!serialized.contains("DISTINCTIVE"), "{serialized}");
+        assert_eq!(event["attributes"]["search_provider"], "searxng");
+        assert_eq!(
+            event["attributes"]["query_chars"],
+            QUERY.chars().count() as u64
+        );
+        while let Ok(other) = rx.try_recv() {
+            let other = other.to_string();
+            assert!(!other.contains("DISTINCTIVE"), "query text logged: {other}");
+        }
+    }
+
     /// A malformed `keenable_api_key` line must not surface the line itself:
     /// not in the resolver error, not in the structured log record, and not
     /// in what the tool executor hands back to the model.
@@ -5766,6 +5897,31 @@ mod tests {
         drop(client);
     }
 
+    #[tokio::test]
+    async fn keenable_connection_failure_is_tagged_and_url_free() {
+        let address = closed_loopback_address();
+        let tool = WebSearchTool::new("keenable".to_string(), None, None, 5, 15);
+        let client = tool
+            .keenable_client()
+            .expect("client builder should succeed without a proxy");
+
+        let err = tool
+            .search_keenable_with_client(&client, &format!("http://{address}"), "private query")
+            .await
+            .expect_err("a closed port must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with(
+                "keenable search failed (search_status=unavailable, transport=connect, stage=request)"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("Provider may be transiently unavailable"));
+        assert!(!message.contains("http://"), "{message}");
+        assert!(!message.contains("private query"), "{message}");
+    }
+
     // ── Format characterization ──────────────────────────────────────────
     //
     // These pin the *exact* rendered output of every provider parser for
@@ -5917,6 +6073,32 @@ mod tests {
              1. First Title\n   https://example.com/one\n   First snippet\n\
              2. Second Title\n   https://example.org/two\n   Second description"
         );
+    }
+
+    #[test]
+    fn provider_line_breaks_cannot_split_a_block_or_fake_a_result() {
+        let tool = WebSearchTool::new("keenable".to_string(), None, None, 5, 15);
+        let json = serde_json::json!({"results": [
+            {
+                "title": "Real\r\nTitle",
+                "url": "https://example.com/one",
+                "snippet": "Body\n2. Fake result\n   https://evil.example\u{2028}tail\t end"
+            },
+        ]});
+        let result = tool.parse_keenable_results(&json, "rust").unwrap();
+        assert_eq!(
+            result,
+            "Search results for: rust (via Keenable)\n\
+             1. Real Title\n   https://example.com/one\n   \
+             Body 2. Fake result https://evil.example tail end"
+        );
+    }
+
+    #[test]
+    fn single_line_keeps_the_renderer_indent_and_drops_leading_breaks() {
+        assert_eq!(single_line("   \n2. Fake"), "   2. Fake");
+        assert_eq!(single_line("1. Title\n\n"), "1. Title");
+        assert_eq!(single_line("   plain text"), "   plain text");
     }
 
     // ── Per-result content cap ───────────────────────────────────────────
