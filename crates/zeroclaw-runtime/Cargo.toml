@@ -145,8 +145,9 @@ sandbox-bubblewrap = ["zeroclaw-security/sandbox-bubblewrap"]
 # and the deterministic Agent clock seam) to OTHER crates' test builds (e.g.
 # zeroclaw-channels and zeroclaw-gateway). Off by default and never enabled by
 # any production dependency edge, so these helpers are absent from shipped
-# builds.
-test-util = []
+# builds. It also exposes the security crate's test helpers, such as the OTP
+# validator's `code_for_timestamp`, to the integration tests of the root package.
+test-util = ["zeroclaw-security/test-util"]
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
