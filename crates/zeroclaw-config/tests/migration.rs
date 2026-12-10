@@ -286,6 +286,40 @@ fn empty_unversioned_channel_table_produces_no_default_alias() {
     );
 }
 
+/// The V2 lens reads only `channels`, so a V2 file that also holds
+/// `channels_config` keeps both roots through the chain, and the schema
+/// cannot read the two together. The file migration refuses it, naming both,
+/// instead of writing a config that does not load, and leaves the file as it
+/// was.
+#[test]
+fn v2_config_with_both_channel_roots_is_refused() {
+    let raw = "schema_version = 2\n\n\
+               [channels.telegram]\nenabled = true\nbot_token = \"keep-telegram\"\n\n\
+               [channels_config.discord]\nenabled = true\nbot_token = \"keep-discord\"\n";
+
+    let err = migrate_file_with_notices(raw)
+        .expect_err("a V2 file holding both spellings of the channel root is refused");
+    let err = format!("{err:#}");
+    assert!(err.contains("`channels`"), "{err}");
+    assert!(err.contains("`channels_config`"), "{err}");
+    assert!(err.contains("the file is V2"), "{err}");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, raw).unwrap();
+    assert!(migrate_file_in_place(&path).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        raw,
+        "the refused file is left exactly as it was"
+    );
+    assert!(
+        !dir.path().join("config.toml.backup").exists()
+            && !dir.path().join("config.toml.v2.backup").exists(),
+        "a refused migration writes no backup"
+    );
+}
+
 #[test]
 fn t2_slack_channel_id_folds_into_channel_ids() {
     let raw = r#"

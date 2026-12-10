@@ -124,7 +124,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `heartbeat` | `crates/zeroclaw-runtime/src/heartbeat/**` |
 | `integration` | `src/integrations/**`, `crates/zeroclaw-runtime/src/integrations/**` |
 | `memory` | `src/memory/**`, `crates/zeroclaw-memory/src/**` |
-| `security` | `src/security/**`, `crates/zeroclaw-runtime/src/security/**` |
+| `security` | `src/security/**`, `crates/zeroclaw-security/src/security/**` |
 | `runtime` | `crates/zeroclaw-runtime/src/**` |
 | `quickstart` | `crates/zeroclaw-runtime/src/quickstart/**`, `crates/zeroclaw-gateway/src/api_quickstart.rs`, `apps/zerocode/src/quickstart_pane.rs`, `web/src/pages/quickstart/**` |
 | `desktop` | `apps/tauri/**` |
@@ -132,7 +132,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `web` | `web/**` |
 | `zerocode` | `apps/zerocode/**` |
 | `provider` | `src/providers/**`, `crates/zeroclaw-providers/src/**` |
-| `service` | `src/service/**`, `crates/zeroclaw-runtime/src/service/**` |
+| `service` | `src/service/**`, `crates/zeroclaw-service/**` |
 | `skills` | `src/skills/**`, `crates/zeroclaw-runtime/src/skills/**` |
 | `tool` | `src/tools/**`, `crates/zeroclaw-tools/src/**` |
 | `tunnel` | `src/tunnel/**`, `crates/zeroclaw-runtime/src/tunnel/**` |

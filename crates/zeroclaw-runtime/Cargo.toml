@@ -14,6 +14,8 @@ zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
 zeroclaw-i18n.workspace = true
 zeroclaw-observability.workspace = true
+zeroclaw-security.workspace = true
+zeroclaw-service.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-relay-proto.workspace = true
@@ -91,21 +93,18 @@ zeroclaw-macros.workspace = true
 # forwarded via the observability-prometheus / observability-otel features.
 # Optional deps for specific features
 
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = { version = "0.4", optional = true }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Console", "Win32_Globalization"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Console", "Win32_Globalization"] }
 process-wrap = { version = "=9.0.0", default-features = false, features = ["job-object", "kill-on-drop", "tokio1"] }
 
 [features]
 default = ["observability-prometheus", "schema-export"]
 observability-prometheus = ["zeroclaw-observability/observability-prometheus"]
 observability-otel = ["zeroclaw-observability/observability-otel"]
-sandbox-landlock = ["dep:landlock"]
+sandbox-landlock = ["zeroclaw-security/sandbox-landlock"]
 schema-export = [
     "dep:schemars",
     "zeroclaw-config/schema-export",
@@ -126,7 +125,7 @@ plugins-wasm = ["dep:zeroclaw-plugins", "zeroclaw-plugins/plugins-wasmtime"]
 # against a real component (`WasmTool::from_wasm` refuses to register a tool it
 # cannot load, so a runtime-only backend has no plugin tool to execute).
 plugins-wasm-cranelift = ["plugins-wasm", "zeroclaw-plugins/plugins-wasm-cranelift"]
-webauthn = []
+webauthn = ["zeroclaw-security/webauthn"]
 # SaaS and coding-CLI tool integrations: each compiles its tool into
 # `zeroclaw-tools` and registers it here. Opt-in; see the root crate's
 # `tools-saas` and `tools-coding-cli` bundles.
@@ -142,7 +141,7 @@ tool-claude-code = ["zeroclaw-tools/tool-claude-code"]
 tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
 tool-codex-cli = ["zeroclaw-tools/tool-codex-cli"]
 tool-opencode-cli = ["zeroclaw-tools/tool-opencode-cli"]
-sandbox-bubblewrap = []
+sandbox-bubblewrap = ["zeroclaw-security/sandbox-bubblewrap"]
 # Exposes test-only helpers (including `ScopedToolRegistry::from_raw_for_test`
 # and the deterministic Agent clock seam) to OTHER crates' test builds (e.g.
 # zeroclaw-channels and zeroclaw-gateway). Off by default and never enabled by
@@ -177,6 +176,9 @@ zeroclaw-tools = { workspace = true, features = ["test-helpers"] }
 # Test-only config fault injection for the config/set post-rename sync
 # regression. Same pattern as zeroclaw-tools above.
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
+# Test-only fault-injection hooks and probes for AuditLogger, CertLedger,
+# ingress policy, and DockerSandbox.
+zeroclaw-security = { workspace = true, features = ["test-util"] }
 
 # Channel features (forwarded to zeroclaw-channels)
 

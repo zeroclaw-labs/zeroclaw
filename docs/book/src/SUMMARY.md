@@ -11,6 +11,7 @@
 - [Getting Started](./getting-started/index.md)
   - [Concepts](./getting-started/concepts.md)
   - [Quickstart](./getting-started/quickstart.md)
+  - [Switch from Hermes Agent](./getting-started/switch-from-hermes.md)
   - [YOLO mode](./getting-started/yolo.md)
   - [Multi-model setup](./getting-started/multi-model-setup.md)
   - [Language & translations](./getting-started/language.md)

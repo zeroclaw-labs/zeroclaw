@@ -219,10 +219,16 @@ export interface ChannelDetail {
    * when the block is orphaned. */
   owning_agent: string | null;
   enabled: boolean;
-  status: "active" | "inactive" | "error";
+  /** `false` when this build was compiled without the channel type. */
+  compiled: boolean;
+  /** For a compiled, enabled, bound channel, `unknown` when authentication or
+   * listening readiness is unknown and neither is missing; `not_compiled` when
+   * `compiled` is false. */
+  status: "active" | "inactive" | "error" | "unknown" | "not_compiled";
   message_count: number;
   last_message_at: string | null;
-  health: "healthy" | "degraded" | "down";
+  /** `unavailable` when `compiled` is false. */
+  health: "healthy" | "degraded" | "down" | "unavailable";
   /** Per-alias readiness breakdown (present when the gateway computes it). */
   readiness?: ChannelReadiness;
 }

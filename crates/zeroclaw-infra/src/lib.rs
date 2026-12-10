@@ -9,6 +9,7 @@ pub mod gateway_session;
 pub mod health;
 pub mod net_guard;
 pub mod redact;
+pub mod restart;
 pub mod session_backend;
 pub mod session_prompts;
 pub mod session_queue;

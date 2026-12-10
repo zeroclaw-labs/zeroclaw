@@ -5216,6 +5216,7 @@ impl DelegateTool {
             autonomy_level,
             inject_memory,
             shell_profile,
+            identity_snapshot: None,
         };
 
         let builder = SystemPromptBuilder::default()

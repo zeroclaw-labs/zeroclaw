@@ -17,7 +17,7 @@ const SCAN_ROOTS: &[&str] = &[
     "src",
     "crates/zeroclaw-gateway/src",
     "crates/zeroclaw-providers/src/auth",
-    "crates/zeroclaw-runtime/src/approval",
+    "crates/zeroclaw-security/src/approval",
     "crates/zeroclaw-i18n/src",
     "crates/zeroclaw-runtime/src/integrations",
 ];
