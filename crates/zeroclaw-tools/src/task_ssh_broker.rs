@@ -465,6 +465,12 @@ async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
     Ok(())
 }
 
+fn transport_socket(dir: &Path, host: &str, effective: &str) -> Result<PathBuf> {
+    let fingerprint = serde_json::to_vec(&(host, effective))?;
+    let key = format!("{:x}", Sha256::digest(fingerprint));
+    Ok(dir.join(&key[..24]))
+}
+
 async fn lease(
     stream: &mut UnixStream,
     dir: &Path,
@@ -486,9 +492,7 @@ async fn lease(
     )
     .await??;
     let effective = std::str::from_utf8(&effective)?;
-    let fingerprint = serde_json::to_vec(&(host, effective))?;
-    let key = format!("{:x}", Sha256::digest(fingerprint));
-    let path = dir.join(&key[..24]);
+    let path = transport_socket(dir, host, effective)?;
     let entry = lease_entry(pool, &path, open(&path, options, host)).await?;
     Ok((path, entry))
 }
@@ -817,6 +821,24 @@ mod tests {
                 std::future::pending::<()>().await;
                 drop(master);
             });
+    }
+
+    #[test]
+    fn transport_reuse_requires_same_alias_and_effective_configuration() {
+        let dir = std::path::Path::new("/tmp/task");
+        let a = super::transport_socket(dir, "alias-a", "hostname host\nuser svc\n").unwrap();
+        assert_eq!(
+            a,
+            super::transport_socket(dir, "alias-a", "hostname host\nuser svc\n").unwrap()
+        );
+        assert_ne!(
+            a,
+            super::transport_socket(dir, "alias-b", "hostname host\nuser svc\n").unwrap()
+        );
+        assert_ne!(
+            a,
+            super::transport_socket(dir, "alias-a", "hostname host\nuser other\n").unwrap()
+        );
     }
 
     #[test]
