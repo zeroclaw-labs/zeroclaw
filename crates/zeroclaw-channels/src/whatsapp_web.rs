@@ -3278,13 +3278,17 @@ fn validate_whatsapp_marker_target(
     let workspace_canon = std::fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))
         .map_err(WhatsAppMarkerError::Refused)?;
-    let target_path = Path::new(target);
-    let absolute = if target_path.is_absolute() {
-        target_path.to_path_buf()
-    } else {
-        workspace_canon.join(target_path)
-    };
-    let target_canon = match std::fs::canonicalize(&absolute) {
+    let (candidate, _) = crate::util::check_workspace_attachment_path(
+        Path::new(target),
+        workspace,
+        &workspace_canon,
+    )
+    .ok_or_else(|| {
+        WhatsAppMarkerError::Refused(anyhow::Error::msg(
+            "WhatsApp Web marker target resolves outside workspace_dir",
+        ))
+    })?;
+    let target_canon = match std::fs::canonicalize(&candidate) {
         Ok(path) => path,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             ::zeroclaw_log::record!(
@@ -6097,16 +6101,19 @@ mod tests {
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn validate_marker_target_rejects_workspace_escape() {
-        let workspace = tempfile::tempdir().expect("tempdir");
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
         let outside = tempfile::NamedTempFile::new().expect("outside file");
 
-        let err = validate_whatsapp_marker_target(
+        for target in [
             outside.path().to_str().expect("utf8 path"),
-            Some(workspace.path()),
-        )
-        .expect_err("outside workspace must be refused");
-
-        assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+            "../missing.png",
+        ] {
+            let err = validate_whatsapp_marker_target(target, Some(&workspace))
+                .expect_err("outside workspace must be refused");
+            assert_eq!(err.kind(), WhatsAppMarkerFailure::Refused);
+        }
     }
 
     #[test]

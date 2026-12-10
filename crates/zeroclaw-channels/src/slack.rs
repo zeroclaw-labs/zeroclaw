@@ -1076,7 +1076,12 @@ impl SlackChannel {
                 workspace.display()
             )
         })?;
-        let canonical_path = tokio::fs::canonicalize(path)
+        let (candidate, _) =
+            crate::util::check_workspace_attachment_path(path, workspace, &canonical_workspace)
+                .with_context(|| {
+                    format!("Slack outbound attachment path escapes workspace: {target}")
+                })?;
+        let canonical_path = tokio::fs::canonicalize(&candidate)
             .await
             .with_context(|| format!("Slack outbound attachment path not found: {target}"))?;
 
@@ -7494,6 +7499,39 @@ mod tests {
             .to_string();
 
         assert!(err.contains("escapes workspace"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_outbound_attachment_marker_distinguishes_missing_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_workspace_dir(workspace.clone());
+
+        for (path, reason) in [
+            (workspace.join("missing.png"), "path not found"),
+            (
+                workspace.join("..").join("missing.png"),
+                "escapes workspace",
+            ),
+        ] {
+            let marker = SlackOutboundAttachmentMarker {
+                kind: SlackOutboundAttachmentKind::Image,
+                target: path.to_str().unwrap().to_string(),
+            };
+            let err = channel
+                .resolve_outbound_attachment_marker(&marker)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
     }
 
     async fn mock_slack_upload_flow(

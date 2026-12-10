@@ -868,20 +868,24 @@ impl SignalChannel {
             .workspace_dir
             .as_deref()
             .ok_or(SignalMarkerError::Refused("no_workspace"))?;
-        let workspace = tokio::fs::canonicalize(workspace)
+        let workspace_canon = tokio::fs::canonicalize(workspace)
             .await
             .map_err(|_| SignalMarkerError::Refused("no_workspace"))?;
 
-        // `join` keeps an absolute target as-is and anchors a relative one in
-        // the workspace; canonicalizing then resolves `..` and symlinks.
-        let path = match tokio::fs::canonicalize(workspace.join(target)).await {
+        let (candidate, _) = crate::util::check_workspace_attachment_path(
+            Path::new(target),
+            workspace,
+            &workspace_canon,
+        )
+        .ok_or(SignalMarkerError::Refused("outside_workspace"))?;
+        let path = match tokio::fs::canonicalize(&candidate).await {
             Ok(path) => path,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(SignalMarkerError::Failed("not_found"));
             }
             Err(_) => return Err(SignalMarkerError::Failed("read_error")),
         };
-        if !path.starts_with(&workspace) {
+        if !path.starts_with(&workspace_canon) {
             return Err(SignalMarkerError::Refused("outside_workspace"));
         }
 
@@ -3209,6 +3213,7 @@ mod tests {
         for target in [
             outside.path().display().to_string(),
             format!("sub/../../{outside_name}"),
+            format!("../{outside_name}-missing"),
         ] {
             assert_eq!(
                 ch.resolve_outbound_marker(&target, SIGNAL_MESSAGE_ATTACHMENT_BUDGET)

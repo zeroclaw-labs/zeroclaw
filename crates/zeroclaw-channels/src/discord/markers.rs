@@ -751,7 +751,7 @@ pub(crate) enum DiscordMarkerTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiscordMarkerFailure {
     /// Trust-boundary refusal: disallowed scheme, relative path, missing
-    /// workspace_dir, or canonicalised path outside the workspace.
+    /// workspace_dir, or a path failing workspace containment checks.
     Refused,
     /// Path passed scheme/absolute/workspace checks but did not resolve
     /// to anything on disk.
@@ -852,7 +852,15 @@ pub(crate) fn validate_marker_target(
     let workspace_canon = std::fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))
         .map_err(DiscordMarkerError::Refused)?;
-    let target_canon = match std::fs::canonicalize(target_path) {
+    let (candidate, _) =
+        crate::util::check_workspace_attachment_path(target_path, workspace, &workspace_canon)
+            .ok_or_else(|| {
+                DiscordMarkerError::Refused(anyhow::Error::msg(format!(
+                    "marker target {target} is outside workspace_dir {}; refusing",
+                    workspace_canon.display()
+                )))
+            })?;
+    let target_canon = match std::fs::canonicalize(&candidate) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             ::zeroclaw_log::record!(
@@ -984,6 +992,22 @@ pub(crate) fn with_inline_attachment_urls(content: &str, remote_urls: &[String])
         lines.extend(remote_urls.iter().cloned());
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn validate_marker_target_refuses_missing_workspace_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let target = workspace.join("..").join("missing.png");
+
+        let err = validate_marker_target(target.to_str().unwrap(), Some(&workspace)).unwrap_err();
+        assert_eq!(err.kind(), DiscordMarkerFailure::Refused);
+    }
 }
 
 #[cfg(test)]
