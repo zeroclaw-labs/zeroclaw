@@ -17,6 +17,10 @@ name: Docker Publish
 # Floating tags (`<stem>` and the relay's `latest`) move on a tag push and on
 # the release call. A dispatch leaves them alone unless `floating` is set, so a
 # rebuild of an older release cannot move them back to that release.
+#
+# Every run that pushes ends by copying the release's images to Docker Hub
+# (docker-hub-mirror.yml). The copy is by digest, so Docker Hub gets the same
+# signed images; GHCR stays the source.
 
 on:
   push:
@@ -38,6 +42,9 @@ on:
         required: false
         type: boolean
         default: true
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       release_ref:
@@ -429,3 +436,19 @@ jobs:
         uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38.0
         with:
           sarif_file: trivy-results.sarif
+
+  # Copies what this run published (and the rest of the release already on
+  # GHCR) to Docker Hub. It waits for both image jobs and runs even when one
+  # matrix leg failed, so the images that did publish still reach Docker Hub.
+  # Only release tags are copied: a dispatch that builds a branch is skipped.
+  docker-hub:
+    name: Copy to Docker Hub
+    needs: [publish, publish-relay]
+    if: ${{ !cancelled() && github.repository == 'zeroclaw-labs/zeroclaw' && (inputs.push || github.event_name == 'push') && startsWith(inputs.release_ref || github.ref_name, 'v') }}
+    uses: ./.github/workflows/docker-hub-mirror.yml
+    with:
+      release_ref: ${{ inputs.release_ref || github.ref_name }}
+    permissions:
+      contents: read
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

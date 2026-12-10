@@ -1263,6 +1263,9 @@ jobs:
     uses: ./.github/workflows/docker-publish.yml
     with:
       release_ref: ${{ needs.validate.outputs.tag }}
+    # Only the token Docker Publish needs to copy the images to Docker Hub.
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     permissions:
       contents: read
       packages: write

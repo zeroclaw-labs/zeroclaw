@@ -186,6 +186,9 @@ jobs:
       - name: Test release tool installer mappings
         run: bash scripts/ci/install_release_tool.test.sh
 
+      - name: Test Docker Hub copy tag selection
+        run: bash scripts/ci/mirror_release_to_dockerhub.test.sh
+
       - name: Test binary size safeguard
         run: python3 scripts/ci/check_binary_size_test.py
 
