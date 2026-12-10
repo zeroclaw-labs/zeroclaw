@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 #[cfg(feature = "a2a")]
 pub mod a2a;
 pub mod acp;
