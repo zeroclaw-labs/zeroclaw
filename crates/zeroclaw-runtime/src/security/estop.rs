@@ -594,6 +594,17 @@ pub fn install_for_config(
     config: &zeroclaw_config::schema::Config,
 ) -> Result<Option<Arc<EstopAuthority>>> {
     if let Some(decided) = AUTHORITY.get() {
+        let ignored = estop_settings_a_reload_cannot_change(decided.as_deref(), config);
+        if !ignored.is_empty() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"settings": ignored})),
+                "the emergency-stop settings in the reloaded config differ from the ones this \
+                 process started with and were not applied; they take effect after a restart"
+            );
+        }
         return Ok(decided.clone());
     }
     if !config.security.estop.enabled {
@@ -618,6 +629,38 @@ pub fn install_for_config(
         None
     };
     install_global(&config.security.estop, config_dir, otp)
+}
+
+/// The emergency-stop settings in `config` that differ from what the process
+/// decided at first start. A reload does not apply them; this names them so
+/// the operator is told, not left to find out.
+fn estop_settings_a_reload_cannot_change(
+    decided: Option<&EstopAuthority>,
+    config: &zeroclaw_config::schema::Config,
+) -> Vec<&'static str> {
+    let estop = &config.security.estop;
+    let Some(authority) = decided else {
+        return if estop.enabled {
+            vec!["security.estop.enabled"]
+        } else {
+            Vec::new()
+        };
+    };
+    if !estop.enabled {
+        return vec!["security.estop.enabled"];
+    }
+    let mut changed = Vec::new();
+    let wanted_path = config
+        .config_path
+        .parent()
+        .map(|dir| resolve_state_file_path(dir, &estop.state_file));
+    if wanted_path.is_some_and(|path| path != authority.state_path) {
+        changed.push("security.estop.state_file");
+    }
+    if estop.require_otp_to_resume != authority.require_otp_to_resume {
+        changed.push("security.estop.require_otp_to_resume");
+    }
+    changed
 }
 
 pub fn resolve_state_file_path(config_dir: &Path, state_file: &str) -> PathBuf {
@@ -839,6 +882,54 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_reload_names_the_estop_settings_it_cannot_apply() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("estop-state.json");
+        let authority = EstopAuthority::new(&estop_config(&state), dir.path(), None).unwrap();
+        let config_with = |estop: EstopConfig| {
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.config_path = dir.path().join("config.toml");
+            config.security.estop = estop;
+            config
+        };
+
+        assert!(
+            estop_settings_a_reload_cannot_change(
+                Some(&authority),
+                &config_with(estop_config(&state))
+            )
+            .is_empty(),
+            "the settings the process started with are not a change"
+        );
+        let mut turned_off = estop_config(&state);
+        turned_off.enabled = false;
+        assert_eq!(
+            estop_settings_a_reload_cannot_change(Some(&authority), &config_with(turned_off)),
+            vec!["security.estop.enabled"]
+        );
+        let moved = estop_config(&dir.path().join("elsewhere.json"));
+        assert_eq!(
+            estop_settings_a_reload_cannot_change(Some(&authority), &config_with(moved)),
+            vec!["security.estop.state_file"]
+        );
+        let mut needs_code = estop_config(&state);
+        needs_code.require_otp_to_resume = true;
+        assert_eq!(
+            estop_settings_a_reload_cannot_change(Some(&authority), &config_with(needs_code)),
+            vec!["security.estop.require_otp_to_resume"]
+        );
+
+        // A process that started with the stop off cannot grow one on a reload.
+        assert_eq!(
+            estop_settings_a_reload_cannot_change(None, &config_with(estop_config(&state))),
+            vec!["security.estop.enabled"]
+        );
+        let mut still_off = estop_config(&state);
+        still_off.enabled = false;
+        assert!(estop_settings_a_reload_cannot_change(None, &config_with(still_off)).is_empty());
     }
 
     #[test]

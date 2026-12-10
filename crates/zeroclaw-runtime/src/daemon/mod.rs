@@ -2478,6 +2478,12 @@ fn heartbeat_decision_turn<'a>(
     )
 }
 
+/// Whether the emergency stop refuses a heartbeat tick. A tick is autonomous
+/// work of the daemon, not an answer to anyone, so the stop defers it whole.
+fn heartbeat_tick_refusal() -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+    zeroclaw_api::dispatch_gate::check_work("heartbeat tick")
+}
+
 async fn run_heartbeat_worker(
     config: Config,
     execution_capability: crate::live_config_authority::AgentExecutionCapability,
@@ -2590,6 +2596,23 @@ async fn run_heartbeat_worker(
         }
 
         let tick_start = std::time::Instant::now();
+
+        // The heartbeat is work the daemon starts on its own: while the stop
+        // is engaged a tick makes no model call, starts no MCP server and
+        // records no run, and the next tick asks again.
+        if let Err(denied) = heartbeat_tick_refusal() {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"reason": denied.to_string()})),
+                "heartbeat tick deferred: the emergency stop is engaged"
+            );
+            #[allow(clippy::cast_precision_loss)]
+            let elapsed = tick_start.elapsed().as_millis() as f64;
+            metrics.lock().record_success(elapsed);
+            continue;
+        }
 
         // ── retry-while-incomplete ───────────────────────────
         // When the registry is incomplete (fewer connected servers than
@@ -3238,6 +3261,34 @@ fn has_supervised_channels(config: &Config) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The heartbeat worker asks this once per tick, before any model call,
+    /// MCP start or run record; this pins what it asks and what comes back.
+    #[tokio::test]
+    async fn a_heartbeat_tick_is_deferred_while_the_stop_refuses_work() {
+        assert!(heartbeat_tick_refusal().is_ok(), "no gate: the tick runs");
+
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            async { heartbeat_tick_refusal() },
+        )
+        .await
+        .expect_err("a refusing gate defers the tick");
+        assert!(
+            refused.to_string().contains("heartbeat tick refused"),
+            "{refused}"
+        );
+
+        let frozen_tools_only = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            std::sync::Arc::new(crate::test_gates::FrozenTools::every()),
+            async { heartbeat_tick_refusal() },
+        )
+        .await;
+        assert!(
+            frozen_tools_only.is_ok(),
+            "a tool freeze alone does not defer the heartbeat"
+        );
+    }
+
     use super::*;
     use tempfile::TempDir;
     use zeroclaw_config::schema::MattermostListenMode;
