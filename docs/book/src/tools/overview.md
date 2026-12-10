@@ -151,6 +151,64 @@ The following built-in capabilities are available when compiled and selected, wh
 | `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). |
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
 
+In **Settings → Secrets**, operators can create, replace, and delete
+
+In **Config → Storage → Secrets**, operators can create, replace, and delete
+**Username and password credentials** (HTTP Basic) and **API token
+credentials** (Bearer or `X-API-Key`). Each alias is bound to one exact HTTPS
+origin, including any non-default port. The tool's existing domain policy
+still applies. The editor lists only aliases, types, and origins.
+
+If a stored record cannot be read, other credentials remain visible. The
+unreadable alias is listed separately with deletion as its only action; delete
+and recreate it to restore access. Secret values and decoding errors are never
+included in the catalog response.
+Because an unreadable record's kind is unknown, its alias appears in both the
+username/password and API-token tabs; these are the same record, not duplicates.
+Replacing it or changing its grant returns **422**, which requires operator
+repair rather than retrying. A temporary configuration-admission failure returns
+**503** instead.
+
+For example, register an API token as `INVENTORY_API` for
+`https://inventory.example.com`. In chat, ask: “Read the inventory status at
+`https://inventory.example.com/status` using `INVENTORY_API`.” The
+`http_request` tool accepts the alias as its `credential` argument. The
+
+`http_request` tool accepts a granted alias as its `credential` argument. New aliases require an explicit HTTP Request grant. The
+operator enters the token in the editor, and the tool adds it to the request.
+A username and password credential uses the same reference flow for a
+service that accepts HTTP Basic. Browser form logins are outside this flow.
+
+The credential editor offers local encryption and the following external reference
+formats. They apply to the API token or Basic password. The Basic username is
+entered in the editor.
+
+| Source | Reference | Service prerequisite |
+| --- | --- | --- |
+| OpenBao | `mount/path/field` | Authenticated `bao` CLI and configured server |
+| 1Password | `op://vault/item/field` | Authenticated `op` CLI |
+| Azure Key Vault | `vault/secret` | Authenticated `az` CLI |
+| AWS Secrets Manager | `region/secret-id` | Authenticated AWS CLI v2 and a string secret |
+| Google Cloud Secret Manager | `project/secret/version` | Authenticated `gcloud` CLI |
+
+Install the required CLI in the service environment and grant its service identity
+read access to the specific secret. The external value is fetched per authorized
+HTTP call and is never saved to the ZeroClaw configuration. The alias and reference
+are stored in the encrypted local record. Rotate external values at their source.
+Deleting an alias removes the ZeroClaw binding.
+
+Credential records and grants must be changed through the dedicated operator
+credential API. Generic gateway configuration writes and RPC configuration
+writes (including `config/set`, `config/set-many`, and retained map mutations)
+cannot change this catalog, even when a principal has a broader configuration
+write selector. A rejected batch saves none of its changes.
+
+Authenticated response redaction inspects decoded JSON strings in ordinary
+JSON and wrapped or streamed replies, including JSONP and NDJSON, alongside
+literal values in text. Malformed quotation runs are scanned in linear time. Undecodable quoted
+spans and incomplete escaped tails are omitted rather than exposed.
+This does not make remote content trusted instructions.
+
 ### Parallel provider
 
 To use [Parallel Unified MCP](https://docs.parallel.ai/integrations/mcp) for
@@ -316,3 +374,70 @@ See [Autonomy levels](../security/autonomy.md) for the full set of per-profile f
 - [ACP](../channels/acp.md)
 - [Browser automation](./browser.md)
 - [Security → Overview](../security/overview.md)
+
+### HTTP credential grant scope
+
+A granted alias can be used against its exact HTTPS origin with any method and
+path by every agent, channel, cron job or delegated run authorized to call
+`http_request`. This initial HTTP slice does not provide per-agent or per-operation
+grants; the broader contract is tracked in RFC #12422. Response redaction covers
+literal and JSON-decoded values only. A service that echoes a credential
+URL-encoded or HTML-escaped can expose that value; authorize only trusted origins.
+Grant changes require the revision returned by the list API; refresh after a
+conflict. Changing the origin or credential kind clears the grant. Delete remains
+available when the encryption key is missing, including for unreadable aliases.
+
+Authorization `Token` records require a binary supporting that scheme. Before
+rolling back to an older binary, revoke and delete Token aliases or explicitly
+replace them with a supported scheme. An older binary cannot interpret the Token
+record; retain a compatible encrypted configuration backup for rollback.
+
+Vault provisioning requires the off-by-default `vault-writers` build feature.
+Provider I/O runs outside the configuration writer lock. Before publishing the
+local result, the gateway rechecks the accepted revision and write authority.
+A provider success followed by a concurrent configuration change or local save
+failure returns a partial-outcome response (424): verify the remote resource and
+relink it; do not repeat creation blindly. Cross-origin rotation of an existing
+vault reference is refused; revoke it and provision a separate reference instead.
+
+## Provisioning OpenBao secrets from the dashboard
+
+Build with the explicit `vault-writers` feature before enabling writes.
+With a server-side OpenBao identity configured, the operator selects **OpenBao**,
+enters the secret value, and selects **Add credential**. The editable reference
+is suggested from the mount, prefix, alias and field. The gateway handles vault
+authentication, so the operator can complete the task without issuing or
+copying a vault token. **Link existing secret** saves the reference without
+writing a value to OpenBao.
+
+Set `BAO_ADDR` to the operator-configured HTTPS origin of an OpenBao server
+and `ZEROCLAW_OPENBAO_WRITE_PREFIX` to an allowed KV v2 mount and prefix,
+for example `secret/agents`. OpenBao then offers **Add** to create a
+record and **Link existing secret** to register an existing reference.
+The editable reference defaults to `<prefix>/<alias>/<field>`.
+Existing read-side OpenBao identity and ACLs still govern later use.
+Set `BAO_CACERT` to a PEM CA bundle if the vault uses a private CA.
+
+For managed writes, set `ZEROCLAW_OPENBAO_WRITE_TOKEN_FILE` to the absolute
+path of a dedicated, short-lived write token managed by OpenBao Agent or an
+equivalent deployment service. The writer never falls back to `BAO_TOKEN_PATH`;
+select the dedicated write identity explicitly. The dashboard asks the authenticated
+operator for the value only. The gateway reads the token file on each
+write, so lease renewal and replacement do not require a gateway restart.
+Protect the file and the writer identity from agent tools and untrusted
+processes. An explicitly shared OpenBao identity needs scoped permissions for both reads and writes. Use a separate writer identity where the gateway has its own execution boundary. Without a server-side writer, the WebUI can still link an existing secret without issuing an OpenBao write. Give the writer token `create` for new records or `patch` plus `read`
+on the metadata endpoint for rotations, restricted to the configured
+prefix. The gateway sends the value and token over verified HTTPS and
+persists only the encrypted reference. New records use KV v2 CAS zero.
+Replace with a value patches the field on the same reference against
+its current version. A blank replacement preserves the external value.
+Delete removes the catalog entry. Use the vault for remote destruction.
+
+If OpenBao accepts a new write but persisting the local reference fails,
+use **Link existing secret** with the same reference to recover. A
+retry of **Add** cannot overwrite it. A gateway timeout may also leave
+the result uncertain. Verify in OpenBao before retrying.
+
+Other external providers currently support the same reference editor
+with **Link existing secret**. The external creation action is enabled
+only for a backend with a provisioner.

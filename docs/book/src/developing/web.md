@@ -109,6 +109,10 @@ and `structuredClone()`.
 - Firefox 113+
 - Safari 16.2+
 
+## OpenBao operator setup
+
+See [credential provisioning](../tools/overview.md#provisioning-openbao-secrets-from-the-dashboard) for deployment and writer-identity setup.
+
 ## Browser voice controls
 
 Paired browsers can open **Config → Other → Browser Voice and Audio** to enable microphone and

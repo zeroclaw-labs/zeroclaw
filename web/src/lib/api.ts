@@ -1346,6 +1346,32 @@ export interface MapKeyResponse {
   created: boolean;
 }
 
+export type HttpCredentialKind = "user_password" | "api_key" | "ssh_key" | "totp";
+export type HttpCredentialSource = "local" | "open_bao" | "one_password" | "azure" | "aws" | "google";
+export type SshDestination = { host: string; port: number; username: string };
+export type HttpCredentialRow = { revision: string; name: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; http_use_allowed?: boolean | null; header?: "bearer" | "x_api_key" | "token" | null };
+type HttpCredentialAuth =
+  | { kind: "totp"; seed: string }
+  | { kind: "user_password"; username: string; password: string }
+  | { kind: "ssh_key"; private_key: string; destinations: SshDestination[] }
+  | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" | "token" };
+
+const httpCredentialsPath = "/api/config/http-credentials";
+
+export function listHttpCredentials() {
+  return apiFetch<{ encryption_enabled: boolean; credentials: HttpCredentialRow[]; unavailable_credentials?: string[]; openbao_write_prefix?: string; openbao_managed_writer?: boolean }>(
+    httpCredentialsPath,
+  );
+}
+
+export function changeHttpCredential(mutation:
+  | { name: string; operation: "create" | "replace"; credential: { origin: string; source: HttpCredentialSource; auth: HttpCredentialAuth }; openbao_write?: { value: string; token?: string } }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string } & ({ http_use_allowed: boolean } | { destinations: SshDestination[] }) }
+  | { name: string; operation: "delete" }
+) {
+  return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });
+}
+
 export interface PluginTlsCredential {
   instance: string;
   property: string;
