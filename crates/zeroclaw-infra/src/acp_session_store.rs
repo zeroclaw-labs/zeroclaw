@@ -74,6 +74,51 @@ fn open_calls_after(events: impl IntoIterator<Item = ToolEventKind>) -> usize {
 const HISTORY_TRIM_BREADCRUMB_CANONICAL: &str = "[earlier turns omitted to fit the context window]";
 const SYNTHETIC_INTERRUPTION_ROLE: &str = "__zeroclaw_turn_stream_interrupted__";
 
+/// One visible transcript row as persisted, with the `acp_tool_calls` rows
+/// that hang off it. `replace_messages_inner` reads the old and the new
+/// transcript in this shape to carry `created_at` over to the rows a
+/// replacement keeps; it is not a transcript reader (`load_messages` is).
+#[derive(Debug, Clone)]
+struct StoredEntry {
+    message_id: i64,
+    role: String,
+    content: String,
+    created_at: String,
+    children: Vec<StoredChild>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredChild {
+    id: i64,
+    tool_call_id: String,
+    tool_name: String,
+    event_kind: String,
+    created_at: String,
+}
+
+impl StoredEntry {
+    /// The tool-call rows of both entries are the same events, in order:
+    /// kind and call id, plus the tool name of an `in` row. Payloads are left
+    /// out on purpose: `append_turn` bounds a tool output and a replacement
+    /// does not, so the same result is stored with different payloads.
+    fn same_children(&self, other: &Self) -> bool {
+        self.children.len() == other.children.len()
+            && self.children.iter().zip(&other.children).all(|(a, b)| {
+                a.event_kind == b.event_kind
+                    && a.tool_call_id == b.tool_call_id
+                    && (a.event_kind != ToolEventKind::In.as_str() || a.tool_name == b.tool_name)
+            })
+    }
+
+    /// Whether both rows are the same persisted message: role, text and the
+    /// events hanging off it. `reasoning_content` is not part of the identity
+    /// (it is a by-product of the model call, and the replacement rewrites it
+    /// either way).
+    fn same_entry(&self, other: &Self) -> bool {
+        self.role == other.role && self.content == other.content && self.same_children(other)
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RetainedContextRecord {
     messages: Vec<ConversationMessage>,
@@ -2187,6 +2232,13 @@ impl AcpSessionStore {
     /// Replace a session's visible transcript while keeping message identity
     /// local to the transcript. Native retained provider context uses a
     /// separate projection and never calls this method for a trim.
+    ///
+    /// Row ids are renumbered, but a row the new transcript carries forward
+    /// (see `align_retained_entries`) keeps the `created_at` it was first
+    /// persisted with, tool-call rows included; only new rows get the time of
+    /// the replacement. A row whose text was rewritten counts as new, and so
+    /// do the rows after it, and identical rows that cannot be told apart take
+    /// the earliest candidate's time.
     pub fn replace_messages(
         &self,
         session_uuid: &str,
@@ -2204,6 +2256,166 @@ impl AcpSessionStore {
         self.replace_messages_inner(session_uuid, messages, Some(breadcrumb_present))
     }
 
+    /// Read a session's visible rows as [`StoredEntry`] values, in transcript
+    /// order, with the `acp_tool_calls` rows hanging off each. Rows
+    /// `insert_messages` never writes (`system` and the interruption marker)
+    /// are left out, so the old and the new transcript are read in the same
+    /// shape. Tool-call payloads are not read: they play no part in
+    /// [`StoredEntry::same_entry`], and tool outputs are the large part.
+    fn load_stored_entries(conn: &Connection, session_id: i64) -> Result<Vec<StoredEntry>> {
+        let mut entries: Vec<StoredEntry> = Vec::new();
+        let mut index_of: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+        let mut msg_stmt = conn
+            .prepare(
+                "SELECT id, role, content, created_at FROM acp_messages
+                  WHERE session_id = ?1 AND role != 'system' AND role != ?2
+                  ORDER BY id ASC",
+            )
+            .context("Failed to prepare stored message query")?;
+        let msg_rows = msg_stmt
+            .query_map(params![session_id, SYNTHETIC_INTERRUPTION_ROLE], |row| {
+                Ok(StoredEntry {
+                    message_id: row.get(0)?,
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                    created_at: row.get(3)?,
+                    children: Vec::new(),
+                })
+            })
+            .context("Failed to read stored message rows")?;
+        for row in msg_rows {
+            let entry = row.context("Failed to read stored message row")?;
+            index_of.insert(entry.message_id, entries.len());
+            entries.push(entry);
+        }
+        let mut child_stmt = conn
+            .prepare(
+                "SELECT tc.message_id, tc.id, tc.tool_call_id, tc.tool_name, tc.event_kind,
+                        tc.created_at
+                   FROM acp_tool_calls tc JOIN acp_messages m ON m.id = tc.message_id
+                  WHERE m.session_id = ?1
+                  ORDER BY tc.id ASC",
+            )
+            .context("Failed to prepare stored tool-call query")?;
+        let child_rows = child_stmt
+            .query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    StoredChild {
+                        id: row.get(1)?,
+                        tool_call_id: row.get(2)?,
+                        tool_name: row.get(3)?,
+                        event_kind: row.get(4)?,
+                        created_at: row.get(5)?,
+                    },
+                ))
+            })
+            .context("Failed to read stored tool-call rows")?;
+        for row in child_rows {
+            let (message_id, child) = row.context("Failed to read stored tool-call row")?;
+            if let Some(&index) = index_of.get(&message_id) {
+                entries[index].children.push(child);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// For each entry of the `new` transcript, the index of the `old` entry
+    /// it carries forward (and so its `created_at`), or `None` for an entry
+    /// that is new. The breadcrumb is identified by the stored and the
+    /// incoming provenance flags, never by text, and the body is aligned by
+    /// the longest run of the old body that is a prefix of the new body (an
+    /// append, a trim from the front, and a trim followed by new turns all
+    /// have that shape). On a tie the earliest run wins, so a repeated
+    /// message after a trim may take the time of an earlier twin. Only one
+    /// run is carried forward: a row whose text changed ends it, and the
+    /// rows after it are treated as new even when they are untouched.
+    fn align_retained_entries(
+        old: &[StoredEntry],
+        new: &[StoredEntry],
+        old_has_breadcrumb: bool,
+        new_has_breadcrumb: bool,
+    ) -> Vec<Option<usize>> {
+        let mut sources: Vec<Option<usize>> = vec![None; new.len()];
+        let old_skip = usize::from(old_has_breadcrumb && !old.is_empty());
+        let new_skip = usize::from(new_has_breadcrumb && !new.is_empty());
+        if old_skip == 1 && new_skip == 1 {
+            sources[0] = Some(0);
+        }
+        let old_body = &old[old_skip..];
+        let new_body = &new[new_skip..];
+        if old_body.is_empty() || new_body.is_empty() {
+            return sources;
+        }
+        // Knuth-Morris-Pratt over entries: `failure[i]` is the length of the
+        // longest proper prefix of `new_body[..=i]` that is also its suffix.
+        let mut failure = vec![0usize; new_body.len()];
+        let mut matched = 0usize;
+        for i in 1..new_body.len() {
+            while matched > 0 && !new_body[i].same_entry(&new_body[matched]) {
+                matched = failure[matched - 1];
+            }
+            if new_body[i].same_entry(&new_body[matched]) {
+                matched += 1;
+            }
+            failure[i] = matched;
+        }
+        let (mut best_len, mut best_start) = (0usize, 0usize);
+        matched = 0;
+        for (index, entry) in old_body.iter().enumerate() {
+            while matched > 0
+                && (matched == new_body.len() || !entry.same_entry(&new_body[matched]))
+            {
+                matched = failure[matched - 1];
+            }
+            if entry.same_entry(&new_body[matched]) {
+                matched += 1;
+            }
+            if matched > best_len {
+                best_len = matched;
+                best_start = index + 1 - matched;
+            }
+        }
+        for offset in 0..best_len {
+            sources[new_skip + offset] = Some(old_skip + best_start + offset);
+        }
+        sources
+    }
+
+    /// Copy the stored `created_at` of every carried-forward entry (and of
+    /// its tool-call rows) onto the freshly inserted rows. Row ids are not
+    /// touched: they stay renumbered, as the cursor contract requires.
+    fn restamp_retained_entries(
+        tx: &Transaction<'_>,
+        old: &[StoredEntry],
+        new: &[StoredEntry],
+        sources: &[Option<usize>],
+    ) -> Result<()> {
+        let mut message_stmt = tx
+            .prepare("UPDATE acp_messages SET created_at = ?1 WHERE id = ?2")
+            .context("Failed to prepare message restamp")?;
+        let mut child_stmt = tx
+            .prepare("UPDATE acp_tool_calls SET created_at = ?1 WHERE id = ?2")
+            .context("Failed to prepare tool-call restamp")?;
+        for (entry, source) in new.iter().zip(sources) {
+            let Some(source) = source else { continue };
+            let previous = old
+                .get(*source)
+                .context("Alignment pointed past the stored transcript")?;
+            message_stmt
+                .execute(params![previous.created_at, entry.message_id])
+                .context("Failed to restore a message created_at")?;
+            if previous.same_children(entry) {
+                for (fresh, kept) in entry.children.iter().zip(&previous.children) {
+                    child_stmt
+                        .execute(params![kept.created_at, fresh.id])
+                        .context("Failed to restore a tool-call created_at")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn replace_messages_inner(
         &self,
         session_uuid: &str,
@@ -2213,9 +2425,38 @@ impl AcpSessionStore {
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock();
         let session_id = Self::session_id(&conn, session_uuid)?;
+        // IMMEDIATE: the transaction reads the rows it is about to replace, so
+        // it takes the write lock up front like the other read-then-write
+        // paths of this store, instead of upgrading a read lock later.
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("Failed to begin replace_messages_and_breadcrumb transaction")?;
+        // Read what is about to be deleted: a row the new transcript carries
+        // forward keeps the time it was first persisted.
+        let old_entries = Self::load_stored_entries(&tx, session_id)?;
+        let old_has_breadcrumb = if old_entries.is_empty() {
+            false
+        } else {
+            let stored: Option<i64> = tx
+                .query_row(
+                    "SELECT trim_breadcrumb FROM acp_sessions WHERE id = ?1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .context("Failed to read ACP session trim breadcrumb flag")?;
+            match stored {
+                Some(flag) => flag != 0,
+                // A session from before the column existed: the inference
+                // `infer_legacy_trim_breadcrumb` makes, from the first chat row
+                // (a row that opens no tool call).
+                None => old_entries
+                    .iter()
+                    .find(|entry| !entry.children.iter().any(|child| child.event_kind == "in"))
+                    .is_some_and(|first| {
+                        first.role == "user" && first.content == HISTORY_TRIM_BREADCRUMB_CANONICAL
+                    }),
+            }
+        };
         tx.execute(
             "DELETE FROM acp_messages WHERE session_id = ?1",
             params![session_id],
@@ -2226,6 +2467,19 @@ impl AcpSessionStore {
         // its return value is the projected entry count of the new
         // transcript as a whole: the counter is set to it, not incremented.
         let projected_count = Self::insert_messages(&tx, session_id, messages, &now)?;
+        if !old_entries.is_empty() {
+            // Both sides are read back from the rows, so they have the same
+            // persisted shape whatever the input did (omitted system rows,
+            // tool names resolved from the stored calls).
+            let new_entries = Self::load_stored_entries(&tx, session_id)?;
+            let sources = Self::align_retained_entries(
+                &old_entries,
+                &new_entries,
+                old_has_breadcrumb,
+                breadcrumb_present.unwrap_or(old_has_breadcrumb),
+            );
+            Self::restamp_retained_entries(&tx, &old_entries, &new_entries, &sources)?;
+        }
         // The new transcript is authoritative, so the cache pair is set from
         // it: the count to its projection and the watermark to the rows just
         // written (NULL for an empty transcript, valid at 0).
@@ -8031,6 +8285,855 @@ mod tests {
         assert!(
             !restored_cleared.trim_breadcrumb,
             "the flag must be explicitly clearable and not re-inferred from history text"
+        );
+    }
+
+    // ---- a transcript replacement keeps the `created_at` of the rows it retains ----
+
+    fn ca_user(text: &str) -> ConversationMessage {
+        ConversationMessage::Chat(ChatMessage::user(text))
+    }
+
+    fn ca_assistant(text: &str) -> ConversationMessage {
+        ConversationMessage::Chat(ChatMessage::assistant(text))
+    }
+
+    fn ca_tool_turn(reasoning: Option<&str>, output: &str) -> Vec<ConversationMessage> {
+        vec![
+            ca_user("run the tool"),
+            ConversationMessage::AssistantToolCalls {
+                text: Some("calling".into()),
+                tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "call-1".into(),
+                    name: "tool_a".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                reasoning_content: reasoning.map(str::to_owned),
+            },
+            ConversationMessage::ToolResults(vec![
+                zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: "call-1".into(),
+                    content: output.into(),
+                    tool_name: "tool_a".into(),
+                },
+            ]),
+        ]
+    }
+
+    /// `(id, content, created_at)` of a session's `acp_messages` rows, in id order.
+    fn ca_messages(store: &AcpSessionStore, uuid: &str) -> Vec<(i64, String, String)> {
+        let conn = store.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.content, m.created_at
+                   FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
+                  WHERE s.session_uuid = ?1 ORDER BY m.id",
+            )
+            .unwrap();
+        stmt.query_map(params![uuid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// `(id, tool_call_id, event_kind, created_at)` of a session's `acp_tool_calls` rows.
+    fn ca_children(store: &AcpSessionStore, uuid: &str) -> Vec<(i64, String, String, String)> {
+        let conn = store.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT tc.id, tc.tool_call_id, tc.event_kind, tc.created_at
+                   FROM acp_tool_calls tc
+                   JOIN acp_messages m ON m.id = tc.message_id
+                   JOIN acp_sessions s ON s.id = m.session_id
+                  WHERE s.session_uuid = ?1 ORDER BY tc.id",
+            )
+            .unwrap();
+        stmt.query_map(params![uuid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    fn ca_pause() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    #[test]
+    fn replace_keeps_created_at_when_the_transcript_only_grows() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1")])
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                ],
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[0].2, before[0].2, "q1 keeps its created_at");
+        assert_eq!(after[1].2, before[1].2, "a1 keeps its created_at");
+        assert!(
+            after[2].2 > before[1].2,
+            "q2 is new and gets the replace time"
+        );
+        assert_eq!(after[2].2, after[3].2);
+        // Row ids are renumbered on purpose (`cursor_rejects_transcript_replacement_...`).
+        assert!(after[0].0 > before[1].0, "ids are renumbered, not kept");
+    }
+
+    #[test]
+    fn replace_keeps_created_at_of_retained_tool_call_rows() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("s", &ca_tool_turn(None, "result"))
+            .unwrap();
+        let msgs_before = ca_messages(&store, "s");
+        let kids_before = ca_children(&store, "s");
+        assert_eq!(kids_before.len(), 2, "one 'in' and one 'out' row");
+        ca_pause();
+        let mut second = ca_tool_turn(None, "result");
+        second.push(ca_assistant("a2"));
+        store.replace_messages("s", &second).unwrap();
+        let msgs_after = ca_messages(&store, "s");
+        let kids_after = ca_children(&store, "s");
+        assert_eq!(kids_after.len(), 2);
+        assert_eq!(msgs_after[0].2, msgs_before[0].2, "user row kept");
+        assert_eq!(
+            msgs_after[1].2, msgs_before[1].2,
+            "assistant tool-call row kept"
+        );
+        assert_eq!(
+            kids_after[0].3, kids_before[0].3,
+            "'in' row created_at kept"
+        );
+        assert_eq!(
+            kids_after[1].3, kids_before[1].3,
+            "'out' row created_at kept"
+        );
+        assert_ne!(
+            kids_after[0].0, kids_before[0].0,
+            "child ids are renumbered"
+        );
+        assert!(
+            msgs_after[2].2 > msgs_before[1].2,
+            "the appended a2 row is new"
+        );
+    }
+
+    #[test]
+    fn replace_and_breadcrumb_keeps_created_at_and_leaves_the_session_time_alone() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let session_created = store.load_session("s").unwrap().unwrap().created_at;
+        store
+            .replace_messages_and_breadcrumb("s", &[ca_user("q1"), ca_assistant("a1")], false)
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[ca_user("q1"), ca_assistant("a1"), ca_user("q2")],
+                false,
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].2, before[0].2);
+        assert_eq!(after[1].2, before[1].2);
+        assert_eq!(
+            store.load_session("s").unwrap().unwrap().created_at,
+            session_created,
+            "acp_sessions.created_at is never rewritten"
+        );
+    }
+
+    #[test]
+    fn replace_and_breadcrumb_true_keeps_the_rows_after_the_breadcrumb() {
+        // The caller that sets the flag puts the breadcrumb row first: that row
+        // is new, and the rows it was inserted before keep their time.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let session_created = store.load_session("s").unwrap().unwrap().created_at;
+        store
+            .replace_messages_and_breadcrumb("s", &[ca_user("q1"), ca_assistant("a1")], false)
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    ca_user(HISTORY_TRIM_BREADCRUMB_CANONICAL),
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                ],
+                true,
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[1].2, before[0].2, "q1 keeps its created_at");
+        assert_eq!(after[2].2, before[1].2, "a1 keeps its created_at");
+        assert!(
+            after[0].2 > before[1].2,
+            "the breadcrumb is new: stamped at the replace"
+        );
+        assert_eq!(after[0].2, after[3].2, "q2 is new, same replace");
+        assert_eq!(
+            store.load_session("s").unwrap().unwrap().created_at,
+            session_created,
+            "acp_sessions.created_at is never rewritten"
+        );
+    }
+
+    #[test]
+    fn append_turn_control_keeps_created_at_and_ids() {
+        // Control: `append_turn` never deletes, so it already keeps both id and time.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .append_turn("s", &ca_tool_turn(None, "result"))
+            .unwrap();
+        let msgs_before = ca_messages(&store, "s");
+        let kids_before = ca_children(&store, "s");
+        ca_pause();
+        store.append_turn("s", &[ca_assistant("a2")]).unwrap();
+        let msgs_after = ca_messages(&store, "s");
+        assert_eq!(msgs_after[..msgs_before.len()], msgs_before[..]);
+        assert_eq!(ca_children(&store, "s"), kids_before);
+    }
+
+    #[test]
+    fn replace_after_trimming_the_oldest_turn_keeps_the_survivors_time() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                ],
+            )
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                ],
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[0].2, before[2].2, "q2 keeps the time it had as row 3");
+        assert_eq!(after[1].2, before[3].2, "a2 keeps the time it had as row 4");
+        assert!(after[2].2 > before[3].2, "q3 is new");
+    }
+
+    #[test]
+    fn replace_keeps_the_breadcrumb_time_across_two_trims() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let crumb = || ca_user(HISTORY_TRIM_BREADCRUMB_CANONICAL);
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                ],
+                false,
+            )
+            .unwrap();
+        let first = ca_messages(&store, "s");
+        ca_pause();
+        // First trim: q1/a1 dropped, the breadcrumb is inserted at the front.
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    crumb(),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                    ca_user("q4"),
+                    ca_assistant("a4"),
+                ],
+                true,
+            )
+            .unwrap();
+        let second = ca_messages(&store, "s");
+        assert_eq!(second.len(), 7);
+        assert_eq!(second[1].2, first[2].2, "q2 keeps its time");
+        assert_eq!(second[4].2, first[5].2, "a3 keeps its time");
+        assert!(
+            second[0].2 > first[5].2,
+            "the breadcrumb is new: stamped at the trim"
+        );
+        assert_eq!(second[0].2, second[5].2, "q4 is new, same replace");
+        ca_pause();
+        // Second trim: the breadcrumb row is already stored and stays first.
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    ca_user("[earlier turns omitted, reworded]"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                    ca_user("q4"),
+                    ca_assistant("a4"),
+                    ca_user("q5"),
+                    ca_assistant("a5"),
+                ],
+                true,
+            )
+            .unwrap();
+        let third = ca_messages(&store, "s");
+        assert_eq!(third.len(), 7);
+        assert_eq!(
+            third[0].2, second[0].2,
+            "the breadcrumb keeps the first trim's time"
+        );
+        assert_eq!(third[1].2, first[4].2, "q3 keeps its original time");
+        assert_eq!(
+            third[3].2, second[5].2,
+            "q4 keeps the time of the first trim"
+        );
+        assert!(third[5].2 > second[6].2, "q5 is new");
+    }
+
+    #[test]
+    fn replace_infers_the_breadcrumb_of_a_legacy_session_with_a_null_flag() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user(HISTORY_TRIM_BREADCRUMB_CANONICAL),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                ],
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .execute("UPDATE acp_sessions SET trim_breadcrumb = NULL", [])
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        // `replace_messages` passes no flag: the stored one (NULL, inferred from the
+        // canonical text) decides. The incoming breadcrumb is worded differently (a
+        // translated one), so only the flag can tell it is the same breadcrumb.
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("[earlier turns omitted, reworded]"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                    ca_user("q4"),
+                ],
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after[0].2, before[0].2,
+            "the breadcrumb keeps its time by provenance, not by text"
+        );
+        assert_eq!(after[1].2, before[1].2);
+        assert_eq!(after[2].2, before[2].2);
+        assert!(after[3].2 > before[2].2);
+    }
+
+    #[test]
+    fn replace_keeps_created_at_when_a_tool_output_was_bounded_on_append() {
+        // `append_turn` bounds a tool output; `replace_messages` stores the live,
+        // unbounded one. The two payloads differ, the message is the same.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let big = "x".repeat(MAX_PERSISTED_TOOL_OUTPUT_BYTES + 100);
+        store.append_turn("s", &ca_tool_turn(None, &big)).unwrap();
+        let msgs_before = ca_messages(&store, "s");
+        let kids_before = ca_children(&store, "s");
+        ca_pause();
+        store
+            .replace_messages("s", &ca_tool_turn(None, &big))
+            .unwrap();
+        let msgs_after = ca_messages(&store, "s");
+        let kids_after = ca_children(&store, "s");
+        assert_eq!(msgs_after[1].2, msgs_before[1].2);
+        assert_eq!(kids_after[0].3, kids_before[0].3, "'in' row kept");
+        assert_eq!(
+            kids_after[1].3, kids_before[1].3,
+            "'out' row kept despite the payload bound"
+        );
+    }
+
+    #[test]
+    fn replace_keeps_created_at_when_only_the_reasoning_differs() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let reasoning = |store: &AcpSessionStore| -> Option<String> {
+            store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT reasoning_content FROM acp_messages WHERE content = 'calling'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        store
+            .replace_messages("s", &ca_tool_turn(Some("thinking"), "result"))
+            .unwrap();
+        assert_eq!(reasoning(&store).as_deref(), Some("thinking"));
+        let before = ca_messages(&store, "s");
+        let kids_before = ca_children(&store, "s");
+        ca_pause();
+        store
+            .replace_messages("s", &ca_tool_turn(None, "result"))
+            .unwrap();
+        assert_eq!(
+            reasoning(&store),
+            None,
+            "the new reasoning is what is stored"
+        );
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after[1].2, before[1].2,
+            "reasoning is not part of message identity"
+        );
+        assert_eq!(ca_children(&store, "s")[0].3, kids_before[0].3);
+    }
+
+    #[test]
+    fn replace_treats_an_edited_row_as_new_and_keeps_the_rows_before_it() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1")])
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1 rewritten")])
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after[0].2, before[0].2, "unchanged q1 keeps its time");
+        assert!(
+            after[1].2 > before[1].2,
+            "a rewritten row has no known first-persist time"
+        );
+    }
+
+    #[test]
+    fn replace_prefers_the_longest_matching_run_over_an_earlier_lookalike() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("ok"),
+                    ca_assistant("one"),
+                    ca_user("ok"),
+                    ca_assistant("two"),
+                ],
+            )
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        // The first turn was trimmed: the surviving "ok" is the second one.
+        store
+            .replace_messages("s", &[ca_user("ok"), ca_assistant("two"), ca_user("next")])
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after[0].2, before[2].2,
+            "matched to the second `ok`, not the first"
+        );
+        assert_eq!(after[1].2, before[3].2);
+    }
+
+    #[test]
+    fn replace_gives_indistinguishable_rows_the_earliest_candidates_time() {
+        // Declared limit: after a trim, identical turns cannot be told apart, so the
+        // earliest candidate wins, even when the survivors are the later pair.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("ok"),
+                    ca_assistant("fine"),
+                    ca_user("ok"),
+                    ca_assistant("fine"),
+                ],
+            )
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages("s", &[ca_user("ok"), ca_assistant("fine"), ca_user("next")])
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after[0].2, before[0].2, "earliest candidate wins on a tie");
+        assert_eq!(
+            after[1].2, before[1].2,
+            "the whole run comes from that candidate"
+        );
+    }
+
+    #[test]
+    fn replace_ignores_stored_rows_it_never_reinserts_when_matching() {
+        // An interruption marker (written by the checkpoint path) and a legacy
+        // `system` row are not reinserted by a replacement. They sit between rows
+        // the new transcript keeps, so they must not cut the match short.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store.append_turn("s", &[ca_user("q1")]).unwrap();
+        {
+            let conn = store.conn.lock();
+            let sid: i64 = conn
+                .query_row(
+                    "SELECT id FROM acp_sessions WHERE session_uuid = 's'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            for (role, content) in [
+                (SYNTHETIC_INTERRUPTION_ROLE, "interrupted"),
+                ("system", "legacy system prompt"),
+            ] {
+                conn.execute(
+                    "INSERT INTO acp_messages (session_id, role, content, created_at)
+                     VALUES (?1, ?2, ?3, '2000-01-01T00:00:00+00:00')",
+                    params![sid, role, content],
+                )
+                .unwrap();
+            }
+        }
+        ca_pause();
+        store.append_turn("s", &[ca_assistant("a1")]).unwrap();
+        let before = ca_messages(&store, "s");
+        assert_eq!(before.len(), 4, "q1, marker, system row, a1");
+        ca_pause();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1"), ca_user("q2")])
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after.len(),
+            3,
+            "neither row is reinserted (unchanged behaviour)"
+        );
+        assert_eq!(after[0].2, before[0].2, "q1 keeps its time");
+        assert_eq!(
+            after[1].2, before[3].2,
+            "a1 keeps its time across the skipped rows"
+        );
+    }
+
+    #[test]
+    fn replace_failed_replace_keeps_rows() {
+        // Control: an orphan `ToolResults` makes the replacement fail and the
+        // transaction roll back; neither rows nor times change.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1")])
+            .unwrap();
+        let msgs = ca_messages(&store, "s");
+        let orphan = vec![
+            ca_user("q1"),
+            ConversationMessage::ToolResults(vec![
+                zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: "nope".into(),
+                    content: "x".into(),
+                    tool_name: "t".into(),
+                },
+            ]),
+        ];
+        assert!(store.replace_messages("s", &orphan).is_err());
+        assert_eq!(ca_messages(&store, "s"), msgs);
+    }
+
+    #[test]
+    fn replace_other_session_untouched() {
+        // Control: replacing one session never restamps another session's rows.
+        let (_tmp, store) = open_store();
+        store.create_session("a", "alpha", "/tmp/p", None).unwrap();
+        store.create_session("b", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("b", &ca_tool_turn(None, "r"))
+            .unwrap();
+        let b_msgs = ca_messages(&store, "b");
+        let b_kids = ca_children(&store, "b");
+        store
+            .replace_messages("a", &[ca_user("q1"), ca_assistant("a1")])
+            .unwrap();
+        ca_pause();
+        store
+            .replace_messages("a", &[ca_user("q1"), ca_assistant("a1"), ca_user("q2")])
+            .unwrap();
+        assert_eq!(ca_messages(&store, "b"), b_msgs);
+        assert_eq!(ca_children(&store, "b"), b_kids);
+    }
+
+    // ---- `align_retained_entries` against a plain reference ----
+
+    /// Four distinguishable persisted entries: two roles, and one that carries an
+    /// `in` tool-call row with another tool name than a fifth would.
+    fn al_entry(kind: u8) -> StoredEntry {
+        let (role, content) = match kind {
+            0 => ("user", "a"),
+            1 => ("assistant", "a"),
+            _ => ("user", "b"),
+        };
+        let children = match kind {
+            2 => vec![StoredChild {
+                id: 0,
+                tool_call_id: "c".into(),
+                tool_name: "t1".into(),
+                event_kind: "in".into(),
+                created_at: String::new(),
+            }],
+            3 => vec![StoredChild {
+                id: 0,
+                tool_call_id: "c".into(),
+                tool_name: "t2".into(),
+                event_kind: "in".into(),
+                created_at: String::new(),
+            }],
+            _ => Vec::new(),
+        };
+        StoredEntry {
+            message_id: 0,
+            role: role.into(),
+            content: content.into(),
+            created_at: String::new(),
+            children,
+        }
+    }
+
+    /// The rule stated in plain terms, with no failure function: the body of the
+    /// old transcript is searched for the longest run that is a prefix of the body
+    /// of the new one, the earliest run winning a tie.
+    fn al_reference(
+        old: &[StoredEntry],
+        new: &[StoredEntry],
+        old_crumb: bool,
+        new_crumb: bool,
+    ) -> Vec<Option<usize>> {
+        let old_skip = usize::from(old_crumb && !old.is_empty());
+        let new_skip = usize::from(new_crumb && !new.is_empty());
+        let mut sources = vec![None; new.len()];
+        if old_skip == 1 && new_skip == 1 {
+            sources[0] = Some(0);
+        }
+        let (old_body, new_body) = (&old[old_skip..], &new[new_skip..]);
+        let (mut best_len, mut best_start) = (0usize, 0usize);
+        for start in 0..old_body.len() {
+            let mut len = 0;
+            while start + len < old_body.len()
+                && len < new_body.len()
+                && old_body[start + len].same_entry(&new_body[len])
+            {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_start = start;
+            }
+        }
+        for offset in 0..best_len {
+            sources[new_skip + offset] = Some(old_skip + best_start + offset);
+        }
+        sources
+    }
+
+    #[test]
+    fn align_retained_entries_matches_the_reference_on_every_short_sequence() {
+        // Every sequence of up to 4 entries over a 4-entry alphabet, on both
+        // sides and under all four flag combinations: 341 x 341 x 4 pairs.
+        let mut sequences: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut frontier: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for prefix in &frontier {
+                for kind in 0..4u8 {
+                    let mut sequence = prefix.clone();
+                    sequence.push(kind);
+                    next.push(sequence);
+                }
+            }
+            sequences.extend(next.iter().cloned());
+            frontier = next;
+        }
+        assert_eq!(sequences.len(), 341);
+        let built: Vec<Vec<StoredEntry>> = sequences
+            .iter()
+            .map(|sequence| sequence.iter().map(|kind| al_entry(*kind)).collect())
+            .collect();
+        for (old_kinds, old) in sequences.iter().zip(&built) {
+            for (new_kinds, new) in sequences.iter().zip(&built) {
+                for (old_crumb, new_crumb) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let got =
+                        AcpSessionStore::align_retained_entries(old, new, old_crumb, new_crumb);
+                    let want = al_reference(old, new, old_crumb, new_crumb);
+                    assert_eq!(
+                        got, want,
+                        "old={old_kinds:?} new={new_kinds:?} old_crumb={old_crumb} new_crumb={new_crumb}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn align_retained_entries_tells_tool_names_apart() {
+        // Same role, text and call id, a different tool name on the `in` row: not
+        // the same entry, so nothing is carried forward.
+        let old = vec![al_entry(2)];
+        let new = vec![al_entry(3)];
+        assert_eq!(
+            AcpSessionStore::align_retained_entries(&old, &new, false, false),
+            vec![None]
+        );
+        let same = vec![al_entry(2)];
+        assert_eq!(
+            AcpSessionStore::align_retained_entries(&old, &same, false, false),
+            vec![Some(0)]
+        );
+    }
+
+    #[test]
+    fn replace_treats_the_rows_after_a_rewritten_row_as_new() {
+        // Declared limit: one run is carried forward, so a rewritten row in the
+        // middle ends it and the untouched rows after it get the replace time.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                ],
+            )
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1 rewritten"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                ],
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after[0].2, before[0].2,
+            "the row before the rewrite is kept"
+        );
+        assert!(
+            after[2].2 > before[3].2,
+            "q2 is untouched but follows the rewrite"
+        );
+        assert!(after[3].2 > before[3].2);
+    }
+
+    #[test]
+    fn align_retained_entries_handles_the_breadcrumb_flags() {
+        // Expectations written out by hand: the breadcrumb is told by the flags.
+        let (crumb, reworded, x, y) = (al_entry(2), al_entry(3), al_entry(0), al_entry(1));
+        let align = AcpSessionStore::align_retained_entries;
+        // Both sides have one, worded differently: it carries over, then the body.
+        assert_eq!(
+            align(
+                &[crumb.clone(), x.clone(), y.clone()],
+                &[reworded.clone(), x.clone(), y.clone(), x.clone()],
+                true,
+                true
+            ),
+            vec![Some(0), Some(1), Some(2), None]
+        );
+        // The stored one is dropped, the incoming one has none.
+        assert_eq!(
+            align(
+                &[crumb.clone(), x.clone(), y.clone()],
+                &[x.clone(), y.clone()],
+                true,
+                false
+            ),
+            vec![Some(1), Some(2)]
+        );
+        // The incoming one is new.
+        assert_eq!(
+            align(
+                &[x.clone(), y.clone()],
+                &[crumb.clone(), x.clone(), y.clone()],
+                false,
+                true
+            ),
+            vec![None, Some(0), Some(1)]
+        );
+        // No flag on either side: the crumb-shaped entry is just a body entry.
+        assert_eq!(
+            align(
+                &[x.clone(), y.clone()],
+                &[crumb.clone(), x.clone(), y.clone()],
+                false,
+                false
+            ),
+            vec![None, None, None]
+        );
+        // An empty side carries nothing, with or without flags.
+        assert_eq!(align(&[], std::slice::from_ref(&x), true, true), vec![None]);
+        assert_eq!(
+            align(std::slice::from_ref(&x), &[], true, true),
+            Vec::<Option<usize>>::new()
         );
     }
 }
