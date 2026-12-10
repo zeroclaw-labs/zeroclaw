@@ -8,12 +8,22 @@
 //! ## Hot-path write concurrency model
 //!
 //! Disk persistence runs on a dedicated `std::thread` named
-//! `zeroclaw-log-writer` so `record_event` does not block on file I/O
-//! or fsync. The async runtime emits an event by serializing it once
-//! and `try_send`-ing onto a bounded `std::sync::mpsc::sync_channel`;
-//! when the channel is full (worker is slow or disk is stalled) the
-//! event is dropped with a `tracing::warn!` so a single slow disk
-//! cannot wedge an agent turn. The worker re-opens the active file
+//! `zeroclaw-log-writer` so `record_event` does no file I/O or fsync.
+//! The async runtime emits an event by serializing it once and handing
+//! it to a bounded `std::sync::mpsc::sync_channel`.
+//!
+//! A full channel means the worker is behind. The producer then waits
+//! for room instead of discarding the event: load alone never loses a
+//! row. The wait is bounded by the worker's progress, not by a fixed
+//! time. As long as the worker keeps taking jobs the producer keeps
+//! waiting; if the worker takes nothing for `WRITER_STALL_AFTER` (a
+//! write, sync or trim has hung) the producer gives up, and from then
+//! until the worker moves again producers do not wait at all, so a dead
+//! disk holds an agent turn up once, not once per event. Every event
+//! that does not reach the file (a stalled worker, a stalled reload, a
+//! failed write, a worker that is gone) is counted in `LostEvents`, and
+//! the worker writes the count into the log as a row of its own, so a
+//! gap in the log is never silent. The worker re-opens the active file
 //! per write (matching the prior single-threaded semantics — required
 //! because rolling trim and size-based rotation rename the file out
 //! from under an open handle), runs the rotation hooks inline, and
@@ -24,6 +34,7 @@
 //! write latency: a process crash may lose up to one sync interval of
 //! pending writes.
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -33,11 +44,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 
 use crate::broadcast::current_broadcast_hook;
 use crate::config::{LlmRequestPayloadPolicy, LogConfig, ResolvedPolicy, StoragePolicy};
-use crate::event::LogEvent;
+use crate::event::{EventCategory, EventOutcome, LogEvent, Severity};
 use crate::migrate;
 use crate::observer_bridge;
 use crate::reader::{ArchiveOrder, SEQ_WIDTH, list_archives, split_base_ext};
@@ -58,9 +69,23 @@ pub const EPHEMERAL_BROADCAST_MARKER: &str = "_ephemeral_credentials";
 /// Capacity of the bounded mpsc between `record_event` and the worker.
 /// Sized for high-throughput agent turns (each turn can emit 20-100 events)
 /// while keeping the queue's RSS footprint bounded. When the queue is full
-/// the producer drops the event with a `tracing::warn!` rather than
-/// blocking the async task.
+/// the producer waits for the worker to make room (see `persist_within`).
 const QUEUE_CAPACITY: usize = 1024;
+
+/// How long a producer waits on a full queue for the worker to take *any*
+/// job before it treats the writer as stalled. A worker that is only busy
+/// takes a job every fraction of a millisecond, so a wait this long means a
+/// write, sync or trim has hung. The same limit bounds the wait for a reload
+/// whose buffer is full.
+const WRITER_STALL_AFTER: Duration = Duration::from_secs(10);
+
+/// Pause between attempts while a producer waits for room.
+const QUEUE_WAIT_STEP: Duration = Duration::from_micros(500);
+
+/// The worker writes at most one "events were not written" row per this
+/// interval, so a long stall is reported in a few rows rather than one per
+/// event.
+const LOST_REPORT_EVERY: Duration = Duration::from_secs(1);
 
 /// Worker calls `sync_all` after every N successful writes (in addition
 /// to the wall-clock cadence below). Tuned so a steady-state event stream
@@ -116,12 +141,144 @@ enum WriterJob {
 /// `flush_for_test` to short-circuit on a dead worker rather than block.
 type WorkerDead = Arc<AtomicBool>;
 
+/// Why an event did not reach the log file. The discriminant indexes
+/// `LostEvents::counts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LostReason {
+    /// The queue was full and the worker took nothing for
+    /// `WRITER_STALL_AFTER`, or was already known to be stalled.
+    WriterStalled = 0,
+    /// A reload's buffer was full and the reload did not finish within
+    /// `WRITER_STALL_AFTER`.
+    ReloadStalled = 1,
+    /// The worker's write to the file failed.
+    WriteFailed = 2,
+    /// The worker thread is gone, so nothing takes jobs off the queue.
+    WriterStopped = 3,
+}
+
+/// Every reason with the attribute key its count is reported under.
+const LOST_REASONS: [(LostReason, &str); 4] = [
+    (LostReason::WriterStalled, "writer_stalled"),
+    (LostReason::ReloadStalled, "reload_stalled"),
+    (LostReason::WriteFailed, "write_failed"),
+    (LostReason::WriterStopped, "writer_stopped"),
+];
+
+/// Events that did not reach the log file and have not yet been reported in
+/// it. These counters are the only record of such an event until the worker
+/// writes them out as a row (`report_lost_events`), which empties them.
+struct LostEvents {
+    counts: [AtomicU64; LOST_REASONS.len()],
+    /// When the first event counted here was lost. Guards `counts` too, so a
+    /// snapshot never sees a count without its time.
+    first_at: parking_lot::Mutex<Option<String>>,
+}
+
+/// What `LostEvents::take` removed: the counts for one report.
+#[derive(Debug, PartialEq, Eq)]
+struct LostSnapshot {
+    counts: [u64; LOST_REASONS.len()],
+    first_at: Option<String>,
+}
+
+impl LostSnapshot {
+    fn total(&self) -> u64 {
+        self.counts.iter().sum()
+    }
+}
+
+impl LostEvents {
+    const fn new() -> Self {
+        Self {
+            counts: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            first_at: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn add(&self, reason: LostReason) {
+        let mut first_at = self.first_at.lock();
+        if first_at.is_none() {
+            *first_at = Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
+        }
+        self.counts[reason as usize].fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Cheap check for the worker's loop; `take` is what decides.
+    fn any(&self) -> bool {
+        self.counts
+            .iter()
+            .any(|count| count.load(Ordering::Acquire) != 0)
+    }
+
+    /// Remove and return everything counted so far, or `None` if nothing is.
+    fn take(&self) -> Option<LostSnapshot> {
+        let mut first_at = self.first_at.lock();
+        let counts = [
+            self.counts[0].swap(0, Ordering::AcqRel),
+            self.counts[1].swap(0, Ordering::AcqRel),
+            self.counts[2].swap(0, Ordering::AcqRel),
+            self.counts[3].swap(0, Ordering::AcqRel),
+        ];
+        if counts.iter().all(|count| *count == 0) {
+            return None;
+        }
+        Some(LostSnapshot {
+            counts,
+            first_at: first_at.take(),
+        })
+    }
+
+    /// Return a snapshot that could not be reported, or hand one writer's
+    /// unreported counts to the next. Keeps the earlier of the two times.
+    fn put_back(&self, snapshot: LostSnapshot) {
+        let mut first_at = self.first_at.lock();
+        for (count, lost) in self.counts.iter().zip(snapshot.counts) {
+            count.fetch_add(lost, Ordering::AcqRel);
+        }
+        let earlier = match (first_at.take(), snapshot.first_at) {
+            (Some(held), Some(returned)) => Some(held.min(returned)),
+            (held, returned) => held.or(returned),
+        };
+        *first_at = earlier;
+    }
+}
+
+/// What the producers and the worker of one writer both read: how far the
+/// worker has got, and what could not be written.
+struct WriterShared {
+    /// Jobs the worker has taken off the queue. A producer waiting on a full
+    /// queue watches it to tell a busy worker from a stalled one.
+    jobs_taken: AtomicU64,
+    /// Set by a producer that waited `WRITER_STALL_AFTER` while the worker
+    /// took nothing; cleared by the worker when it next takes a job. While it
+    /// is set, producers that find the queue full do not wait.
+    stalled: AtomicBool,
+    lost: LostEvents,
+}
+
+impl WriterShared {
+    fn new() -> Self {
+        Self {
+            jobs_taken: AtomicU64::new(0),
+            stalled: AtomicBool::new(false),
+            lost: LostEvents::new(),
+        }
+    }
+}
+
 /// Per-worker state (no `tx` — the worker is the consumer, not a producer).
 /// The `policy` and `worker_dead` fields are shared with the producer-facing
 /// [`WriterState`].
 struct WorkerState {
     policy: ResolvedPolicy,
     worker_dead: WorkerDead,
+    shared: Arc<WriterShared>,
     /// Non-empty JSONL lines written to the *current* active segment since
     /// the last rotation. Reset to `0` whenever `rotate_active` runs
     /// (date, size, or entry-count trigger). Seeded at worker startup by
@@ -155,11 +312,49 @@ struct WriterState {
     policy: ResolvedPolicy,
     tx: SyncSender<WriterJob>,
     worker_dead: WorkerDead,
+    shared: Arc<WriterShared>,
 }
 
 static WRITER: OnceLock<parking_lot::RwLock<Option<Arc<WriterState>>>> = OnceLock::new();
 static REINIT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static HANDOFF_BUFFER: OnceLock<parking_lot::Mutex<Option<Vec<Value>>>> = OnceLock::new();
+
+/// Lost events that no running worker can report yet: counted while a reload
+/// was in progress, or left unreported by a writer that has been replaced.
+/// The next worker that starts takes them over and reports them.
+static CARRIED_LOST: LostEvents = LostEvents::new();
+
+/// Set when a producer waited `WRITER_STALL_AFTER` for a reload whose buffer
+/// was full; cleared when a reload completes. While it is set, producers that
+/// find the reload buffer full do not wait.
+static RELOAD_STALLED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// True on a thread that must never wait for the writer: the worker
+    /// itself, and a thread that is reloading the writer. Either would be
+    /// waiting for something only it can do.
+    static NEVER_WAITS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the current thread as one that must not wait for the writer, until
+/// dropped.
+struct NeverWaits {
+    previous: bool,
+}
+
+impl NeverWaits {
+    fn enter() -> Self {
+        Self {
+            previous: NEVER_WAITS.replace(true),
+        }
+    }
+}
+
+impl Drop for NeverWaits {
+    fn drop(&mut self) {
+        NEVER_WAITS.set(self.previous);
+    }
+}
 
 fn slot() -> &'static parking_lot::RwLock<Option<Arc<WriterState>>> {
     WRITER.get_or_init(|| parking_lot::RwLock::new(None))
@@ -198,6 +393,9 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
     F: FnOnce(&Path) -> Result<()>,
 {
     let _reinit_guard = REINIT_LOCK.lock();
+    // This thread is the one that ends the reload, and its own warnings are
+    // captured back into the log, so it must not wait on the reload buffer.
+    let _never_waits = NeverWaits::enter();
     let policy = ResolvedPolicy::from_config(config, workspace_dir);
 
     // Route writes emitted during reload into a temporary buffer. Taking this
@@ -220,8 +418,13 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
     }
     let (tx, rx) = sync_channel::<WriterJob>(QUEUE_CAPACITY);
     let worker_dead: WorkerDead = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(WriterShared::new());
 
     if policy.storage.is_enabled() {
+        // This worker reports what no earlier one could.
+        if let Some(lost) = CARRIED_LOST.take() {
+            shared.lost.put_back(lost);
+        }
         let initial_line_count = if policy.max_entries_per_segment > 0 {
             seed_line_count(&policy.path)
         } else {
@@ -230,6 +433,7 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
         let worker_state = Arc::new(WorkerState {
             policy: policy.clone(),
             worker_dead: Arc::clone(&worker_dead),
+            shared: Arc::clone(&shared),
             line_count: AtomicU64::new(initial_line_count),
             rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
             next_archive_seq: AtomicU64::new(initial_archive_seq(&policy)),
@@ -246,16 +450,20 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
         policy,
         tx,
         worker_dead,
+        shared,
     });
     *slot().write() = Some(Arc::clone(&state));
 
     // Keep the handoff lock while replaying so no later producer can overtake
-    // an event accepted during reload.
+    // an event accepted during reload. The buffer holds at most
+    // `QUEUE_CAPACITY` events and the new queue is empty, so the replay fits
+    // without waiting.
     let mut handoff = handoff_buffer().lock();
     let buffered = handoff.take().unwrap_or_default();
     for value in buffered {
-        try_persist(&state, value);
+        persist(&state, value);
     }
+    RELOAD_STALLED.store(false, Ordering::Release);
 }
 
 fn handoff_buffer() -> &'static parking_lot::Mutex<Option<Vec<Value>>> {
@@ -270,6 +478,17 @@ fn shutdown_current_writer(warn_after: Duration) {
     let Some(prev) = previous else {
         return;
     };
+    let shared = Arc::clone(&prev.shared);
+    wait_for_writer_exit(prev, warn_after);
+    // Whatever the old worker did not report (it was already gone, or its
+    // last write failed) is the next worker's to report.
+    if let Some(lost) = shared.lost.take() {
+        CARRIED_LOST.put_back(lost);
+    }
+}
+
+/// Ask `prev`'s worker to drain, sync and exit, and wait until it has.
+fn wait_for_writer_exit(prev: Arc<WriterState>, warn_after: Duration) {
     if prev.worker_dead.load(Ordering::Acquire) {
         return;
     }
@@ -338,8 +557,12 @@ fn spawn_worker(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
 }
 
 fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
+    // Nothing else takes jobs off this queue, so this thread must never wait
+    // for room in it.
+    let _never_waits = NeverWaits::enter();
     let mut writes_since_sync: u64 = 0;
     let mut last_sync = Instant::now();
+    let mut last_lost_report: Option<Instant> = None;
     let mut shutdown_ack = None;
     // A previous writer, or a write that failed partway, may have left a
     // record without its line terminator.
@@ -353,6 +576,10 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
         };
 
         if let Some(job) = job {
+            // Taking a job is what frees a slot: tell waiting producers the
+            // worker is moving.
+            state.shared.jobs_taken.fetch_add(1, Ordering::AcqRel);
+            state.shared.stalled.store(false, Ordering::Release);
             match job {
                 WriterJob::Write(value) => {
                     if let Err(err) = write_one(&state, &value, check_tail) {
@@ -361,6 +588,7 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                         state
                             .rolling_rows
                             .store(ROLLING_ROWS_UNKNOWN, Ordering::Relaxed);
+                        state.shared.lost.add(LostReason::WriteFailed);
                         tracing::warn!(
                             target: "zeroclaw_log_internal",
                             error = ?err,
@@ -373,6 +601,9 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                     }
                 }
                 WriterJob::Flush(ack) => {
+                    // A flush leaves nothing unreported behind it.
+                    report_lost_events(&state, &mut check_tail);
+                    last_lost_report = Some(Instant::now());
                     let result = sync_active_file(&state);
                     if let Err(err) = &result {
                         tracing::warn!(
@@ -397,6 +628,15 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
             }
         }
 
+        if state.shared.lost.any()
+            && last_lost_report.is_none_or(|at| at.elapsed() >= LOST_REPORT_EVERY)
+        {
+            last_lost_report = Some(Instant::now());
+            if report_lost_events(&state, &mut check_tail) {
+                writes_since_sync += 1;
+            }
+        }
+
         if writes_since_sync > 0
             && (writes_since_sync >= SYNC_EVERY_N_WRITES || last_sync.elapsed() >= SYNC_INTERVAL)
         {
@@ -412,13 +652,73 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
         }
     }
 
-    // Channel closed or an ordered shutdown was requested. Final sync so any
-    // writes pulled from the queue land on disk before exit is acknowledged.
+    // Channel closed or an ordered shutdown was requested. Report what was
+    // lost, then a final sync so any writes pulled from the queue land on disk
+    // before exit is acknowledged.
+    report_lost_events(&state, &mut check_tail);
     let _ = sync_active_file(&state);
     state.worker_dead.store(true, Ordering::Release);
     if let Some(ack) = shutdown_ack {
         let _ = ack.send(());
     }
+}
+
+/// Write one row that says how many events did not reach the file and why,
+/// if any did not. Returns whether a row was written. A count that cannot be
+/// written goes back to `LostEvents`, so it is reported on a later attempt
+/// rather than forgotten.
+fn report_lost_events(state: &Arc<WorkerState>, check_tail: &mut bool) -> bool {
+    let Some(lost) = state.shared.lost.take() else {
+        return false;
+    };
+    let written =
+        lost_events_notice(&lost).and_then(|notice| write_one(state, &notice, *check_tail));
+    match written {
+        Ok(()) => {
+            *check_tail = false;
+            true
+        }
+        Err(err) => {
+            *check_tail = true;
+            state
+                .rolling_rows
+                .store(ROLLING_ROWS_UNKNOWN, Ordering::Relaxed);
+            tracing::warn!(
+                target: "zeroclaw_log_internal",
+                error = ?err,
+                events_lost = lost.total(),
+                path = %state.policy.path.display(),
+                "log: could not record the lost-event count; it will be retried"
+            );
+            state.shared.lost.put_back(lost);
+            false
+        }
+    }
+}
+
+/// The row that tells a reader of the log it has a gap: a `system` warning
+/// with the number of events that were not written, split by reason, and the
+/// time the first of them was lost.
+fn lost_events_notice(lost: &LostSnapshot) -> Result<Value> {
+    let total = lost.total();
+    let mut event = LogEvent::new(Severity::Warn, "note", EventCategory::System);
+    event.set_outcome(EventOutcome::Failure);
+    event.message = Some(format!(
+        "{total} log event(s) were not written to the trace log"
+    ));
+    let mut attributes = serde_json::Map::new();
+    attributes.insert("events_lost".to_string(), Value::from(total));
+    for (reason, key) in LOST_REASONS {
+        let count = lost.counts[reason as usize];
+        if count != 0 {
+            attributes.insert(key.to_string(), Value::from(count));
+        }
+    }
+    if let Some(first_at) = &lost.first_at {
+        attributes.insert("first_lost_at".to_string(), Value::String(first_at.clone()));
+    }
+    event.attributes = Value::Object(attributes);
+    serde_json::to_value(&event).context("serializing the lost-event notice")
 }
 
 /// Serialize + write one event. Opens the active file fresh, runs the
@@ -611,7 +911,9 @@ pub fn llm_request_payload_policy() -> Option<(LlmRequestPayloadPolicy, usize)> 
 
 /// Emit one event. Always fans out to the broadcast hook + tracing event.
 /// If persistence is enabled, hands the serialized value to the disk
-/// worker via a bounded `try_send`. The hot path performs no file I/O.
+/// worker through a bounded queue. The hot path performs no file I/O; when
+/// the queue is full it waits for the worker rather than discard the event
+/// (see `persist_within`).
 ///
 /// The broadcast copy carries `ephemeral_attributes` deep-merged into
 /// `attributes` (live SSE consumers may render short-lived pairing
@@ -655,49 +957,115 @@ pub fn record_event(event: LogEvent) {
         let _ = hook.send(broadcast_value);
     }
 
-    // Serialize persistence handoff with re-init. Once reload begins, events
-    // are buffered until the old worker has drained and the replacement is
-    // installed, so migration cannot replace a file that is still receiving
-    // accepted writes.
-    let mut handoff = handoff_buffer().lock();
-    if let Some(buffer) = handoff.as_mut() {
-        if buffer.len() < QUEUE_CAPACITY {
-            buffer.push(value);
-        } else {
-            tracing::warn!(
-                target: "zeroclaw_log_internal",
-                queue_capacity = QUEUE_CAPACITY,
-                "log: reload handoff buffer full; dropping event"
-            );
-        }
-        return;
-    }
-    let Some(state) = current_state() else {
-        return;
-    };
-    try_persist(&state, value);
+    hand_to_writer(value, WRITER_STALL_AFTER);
 }
 
-fn try_persist(state: &WriterState, value: Value) {
+/// Give one serialized event to the persistence side: the reload buffer
+/// while a reload is in progress, the installed writer's queue otherwise.
+///
+/// A reload buffer that is full makes the caller wait for the reload to
+/// finish, for at most `stall_after`. A caller that waits that long, or that
+/// arrives while a reload is already known to be stalled, has its event
+/// counted in `CARRIED_LOST` instead.
+fn hand_to_writer(value: Value, stall_after: Duration) {
+    let mut waiting_since: Option<Instant> = None;
+    loop {
+        // Serialize persistence handoff with re-init. Once reload begins,
+        // events are buffered until the old worker has drained and the
+        // replacement is installed, so migration cannot replace a file that
+        // is still receiving accepted writes. The lock is held across
+        // `persist`, so producers reach the queue one at a time and in order.
+        let mut handoff = handoff_buffer().lock();
+        let Some(buffer) = handoff.as_mut() else {
+            let Some(state) = current_state() else {
+                return;
+            };
+            persist_within(&state, value, stall_after);
+            return;
+        };
+        if buffer.len() < QUEUE_CAPACITY {
+            buffer.push(value);
+            return;
+        }
+        // The reload takes this lock to finish, so the wait happens without it.
+        drop(handoff);
+
+        if NEVER_WAITS.get() || RELOAD_STALLED.load(Ordering::Acquire) {
+            CARRIED_LOST.add(LostReason::ReloadStalled);
+            return;
+        }
+        let since = *waiting_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= stall_after {
+            RELOAD_STALLED.store(true, Ordering::Release);
+            CARRIED_LOST.add(LostReason::ReloadStalled);
+            tracing::warn!(
+                target: "zeroclaw_log_internal",
+                waited = ?stall_after,
+                "log: reload did not finish; events are counted, not buffered, until it does"
+            );
+            return;
+        }
+        thread::sleep(QUEUE_WAIT_STEP);
+    }
+}
+
+fn persist(state: &WriterState, value: Value) {
+    persist_within(state, value, WRITER_STALL_AFTER);
+}
+
+/// Put one event on the writer's queue, waiting for room when it is full.
+///
+/// The wait lasts as long as the worker keeps taking jobs. It ends without
+/// the event being queued only when the worker has taken nothing for
+/// `stall_after`; the writer is then marked stalled, and until the worker
+/// takes a job again producers that find the queue full return at once.
+/// An event that is not queued is counted in the writer's `LostEvents`.
+fn persist_within(state: &WriterState, value: Value, stall_after: Duration) {
     if !state.policy.storage.is_enabled() {
         return;
     }
 
-    let job = WriterJob::Write(value);
-    match state.tx.try_send(job) {
-        Ok(()) => {}
-        Err(TrySendError::Full(dropped)) => {
-            let _ = dropped;
-            tracing::warn!(
-                target: "zeroclaw_log_internal",
-                path = %state.policy.path.display(),
-                queue_capacity = QUEUE_CAPACITY,
-                "log: writer queue full; dropping event"
-            );
+    let shared = &state.shared;
+    let mut job = WriterJob::Write(value);
+    // When the wait began, and how many jobs the worker had taken by then.
+    let mut waiting: Option<(Instant, u64)> = None;
+    loop {
+        match state.tx.try_send(job) {
+            Ok(()) => return,
+            Err(TrySendError::Disconnected(_)) => {
+                state.worker_dead.store(true, Ordering::Release);
+                shared.lost.add(LostReason::WriterStopped);
+                return;
+            }
+            Err(TrySendError::Full(returned)) => job = returned,
         }
-        Err(TrySendError::Disconnected(_)) => {
-            state.worker_dead.store(true, Ordering::Release);
+
+        if NEVER_WAITS.get() || shared.stalled.load(Ordering::Acquire) {
+            shared.lost.add(LostReason::WriterStalled);
+            return;
         }
+        let taken = shared.jobs_taken.load(Ordering::Acquire);
+        match &mut waiting {
+            None => waiting = Some((Instant::now(), taken)),
+            Some((since, seen)) if *seen != taken => {
+                // The worker is moving; another job took the slot it freed.
+                *since = Instant::now();
+                *seen = taken;
+            }
+            Some((since, _)) if since.elapsed() >= stall_after => {
+                shared.stalled.store(true, Ordering::Release);
+                shared.lost.add(LostReason::WriterStalled);
+                tracing::warn!(
+                    target: "zeroclaw_log_internal",
+                    path = %state.policy.path.display(),
+                    waited = ?stall_after,
+                    "log: writer took no job from a full queue; events are counted, not queued, until it does"
+                );
+                return;
+            }
+            Some(_) => {}
+        }
+        thread::sleep(QUEUE_WAIT_STEP);
     }
 }
 
@@ -1310,6 +1678,7 @@ mod tests {
             policy,
             tx,
             worker_dead,
+            shared: Arc::new(WriterShared::new()),
         }));
     }
 
@@ -1543,6 +1912,7 @@ mod tests {
         Arc::new(WorkerState {
             policy,
             worker_dead: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(WriterShared::new()),
             line_count: AtomicU64::new(0),
             rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
             next_archive_seq: AtomicU64::new(1),
@@ -1890,6 +2260,8 @@ mod tests {
         let mut expected = messages("event", 3..=4);
         expected.extend(messages("other", 0..=4));
         expected.push("event-5".to_string());
+        // The write that failed is reported now that the log can be written.
+        expected.push("1 log event(s) were not written to the trace log".to_string());
         assert_eq!(logged_messages(&path), expected);
 
         drop(tx);
@@ -2634,6 +3006,7 @@ mod tests {
             let state = Arc::new(WorkerState {
                 policy,
                 worker_dead: Arc::new(AtomicBool::new(false)),
+                shared: Arc::new(WriterShared::new()),
                 line_count: AtomicU64::new(0),
                 rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
                 next_archive_seq: AtomicU64::new(1),
@@ -3249,5 +3622,509 @@ mod tests {
 
         // Nothing is lost across the transition.
         assert_eq!(total_events(&path), SEEDED + 1 + CAP);
+    }
+
+    /// A writer whose queue the test owns: nothing takes a job off it unless
+    /// the test does. It is not the installed writer, so no other test's
+    /// events reach it.
+    fn private_writer(dir: &Path, capacity: usize) -> (Arc<WriterState>, Receiver<WriterJob>) {
+        let policy = detached_enabled_policy(dir);
+        let (tx, rx) = sync_channel::<WriterJob>(capacity);
+        let state = Arc::new(WriterState {
+            policy,
+            tx,
+            worker_dead: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(WriterShared::new()),
+        });
+        (state, rx)
+    }
+
+    fn event_value(msg: &str) -> Value {
+        let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        ev.message = Some(msg.to_string());
+        serde_json::to_value(&ev).unwrap()
+    }
+
+    /// Takes one job off the queue and reports it the way the worker does.
+    fn take_as_the_worker(state: &WriterState, rx: &Receiver<WriterJob>) -> String {
+        let job = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("a job should be queued");
+        state.shared.jobs_taken.fetch_add(1, Ordering::AcqRel);
+        state.shared.stalled.store(false, Ordering::Release);
+        match job {
+            WriterJob::Write(value) => value["message"].as_str().unwrap().to_string(),
+            _ => panic!("expected a queued event"),
+        }
+    }
+
+    fn logged_rows(path: &Path) -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The rows that report lost events, in file order.
+    fn lost_event_notices(path: &Path) -> Vec<Value> {
+        logged_rows(path)
+            .into_iter()
+            .filter(|row| row["attributes"].get("events_lost").is_some())
+            .collect()
+    }
+
+    /// Runs the worker loop on a channel of the test's own and returns a
+    /// closure that queues one event and waits for the worker to get past it.
+    fn private_worker(
+        state: &Arc<WorkerState>,
+    ) -> (
+        SyncSender<WriterJob>,
+        thread::JoinHandle<()>,
+        impl Fn(&str) -> Result<()>,
+    ) {
+        let (tx, rx) = sync_channel::<WriterJob>(4);
+        let worker = {
+            let state = Arc::clone(state);
+            thread::spawn(move || worker_main(rx, state))
+        };
+        let write = {
+            let tx = tx.clone();
+            move |msg: &str| -> Result<()> {
+                tx.send(WriterJob::Write(event_value(msg))).unwrap();
+                let (ack_tx, ack_rx) = sync_channel(0);
+                tx.send(WriterJob::Flush(ack_tx)).unwrap();
+                ack_rx.recv().unwrap()
+            }
+        };
+        (tx, worker, write)
+    }
+
+    #[test]
+    fn lost_events_are_taken_once_and_keep_the_earliest_time() {
+        let lost = LostEvents::new();
+        assert!(!lost.any());
+        assert!(lost.take().is_none());
+
+        lost.add(LostReason::WriterStalled);
+        lost.add(LostReason::WriterStalled);
+        lost.add(LostReason::WriterStopped);
+        assert!(lost.any());
+        let first = lost.take().expect("three events were counted");
+        assert_eq!(first.counts, [2, 0, 0, 1]);
+        assert_eq!(first.total(), 3);
+        assert!(first.first_at.is_some());
+        assert!(lost.take().is_none(), "a count is reported once");
+
+        // A later loss, then the earlier snapshot comes back unreported.
+        thread::sleep(Duration::from_millis(5));
+        lost.add(LostReason::WriteFailed);
+        let earliest = first.first_at.clone();
+        lost.put_back(first);
+        let both = lost.take().expect("both counts are held");
+        assert_eq!(both.counts, [2, 0, 1, 1]);
+        assert_eq!(both.first_at, earliest);
+    }
+
+    #[test]
+    fn full_queue_makes_the_producer_wait_instead_of_dropping() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, rx) = private_writer(tmp.path(), 1);
+
+        persist_within(&state, event_value("first"), Duration::from_secs(60));
+        let (done_tx, done_rx) = sync_channel(1);
+        let producer = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                persist_within(&state, event_value("second"), Duration::from_secs(60));
+                done_tx.send(()).unwrap();
+            })
+        };
+
+        // The queue holds one event and nothing is taking it. The producer is
+        // still there, and has discarded nothing.
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the producer returned while the queue was still full"
+        );
+        assert!(!state.shared.lost.any());
+
+        assert_eq!(take_as_the_worker(&state, &rx), "first");
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the producer queues its event once there is room");
+        assert_eq!(take_as_the_worker(&state, &rx), "second");
+        assert!(state.shared.lost.take().is_none());
+        producer.join().unwrap();
+    }
+
+    #[test]
+    fn producer_stops_waiting_only_when_the_worker_takes_nothing() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, rx) = private_writer(tmp.path(), 1);
+        persist_within(&state, event_value("queued"), Duration::from_secs(60));
+
+        let stall_after = Duration::from_millis(150);
+        let started = Instant::now();
+        persist_within(&state, event_value("stalled"), stall_after);
+        assert!(
+            started.elapsed() >= stall_after,
+            "the producer gave up before the stall limit"
+        );
+        assert!(state.shared.stalled.load(Ordering::Acquire));
+
+        // The writer is known to be stalled, so the next producer does not
+        // wait, whatever its limit.
+        let started = Instant::now();
+        persist_within(&state, event_value("also stalled"), Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            state.shared.lost.take().map(|lost| lost.counts),
+            Some([2, 0, 0, 0])
+        );
+
+        // The worker moves again, and producers go back to queueing.
+        assert_eq!(take_as_the_worker(&state, &rx), "queued");
+        persist_within(&state, event_value("after"), Duration::from_secs(60));
+        assert_eq!(take_as_the_worker(&state, &rx), "after");
+        assert!(state.shared.lost.take().is_none());
+    }
+
+    #[test]
+    fn a_worker_that_keeps_taking_jobs_is_waited_for_past_the_stall_limit() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, rx) = private_writer(tmp.path(), 1);
+        persist_within(&state, event_value("queued"), Duration::from_secs(60));
+
+        // Stands in for a busy worker whose freed slots keep going to other
+        // producers: it reports progress while the queue stays full, for
+        // three times the stall limit, and only then frees a slot.
+        let stall_after = Duration::from_millis(500);
+        let busy_for = stall_after * 3;
+        let worker = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                let started = Instant::now();
+                while started.elapsed() < busy_for {
+                    state.shared.jobs_taken.fetch_add(1, Ordering::AcqRel);
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let first = take_as_the_worker(&state, &rx);
+                let second = take_as_the_worker(&state, &rx);
+                (first, second)
+            })
+        };
+
+        let started = Instant::now();
+        persist_within(&state, event_value("patient"), stall_after);
+        assert!(
+            started.elapsed() >= busy_for,
+            "the producer returned while the queue was still full"
+        );
+        assert_eq!(
+            worker.join().unwrap(),
+            ("queued".to_string(), "patient".to_string())
+        );
+        assert!(state.shared.lost.take().is_none());
+        assert!(!state.shared.stalled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_thread_that_must_not_wait_counts_the_event_at_once() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _rx) = private_writer(tmp.path(), 1);
+        persist_within(&state, event_value("queued"), Duration::from_secs(60));
+
+        let started = Instant::now();
+        {
+            let _never_waits = NeverWaits::enter();
+            persist_within(
+                &state,
+                event_value("from the worker"),
+                Duration::from_secs(60),
+            );
+        }
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(!NEVER_WAITS.get(), "the mark ends with its guard");
+        assert_eq!(
+            state.shared.lost.take().map(|lost| lost.counts),
+            Some([1, 0, 0, 0])
+        );
+        // One thread that cannot wait says nothing about the worker.
+        assert!(!state.shared.stalled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn worker_records_lost_events_as_a_row_in_the_log() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        for _ in 0..3 {
+            state.shared.lost.add(LostReason::WriterStalled);
+        }
+        state.shared.lost.add(LostReason::WriteFailed);
+        state.shared.stalled.store(true, Ordering::Release);
+
+        let (tx, worker, write) = private_worker(&state);
+        write("kept").unwrap();
+
+        let rows = logged_rows(&path);
+        assert_eq!(rows.len(), 2, "one event and one notice: {rows:?}");
+        assert_eq!(rows[0]["message"], "kept");
+        let notice = &rows[1];
+        assert_eq!(notice["severity_text"], "WARN");
+        assert_eq!(notice["event"]["category"], "system");
+        assert_eq!(notice["event"]["outcome"], "failure");
+        assert_eq!(
+            notice["message"],
+            "4 log event(s) were not written to the trace log"
+        );
+        let attributes = &notice["attributes"];
+        assert_eq!(attributes["events_lost"], 4);
+        assert_eq!(attributes["writer_stalled"], 3);
+        assert_eq!(attributes["write_failed"], 1);
+        assert!(attributes.get("reload_stalled").is_none());
+        assert!(attributes.get("writer_stopped").is_none());
+        assert!(attributes["first_lost_at"].is_string());
+
+        // Reported once; and taking the two jobs cleared the stall mark.
+        assert!(!state.shared.lost.any());
+        assert!(!state.shared.stalled.load(Ordering::Acquire));
+        assert_eq!(state.shared.jobs_taken.load(Ordering::Acquire), 2);
+
+        drop(write);
+        drop(tx);
+        worker.join().unwrap();
+        assert_eq!(
+            logged_rows(&path).len(),
+            2,
+            "nothing is reported twice at exit"
+        );
+    }
+
+    #[test]
+    fn worker_reports_lost_events_without_being_asked() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        state.shared.lost.add(LostReason::WriterStalled);
+
+        let (tx, rx) = sync_channel::<WriterJob>(4);
+        let worker = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || worker_main(rx, state))
+        };
+        // No flush and no exit: the loop itself has to notice the count.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !fs::read_to_string(&path).is_ok_and(|log| log.contains("events_lost")) {
+            assert!(
+                Instant::now() < deadline,
+                "the worker did not report the lost event on its own"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(tx);
+        worker.join().unwrap();
+        let notices = lost_event_notices(&path);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["attributes"]["events_lost"], 1);
+    }
+
+    #[test]
+    fn worker_reports_what_is_still_unreported_when_it_exits() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        let (tx, worker, write) = private_worker(&state);
+        // The flush behind this write is the worker's latest report, so the
+        // loop will not report again for `LOST_REPORT_EVERY`.
+        write("kept").unwrap();
+        state.shared.lost.add(LostReason::WriterStalled);
+
+        drop(write);
+        drop(tx);
+        worker.join().unwrap();
+
+        let notices = lost_event_notices(&path);
+        assert_eq!(
+            notices.len(),
+            1,
+            "the exiting worker left a count unreported"
+        );
+        assert_eq!(notices[0]["attributes"]["events_lost"], 1);
+        assert!(!state.shared.lost.any());
+    }
+
+    #[test]
+    fn a_lost_event_count_that_cannot_be_written_is_kept() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        state.shared.lost.add(LostReason::WriterStalled);
+
+        // A directory where the log should be: nothing can be written.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let mut check_tail = false;
+        assert!(!report_lost_events(&state, &mut check_tail));
+        assert!(check_tail);
+        assert!(
+            state.shared.lost.any(),
+            "the count must survive the failure"
+        );
+
+        fs::remove_dir(&path).unwrap();
+        assert!(report_lost_events(&state, &mut check_tail));
+        let notices = lost_event_notices(&path);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["attributes"]["events_lost"], 1);
+        assert!(!state.shared.lost.any());
+        assert!(!report_lost_events(&state, &mut check_tail));
+    }
+
+    #[test]
+    fn a_failed_write_is_counted_and_reported_once_writes_work_again() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        let (tx, worker, write) = private_worker(&state);
+
+        // A directory where the log should be: the write cannot open it.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(write("unwritable").is_err());
+        fs::remove_dir(&path).unwrap();
+        write("written").unwrap();
+
+        let rows = logged_rows(&path);
+        assert_eq!(rows.len(), 2, "one event and one notice: {rows:?}");
+        assert_eq!(rows[0]["message"], "written");
+        assert_eq!(rows[1]["attributes"]["events_lost"], 1);
+        assert_eq!(rows[1]["attributes"]["write_failed"], 1);
+        assert!(!state.shared.lost.any());
+
+        drop(write);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn full_reload_buffer_makes_the_producer_wait_for_the_reload() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, rx) = private_writer(tmp.path(), QUEUE_CAPACITY);
+        RELOAD_STALLED.store(false, Ordering::Release);
+        // A reload in progress whose buffer is already full.
+        *handoff_buffer().lock() = Some(vec![Value::Null; QUEUE_CAPACITY]);
+
+        let (done_tx, done_rx) = sync_channel(1);
+        let producer = thread::spawn(move || {
+            hand_to_writer(event_value("during-reload"), Duration::from_secs(60));
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the producer returned while the reload buffer was still full"
+        );
+
+        // The reload finishes: a writer is installed and the buffer is gone.
+        *slot().write() = Some(Arc::clone(&state));
+        handoff_buffer().lock().take();
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the producer hands its event to the new writer");
+        producer.join().unwrap();
+
+        // Another test's event may have reached this writer too.
+        let mut queued = Vec::new();
+        while let Ok(WriterJob::Write(value)) = rx.try_recv() {
+            queued.push(value["message"].as_str().unwrap_or_default().to_string());
+        }
+        assert!(
+            queued.iter().any(|message| message == "during-reload"),
+            "the event that waited was not queued: {queued:?}"
+        );
+        slot().write().take();
+    }
+
+    #[test]
+    fn a_stalled_reload_is_counted_and_reported_by_the_next_writer() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+        RELOAD_STALLED.store(false, Ordering::Release);
+        *handoff_buffer().lock() = Some(vec![Value::Null; QUEUE_CAPACITY]);
+
+        let stall_after = Duration::from_millis(150);
+        let started = Instant::now();
+        hand_to_writer(event_value("lost-1"), stall_after);
+        assert!(
+            started.elapsed() >= stall_after,
+            "the producer gave up before the stall limit"
+        );
+        assert!(RELOAD_STALLED.load(Ordering::Acquire));
+
+        // Known to be stalled: no second wait.
+        let started = Instant::now();
+        hand_to_writer(event_value("lost-2"), Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
+
+        // The reload is abandoned and a writer starts. It reports what the
+        // reload could not buffer.
+        handoff_buffer().lock().take();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 100);
+        assert!(!RELOAD_STALLED.load(Ordering::Acquire));
+        flush_for_test().unwrap();
+
+        let path = current_state().unwrap().policy.path.clone();
+        let notices = lost_event_notices(&path);
+        // At least: another test's event may have met the stalled reload too.
+        let reported: u64 = notices
+            .iter()
+            .filter_map(|notice| notice["attributes"]["reload_stalled"].as_u64())
+            .sum();
+        assert!(
+            reported >= 2,
+            "the two events were not reported: {notices:?}"
+        );
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+    }
+
+    #[test]
+    fn events_offered_to_a_dead_writer_are_reported_by_the_next_writer() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, rx) = private_writer(tmp.path(), 4);
+        // The worker is gone.
+        drop(rx);
+        *slot().write() = Some(Arc::clone(&state));
+
+        persist(&state, event_value("nobody is writing"));
+        assert!(state.worker_dead.load(Ordering::Acquire));
+        assert!(state.shared.lost.any());
+        drop(state);
+
+        // A reload replaces the dead writer; the new worker reports the loss.
+        install_writer(tmp.path(), 100);
+        flush_for_test().unwrap();
+        let path = current_state().unwrap().policy.path.clone();
+        let notices = lost_event_notices(&path);
+        let reported: u64 = notices
+            .iter()
+            .filter_map(|notice| notice["attributes"]["writer_stopped"].as_u64())
+            .sum();
+        assert!(reported >= 1, "the event was not reported: {notices:?}");
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
     }
 }
