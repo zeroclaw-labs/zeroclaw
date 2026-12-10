@@ -660,15 +660,21 @@ fn estop_settings_a_reload_cannot_change(
     if estop.require_otp_to_resume != authority.require_otp_to_resume {
         changed.push("security.estop.require_otp_to_resume");
     }
-    // The OTP validator keeps the `security.otp` settings it was built with
-    // (the lockout threshold among them), so a reload does not change how a
-    // `resume` code is checked either. `OtpConfig` has no `PartialEq`; its
-    // serialized form is compared instead.
-    if let Some(validator) = authority.otp.as_ref()
-        && serde_json::to_value(&config.security.otp).ok()
-            != serde_json::to_value(validator.config()).ok()
-    {
-        changed.push("security.otp");
+    // The OTP validator keeps the `security.otp` settings it was built with,
+    // so a reload does not change how a `resume` code is checked either. Only
+    // the settings the validator reads are named: the others (`gated_actions`
+    // among them) are not part of checking a `resume` code.
+    if let Some(validator) = authority.otp.as_ref() {
+        let (wanted, kept) = (&config.security.otp, validator.config());
+        if wanted.token_ttl_secs != kept.token_ttl_secs {
+            changed.push("security.otp.token_ttl_secs");
+        }
+        if wanted.cache_valid_secs != kept.cache_valid_secs {
+            changed.push("security.otp.cache_valid_secs");
+        }
+        if wanted.challenge_max_attempts != kept.challenge_max_attempts {
+            changed.push("security.otp.challenge_max_attempts");
+        }
     }
     changed
 }
@@ -964,14 +970,27 @@ mod tests {
         );
         let more_attempts = OtpConfig {
             challenge_max_attempts: started_with.challenge_max_attempts + 1,
-            ..started_with
+            ..started_with.clone()
         };
         assert_eq!(
             estop_settings_a_reload_cannot_change(
                 Some(&otp_authority),
                 &config_with_otp(more_attempts)
             ),
-            vec!["security.otp"]
+            vec!["security.otp.challenge_max_attempts"]
+        );
+        // A setting the validator does not read is not a change to the stop.
+        let other_gated_actions = OtpConfig {
+            gated_actions: vec!["browser".to_string()],
+            ..started_with
+        };
+        assert!(
+            estop_settings_a_reload_cannot_change(
+                Some(&otp_authority),
+                &config_with_otp(other_gated_actions)
+            )
+            .is_empty(),
+            "gated_actions is not read when a resume code is checked"
         );
     }
 
