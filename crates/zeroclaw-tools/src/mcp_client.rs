@@ -185,6 +185,10 @@ struct RecoveryBarrier {
     needed_epoch: std::sync::Mutex<Option<u64>>,
     /// Set once recovery has permanently failed; the connection is unusable.
     poisoned: std::sync::atomic::AtomicBool,
+    /// Set while the pending recovery is waiting for the emergency stop: the
+    /// stop refused the restart, so nothing was reaped or started. The next
+    /// writer tries the recovery again instead of waiting for it.
+    deferred_by_stop: std::sync::atomic::AtomicBool,
     /// Pulsed whenever the recovery-needed state changes (cleared or poisoned)
     /// so writers waiting in `wait_ready` wake up.
     notify: tokio::sync::Notify,
@@ -195,6 +199,7 @@ impl RecoveryBarrier {
         Self {
             needed_epoch: std::sync::Mutex::new(None),
             poisoned: std::sync::atomic::AtomicBool::new(false),
+            deferred_by_stop: std::sync::atomic::AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
         }
     }
@@ -227,7 +232,22 @@ impl RecoveryBarrier {
                 *needed = None;
             }
         }
+        self.deferred_by_stop
+            .store(false, std::sync::atomic::Ordering::Release);
         self.notify.notify_waiters();
+    }
+
+    /// Leave the recovery pending because the emergency stop refused the
+    /// restart, and wake the writers waiting for it so they do not hang.
+    fn defer_for_stop(&self) {
+        self.deferred_by_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn deferred_by_stop(&self) -> bool {
+        self.deferred_by_stop
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Mark recovery as permanently failed. Subsequent writers fail closed.
@@ -576,6 +596,16 @@ impl McpServer {
             if !self.recovery.recovery_pending() {
                 return Ok(());
             }
+            if self.recovery.deferred_by_stop() {
+                // The stop refused the restart earlier. Try the recovery again:
+                // if the stop has been lifted it restarts the server, and if
+                // not, this writer gets the refusal now instead of waiting.
+                let pending = *self.recovery.needed_epoch();
+                if let Some(epoch) = pending {
+                    self.reestablish(epoch).await?;
+                }
+                continue;
+            }
             // Register for a wakeup *before* re-checking so we cannot miss a
             // concurrent `finish`/`poison` pulse.
             let notified = self.recovery.notify.notified();
@@ -643,6 +673,15 @@ impl McpServer {
         let server_name = self.inner.lock().await.config.name.clone();
 
         if let Err(reset_error) = self.transport.reset().await {
+            if crate::mcp_transport::is_stop_refusal(&reset_error) {
+                // The emergency stop refused the restart before anything was
+                // reaped. The recovery stays pending and is tried again by the
+                // next writer, so the server comes back once the stop is lifted.
+                self.recovery.defer_for_stop();
+                return Err(reset_error).with_context(|| {
+                    format!("MCP server `{server_name}` is waiting for the emergency stop to be lifted")
+                });
+            }
             // A failed reset leaves the session unrecoverable: fail closed so
             // later writes do not proceed without a successful handshake.
             self.recovery.poison();
@@ -2219,6 +2258,106 @@ mod tests {
         let detail = format!("{error:#}");
         assert!(detail.contains("reset/reap failed"), "got: {detail}");
         assert!(detail.contains("cleanup failed"), "got: {detail}");
+    }
+
+    /// A transport whose restart the emergency stop refuses while `refuse` is
+    /// set, the way the stdio transport's `reset` does. The first `tools/call`
+    /// loses its outcome, which starts a recovery.
+    struct StopRefusesRestartTransport {
+        refuse: Arc<std::sync::atomic::AtomicBool>,
+        reset_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        resets: Arc<std::sync::atomic::AtomicUsize>,
+        tool_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SharedMcpTransportConn for StopRefusesRestartTransport {
+        async fn send_and_recv(
+            &self,
+            request: &JsonRpcRequest,
+            lifecycle: &McpRequestLifecycle,
+        ) -> Result<crate::mcp_protocol::JsonRpcResponse> {
+            if request.method == "tools/call"
+                && self.tool_calls.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                lifecycle.mark_outcome_unknown(0);
+                std::future::pending().await
+            }
+            Ok(crate::mcp_protocol::JsonRpcResponse {
+                jsonrpc: "2.0".into(),
+                id: request.id.clone(),
+                result: Some(json!({"ok": true})),
+                error: None,
+            })
+        }
+
+        async fn reset(&self) -> Result<()> {
+            self.reset_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(anyhow::Error::new(
+                    zeroclaw_api::dispatch_gate::DispatchDenied::new("emergency stop engaged"),
+                ))
+                .context("not starting MCP server `stopped`");
+            }
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_the_stop_refuses_is_retried_once_the_stop_is_lifted() {
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reset_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(StopRefusesRestartTransport {
+            refuse: Arc::clone(&refuse),
+            reset_attempts: Arc::clone(&reset_attempts),
+            resets: Arc::clone(&resets),
+            tool_calls: Arc::clone(&tool_calls),
+        });
+        let server = server_with_transport("stopped", transport, 1);
+
+        timeout(
+            Duration::from_secs(3),
+            server.call_tool("side_effect", json!({})),
+        )
+        .await
+        .expect("the timed-out call must return")
+        .expect_err("the first call loses its outcome");
+        timeout(Duration::from_secs(2), async {
+            while reset_attempts.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the recovery must try the restart");
+
+        // While the stop refuses the restart, a call is refused promptly
+        // instead of waiting for a recovery that cannot run.
+        let refused = timeout(Duration::from_secs(2), server.call_tool("probe", json!({})))
+            .await
+            .expect("a call must not hang while the restart is refused")
+            .expect_err("no call may write on the unrecovered session");
+        assert!(
+            format!("{refused:#}").contains("waiting for the emergency stop"),
+            "got: {refused:#}"
+        );
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+
+        // Once the stop is lifted, the next call recovers the server instead
+        // of finding it permanently unavailable.
+        refuse.store(false, Ordering::SeqCst);
+        let result = timeout(Duration::from_secs(2), server.call_tool("probe", json!({})))
+            .await
+            .expect("the call after the stop must not hang")
+            .expect("the server must recover once the stop is lifted");
+        assert_eq!(result, json!({"ok": true}));
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
     }
 
     struct TimeoutThenRecoverTransport {

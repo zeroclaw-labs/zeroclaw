@@ -599,6 +599,23 @@ impl StdioWriteTestHook {
     }
 }
 
+/// Ask the emergency stop whether a stdio MCP server may be started. The
+/// refusal keeps its `DispatchDenied` type under the context, so
+/// `is_stop_refusal` can find it.
+fn stdio_start_refusal(server_name: &str) -> Result<()> {
+    zeroclaw_api::dispatch_gate::check_work("MCP stdio server")
+        .map_err(anyhow::Error::new)
+        .with_context(|| format!("not starting MCP server `{server_name}`"))
+}
+
+/// Whether an error is the emergency stop refusing to start a server, as
+/// opposed to a start that was tried and failed.
+pub(crate) fn is_stop_refusal(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<zeroclaw_api::dispatch_gate::DispatchDenied>()
+        .is_some()
+}
+
 impl StdioTransport {
     pub fn new(config: &McpServerConfig) -> Result<Self> {
         let pending = Arc::new(ParkingMutex::new(HashMap::new()));
@@ -643,10 +660,10 @@ impl StdioTransport {
     ) -> Result<StdioConn> {
         // Starting the server process is work of its own, not a tool call: the
         // first start and every restart end here, so the emergency stop is
-        // asked here, before anything is started.
-        zeroclaw_api::dispatch_gate::check_work("MCP stdio server")
-            .map_err(|denied| anyhow::Error::msg(denied.to_string()))
-            .with_context(|| format!("not starting MCP server `{}`", config.name))?;
+        // asked here, before anything is started. The refusal stays a
+        // `DispatchDenied` under the context, so a recovery can tell it apart
+        // from a failed start.
+        stdio_start_refusal(&config.name)?;
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args).envs(&config.env);
         if let Some(dir) = config
@@ -1124,6 +1141,10 @@ impl SharedMcpTransportConn for StdioTransport {
             bail!("MCP stdio transport is closed");
         }
 
+        // Asked before the old process is reaped: a restart the stop refuses
+        // leaves the current connection as it is, and the client retries the
+        // recovery once the stop is lifted.
+        stdio_start_refusal(&self.config.name)?;
         let old_generation = self.active_generation.fetch_add(1, Ordering::AcqRel);
         self.alive.store(false, Ordering::Release);
         drain_pending_generation(&self.pending, old_generation);
