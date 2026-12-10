@@ -209,13 +209,29 @@ pub fn apply_proposal(
     })
 }
 
+/// Records a reject or quarantine decision. Like `apply_proposal`, it acts only
+/// on a pending proposal: an applied one has already written its SOP to disk,
+/// and the other statuses are final.
 pub fn set_proposal_status(
     engine: &SopEngine,
     proposal_id: &str,
     status: ProposalStatus,
     reason: Option<String>,
 ) -> Result<ProposalRecord> {
+    if !matches!(
+        status,
+        ProposalStatus::Rejected | ProposalStatus::Quarantined
+    ) {
+        bail!("proposal status can only be set to rejected or quarantined, not {status:?}");
+    }
     let mut proposal = load_required(engine, proposal_id)?;
+    if proposal.status != ProposalStatus::Pending {
+        bail!(
+            "proposal {} is {:?}, not pending",
+            proposal.id,
+            proposal.status
+        );
+    }
     proposal.status = status;
     proposal.updated_at = now_iso8601();
     proposal.status_reason = reason;
@@ -568,6 +584,109 @@ mod tests {
         assert_eq!(outcome.proposal.status, ProposalStatus::Applied);
         assert!(outcome.target_dir.join("SOP.toml").exists());
         assert!(engine.get_sop("learned-check").is_some());
+    }
+
+    fn pending_proposal(engine: &SopEngine) -> ProposalRecord {
+        create_proposal(
+            engine,
+            ProposalDraft {
+                sop_name: "learned-check".into(),
+                description: "Learned check".into(),
+                manifest_toml: None,
+                procedure_markdown: "## Steps\n\n1. **Check** - Do it.\n".into(),
+                source_run_id: None,
+                requested_by: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn applied_proposal_cannot_be_rejected_or_quarantined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_with_workspace(tmp.path());
+        let proposal = pending_proposal(&engine);
+        apply_proposal(&mut engine, tmp.path(), &proposal.id, Some("tester".into())).unwrap();
+
+        for status in [ProposalStatus::Rejected, ProposalStatus::Quarantined] {
+            let err = set_proposal_status(&engine, &proposal.id, status, Some("late".into()))
+                .expect_err("an applied proposal has already written its SOP");
+            assert!(err.to_string().contains("not pending"), "{err}");
+        }
+        let stored = engine.load_proposal(&proposal.id).unwrap().unwrap();
+        assert_eq!(stored.status, ProposalStatus::Applied);
+        assert!(stored.applied_at.is_some());
+        assert_eq!(stored.status_reason, None);
+    }
+
+    #[test]
+    fn set_proposal_status_only_records_reject_or_quarantine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = engine_with_workspace(tmp.path());
+        let proposal = pending_proposal(&engine);
+
+        for status in [
+            ProposalStatus::Applied,
+            ProposalStatus::Stale,
+            ProposalStatus::Pending,
+        ] {
+            assert!(
+                set_proposal_status(&engine, &proposal.id, status, None).is_err(),
+                "{status:?} is decided by create or apply, not set directly"
+            );
+        }
+        let stored = engine.load_proposal(&proposal.id).unwrap().unwrap();
+        assert_eq!(stored.status, ProposalStatus::Pending);
+        assert_eq!(stored.applied_at, None);
+
+        let rejected =
+            set_proposal_status(&engine, &proposal.id, ProposalStatus::Rejected, None).unwrap();
+        assert_eq!(rejected.status, ProposalStatus::Rejected);
+    }
+
+    #[test]
+    fn settled_proposals_refuse_a_second_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_with_workspace(tmp.path());
+        let rejected = pending_proposal(&engine);
+        set_proposal_status(
+            &engine,
+            &rejected.id,
+            ProposalStatus::Rejected,
+            Some("no".into()),
+        )
+        .unwrap();
+        let quarantined = pending_proposal(&engine);
+        set_proposal_status(
+            &engine,
+            &quarantined.id,
+            ProposalStatus::Quarantined,
+            Some("leak".into()),
+        )
+        .unwrap();
+        let stale = pending_proposal(&engine);
+        let target = tmp.path().join("sops").join("learned-check");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("SOP.md"), "## Steps\n\n1. **Other** - Do it.\n").unwrap();
+        assert!(apply_proposal(&mut engine, tmp.path(), &stale.id, None).is_err());
+
+        for (id, settled) in [
+            (&rejected.id, ProposalStatus::Rejected),
+            (&quarantined.id, ProposalStatus::Quarantined),
+            (&stale.id, ProposalStatus::Stale),
+        ] {
+            let before = engine.load_proposal(id).unwrap().unwrap();
+            assert_eq!(before.status, settled);
+            for status in [ProposalStatus::Rejected, ProposalStatus::Quarantined] {
+                assert!(
+                    set_proposal_status(&engine, id, status, Some("again".into())).is_err(),
+                    "{settled:?} -> {status:?} must be refused"
+                );
+            }
+            let after = engine.load_proposal(id).unwrap().unwrap();
+            assert_eq!(after.status, settled);
+            assert_eq!(after.status_reason, before.status_reason);
+        }
     }
 
     #[test]
