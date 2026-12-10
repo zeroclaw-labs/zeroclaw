@@ -4321,10 +4321,30 @@ impl Chat {
     }
 
     fn settle_stuck_cancel(&mut self) {
+        let rpc = self.rpc.clone();
+        // Frames are held back while a resync owns the session, so silence
+        // there says nothing about the daemon; the resync result decides.
+        let resyncs = &self.session_resync_in_flight;
         let mut settled = false;
         let mut settle = |state: &mut ChatState| {
-            if !state.cancel_watchdog_expired() {
+            if !state.cancel_watchdog_expired() || resyncs.contains_key(&state.session_id) {
                 return;
+            }
+            // The turn is abandoned locally, so an approval or question it asked
+            // for after the cancel must not keep owning the composer. The
+            // question's outcome is recorded against this turn before the
+            // queue can start the next one; its `cancel` reply is scheduled
+            // later in this tick.
+            if let Some(approval) = state.pending_approval.take() {
+                Self::reject_stale_approval(&rpc, state.session_id.clone(), approval.request_id);
+            }
+            if let Some(question) = state.pending_elicitation.take() {
+                state.record_elicitation_outcome(
+                    &question.message,
+                    crate::i18n::t("zc-chat-elicitation-expired"),
+                );
+                state.pending_elicitation = Some(question);
+                state.withdraw_pending_elicitation(false);
             }
             state
                 .entries
@@ -11632,6 +11652,8 @@ pub struct ChatState {
     budget_warnings_shown: std::collections::HashSet<(String, u64)>,
     /// Outbound message queue; the front dispatches when the session is free.
     message_queue: MessageQueue,
+    /// When the cancel was accepted, restarted by every later frame of the
+    /// cancelled turn; the watchdog fires once this is `CANCEL_WATCHDOG` old.
     cancel_started_at: Option<Instant>,
     /// Per-item clickable rects from the last sidebar draw, mapping a queued
     /// message id to its header-row rect. Drives left-click selection.
@@ -13202,6 +13224,7 @@ impl ChatState {
     pub fn set_pending_elicitation(&mut self, e: PendingElicitation) {
         self.withdraw_pending_elicitation(true);
         self.pending_elicitation = Some(e);
+        self.note_cancelled_turn_activity();
         self.mark_dirty_full();
     }
 
@@ -13395,6 +13418,15 @@ impl ChatState {
         if update_sid != self.session_id {
             return;
         }
+        if matches!(
+            update,
+            SessionUpdate::AgentThoughtChunk { .. }
+                | SessionUpdate::ToolCall { .. }
+                | SessionUpdate::ToolResult { .. }
+                | SessionUpdate::ApprovalRequest { .. }
+        ) {
+            self.note_cancelled_turn_activity();
+        }
 
         match update {
             SessionUpdate::AgentMessageChunk {
@@ -13404,6 +13436,11 @@ impl ChatState {
             } => {
                 if represented && !presentation_only {
                     return;
+                }
+                // Goal presentation and already-installed replay do not show
+                // that the pane's cancelled ordinary turn is still running.
+                if !presentation_only {
+                    self.note_cancelled_turn_activity();
                 }
                 self.invalidate_url_interactions();
                 if !self.turn_in_flight && self.append_to_prompt_settled_stream(&text) {
@@ -13424,21 +13461,13 @@ impl ChatState {
                     let end = self.streaming_text.len();
                     journal.mark(end - text.len()..end, occurrence);
                 }
-                // Guard: don't mutate turn_status after commit_turn has already
-                // set us back to Idle. Late-arriving notifications (broadcast
-                // channel lag) can otherwise flip the input bar back to the
-                // working animator even though the turn is done.
-                if self.turn_in_flight {
-                    self.turn_status = TurnStatus::Responding;
-                }
+                self.set_turn_activity(TurnStatus::Responding);
             }
             SessionUpdate::AgentThoughtChunk { text, .. } => {
                 self.invalidate_url_interactions();
                 self.freeze_prompt_settled_stream();
                 self.streaming_thought.push_str(&text);
-                if self.turn_in_flight {
-                    self.turn_status = TurnStatus::Thinking;
-                }
+                self.set_turn_activity(TurnStatus::Thinking);
             }
             SessionUpdate::ToolCall {
                 tool_call_id,
@@ -13455,9 +13484,7 @@ impl ChatState {
                 }
                 self.flush_streaming_thought();
                 self.turn_had_tool_calls = true;
-                if self.turn_in_flight {
-                    self.turn_status = TurnStatus::CallingTool(name.clone());
-                }
+                self.set_turn_activity(TurnStatus::CallingTool(name.clone()));
                 self.entries.push(ChatEntry::Tool {
                     tool_call_id: Arc::<str>::from(tool_call_id),
                     name: Arc::<str>::from(name),
@@ -13511,9 +13538,7 @@ impl ChatState {
                     arguments_summary,
                     timeout_secs,
                 });
-                if self.turn_in_flight {
-                    self.turn_status = TurnStatus::WaitingForApproval;
-                }
+                self.set_turn_activity(TurnStatus::WaitingForApproval);
             }
             SessionUpdate::ContextUsage {
                 input_tokens,
@@ -13907,6 +13932,27 @@ impl ChatState {
     pub fn enter_cancelling(&mut self) {
         self.turn_status = TurnStatus::Cancelling;
         self.cancel_started_at = Some(Instant::now());
+    }
+
+    /// Shows what the in-flight turn is doing, from a stream frame. Frames can
+    /// arrive late (broadcast lag, or sent before the daemon saw a cancel), so
+    /// a settled turn stays Idle and a cancelling one stays Cancelling: the
+    /// cancel watchdog and the repeat-cancel guards depend on that status.
+    fn set_turn_activity(&mut self, activity: TurnStatus) {
+        if self.turn_in_flight && !matches!(self.turn_status, TurnStatus::Cancelling) {
+            self.turn_status = activity;
+        }
+    }
+
+    /// Output, a tool step, an approval or a question while cancelling shows
+    /// the daemon is still working on the cancelled turn, so the watchdog
+    /// restarts and settles only after 30 s of silence. Metadata (context
+    /// usage, plans, budget warnings, history trims) can be replayed without
+    /// any turn running, so it does not count.
+    fn note_cancelled_turn_activity(&mut self) {
+        if matches!(self.turn_status, TurnStatus::Cancelling) {
+            self.cancel_started_at = Some(Instant::now());
+        }
     }
 
     pub fn cancel_watchdog_expired(&self) -> bool {
@@ -14480,6 +14526,8 @@ impl ChatState {
     /// reload (`lag_reattach`). Append-only: caches and the reading
     /// position survive.
     fn reattach_to_running_turn(&mut self, native_chat: bool) {
+        // The daemon confirmed the turn is still running, which is activity.
+        self.note_cancelled_turn_activity();
         if self.flush_streaming_text() {
             self.turn_had_streaming_text = true;
         }
@@ -37740,6 +37788,331 @@ mod tests {
     }
 
     #[test]
+    fn late_frames_keep_cancelling_and_restart_the_watchdog() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.enter_cancelling();
+        // Frames the daemon sent before it saw the cancel can still arrive.
+        let late = [
+            SessionUpdate::AgentMessageChunk {
+                session_id: "sess-1".to_string(),
+                text: "late text".to_string(),
+                presentation_only: false,
+            },
+            SessionUpdate::AgentThoughtChunk {
+                session_id: "sess-1".to_string(),
+                text: "late thought".to_string(),
+            },
+            SessionUpdate::ToolCall {
+                session_id: "sess-1".to_string(),
+                tool_call_id: "tc1".to_string(),
+                name: "shell".to_string(),
+                raw_input: serde_json::json!({"command": "ls"}),
+            },
+            SessionUpdate::ToolResult {
+                session_id: "sess-1".to_string(),
+                tool_call_id: "tc1".to_string(),
+                raw_output: "file.txt\n".to_string(),
+            },
+            SessionUpdate::ApprovalRequest {
+                session_id: "sess-1".to_string(),
+                request_id: "req-1".to_string(),
+                tool_name: "shell".to_string(),
+                arguments_summary: "ls".to_string(),
+                timeout_secs: 30,
+            },
+        ];
+        for update in late {
+            s.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+            assert!(s.cancel_watchdog_expired());
+            s.apply_update(update);
+            assert!(
+                matches!(s.turn_status, TurnStatus::Cancelling),
+                "a late frame must not leave Cancelling, got {:?}",
+                s.turn_status
+            );
+            assert!(
+                !s.cancel_watchdog_expired(),
+                "a late frame must push the watchdog deadline out"
+            );
+        }
+    }
+
+    /// Moves the cancel watchdog's clock back, as if `by` had passed.
+    fn age_cancel(s: &mut ChatState, by: Duration) {
+        s.cancel_started_at = s.cancel_started_at.map(|at| at - by);
+    }
+
+    fn late_chunk() -> SessionUpdate {
+        SessionUpdate::AgentMessageChunk {
+            session_id: "sess-1".to_string(),
+            text: "still streaming".to_string(),
+            presentation_only: false,
+        }
+    }
+
+    #[test]
+    fn goal_presentation_only_and_replay_do_not_refresh_ordinary_cancel_watchdog() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.enter_cancelling();
+        age_cancel(&mut s, CANCEL_WATCHDOG);
+        let aged = s.cancel_started_at;
+        s.installed_reply_occurrences.insert("saved".into());
+
+        s.apply_notification_update(
+            SessionUpdate::AgentMessageChunk {
+                session_id: "sess-1".into(),
+                text: "goal preview: ".into(),
+                presentation_only: true,
+            },
+            &serde_json::json!({"reply_occurrence": "goal"}),
+            true,
+        );
+        assert_eq!(s.streaming_text, "goal preview: ");
+        assert_eq!(s.cancel_started_at, aged);
+        assert!(s.cancel_watchdog_expired());
+
+        s.apply_notification_update(
+            late_chunk(),
+            &serde_json::json!({"reply_occurrence": "saved"}),
+            true,
+        );
+        assert_eq!(s.streaming_text, "goal preview: ");
+        assert_eq!(s.cancel_started_at, aged);
+        assert!(s.cancel_watchdog_expired());
+
+        s.apply_notification_update(
+            late_chunk(),
+            &serde_json::json!({"reply_occurrence": "current"}),
+            true,
+        );
+        assert_eq!(s.streaming_text, "goal preview: still streaming");
+        assert!(!s.cancel_watchdog_expired());
+        assert!(matches!(s.turn_status, TurnStatus::Cancelling));
+    }
+
+    #[test]
+    fn continuous_streaming_never_trips_the_cancel_watchdog() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.enter_cancelling();
+        // Ten frames, each just under the bound after the previous one: far
+        // more than the bound in total since the cancel.
+        for _ in 0..10 {
+            age_cancel(&mut s, CANCEL_WATCHDOG - Duration::from_secs(1));
+            assert!(!s.cancel_watchdog_expired());
+            s.apply_update(late_chunk());
+            assert!(
+                !s.cancel_watchdog_expired(),
+                "a daemon still streaming the cancelled turn is not stuck"
+            );
+        }
+        assert!(matches!(s.turn_status, TurnStatus::Cancelling));
+    }
+
+    #[tokio::test]
+    async fn silence_after_late_frames_trips_the_cancel_watchdog() {
+        let (mut chat, _writer_rx) = test_chat();
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.enter_cancelling();
+        active.apply_update(late_chunk());
+        chat.phase = ChatPhase::Active(Box::new(active));
+
+        chat.settle_stuck_cancel();
+        assert!(
+            active_state(&mut chat).turn_in_flight,
+            "a frame just arrived; the turn is not stuck yet"
+        );
+
+        age_cancel(active_state(&mut chat), CANCEL_WATCHDOG);
+        chat.settle_stuck_cancel();
+        let active = active_state(&mut chat);
+        assert!(
+            !active.turn_in_flight,
+            "the bound of silence settles the turn"
+        );
+        assert!(system_messages(active).contains(&crate::i18n::t("zc-cancel-timed-out")));
+    }
+
+    #[tokio::test]
+    async fn stuck_cancel_settle_withdraws_a_question_the_turn_left_behind() {
+        let (mut chat, mut writer_rx) = test_chat();
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.enter_cancelling();
+        active.set_pending_elicitation(single_elicitation());
+        active
+            .inject_message("follow-up".to_string(), Vec::new())
+            .unwrap();
+        active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        chat.settle_stuck_cancel();
+        chat.answer_withdrawn_elicitations();
+
+        let active = active_state(&mut chat);
+        assert!(
+            active.pending_elicitation().is_none(),
+            "the abandoned turn's question must not keep owning the composer"
+        );
+        // The outcome belongs to the abandoned turn: it is recorded before
+        // the injected follow-up the settle released.
+        let note = elicitation_outcome_note(
+            "Pick a fruit",
+            &crate::i18n::t("zc-chat-elicitation-expired"),
+        );
+        let entries = active.entries();
+        let note_at = entries
+            .iter()
+            .position(
+                |entry| matches!(entry, ChatEntry::SystemMessage(text) if text.as_ref() == note),
+            )
+            .expect("the question's outcome is noted");
+        let follow_up_at = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    ChatEntry::UserMessage { text: Some(text), .. } if text.as_ref() == "follow-up"
+                )
+            })
+            .expect("the injected follow-up was dispatched");
+        assert!(note_at < follow_up_at, "{entries:?}");
+
+        let mut cancels = 0;
+        while let Ok(Some(line)) =
+            tokio::time::timeout(Duration::from_millis(200), writer_rx.recv()).await
+        {
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == "elicit-1" {
+                assert_eq!(frame["result"]["action"], "cancel");
+                cancels += 1;
+            }
+        }
+        assert_eq!(cancels, 1, "the question gets exactly one cancel reply");
+    }
+
+    #[test]
+    fn metadata_while_cancelling_does_not_restart_the_watchdog_but_a_question_does() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.enter_cancelling();
+        s.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+        let stale_generation = s.turn_generation.wrapping_sub(1);
+        let metadata = [
+            SessionUpdate::ContextUsage {
+                session_id: "sess-1".to_string(),
+                input_tokens: Some(10),
+                input_tokens_source: None,
+                max_context_tokens: None,
+                model_context_window: None,
+            },
+            SessionUpdate::Plan {
+                session_id: "sess-1".to_string(),
+                entries: Vec::new(),
+            },
+            SessionUpdate::BudgetWarning {
+                session_id: "sess-1".to_string(),
+                current_usd: 1.0,
+                limit_usd: 2.0,
+                period: "day".to_string(),
+            },
+            SessionUpdate::TurnComplete {
+                session_id: "sess-1".to_string(),
+                outcome: TurnEndOutcome::Cancelled,
+                content: String::new(),
+                client_turn_generation: Some(stale_generation),
+                message_count: None,
+                goal_owned: false,
+            },
+        ];
+        for update in metadata {
+            s.apply_update(update);
+            assert!(
+                s.cancel_watchdog_expired(),
+                "metadata or a stale terminal frame is not activity of the cancelled turn"
+            );
+        }
+        s.set_pending_elicitation(single_elicitation());
+        assert!(
+            !s.cancel_watchdog_expired(),
+            "a question from the cancelled turn is activity"
+        );
+    }
+
+    #[test]
+    fn streaming_outside_a_cancel_leaves_the_watchdog_unarmed() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.apply_update(late_chunk());
+        assert_eq!(s.cancel_started_at, None);
+    }
+
+    #[tokio::test]
+    async fn resync_holds_the_cancel_watchdog_and_a_running_turn_restarts_it() {
+        let (mut chat, _writer_rx) = test_chat();
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.enter_cancelling();
+        active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_resync_in_flight.insert(
+            "sess-1".to_string(),
+            ResyncInFlight::new(SessionResyncMode::Reattach, None),
+        );
+
+        chat.settle_stuck_cancel();
+        assert!(
+            active_state(&mut chat).turn_in_flight,
+            "frames are held back during a resync, so silence is not evidence"
+        );
+
+        let native_chat = chat.pane_kind != PaneKind::Acp;
+        active_state(&mut chat).reattach_to_running_turn(native_chat);
+        assert!(active_state(&mut chat).reattach_journal.is_some());
+        assert!(!active_state(&mut chat).cancel_watchdog_expired());
+        chat.session_resync_in_flight.remove("sess-1");
+        chat.settle_stuck_cancel();
+        assert!(active_state(&mut chat).turn_in_flight);
+    }
+
+    #[tokio::test]
+    async fn stuck_cancel_settle_rejects_an_approval_the_turn_left_behind() {
+        let (mut chat, mut writer_rx) = test_chat();
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.enter_cancelling();
+        active.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-late".to_string(),
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls".to_string(),
+            timeout_secs: 30,
+        });
+        active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+        chat.phase = ChatPhase::Active(Box::new(active));
+
+        chat.settle_stuck_cancel();
+
+        let active = active_state(&mut chat);
+        assert!(
+            !active.turn_in_flight,
+            "the watchdog settles the turn locally"
+        );
+        assert!(
+            active.pending_approval().is_none(),
+            "the abandoned turn's approval must not keep owning the composer"
+        );
+        let request = next_rpc_request(&mut writer_rx, "the approval is rejected").await;
+        assert_eq!(request["method"], "session/approve");
+        assert_eq!(request["params"]["request_id"], "req-late");
+        assert_eq!(request["params"]["decision"], "reject");
+    }
+
+    #[test]
     fn info_notice_set_and_cleared_without_touching_entries() {
         let mut s = state();
         let before = s.entries.len();
@@ -39230,7 +39603,7 @@ mod tests {
                     text: "last streamed chunk".to_string(),
                     presentation_only: false,
                 });
-                assert!(!matches!(active.turn_status, TurnStatus::Cancelling));
+                assert!(matches!(active.turn_status, TurnStatus::Cancelling));
                 assert!(active.cancel_started_at.is_some());
             }
             respond_ok(

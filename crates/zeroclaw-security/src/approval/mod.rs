@@ -144,7 +144,7 @@ impl ApprovalManager {
     ///
     /// The target profile decides whether the child may invoke a tool, but it
     /// cannot grant command-specific approval to caller-owned command tools.
-    pub(crate) fn for_bounded_non_interactive(risk_profile: &RiskProfileConfig) -> Self {
+    pub fn for_bounded_non_interactive(risk_profile: &RiskProfileConfig) -> Self {
         Self {
             propagate_runtime_command_approval: false,
             ..Self::for_non_interactive(risk_profile)
@@ -210,7 +210,7 @@ impl ApprovalManager {
         self.non_interactive
     }
 
-    pub(crate) fn propagates_runtime_command_approval(&self) -> bool {
+    pub fn propagates_runtime_command_approval(&self) -> bool {
         self.propagate_runtime_command_approval
     }
 
@@ -280,7 +280,7 @@ impl ApprovalManager {
     ///
     /// This is intentionally narrower than `Prompt`: explicit `always_ask`
     /// policy must remain fail-closed when no operator can answer.
-    pub(crate) fn unsupported_backchannel_may_fall_back(&self, tool_name: &str) -> bool {
+    pub fn unsupported_backchannel_may_fall_back(&self, tool_name: &str) -> bool {
         self.non_interactive
             && self.non_interactive_shell_requires_approval
             && tool_name == "shell"
@@ -345,12 +345,12 @@ fn prompt_cli_interactive(request: &ApprovalRequest) -> io::Result<ApprovalRespo
     eprintln!();
     eprintln!(
         "{}",
-        crate::i18n::get_required_cli_string_with_args("cli-approval-request", &tool_args)
+        zeroclaw_i18n::get_required_cli_string_with_args("cli-approval-request", &tool_args)
     );
     eprintln!("   {summary}");
     eprint!(
         "{}",
-        crate::i18n::get_required_cli_string_with_args("cli-approval-prompt", &tool_args)
+        zeroclaw_i18n::get_required_cli_string_with_args("cli-approval-prompt", &tool_args)
     );
     let _ = io::stderr().flush();
 
