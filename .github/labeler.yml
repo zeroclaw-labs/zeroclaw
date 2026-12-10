@@ -42,7 +42,7 @@
           - "src/cli_input.rs"
           - "src/memory/cli.rs"
           - "crates/zeroclaw-commands/**"
-          - "crates/zeroclaw-runtime/src/cli_input.rs"
+          - "crates/zeroclaw-infra/src/cli_input.rs"
 
 "agent":
   - changed-files:
