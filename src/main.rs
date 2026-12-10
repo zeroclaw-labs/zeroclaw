@@ -9353,11 +9353,41 @@ fn main() -> Result<()> {
 /// abort the daemon. The size matches the 8 MiB main-thread stacks the
 /// workspace already requests via linker args on other targets.
 fn async_main(command: clap::Command) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()?
-        .block_on(async_main_inner(command))
+        .block_on(async_main_inner(command));
+    // The runtime has been dropped, so nothing is still recording events.
+    flush_log_before_exit();
+    result
+}
+
+/// How long a process waits, as it exits, for the log writer to write what is
+/// still queued for it.
+const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Give the log writer a bounded time to write what is queued for it. The
+/// writer is a detached thread: without this, a process that returns from
+/// `main` or calls `std::process::exit` ends with those events unwritten.
+fn flush_log_before_exit() {
+    if let Err(err) = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT) {
+        let error = format!("{err:#}");
+        eprintln!(
+            "{}",
+            ta(
+                "cli-log-flush-at-exit-failed",
+                &[("error", &error)],
+                "warning: the trace log may be missing its last events: {$error}",
+            )
+        );
+    }
+}
+
+/// `std::process::exit` for code that runs after the log writer is installed.
+fn exit_after_log_flush(code: i32) -> ! {
+    flush_log_before_exit();
+    std::process::exit(code)
 }
 
 /// True when a desktop entry's `Name` deliberately identifies ZeroClaw: it is
@@ -10799,7 +10829,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             // scripts/automation can tell that no code was obtained.
                             // Exit here (instead of `return Err(e)`) so anyhow does not
                             // reprint the same error after the human-readable guidance.
-                            std::process::exit(1);
+                            exit_after_log_flush(1);
                         }
                     }
                     Ok(())
@@ -11859,7 +11889,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 handle.abort();
             }
             if zeroclaw_runtime::restart::desktop_restart_requested() {
-                std::process::exit(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
+                exit_after_log_flush(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
             }
             // Bare-process auto-restart: the daemon has now torn down (the
             // gateway listener is released), so launch the upgraded binary as a
@@ -11871,7 +11901,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
 
         Commands::Status { format } => {
             if format.as_deref() == Some("exit-code") {
-                std::process::exit(i32::from(!status_is_healthy(&config).await));
+                exit_after_log_flush(i32::from(!status_is_healthy(&config).await));
             }
             println!("{}", t("cli-status-title", "🦀 ZeroClaw Status"));
             println!();
@@ -12914,7 +12944,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "connects to the same gateway as the CLI."
                         )
                     );
-                    std::process::exit(1);
+                    exit_after_log_flush(1);
                 }
             }
         }
@@ -12985,7 +13015,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             commands::self_test::print_results(&results);
             let failed = results.iter().filter(|r| !r.passed).count();
             if failed > 0 {
-                std::process::exit(1);
+                exit_after_log_flush(1);
             }
             Ok(())
         }
@@ -13005,7 +13035,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // status; a passing run returns normally so shutdown runs.
                 match report.exit_code() {
                     0 => Ok(()),
-                    code => std::process::exit(code),
+                    code => exit_after_log_flush(code),
                 }
             }
         },
@@ -13145,7 +13175,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 .with_path(&path);
                             if json {
                                 eprintln!("{}", serde_json::to_string_pretty(&api_err)?);
-                                std::process::exit(1);
+                                exit_after_log_flush(1);
                             }
                             anyhow::bail!("{e}");
                         }
@@ -13578,7 +13608,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                             if strict_error.is_some() {
-                                std::process::exit(1);
+                                exit_after_log_flush(1);
                             }
                         } else {
                             println!(

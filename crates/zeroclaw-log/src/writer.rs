@@ -102,6 +102,9 @@ enum WriterJob {
     /// Block until the worker has drained all previously-queued jobs and
     /// completed a `sync_all`. Acks via a rendezvous channel.
     Flush(SyncSender<Result<()>>),
+    /// Like `Flush`, but the `sync_all` runs only if a write has landed since
+    /// the last one. Acks once every earlier job has been handled.
+    Drain(SyncSender<Result<()>>),
     /// Drain all earlier jobs, sync the active file, and exit. Re-init uses
     /// the acknowledgement to establish a quiescent migration boundary.
     Shutdown(SyncSender<()>),
@@ -385,6 +388,27 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                     last_sync = Instant::now();
                     let _ = ack.send(result);
                 }
+                WriterJob::Drain(ack) => {
+                    // Every job queued before this one has been handled.
+                    // With nothing unsynced there is nothing a sync would
+                    // add, and no reason to create a file never written to.
+                    let result = if writes_since_sync > 0 {
+                        let result = sync_active_file(&state);
+                        if let Err(err) = &result {
+                            tracing::warn!(
+                                target: "zeroclaw_log_internal",
+                                error = ?err,
+                                "log: worker drain sync_all failed"
+                            );
+                        }
+                        writes_since_sync = 0;
+                        last_sync = Instant::now();
+                        result
+                    } else {
+                        Ok(())
+                    };
+                    let _ = ack.send(result);
+                }
                 WriterJob::Shutdown(ack) => {
                     shutdown_ack = Some(ack);
                     break;
@@ -594,6 +618,57 @@ pub fn flush() -> Result<()> {
 /// Compatibility entry point for callers using the original test helper.
 pub fn flush_for_test() -> Result<()> {
     flush()
+}
+
+/// Give the writer at most `limit` to write everything queued for it, and to
+/// sync the file if any of it is not yet synced.
+///
+/// For a process that is about to exit. The worker is a detached thread, so
+/// events still in its queue when the process ends are never written. Unlike
+/// [`flush`] this cannot hang the exit on a disk that has stalled: when the
+/// limit passes it returns an error and the caller decides what to do.
+/// It does not sync, or create the log file, when nothing has been written
+/// since the last sync, so a short-lived command that logged nothing pays
+/// only a round trip through the queue.
+///
+/// Disabled persistence is a no-op.
+pub fn flush_within(limit: Duration) -> Result<()> {
+    let Some(state) = current_state() else {
+        return Ok(());
+    };
+    if !state.policy.storage.is_enabled() {
+        return Ok(());
+    }
+    if state.worker_dead.load(Ordering::Acquire) {
+        anyhow::bail!("log writer worker is not running");
+    }
+    let deadline = Instant::now() + limit;
+    let (ack_tx, ack_rx) = sync_channel(0);
+    let mut request = WriterJob::Drain(ack_tx);
+    loop {
+        match state.tx.try_send(request) {
+            Ok(()) => break,
+            Err(TrySendError::Full(returned)) if Instant::now() < deadline => {
+                request = returned;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Full(_)) => {
+                anyhow::bail!("log writer queue was still full after {limit:?}")
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                anyhow::bail!("log writer worker disconnected before the drain request")
+            }
+        }
+    }
+    match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            anyhow::bail!("log writer had not written its queue after {limit:?}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("log writer worker disconnected before reporting the drain result")
+        }
+    }
 }
 
 /// Resolved LLM-request-payload capture policy + the truncate cap, for the
@@ -1440,6 +1515,146 @@ mod tests {
             err.to_string(),
             "log writer worker disconnected before reporting flush result"
         );
+    }
+
+    /// Holds the installed writer's worker inside a job until the returned
+    /// sender is used, so that whatever is recorded meanwhile stays queued.
+    fn hold_the_worker() -> SyncSender<()> {
+        let (entered_tx, entered_rx) = sync_channel(0);
+        let (release_tx, release_rx) = sync_channel(0);
+        current_state()
+            .unwrap()
+            .tx
+            .send(WriterJob::Pause {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .unwrap();
+        entered_rx.recv().unwrap();
+        release_tx
+    }
+
+    #[test]
+    fn flush_within_without_writer_is_noop() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+
+        flush_within(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn flush_within_writes_what_is_still_queued() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 100);
+        let path = current_state().unwrap().policy.path.clone();
+
+        let release = hold_the_worker();
+        for i in 0..5 {
+            let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            ev.message = Some(format!("queued-{i}"));
+            record_event(ev);
+        }
+        // What a process that exited now would lose.
+        assert!(
+            !path.exists() || !logged_messages(&path).iter().any(|m| m == "queued-0"),
+            "the events should still be queued, not written"
+        );
+
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            release.send(()).unwrap();
+        });
+        flush_within(Duration::from_secs(60)).unwrap();
+        releaser.join().unwrap();
+
+        let written = logged_messages(&path);
+        for i in 0..5 {
+            let message = format!("queued-{i}");
+            assert!(written.contains(&message), "{message} was not written");
+        }
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+    }
+
+    #[test]
+    fn flush_within_gives_up_when_the_worker_does_not_finish() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 100);
+        let release = hold_the_worker();
+
+        let limit = Duration::from_millis(150);
+        let started = Instant::now();
+        let err = flush_within(limit).unwrap_err();
+        assert!(started.elapsed() >= limit, "gave up before the limit");
+        assert_eq!(
+            err.to_string(),
+            format!("log writer had not written its queue after {limit:?}")
+        );
+
+        // The abandoned request does not get in the way of a later one.
+        release.send(()).unwrap();
+        flush_within(Duration::from_secs(60)).unwrap();
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+    }
+
+    #[test]
+    fn flush_within_gives_up_on_a_queue_that_stays_full() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = detached_enabled_policy(tmp.path());
+        let (tx, rx) = sync_channel(1);
+        // One job fills the queue, and nothing takes it.
+        tx.send(WriterJob::Write(Value::Null)).unwrap();
+        install_test_state(policy, tx, Arc::new(AtomicBool::new(false)));
+
+        let limit = Duration::from_millis(150);
+        let started = Instant::now();
+        let err = flush_within(limit).unwrap_err();
+        assert!(started.elapsed() >= limit, "gave up before the limit");
+        assert_eq!(
+            err.to_string(),
+            format!("log writer queue was still full after {limit:?}")
+        );
+        slot().write().take();
+        drop(rx);
+    }
+
+    #[test]
+    fn drain_syncs_only_when_something_was_written() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        // Start from no file at all: a sync would create one.
+        let _ = fs::remove_file(&path);
+        let (tx, rx) = sync_channel::<WriterJob>(4);
+        let worker = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || worker_main(rx, state))
+        };
+        let drain = || -> Result<()> {
+            let (ack_tx, ack_rx) = sync_channel(0);
+            tx.send(WriterJob::Drain(ack_tx)).unwrap();
+            ack_rx.recv().unwrap()
+        };
+
+        drain().unwrap();
+        assert!(
+            !path.exists(),
+            "a drain with nothing written touched the log"
+        );
+
+        let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        ev.message = Some("written".to_string());
+        tx.send(WriterJob::Write(serde_json::to_value(&ev).unwrap()))
+            .unwrap();
+        // A write has landed since the last sync, so this drain syncs.
+        drain().unwrap();
+        assert_eq!(logged_messages(&path), vec!["written".to_string()]);
+
+        drop(tx);
+        worker.join().unwrap();
     }
 
     #[test]
