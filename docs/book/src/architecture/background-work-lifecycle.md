@@ -229,25 +229,28 @@ session history.
 
 Assembly preserves the canonical prefix's bytes and relative order, including
 the agent's previous question and the optional resume answer. It removes only
-a leading orphan tool-message span. The epoch objective follows an existing
-leading user row, including a history-trim breadcrumb; otherwise it precedes
-the body. A genuine user message may equal the objective without being moved,
-rejected, or deduplicated.
+a leading orphan tool-message span. A genuine user message may equal the
+objective without being moved, rejected, or deduplicated.
 
-If the canonical prefix ends with an assistant reply, assembly repeats the
-objective as a trailing user message so the model request does not end with an
-assistant prefill. This additional message is transient and never enters
-canonical session history.
+If the remaining prefix ends with an assistant reply, the epoch objective goes
+at the end so the request does not end with an assistant prefill. For other
+prefixes it follows the leading user row, including a history-trim breadcrumb,
+or precedes the body if there is no leading user row.
+
+An assistant-ended prefix without a leading user row also gets a turn-only
+framing copy immediately after the system row. The host removes that copy at
+its recorded slot after stripping volatile recall and before the transcript
+carries forward. If the trim breadcrumb flag is set at assembly or release,
+the host does not remove anything at that slot. Message text cannot establish
+ownership of the slot.
 
 Continuation refreshes the leading system row and preserves the body when its
 first row is already user-role. Otherwise it inserts a user-role objective at
-that position. It does not search message content to recognize engine-owned
-rows or restore an objective user message removed by ordinary trimming. A
-surviving genuine user row or breadcrumb satisfies the same structural rule.
-This follows the ordinary owners' provenance discipline: breadcrumb ownership
-comes from its recorded flag, and volatile memory preambles are handled by
-position, not by matching user text. The Goal assembler does not change the
-breadcrumb flag.
+that position. The insertion is turn-only if another user row already exists;
+otherwise it remains as the admission row. Continuation does not search
+message content for engine-owned rows or restore a trimmed objective when a
+surviving user row already satisfies admission. The Goal assembler does not
+change the breadcrumb flag.
 
 A valid verifier continuation adds the previous candidate followed by an
 untrusted user-role feedback message to the working transcript. Feedback is

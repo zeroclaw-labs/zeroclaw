@@ -20,6 +20,15 @@ pub struct GoalParentTurnInput {
     objective: String,
 }
 
+/// One engine-owned leading objective copy that frames only the current turn.
+///
+/// Its provenance is the slot recorded at insertion, never its content.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "release the turn-only framing row before the transcript carries forward"]
+pub struct GoalTurnFraming {
+    slot: usize,
+}
+
 impl fmt::Debug for GoalParentTurnInput {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -78,11 +87,12 @@ impl GoalParentTurnInput {
     /// Assemble an epoch from ordinary canonical rows without mutating them.
     ///
     /// Rejects system rows in the prefix and removes only its leading orphan
-    /// tool span. The objective follows a leading user row (including a trim
-    /// breadcrumb); otherwise it precedes the body. Existing rows preserve
-    /// their bytes and relative order, even when they repeat the objective.
-    /// If the prefix ends with an assistant reply, repeat the objective at
-    /// the end of this transient request, not as an assistant prefill.
+    /// tool span. An assistant-ended body gets the objective at the tail
+    /// instead of ending in an assistant prefill. If that body lacks a
+    /// leading user row, add a turn-only framing copy and return its slot.
+    /// In other bodies, the objective follows a leading user row (including
+    /// a trim breadcrumb) or precedes the body. Existing rows preserve their
+    /// bytes and relative order, even when they repeat the objective.
     ///
     /// # Errors
     /// Returns a Goal turn assembly error for a prefix system row or an
@@ -91,7 +101,7 @@ impl GoalParentTurnInput {
         &self,
         base_system_prompt: &str,
         canonical_prefix: Vec<ChatMessage>,
-    ) -> Result<Vec<ChatMessage>> {
+    ) -> Result<(Vec<ChatMessage>, Option<GoalTurnFraming>)> {
         ensure!(
             canonical_prefix.iter().all(|row| row.role != "system"),
             "Goal turn assembly: canonical prefix contains a system row"
@@ -100,20 +110,28 @@ impl GoalParentTurnInput {
             .iter()
             .take_while(|row| row.role == "tool")
             .count();
-        let mut history = Vec::with_capacity(canonical_prefix.len() + 2);
+        let body = &canonical_prefix[orphan_span..];
+        let user_led = body.first().is_some_and(|row| row.role == "user");
+        let assistant_ended = body.last().is_some_and(|row| row.role == "assistant");
+        let turn_only_lead = assistant_ended && !user_led;
+        let mut history = Vec::with_capacity(body.len() + 2 + usize::from(turn_only_lead));
         history.push(self.compose_goal_system_row(base_system_prompt));
         history.extend(canonical_prefix.into_iter().skip(orphan_span));
-        let insertion = if history.get(1).is_some_and(|row| row.role == "user") {
-            2
-        } else {
-            1
-        };
-        history.insert(insertion, self.objective_message());
-        if history.last().is_some_and(|row| row.role == "assistant") {
+        let framing = if assistant_ended {
             history.push(self.objective_message());
-        }
+            if turn_only_lead {
+                history.insert(1, self.objective_message());
+                Some(GoalTurnFraming { slot: 1 })
+            } else {
+                None
+            }
+        } else {
+            let insertion = if user_led { 2 } else { 1 };
+            history.insert(insertion, self.objective_message());
+            None
+        };
         validate_transcript(&history)?;
-        Ok(history)
+        Ok((history, framing))
     }
 
     /// Refresh row zero and admit a continuation using roles and positions.
@@ -125,6 +143,9 @@ impl GoalParentTurnInput {
     /// Ordinary recovery may have removed the epoch's objective user row;
     /// it is not restored because row zero retains the objective and the
     /// surviving user row already satisfies ordinary turn admission.
+    /// When a defensive leading insertion is needed, return a framing record
+    /// only if another user row already exists. Otherwise the insertion is
+    /// the admission row and is carried forward.
     ///
     /// # Errors
     /// Returns a Goal turn assembly error for a missing leading system row,
@@ -133,7 +154,7 @@ impl GoalParentTurnInput {
         &self,
         base_system_prompt: &str,
         working_history: &mut Vec<ChatMessage>,
-    ) -> Result<()> {
+    ) -> Result<Option<GoalTurnFraming>> {
         ensure!(
             working_history
                 .first()
@@ -145,13 +166,51 @@ impl GoalParentTurnInput {
             .iter()
             .take_while(|row| row.role == "system")
             .count();
-        if working_history
+        let framing = if working_history
             .get(leading_systems)
             .is_none_or(|row| row.role != "user")
         {
+            let has_other_user = working_history[leading_systems..]
+                .iter()
+                .any(|row| row.role == "user");
             working_history.insert(leading_systems, self.objective_message());
+            has_other_user.then_some(GoalTurnFraming {
+                slot: leading_systems,
+            })
+        } else {
+            None
+        };
+        validate_transcript(working_history)?;
+        Ok(framing)
+    }
+
+    /// Release the recorded framing row after volatile recall is stripped.
+    ///
+    /// Pass the working transcript for which the record was issued. Both
+    /// breadcrumb flags must be false: ordinary in-loop trimming marks a
+    /// breadcrumb when it drops rows. The role and exact bytes are integrity
+    /// guards at the recorded slot, never a way to find objective rows.
+    /// Returns false without modifying history if release cannot be proven.
+    pub fn release_turn_framing(
+        &self,
+        framing: GoalTurnFraming,
+        history: &mut Vec<ChatMessage>,
+        breadcrumb_at_assembly: bool,
+        breadcrumb_now: bool,
+    ) -> bool {
+        if breadcrumb_at_assembly
+            || breadcrumb_now
+            || !history
+                .get(framing.slot)
+                .is_some_and(|row| row.role == "user" && row.content == self.objective)
+            || !history[..framing.slot]
+                .iter()
+                .all(|row| row.role == "system")
+        {
+            return false;
         }
-        validate_transcript(working_history)
+        history.remove(framing.slot);
+        true
     }
 }
 
@@ -193,10 +252,11 @@ mod tests {
     fn empty_epoch_has_one_system_and_a_verbatim_user_objective() {
         for kind in [GoalParentTurnKind::Start, GoalParentTurnKind::Resume] {
             let input = input(kind, OBJECTIVE);
-            let history = input.goal_start_transcript(BASE, Vec::new()).unwrap();
+            let (history, framing) = input.goal_start_transcript(BASE, Vec::new()).unwrap();
             assert_eq!(history.len(), 2);
             assert_eq!(history[0].role, "system");
             assert_eq!(rows(&history[1..]), [("user", OBJECTIVE)]);
+            assert!(framing.is_none());
         }
     }
 
@@ -266,9 +326,10 @@ mod tests {
         let input = input(GoalParentTurnKind::Resume, OBJECTIVE);
         let question = ChatMessage::assistant("Confirm?");
         let answer = ChatMessage::user("Choice A.\nKeep this line.");
-        let history = input
+        let (history, framing) = input
             .goal_start_transcript(BASE, vec![question.clone(), answer.clone()])
             .unwrap();
+        assert!(framing.is_none());
         assert_eq!(
             rows(&history[1..]),
             [
@@ -277,12 +338,13 @@ mod tests {
                 ("user", "Choice A.\nKeep this line.")
             ]
         );
-        let history = input
+        let (history, framing) = input
             .goal_start_transcript(
                 BASE,
                 vec![ChatMessage::user("Trim breadcrumb"), question, answer],
             )
             .unwrap();
+        assert!(framing.is_none());
         assert_eq!(
             rows(&history[1..]),
             [
@@ -297,7 +359,7 @@ mod tests {
     #[test]
     fn epoch_drops_only_the_leading_orphan_tool_span() {
         let input = input(GoalParentTurnKind::Start, OBJECTIVE);
-        let history = input
+        let (history, framing) = input
             .goal_start_transcript(
                 BASE,
                 vec![
@@ -308,6 +370,7 @@ mod tests {
                 ],
             )
             .unwrap();
+        assert!(framing.is_none());
         assert_eq!(
             rows(&history[1..]),
             [
@@ -321,37 +384,38 @@ mod tests {
     #[test]
     fn repeated_user_objective_is_valid_and_never_moved_or_deduplicated() {
         let input = input(GoalParentTurnKind::Resume, OBJECTIVE);
-        for prefix in [
-            vec![
-                ChatMessage::user(OBJECTIVE),
-                ChatMessage::assistant("Confirm?"),
-            ],
-            vec![
-                ChatMessage::assistant("Confirm?"),
-                ChatMessage::user(OBJECTIVE),
-            ],
-        ] {
-            let expected = rows(&prefix);
-            let history = input.goal_start_transcript(BASE, prefix.clone()).unwrap();
-            let engine_index = if prefix[0].role == "user" { 2 } else { 1 };
-            let tail_is_assistant = prefix.last().is_some_and(|row| row.role == "assistant");
-            let canonical_end = history.len() - usize::from(tail_is_assistant);
-            let preserved: Vec<_> = history[..canonical_end]
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != 0 && *index != engine_index)
-                .map(|(_, row)| (row.role.as_str(), row.content.as_str()))
-                .collect();
-            assert_eq!(preserved, expected);
-            assert_eq!(history[engine_index].content, OBJECTIVE);
-            assert_eq!(history.last().unwrap().role, "user");
-        }
+        let question = ChatMessage::assistant("Confirm?");
+        let authored = ChatMessage::user(OBJECTIVE);
+        let (history, framing) = input
+            .goal_start_transcript(BASE, vec![authored.clone(), question.clone()])
+            .unwrap();
+        assert_eq!(
+            rows(&history[1..]),
+            [
+                ("user", OBJECTIVE),
+                ("assistant", "Confirm?"),
+                ("user", OBJECTIVE),
+            ]
+        );
+        assert!(framing.is_none());
+        let (history, framing) = input
+            .goal_start_transcript(BASE, vec![question, authored])
+            .unwrap();
+        assert_eq!(
+            rows(&history[1..]),
+            [
+                ("user", OBJECTIVE),
+                ("assistant", "Confirm?"),
+                ("user", OBJECTIVE),
+            ]
+        );
+        assert!(framing.is_none());
     }
 
     #[test]
     fn start_and_plain_resume_after_an_assistant_reply_end_with_the_objective() {
         for kind in [GoalParentTurnKind::Start, GoalParentTurnKind::Resume] {
-            let history = input(kind, OBJECTIVE)
+            let (history, framing) = input(kind, OBJECTIVE)
                 .goal_start_transcript(
                     BASE,
                     vec![
@@ -364,12 +428,117 @@ mod tests {
                 rows(&history[1..]),
                 [
                     ("user", "Earlier user message"),
-                    ("user", OBJECTIVE),
                     ("assistant", "Earlier assistant reply"),
                     ("user", OBJECTIVE),
                 ]
             );
+            assert!(framing.is_none());
         }
+    }
+
+    #[test]
+    fn assistant_first_start_and_plain_resume_release_only_the_leading_objective() {
+        for kind in [GoalParentTurnKind::Start, GoalParentTurnKind::Resume] {
+            let input = input(kind, OBJECTIVE);
+            let (mut history, framing) = input
+                .goal_start_transcript(BASE, vec![ChatMessage::assistant("Confirm?")])
+                .unwrap();
+            assert_eq!(history[0].role, "system");
+            assert_eq!(
+                rows(&history[1..]),
+                [
+                    ("user", OBJECTIVE),
+                    ("assistant", "Confirm?"),
+                    ("user", OBJECTIVE),
+                ]
+            );
+            let framing = framing.unwrap();
+            assert_eq!(framing.slot, 1);
+            assert!(input.release_turn_framing(framing, &mut history, false, false));
+            assert_eq!(
+                rows(&history[1..]),
+                [("assistant", "Confirm?"), ("user", OBJECTIVE)]
+            );
+        }
+    }
+
+    #[test]
+    fn release_keeps_history_if_the_slot_or_breadcrumb_proof_fails() {
+        let input = input(GoalParentTurnKind::Start, OBJECTIVE);
+        for (breadcrumb_at_assembly, breadcrumb_now, leading_row) in [
+            (true, false, Some(ChatMessage::user(OBJECTIVE))),
+            (false, true, Some(ChatMessage::user(OBJECTIVE))),
+            (false, false, Some(ChatMessage::assistant(OBJECTIVE))),
+            (
+                false,
+                false,
+                Some(ChatMessage::user(format!("Recall preamble\n{OBJECTIVE}"))),
+            ),
+            (false, false, None),
+        ] {
+            let (mut history, framing) = input
+                .goal_start_transcript(BASE, vec![ChatMessage::assistant("Confirm?")])
+                .unwrap();
+            if let Some(leading_row) = leading_row {
+                history[1] = leading_row;
+            } else {
+                history.truncate(1);
+            }
+            let before = history.clone();
+            assert!(!input.release_turn_framing(
+                framing.unwrap(),
+                &mut history,
+                breadcrumb_at_assembly,
+                breadcrumb_now,
+            ));
+            assert_eq!(rows(&history), rows(&before));
+        }
+    }
+
+    #[test]
+    fn assistant_tail_retains_the_breadcrumb_or_drops_only_the_orphan_span() {
+        let input = input(GoalParentTurnKind::Start, OBJECTIVE);
+        let (history, framing) = input
+            .goal_start_transcript(
+                BASE,
+                vec![
+                    ChatMessage::user("Trim breadcrumb"),
+                    ChatMessage::assistant("Confirm?"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            rows(&history[1..]),
+            [
+                ("user", "Trim breadcrumb"),
+                ("assistant", "Confirm?"),
+                ("user", OBJECTIVE),
+            ]
+        );
+        assert!(framing.is_none());
+
+        let (mut history, framing) = input
+            .goal_start_transcript(
+                BASE,
+                vec![
+                    ChatMessage::tool("Orphan"),
+                    ChatMessage::assistant("Confirm?"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            rows(&history[1..]),
+            [
+                ("user", OBJECTIVE),
+                ("assistant", "Confirm?"),
+                ("user", OBJECTIVE),
+            ]
+        );
+        assert!(input.release_turn_framing(framing.unwrap(), &mut history, false, false));
+        assert_eq!(
+            rows(&history[1..]),
+            [("assistant", "Confirm?"), ("user", OBJECTIVE)]
+        );
     }
 
     #[test]
@@ -388,7 +557,8 @@ mod tests {
                 ChatMessage::user("Feedback"),
             ];
             let original = history[1..].to_vec();
-            input.refresh_goal_continuation(BASE, &mut history).unwrap();
+            let framing = input.refresh_goal_continuation(BASE, &mut history).unwrap();
+            assert!(framing.is_none());
             assert_eq!(rows(&history[1..]), rows(&original));
             assert_eq!(
                 history[0].content,
@@ -403,11 +573,34 @@ mod tests {
         for body in [Vec::new(), vec![ChatMessage::assistant("Candidate")]] {
             let mut history = vec![ChatMessage::system("Previous policy")];
             history.extend(body.clone());
-            input.refresh_goal_continuation(BASE, &mut history).unwrap();
+            let framing = input.refresh_goal_continuation(BASE, &mut history).unwrap();
+            assert!(framing.is_none());
             assert_eq!(history[1].role, "user");
             assert_eq!(history[1].content, OBJECTIVE);
             assert_eq!(rows(&history[2..]), rows(&body));
         }
+    }
+
+    #[test]
+    fn continuation_releases_the_defensive_lead_when_another_user_row_survives() {
+        let input = input(GoalParentTurnKind::Continue, OBJECTIVE);
+        let body = [
+            ChatMessage::assistant("Prior reply"),
+            ChatMessage::user(OBJECTIVE),
+            ChatMessage::assistant("Candidate"),
+            ChatMessage::user("Feedback"),
+        ];
+        let mut history = vec![ChatMessage::system("Previous policy")];
+        history.extend(body.iter().cloned());
+        let framing = input
+            .refresh_goal_continuation(BASE, &mut history)
+            .unwrap()
+            .unwrap();
+        assert_eq!(framing.slot, 1);
+        assert_eq!(rows(&history[1..2]), [("user", OBJECTIVE)]);
+        assert_eq!(rows(&history[2..]), rows(&body));
+        assert!(input.release_turn_framing(framing, &mut history, false, false));
+        assert_eq!(rows(&history[1..]), rows(&body));
     }
 
     #[test]
@@ -443,7 +636,7 @@ mod tests {
     #[test]
     fn system_projection_survives_two_non_system_retention_passes() {
         let input = input(GoalParentTurnKind::Start, OBJECTIVE);
-        let mut history = input.goal_start_transcript(BASE, Vec::new()).unwrap();
+        let (mut history, _) = input.goal_start_transcript(BASE, Vec::new()).unwrap();
         history.extend([
             ChatMessage::assistant("Candidate"),
             ChatMessage::user("Next boundary"),
