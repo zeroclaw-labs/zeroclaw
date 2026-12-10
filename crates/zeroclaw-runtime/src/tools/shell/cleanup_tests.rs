@@ -13,7 +13,7 @@ struct LeaseRuntime {
 
 impl RuntimeAdapter for LeaseRuntime {
     fn name(&self) -> &str {
-        "test-lease"
+        "native"
     }
 
     fn has_filesystem_access(&self) -> bool {
@@ -195,5 +195,19 @@ async fn unmediated_cleanup_is_refused_before_sandbox_launch() {
         .unwrap();
     assert!(!result.success);
     assert!(result.error.unwrap().contains("cleanup authority"));
+    assert!(!workspace.path().join("ran").exists());
+}
+
+#[tokio::test]
+async fn runtime_cleanup_cannot_bypass_native_memory_supervision() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut tool = tool(workspace.path(), false);
+    Arc::make_mut(&mut tool.security).shell_max_memory_mb = 128;
+    let result = tool
+        .execute(json!({"command": "echo unexpected > ran"}))
+        .await
+        .unwrap();
+    assert!(!result.success);
+    assert!(result.error.unwrap().contains("requires a native"));
     assert!(!workspace.path().join("ran").exists());
 }

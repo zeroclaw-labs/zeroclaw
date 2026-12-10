@@ -4806,6 +4806,7 @@ mod tests {
                     last_activity: now,
                     message_count: 1,
                     name: Some("Broken".into()),
+                    title: None,
                     agent_alias: Some("alpha".into()),
                     channel_id: None,
                     room_id: None,
