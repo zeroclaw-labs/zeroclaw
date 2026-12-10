@@ -201,16 +201,16 @@ pub(crate) fn undispatchable_tool_outcome(
     };
     let mut denied = None;
     let unknown = match resolve_dispatch_tool(call_name, dispatch, tool_call_id) {
-        DispatchResolution::Available(_) => {
-            // This asks about the name as the model wrote it and only refuses
-            // early, so the refusal is reported without running anything. A
-            // name that this check lets through (an alias, say) is not thereby
-            // allowed: the gate is asked again with the tool's own name in
-            // `Tool::execute_with_context`, just before the tool body.
+        DispatchResolution::Available(resolved) => {
+            // This asks about the tool's own name, as `Tool::execute_with_context`
+            // does just before the tool body, and only refuses early, so the
+            // refusal is reported without running anything. A name this check
+            // lets through is not thereby allowed: the gate is asked again there.
+            let _ = &resolved;
             match zeroclaw_api::dispatch_gate::check_tool(call_name) {
                 Ok(()) => return None,
                 Err(refusal) => {
-                    denied = Some(refusal);
+                    denied = Some((call_name.to_owned(), refusal));
                     false
                 }
             }
@@ -229,9 +229,10 @@ pub(crate) fn undispatchable_tool_outcome(
     );
     // Nothing ran; execution's duration here is only the lookup.
     let duration = Duration::ZERO;
-    if let Some(refusal) = denied {
-        // Same text the executor gives when the gate refuses at dispatch.
-        let reason = format!("Error executing {call_name}: {refusal}");
+    if let Some((tool_name, refusal)) = denied {
+        // Same text the executor gives when the gate refuses at dispatch: both
+        // name the tool by its own name, whatever name the model wrote.
+        let reason = format!("Error executing {tool_name}: {refusal}");
         let model_visible = scrub_credentials(&reason);
         observer.record_event(&ObserverEvent::ToolCall {
             tool: call_name.to_string(),
@@ -2441,6 +2442,66 @@ mod tests {
         assert!(
             other.is_none(),
             "freezing another tool must not refuse this one"
+        );
+    }
+
+    /// The model may call an activated tool by the part of its name after
+    /// `__`. The early refusal must ask the gate about the tool's own name, as
+    /// the executor does, and name that tool in its text.
+    #[tokio::test]
+    async fn an_early_refusal_asks_about_and_names_the_tool_by_its_own_name() {
+        let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let tool: Arc<dyn Tool> = Arc::new(CountingTool::new(
+            "probe_server__probe",
+            Arc::clone(&invocations),
+        ));
+        activated
+            .lock()
+            .unwrap()
+            .activate("probe_server__probe".into(), tool);
+        let tools: Vec<Box<dyn Tool>> = Vec::new();
+        let meta = test_turn_meta();
+        let ask = || {
+            super::undispatchable_tool_outcome(
+                "probe",
+                &serde_json::json!({}),
+                Some("call-1"),
+                ToolDispatchContext {
+                    tools_registry: &tools,
+                    activated_tools: Some(&activated),
+                    excluded_tools: &[],
+                    model_switch_callback: None,
+                },
+                &meta,
+                &NoopObserver,
+            )
+        };
+
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            Arc::new(crate::test_gates::FrozenTools::named(&[
+                "probe_server__probe",
+            ])),
+            async { ask() },
+        )
+        .await
+        .expect("the tool's own name is frozen, so the call is refused before approval");
+        assert!(!refused.success);
+        assert!(
+            refused.output.contains("Error executing probe_server__probe:"),
+            "{}",
+            refused.output
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        let by_alias_only = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            Arc::new(crate::test_gates::FrozenTools::named(&["probe"])),
+            async { ask() },
+        )
+        .await;
+        assert!(
+            by_alias_only.is_none(),
+            "a name the model wrote but the tool does not have is not what the gate is asked about"
         );
     }
 
