@@ -3024,9 +3024,9 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "email-encoding"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
  "base64 0.23.1",
  "memchr",
@@ -5374,9 +5374,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "lettre"
-version = "0.11.24"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "base64 0.23.1",
  "email-encoding",
@@ -7899,6 +7899,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.13.2",
+ "chacha20 0.10.2",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.4",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
 name = "prost"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8164,6 +8180,15 @@ name = "rand_pcg"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -9263,9 +9288,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -9315,18 +9340,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11243,6 +11268,12 @@ dependencies = [
  "rand 0.10.4",
  "web-time",
 ]
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unescaper"
@@ -13911,6 +13942,7 @@ dependencies = [
  "directories",
  "flate2",
  "futures-util",
+ "glob",
  "hex",
  "hmac 0.12.1",
  "libc",
@@ -14094,8 +14126,10 @@ dependencies = [
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-memory",
+ "zeroclaw-observability",
  "zeroclaw-providers",
  "zeroclaw-runtime",
+ "zeroclaw-security",
  "zeroclaw-spawn",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
@@ -14114,6 +14148,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "cap-std",
  "chacha20poly1305 0.11.0",
  "chrono",
  "clap",
@@ -14125,6 +14160,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "postgres",
+ "proptest",
  "rand 0.10.4",
  "regex",
  "reqwest 0.12.28",
@@ -14258,14 +14294,17 @@ dependencies = [
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-memory",
+ "zeroclaw-observability",
  "zeroclaw-plugins",
  "zeroclaw-providers",
  "zeroclaw-rpc-client",
  "zeroclaw-rpc-proto",
  "zeroclaw-runtime",
+ "zeroclaw-security",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tools",
+ "zeroclaw-tunnel",
  "zeroize",
 ]
 
@@ -14318,6 +14357,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "portable-atomic",
+ "proptest",
  "regex",
  "rusqlite",
  "schemars 1.2.3",
@@ -14341,6 +14381,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "log",
+ "memchr",
  "parking_lot",
  "serde",
  "serde_json",
@@ -14413,6 +14454,38 @@ name = "zeroclaw-memory-plugin-fixture"
 version = "0.0.0"
 dependencies = [
  "wit-bindgen 0.51.0",
+]
+
+[[package]]
+name = "zeroclaw-observability"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "parking_lot",
+ "prometheus",
+ "prost",
+ "regex",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.1.2+spec-1.1.0",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
 ]
 
 [[package]]
@@ -14550,7 +14623,6 @@ dependencies = [
  "chrono-tz",
  "console",
  "cron",
- "crossterm",
  "dialoguer",
  "directories",
  "encoding_rs",
@@ -14560,20 +14632,13 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "hostname",
- "landlock",
  "libc",
  "lru 0.18.4",
  "mime_guess",
  "nanohtml2text",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry-proto",
- "opentelemetry_sdk",
  "parking_lot",
  "portable-atomic",
  "process-wrap",
- "prometheus",
- "prost",
  "rand 0.10.4",
  "rcgen",
  "regex",
@@ -14615,17 +14680,81 @@ dependencies = [
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",
+ "zeroclaw-observability",
  "zeroclaw-plugins",
  "zeroclaw-providers",
  "zeroclaw-relay-proto",
  "zeroclaw-rpc-proto",
+ "zeroclaw-security",
+ "zeroclaw-service",
  "zeroclaw-sop-graph",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
+ "zeroclaw-tunnel",
  "zeroize",
  "zerorelay",
+]
+
+[[package]]
+name = "zeroclaw-security"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "hex",
+ "hmac 0.12.1",
+ "landlock",
+ "libc",
+ "parking_lot",
+ "rand 0.10.4",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "scopeguard",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shellexpand",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "which",
+ "wiremock",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+ "zeroclaw-tls",
+ "zeroize",
+]
+
+[[package]]
+name = "zeroclaw-service"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "cap-std",
+ "directories",
+ "libc",
+ "process-wrap",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "which",
+ "windows 0.61.3",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-spawn",
 ]
 
 [[package]]
@@ -14771,6 +14900,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
@@ -14779,6 +14909,8 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha2 0.10.9",
+ "strum",
+ "strum_macros",
  "sys-locale",
  "tempfile",
  "thiserror 2.0.21",
@@ -14801,6 +14933,21 @@ dependencies = [
  "zeroclaw-log",
  "zeroclaw-memory",
  "zeroclaw-providers",
+ "zeroclaw-spawn",
+]
+
+[[package]]
+name = "zeroclaw-tunnel"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "serde_json",
+ "tokio",
+ "windows 0.61.3",
+ "zeroclaw-config",
+ "zeroclaw-log",
  "zeroclaw-spawn",
 ]
 
