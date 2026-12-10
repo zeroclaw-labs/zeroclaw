@@ -15,8 +15,8 @@
 use landlock::{AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr};
 use std::path::Path;
 use std::process::Command;
-use zeroclaw_runtime::security::landlock::LandlockSandbox;
-use zeroclaw_runtime::security::traits::Sandbox;
+use zeroclaw_security::security::landlock::LandlockSandbox;
+use zeroclaw_security::security::traits::Sandbox;
 
 /// `E2BIG` on Linux (errno 7) — returned by `landlock_restrict_self(2)` when
 /// `LANDLOCK_MAX_NUM_LAYERS` (16) is exceeded. Defined inline because `libc`

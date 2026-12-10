@@ -145,7 +145,7 @@ impl SelectedSandboxBackend {
             Self::Firejail => FIREJAIL_DESCRIPTION.to_string(),
             Self::Bubblewrap => BUBBLEWRAP_DESCRIPTION.to_string(),
             Self::Docker => DOCKER_DESCRIPTION.to_string(),
-            Self::DockerRuntime => crate::i18n::get_required_cli_string(
+            Self::DockerRuntime => zeroclaw_i18n::get_required_cli_string(
                 "cli-security-status-sandbox-description-docker-runtime",
             ),
             Self::SandboxExec => SEATBELT_DESCRIPTION.to_string(),
@@ -509,7 +509,7 @@ impl Sandbox for FailedSeatbeltSandbox {
 
 #[cfg(target_os = "linux")]
 fn firejail_args_rejected_description(error: &std::io::Error) -> String {
-    crate::i18n::get_required_cli_string_with_args(
+    zeroclaw_i18n::get_required_cli_string_with_args(
         "cli-security-status-sandbox-description-firejail-args-rejected",
         &[("reason", &error.to_string())],
     )
@@ -976,7 +976,7 @@ mod tests {
         .to_string();
         assert_eq!(
             rejected,
-            crate::i18n::get_required_cli_string_with_args(
+            zeroclaw_i18n::get_required_cli_string_with_args(
                 "cli-security-status-sandbox-description-firejail-args-rejected",
                 &[("reason", &reason)],
             )
@@ -1305,7 +1305,7 @@ mod tests {
         assert_eq!(posture.active_backend, "docker-runtime");
         assert_eq!(
             posture.active_description,
-            crate::i18n::get_required_cli_string(
+            zeroclaw_i18n::get_required_cli_string(
                 "cli-security-status-sandbox-description-docker-runtime"
             )
         );

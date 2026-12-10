@@ -6,7 +6,9 @@
 //! endorsement: the convergence will flip specific assertions on purpose as the paths
 //! converge on one runtime-owned assembler. When a test here fails, a
 //! per-path behaviour changed; confirm that was the intent and update the pin
-//! in the same change.
+//! in the same change. A test named without the `characterize_` prefix is a
+//! regression test for behaviour every path already shares: when it fails,
+//! fix the change, not the test.
 //!
 //! Entry points, all built from supplied capabilities so no turn can reach a
 //! network provider:
@@ -20,23 +22,25 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use zeroclaw_api::attribution::{Attributable, MemoryKind, ModelProviderKind, ProviderKind, Role};
 use zeroclaw_api::ingress::{IngressContext, TurnOrigin};
-use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, ModelProvider};
+use zeroclaw_api::model_provider::ModelProvider;
 use zeroclaw_api::tool::ToolResult;
 use zeroclaw_config::schema::{
     AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig,
     RuntimeProfileConfig,
 };
-use zeroclaw_memory::{Memory, MemoryCategory, MemoryEntry};
+use zeroclaw_memory::Memory;
 
 use crate::agent::agent::Agent;
 use crate::agent::loop_::{
     AgentRunOverrides, process_message_with_capabilities, run_with_capabilities,
+};
+use crate::agent::turn_fixtures::{
+    PROBE, PROBE_DESCRIPTION, ProbeTool, REPLY, RecallLog, Recalls, SUMMARY, Script,
+    ScriptedProvider, Sent,
 };
 use crate::composition::test_support::capabilities_with_providers;
 use crate::composition::{
@@ -46,98 +50,11 @@ use crate::composition::{
 use crate::tools::Tool;
 
 const AGENT: &str = "char-agent";
-const PROBE: &str = "char_probe";
-const PROBE_DESCRIPTION: &str = "char probe registry description";
-const REPLY: &str = "char reply";
-const SUMMARY: &str = "char final summary";
 /// Fills an oversized `AGENTS.md`. Counting it in a system prompt measures how
 /// much of that one file an entry point injected.
 const FILL: char = '\u{29EB}';
 
-// ── Scripted provider ───────────────────────────────────────────────────────
-
-/// How the provider answers each request.
-#[derive(Clone, Copy)]
-enum Script {
-    Reply,
-    /// Two identical probe calls in the first response, then a reply.
-    DoubleProbe,
-    /// A fresh probe call on every request; the max-iteration summary prompt
-    /// gets [`SUMMARY`].
-    ProbeForever,
-    /// A reply after this many seconds.
-    Slow(u64),
-}
-
-/// Every request the provider received, as (role, content) pairs.
-type Sent = Arc<Mutex<Vec<Vec<(String, String)>>>>;
-
-struct ScriptedProvider {
-    script: Script,
-    sent: Sent,
-}
-
-impl Attributable for ScriptedProvider {
-    fn role(&self) -> Role {
-        Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-    }
-    fn alias(&self) -> &str {
-        "char"
-    }
-}
-
-#[async_trait]
-impl ModelProvider for ScriptedProvider {
-    async fn chat_with_system(
-        &self,
-        _system_prompt: Option<&str>,
-        _message: &str,
-        _model: &str,
-        _temperature: Option<f64>,
-    ) -> anyhow::Result<String> {
-        Ok(REPLY.into())
-    }
-
-    async fn chat(
-        &self,
-        request: ChatRequest<'_>,
-        _model: &str,
-        _temperature: Option<f64>,
-    ) -> anyhow::Result<ChatResponse> {
-        let messages: Vec<(String, String)> = request
-            .messages
-            .iter()
-            .map(|message| (message.role.clone(), message.content.clone()))
-            .collect();
-        let summary_prompt = messages
-            .last()
-            .is_some_and(|(_, content)| content.contains("Summarize what you accomplished"));
-        let index = {
-            let mut sent = self.sent.lock();
-            sent.push(messages);
-            sent.len()
-        };
-        let probe = |n: usize| {
-            format!("<tool_call>{{\"name\":\"{PROBE}\",\"arguments\":{{\"n\":{n}}}}}</tool_call>")
-        };
-        let text = match self.script {
-            Script::DoubleProbe if index == 1 => format!("{}\n{}", probe(1), probe(1)),
-            Script::ProbeForever if summary_prompt => SUMMARY.into(),
-            Script::ProbeForever => probe(index),
-            Script::Slow(secs) => {
-                tokio::time::sleep(Duration::from_secs(secs)).await;
-                REPLY.into()
-            }
-            _ => REPLY.into(),
-        };
-        Ok(ChatResponse {
-            text: Some(text),
-            tool_calls: Vec::new(),
-            usage: None,
-            reasoning_content: None,
-        })
-    }
-}
+// ── Supplied capabilities ───────────────────────────────────────────────────
 
 struct Providers {
     script: Script,
@@ -156,32 +73,10 @@ impl ProviderSource for Providers {
     }
 }
 
-// ── Supplied tools ──────────────────────────────────────────────────────────
-
-/// Counts its executions. No hand-written description table names it.
-struct ProbeTool(Arc<AtomicUsize>);
-
-zeroclaw_api::mock_tool_attribution!(ProbeTool, FileReadTool);
-
-#[async_trait]
-impl Tool for ProbeTool {
-    fn name(&self) -> &str {
-        PROBE
-    }
-    fn description(&self) -> &str {
-        PROBE_DESCRIPTION
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}})
-    }
-    async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolResult::ok("probe ran"))
-    }
-}
-
 /// A registered `file_read`, which both hand-written tables in `loop_.rs` name.
 struct FileReadTool;
+
+zeroclaw_api::mock_tool_attribution!(FileReadTool);
 
 #[async_trait]
 impl Tool for FileReadTool {
@@ -210,94 +105,7 @@ impl ToolSource for Tools {
     }
 }
 
-// ── Recall-recording memory ─────────────────────────────────────────────────
-
-/// Records the `limit` of every recall and returns nothing.
-struct RecallLog(Arc<Mutex<Vec<usize>>>);
-
-impl Attributable for RecallLog {
-    fn role(&self) -> Role {
-        Role::Memory(MemoryKind::InMemory)
-    }
-    fn alias(&self) -> &str {
-        "char-recall"
-    }
-}
-
-#[async_trait]
-impl Memory for RecallLog {
-    fn name(&self) -> &str {
-        "char-recall"
-    }
-    async fn store(
-        &self,
-        _key: &str,
-        _content: &str,
-        _category: MemoryCategory,
-        _session_id: Option<&str>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn recall(
-        &self,
-        _query: &str,
-        limit: usize,
-        _session_id: Option<&str>,
-        _since: Option<&str>,
-        _until: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.0.lock().push(limit);
-        Ok(Vec::new())
-    }
-    async fn get(&self, _key: &str) -> anyhow::Result<Option<MemoryEntry>> {
-        Ok(None)
-    }
-    async fn list(
-        &self,
-        _category: Option<&MemoryCategory>,
-        _session_id: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        Ok(Vec::new())
-    }
-    async fn forget(&self, _key: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn forget_for_agent(&self, _key: &str, _agent_id: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn count(&self) -> anyhow::Result<usize> {
-        Ok(0)
-    }
-    async fn health_check(&self) -> bool {
-        true
-    }
-    async fn store_with_agent(
-        &self,
-        _key: &str,
-        _content: &str,
-        _category: MemoryCategory,
-        _session_id: Option<&str>,
-        _namespace: Option<&str>,
-        _importance: Option<f64>,
-        _agent_id: Option<&str>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn recall_for_agents(
-        &self,
-        _allowed_agent_ids: &[&str],
-        _query: &str,
-        limit: usize,
-        _session_id: Option<&str>,
-        _since: Option<&str>,
-        _until: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.0.lock().push(limit);
-        Ok(Vec::new())
-    }
-}
-
-struct RecallSource(Arc<Mutex<Vec<usize>>>);
+struct RecallSource(Recalls);
 
 #[async_trait]
 impl MemorySource for RecallSource {
@@ -315,7 +123,7 @@ struct Harness {
     config: Config,
     script: Script,
     sent: Sent,
-    recalls: Arc<Mutex<Vec<usize>>>,
+    recalls: Recalls,
     probe_calls: Arc<AtomicUsize>,
 }
 
@@ -446,8 +254,9 @@ impl Harness {
         self.sent
             .lock()
             .iter()
-            .map(|messages| {
-                messages
+            .map(|request| {
+                request
+                    .messages
                     .iter()
                     .filter(|(role, _)| role == "system")
                     .map(|(_, content)| content.as_str())
@@ -457,8 +266,12 @@ impl Harness {
             .collect()
     }
 
+    /// The limit of each recall requested since the last call, in order.
     fn take_recalls(&self) -> Vec<usize> {
         std::mem::take(&mut *self.recalls.lock())
+            .into_iter()
+            .map(|(_, limit)| limit)
+            .collect()
     }
 }
 
@@ -519,13 +332,16 @@ async fn characterize_workspace_file_cap_per_entry_point() {
     );
 }
 
-/// Converged: A, B and D all recall the runtime profile's
-/// `memory_recall_limit` through `Config::effective_memory_recall_limit`:
-/// the built-in default (5) when unset and the configured value when set.
+/// Regression test: every entry point already behaves this way, and the
+/// convergence must not flip it.
+///
+/// A, B and D all recall the runtime profile's `memory_recall_limit` through
+/// `Config::effective_memory_recall_limit`: the built-in default (5) when
+/// unset and the configured value when set.
 /// `0` (no profile limit) requests the injector's candidate ceiling,
 /// `rerank::MAX_CANDIDATE_POOL`, never an unbounded limit.
 #[tokio::test]
-async fn characterize_memory_recall_limit_per_entry_point() {
+async fn memory_recall_limit_reaches_every_entry_point() {
     const CEILING: usize = zeroclaw_memory::rerank::MAX_CANDIDATE_POOL;
     let mut requested = Vec::new();
     for setting in [None, Some(9), Some(0)] {
@@ -579,7 +395,7 @@ async fn characterize_session_history_per_entry_point() {
     let sent = h.sent.lock();
     assert_eq!(sent.len(), 4, "one request per turn");
     let second_turn = |index: usize| {
-        let messages: &Vec<(String, String)> = &sent[index];
+        let messages: &Vec<(String, String)> = &sent[index].messages;
         (
             messages
                 .iter()

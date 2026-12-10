@@ -17989,6 +17989,104 @@ fn default_matrix_message_max_bytes() -> usize {
     48_000
 }
 
+/// One entry in `channels.telegram.<alias>.trusted_groups`.
+///
+/// A plain `<chat_id>` grants access to every message in the group, while
+/// `<chat_id>:<thread_id>` restricts the grant to one forum topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedGroupScope {
+    /// Every topic in the group.
+    Group { chat_id: i64 },
+    /// One exact forum topic in the group.
+    Topic { chat_id: i64, thread_id: i64 },
+}
+
+impl TrustedGroupScope {
+    /// Parse a `trusted_groups` entry.
+    pub fn parse(entry: &str) -> Option<Self> {
+        parse_trusted_group_scope(entry).ok()
+    }
+
+    /// Whether this scope covers `chat_id` and, for a topic scope, the exact
+    /// `thread_id`. A group scope ignores `thread_id`.
+    pub fn matches(self, chat_id: i64, thread_id: Option<i64>) -> bool {
+        match self {
+            Self::Group {
+                chat_id: trusted_chat,
+            } => trusted_chat == chat_id,
+            Self::Topic {
+                chat_id: trusted_chat,
+                thread_id: trusted_thread,
+            } => trusted_chat == chat_id && thread_id == Some(trusted_thread),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustedGroupScopeError {
+    Empty,
+    TooManySeparators,
+    ChatIdNotNumeric,
+    ChatIdNotNegative,
+    ThreadIdNotNumeric,
+    ThreadIdNotPositive,
+}
+
+impl TrustedGroupScopeError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Empty => {
+                "must be a negative numeric Telegram group chat.id or a \"<chat_id>:<thread_id>\" topic entry"
+            }
+            Self::TooManySeparators => {
+                "must contain at most one ':' separator (\"<chat_id>\" or \"<chat_id>:<thread_id>\"); wildcards and ranges are not accepted"
+            }
+            Self::ChatIdNotNumeric | Self::ChatIdNotNegative => {
+                "must start with a negative numeric Telegram group chat.id (for example \"-1001234567890\"); a user ID or username is not accepted"
+            }
+            Self::ThreadIdNotNumeric | Self::ThreadIdNotPositive => {
+                "must use a positive numeric message_thread_id after the ':' (for example \"-1001234567890:42\")"
+            }
+        }
+    }
+}
+
+fn parse_trusted_group_scope(entry: &str) -> Result<TrustedGroupScope, TrustedGroupScopeError> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return Err(TrustedGroupScopeError::Empty);
+    }
+    match entry.split_once(':') {
+        None => {
+            let chat_id = entry
+                .parse::<i64>()
+                .map_err(|_| TrustedGroupScopeError::ChatIdNotNumeric)?;
+            if chat_id >= 0 {
+                return Err(TrustedGroupScopeError::ChatIdNotNegative);
+            }
+            Ok(TrustedGroupScope::Group { chat_id })
+        }
+        Some((chat_id, thread_id)) => {
+            if thread_id.contains(':') {
+                return Err(TrustedGroupScopeError::TooManySeparators);
+            }
+            let chat_id = chat_id
+                .parse::<i64>()
+                .map_err(|_| TrustedGroupScopeError::ChatIdNotNumeric)?;
+            if chat_id >= 0 {
+                return Err(TrustedGroupScopeError::ChatIdNotNegative);
+            }
+            let thread_id = thread_id
+                .parse::<i64>()
+                .map_err(|_| TrustedGroupScopeError::ThreadIdNotNumeric)?;
+            if thread_id <= 0 {
+                return Err(TrustedGroupScopeError::ThreadIdNotPositive);
+            }
+            Ok(TrustedGroupScope::Topic { chat_id, thread_id })
+        }
+    }
+}
+
 /// Telegram bot channel configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -18049,18 +18147,30 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub mention_only: bool,
-    /// Telegram group/supergroup `chat.id` values whose member messages are
-    /// authorized without a matching peer-group sender entry.
+    /// Telegram group/supergroup scopes whose member messages are authorized
+    /// without a matching peer-group sender entry.
     ///
-    /// This is an additional grant, not a restriction: groups absent from the
-    /// list keep using the normal peer-group sender allowlist. Entries are
-    /// negative numeric chat IDs; positive user IDs and non-numeric values are
-    /// rejected by config validation.
+    /// Each entry is either a negative numeric `chat.id`, which grants every
+    /// message in that group, or `"<chat_id>:<thread_id>"`, which grants only
+    /// that exact forum topic. Topic entries require a positive numeric
+    /// `message_thread_id` and `is_topic_message = true` on the update, so a
+    /// general chat message or an ordinary reply-thread is not covered. Positive
+    /// user IDs, usernames, wildcards, and malformed entries are rejected by
+    /// config validation.
     ///
-    /// The grant does not bypass `mention_only`, does not override `ignore`
-    /// deny entries, and does not grant approval authority. It applies to
-    /// text, voice, attachment, and media-group updates from groups and
-    /// supergroups only; direct messages are unaffected.
+    /// Topic entries put a group into topic-only mode unless the same group also
+    /// has a whole-group entry. In topic-only mode, messages outside the listed
+    /// topics, including the general chat, are ignored silently for every
+    /// sender, including peer-authorized senders. Add the plain `chat.id` entry
+    /// to trust the whole group and disable topic-only mode. Groups and topics
+    /// without a matching entry keep using the normal peer-group sender
+    /// allowlist, so for whole-group entries this remains an additional grant,
+    /// not a restriction.
+    ///
+    /// The grant does not bypass `mention_only` within an allowed topic, does
+    /// not override `ignore` deny entries, and does not grant approval
+    /// authority. It applies to text, voice, attachment, and media-group updates
+    /// from groups and supergroups only; direct messages are unaffected.
     #[tab(Behavior)]
     #[serde(default)]
     pub trusted_groups: Vec<String>,
@@ -18192,20 +18302,15 @@ impl TelegramConfig {
 
     /// Validate `trusted_groups` entries.
     ///
-    /// The field is a chat-level grant, so a user ID or username here would
-    /// silently authorize nothing. Reject anything that is not a negative
-    /// numeric chat ID instead of accepting a no-op entry.
+    /// The field is a chat- or topic-level grant, so a user ID, username, or
+    /// malformed topic entry here would silently authorize nothing. Reject it
+    /// instead of accepting a no-op entry.
     pub fn validate_trusted_groups(&self, alias: &str) -> Result<()> {
         for (index, entry) in self.trusted_groups.iter().enumerate() {
             let path = format!("channels.telegram.{alias}.trusted_groups[{index}]");
-            let trimmed = entry.trim();
-            let valid = trimmed.parse::<i64>().is_ok_and(|chat_id| chat_id < 0);
-            if !valid {
-                validation_bail!(
-                    InvalidFormat,
-                    path,
-                    "{path} must be a negative numeric Telegram group chat.id (for example \"-1001234567890\"); a user ID or username is not accepted"
-                );
+            if let Err(error) = parse_trusted_group_scope(entry) {
+                let reason = error.message();
+                validation_bail!(InvalidFormat, path, "{path} {reason}");
             }
         }
         Ok(())
@@ -35217,6 +35322,130 @@ custom_ca_secret = "corp_ca"
     }
 
     #[test]
+    async fn validate_accepts_trusted_topic_entries() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["-1001234567890:42".into(), " -1009876543210:7 ".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("default".to_string(), tg);
+        config
+            .validate()
+            .expect("a negative chat ID with a positive thread ID must be accepted");
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_topic_with_zero_or_negative_thread() {
+        for entry in ["-1001234567890:0", "-1001234567890:-5"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_groups: vec![entry.into()],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            let err = config
+                .validate()
+                .expect_err("a topic thread ID must be positive");
+            assert!(
+                err.to_string()
+                    .contains("channels.telegram.home.trusted_groups[0]"),
+                "error must name the offending entry; got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_topic_with_missing_part() {
+        for entry in ["-1001234567890:", ":42"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_groups: vec![entry.into()],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            config
+                .validate()
+                .expect_err("both sides of the colon are required");
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_topic_with_multiple_colons() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["-1001234567890:42:7".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("only one colon separator is accepted");
+        assert!(
+            err.to_string()
+                .contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_group_wildcards() {
+        for entry in ["-1001234567890:*", "-1001234567890*"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_groups: vec![entry.into()],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            config
+                .validate()
+                .expect_err("wildcards and prefix wildcards are not accepted");
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_positive_chat_id_in_trusted_topic() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["1001234567890:42".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("a user ID is not a group chat ID");
+        assert!(
+            err.to_string()
+                .contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_non_numeric_trusted_topic_thread() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["-1001234567890:release".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("a topic thread ID must be numeric");
+        assert!(
+            err.to_string()
+                .contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {err}"
+        );
+    }
+
+    #[test]
     async fn telegram_api_base_url_default_uses_official_endpoint() {
         assert_eq!(
             TelegramConfig::default().api_base_url,
@@ -51296,13 +51525,23 @@ api_key = "op://zeroclaw/provider/openai-api-key"
     )]
     #[test(flavor = "multi_thread", worker_threads = 1)]
     async fn onepassword_reference_load_does_not_block_runtime_worker() {
-        let _env_guard = env_override_lock().await;
-        let dir = TempDir::new().unwrap();
-        let bin_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        write_fake_op(
-            &bin_dir,
-            r#"#!/bin/sh
+        const CHILD_ENV: &str = "ZEROCLAW_ONEPASSWORD_RESPONSIVENESS_CHILD";
+        const TEST_NAME: &str =
+            "schema::tests::onepassword_reference_load_does_not_block_runtime_worker";
+
+        // PATH, ZEROCLAW_CONFIG_DIR and ZEROCLAW_WORKSPACE are process-global,
+        // and the check needs a multi-thread runtime whose single worker must
+        // stay free. Changing the environment here would mutate it underneath
+        // the runtime this test already owns, so the environment is handed to a
+        // dedicated subprocess that starts with it and builds its own runtime.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let _env_guard = env_override_lock().await;
+            let dir = TempDir::new().unwrap();
+            let bin_dir = dir.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            write_fake_op(
+                &bin_dir,
+                r#"#!/bin/sh
 if [ "$1" = "read" ] && [ "$2" = "op://zeroclaw/provider/openai-api-key" ]; then
   sleep 3
   printf '%s\n' 'sk-proj-from-onepassword'
@@ -51310,20 +51549,69 @@ if [ "$1" = "read" ] && [ "$2" = "op://zeroclaw/provider/openai-api-key" ]; then
 fi
 exit 65
 "#,
-        );
-        let path = match std::env::var_os("PATH") {
-            Some(existing) if !existing.is_empty() => {
-                format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
-            }
-            _ => bin_dir.display().to_string(),
-        };
-        let _path_guard = EnvValueGuard::set("PATH", path);
-        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
-        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+            );
+            let path = match std::env::var_os("PATH") {
+                Some(existing) if !existing.is_empty() => {
+                    format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
+                }
+                _ => bin_dir.display().to_string(),
+            };
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            // The child writes its output to files rather than pipes: with a
+            // pipe a wedged child would fill the buffer and never be collected.
+            let stdout_path = dir.path().join("child.stdout");
+            let stderr_path = dir.path().join("child.stderr");
+            let mut child = std::process::Command::new(
+                std::env::current_exe().expect("test executable must be available"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("PATH", path)
+            .env("ZEROCLAW_CONFIG_DIR", dir.path())
+            .env("HOME", &home)
+            .env_remove("ZEROCLAW_DATA_DIR")
+            .env_remove("ZEROCLAW_WORKSPACE")
+            .stdout(std::fs::File::create(&stdout_path).unwrap())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .expect("spawn responsiveness test subprocess");
 
-        let config_path = dir.path().join("config.toml");
+            // Bound the wait: this test holds `env_override_lock` while the
+            // child runs, so a hung child must not wedge the whole suite.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("poll responsiveness subprocess") {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            assert!(
+                status.is_some_and(|status| status.success()) && stdout.contains("1 passed"),
+                "responsiveness test subprocess {}:\n{stdout}\n{stderr}",
+                match status {
+                    Some(status) => format!("failed with status {status}"),
+                    None => "did not finish within 120s".to_string(),
+                }
+            );
+            return;
+        }
+
+        // Subprocess: the environment arrived with the process, before this
+        // runtime existed, so nothing below has to change it.
+        let config_dir = PathBuf::from(
+            std::env::var_os("ZEROCLAW_CONFIG_DIR")
+                .expect("the spawning test passes ZEROCLAW_CONFIG_DIR"),
+        );
         std::fs::write(
-            &config_path,
+            config_dir.join("config.toml"),
             r#"
 schema_version = 4
 
