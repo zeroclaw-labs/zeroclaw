@@ -292,6 +292,24 @@ tool-a2a-cancel-desc-task-id = The task id to cancel.
 tool-a2a-cancel-desc-agent = Optional agent alias or tenant that created the task (from a2a_send). Helps route the cancel to the correct interface when discovery is re-run (the cached route is used first).
 
 # Task-owned SSH transport lifecycle
+tool-ssh-task-start-failed = Cannot start the task SSH owner
+tool-ssh-task-stderr-pipe = Task SSH owner has no diagnostic pipe
+tool-ssh-task-readiness-pipe = Task SSH owner has no readiness pipe
+tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
+tool-ssh-task-readiness-invalid = Invalid task SSH readiness
+tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
+tool-ssh-task-state-directory = Task SSH owner omitted state directory
+tool-native-ssh-arguments = Use a configured SSH destination and an explicit noninteractive command.
+tool-native-ssh-denied = Task SSH could not authorize or open the requested transport.
+tool-ssh-task-unsupported = The task SSH broker requires Linux.
+tool-native-ssh-credential = The SSH credential or destination grant is unavailable.
+tool-native-ssh-pam-step-one = SSH rejected PAM challenge 1. Check the configured role and prompt label for this step.
+tool-native-ssh-pam-step-two = SSH rejected PAM challenge 2. Check the configured role and prompt label for this step.
+tool-native-ssh-pam-step-three = SSH rejected PAM challenge 3. Check the configured role and prompt label for this step.
+tool-native-ssh-connection = The managed SSH connection could not be established.
+tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
+tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
+tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
 # Scoped HTTP credentials
 tool-http-credential-reference = Invalid external credential reference
 tool-http-credential-lookup = External credential lookup failed
