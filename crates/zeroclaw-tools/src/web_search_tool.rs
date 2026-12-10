@@ -2572,6 +2572,15 @@ const DUCKDUCKGO_BLOCK_MESSAGE_KEY: &str = "tool-web-search-tool-error-duckduckg
 static DUCKDUCKGO_BLOCK_MESSAGE: LazyLock<String> =
     LazyLock::new(|| crate::i18n::get_required_tool_string(DUCKDUCKGO_BLOCK_MESSAGE_KEY));
 
+/// Fluent key for the HTTP 429 guidance.
+const RATE_LIMITED_HINT_KEY: &str = "tool-web-search-tool-error-rate-limited";
+
+/// Addressed to the model. A 429 answers a burst of searches, so the generic
+/// "retry" hint invites the next call in the same turn to hit the same limit.
+/// This hint forbids that and names the recoveries the model can take alone.
+static RATE_LIMITED_HINT: LazyLock<String> =
+    LazyLock::new(|| crate::i18n::get_required_tool_string(RATE_LIMITED_HINT_KEY));
+
 fn duckduckgo_block_message(
     status: reqwest::StatusCode,
     final_url_is_block: bool,
@@ -2611,13 +2620,18 @@ fn classify_http_status(status: reqwest::StatusCode) -> SearchStatus {
 ///
 /// The runtime (`tool_execution.rs`) forwards the `Err` returned by `execute`
 /// to the agent as readable text, so placing actionable hints in the message
-/// makes them visible to the agent.
+/// makes them visible to the agent. A 429 keeps the `unavailable` tag but gets
+/// its own hint, because retrying is the wrong move for a rate limit.
 fn http_search_failure(provider: &str, status: reqwest::StatusCode) -> anyhow::Error {
     let search_status = classify_http_status(status);
-    anyhow::Error::msg(format!(
-        "{provider} search failed (search_status={}, http={status}). {}",
-        search_status.as_str(),
+    let hint = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        RATE_LIMITED_HINT.as_str()
+    } else {
         search_status_hint(search_status)
+    };
+    anyhow::Error::msg(format!(
+        "{provider} search failed (search_status={}, http={status}). {hint}",
+        search_status.as_str(),
     ))
 }
 
@@ -3077,14 +3091,13 @@ mod tests {
 
     #[test]
     fn http_search_failure_classifies_provider_side_failures_as_unavailable() {
-        // 5xx outages, 429 rate limiting, and 408 timeout are provider-side or
-        // transient — retrying or switching provider is the actionable remedy;
-        // each must tag `search_status=unavailable` and surface the "different
-        // provider" hint.
+        // 5xx outages and 408 timeout are provider-side or transient —
+        // retrying or switching provider is the actionable remedy; each must
+        // tag `search_status=unavailable` and surface the "different provider"
+        // hint. 429 has its own hint, pinned below.
         for status in [
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             reqwest::StatusCode::BAD_GATEWAY,
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
             reqwest::StatusCode::REQUEST_TIMEOUT,
         ] {
             let err = http_search_failure("searxng", status);
@@ -3102,6 +3115,20 @@ mod tests {
                 "unavailable status must suggest switching providers, got: {msg}"
             );
         }
+    }
+
+    /// A rate limit keeps the `unavailable` tag, but the hint must stop the
+    /// model from retrying in the same turn and name what it can do instead.
+    #[test]
+    fn http_search_failure_tells_the_model_not_to_retry_a_rate_limit() {
+        let msg =
+            http_search_failure("keenable", reqwest::StatusCode::TOO_MANY_REQUESTS).to_string();
+        assert!(msg.contains("search_status=unavailable"), "{msg}");
+        assert!(msg.contains("http=429"), "{msg}");
+        assert!(msg.ends_with(RATE_LIMITED_HINT.as_str()), "{msg}");
+        assert!(msg.contains("Do not retry"), "{msg}");
+        assert!(msg.contains("web_fetch"), "{msg}");
+        assert!(!msg.contains("; retry,"), "{msg}");
     }
 
     #[test]
@@ -5573,6 +5600,7 @@ mod tests {
         assert!(msg.contains("keenable search failed"), "{msg}");
         assert!(msg.contains("search_status=unavailable"), "{msg}");
         assert!(msg.contains("http=429"), "{msg}");
+        assert!(msg.contains("Do not retry"), "{msg}");
     }
 
     /// The search record names the provider and the query length, never the
@@ -6596,6 +6624,7 @@ mod tests {
                 SEARXNG_NOT_CONFIGURED_MESSAGE.as_str(),
             ),
             (TRUNCATED_RESULTS_NOTE_KEY, TRUNCATED_RESULTS_NOTE.as_str()),
+            (RATE_LIMITED_HINT_KEY, RATE_LIMITED_HINT.as_str()),
         ] {
             let catalog = crate::i18n::get_required_tool_string(key);
             assert_ne!(
