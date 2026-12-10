@@ -2076,16 +2076,21 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
 
     fn tool_structure_runs_to_end(inner: &str) -> bool {
         let mut rest = inner.trim_start();
+        // Consume a run of `<...>` tags (and whitespace between them).
         while rest.starts_with('<') {
             match rest.find('>') {
                 Some(gt) => rest = rest[gt + 1..].trim_start(),
+                // Cut off mid-tag (no closing '>') — a classic truncation.
                 None => return true,
             }
         }
         let tail = rest.trim();
         if tail.is_empty() {
+            // Tags ran cleanly to the end → truncation.
             return true;
         }
+        // Non-empty tail: prose ⇒ inline example (keep); otherwise it's a
+        // truncated tag/param value (drop).
         !looks_like_prose(tail)
     }
 
@@ -4451,17 +4456,72 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
 /// transcript must store the clean raw content instead, so a restart or
 /// reload never surfaces per-message routing metadata or recalled memory
 /// to a later turn.
+///
+/// `composed_current_turn_content` is the exact preamble-enriched content the
+/// current turn was sent with. When given, the row that carries it is the one
+/// restored, wherever it sits: the tool loop can append user-role rows of its
+/// own after the current turn (the max-iteration summary prompt, tool-call
+/// parse feedback), and overwriting the last user-role row would then persist
+/// the real turn WITH its preamble and the raw text a second time in place of
+/// the synthetic row.
 fn strip_volatile_preamble_before_persist(
     retained_turns: &[ChatMessage],
     raw_current_turn_content: Option<&str>,
+    composed_current_turn_content: Option<&str>,
 ) -> Vec<ChatMessage> {
     let mut cleaned = retained_turns.to_vec();
-    if let Some(raw) = raw_current_turn_content
-        && let Some(last) = cleaned.last_mut()
-    {
-        last.content = raw.to_string();
+    if let Some(raw) = raw_current_turn_content {
+        let target = composed_current_turn_content
+            .filter(|composed| !composed.is_empty())
+            .and_then(|composed| {
+                cleaned
+                    .iter()
+                    .rposition(|m| m.role == "user" && m.content.ends_with(composed))
+            })
+            .or_else(|| cleaned.len().checked_sub(1));
+        if let Some(index) = target {
+            cleaned[index].content = raw.to_string();
+        }
     }
     cleaned
+}
+
+/// Remove the synthetic summary prompt(s) the max-iteration exit appended
+/// after the current turn's user row. That prompt is loop scaffolding, not
+/// something the sender said. Left in place, it is the last user-role row of
+/// the turn: the post-loop resync would persist it, and the preamble strip
+/// would restore the raw text onto it while the real row kept its
+/// `[turn-context]` preamble. Rows up to and including the current turn are
+/// never touched, so a sender who pastes the prompt text keeps their message.
+fn drop_max_iteration_summary_prompts(
+    history: &mut Vec<ChatMessage>,
+    composed_current_turn_content: Option<&str>,
+) {
+    let is_summary_prompt = |m: &ChatMessage| {
+        m.role == "user"
+            && zeroclaw_runtime::agent::history_trim::is_max_iteration_summary_prompt(&m.content)
+    };
+    let current = composed_current_turn_content
+        .filter(|composed| !composed.is_empty())
+        .and_then(|composed| {
+            history
+                .iter()
+                .rposition(|m| m.role == "user" && m.content.ends_with(composed))
+        })
+        .or_else(|| {
+            history
+                .iter()
+                .rposition(|m| m.role == "user" && !is_summary_prompt(m))
+        });
+    let Some(current) = current else {
+        return;
+    };
+    let mut index = 0usize;
+    history.retain(|m| {
+        let keep = index <= current || !is_summary_prompt(m);
+        index += 1;
+        keep
+    });
 }
 
 /// Return the suffix of `live` that was appended after `known_prefix` was
@@ -4661,6 +4721,7 @@ fn resync_history_after_trim_or_evict_cache(
     prior_turns_len_before_loop: usize,
     known_prefix: &[ChatMessage],
     outgoing_user_turn_raw_content: Option<&str>,
+    outgoing_user_turn_composed_content: Option<&str>,
 ) -> bool {
     let last_user_idx = history.iter().rposition(|m| m.role == "user").unwrap_or(0);
     let retained_prior_turns = if last_user_idx >= 1 {
@@ -4714,6 +4775,7 @@ fn resync_history_after_trim_or_evict_cache(
     let clean_retained_turns = strip_volatile_preamble_before_persist(
         retained_prior_turns,
         outgoing_user_turn_raw_content,
+        outgoing_user_turn_composed_content,
     );
     let reconciled = resync_sender_history_after_trim(
         ctx,
@@ -10195,12 +10257,16 @@ async fn process_channel_message_body(
     // clean content before persisting; the durable transcript must never
     // carry the volatile preamble (see the resync call below).
     let mut outgoing_user_turn_raw_content: Option<String> = None;
+    // The exact enriched content, so the post-loop strip finds this turn's
+    // row even when the loop appended user-role rows after it.
+    let mut outgoing_user_turn_composed_content: Option<String> = None;
     let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
     if let Some(last_turn) = history.last_mut()
         && last_turn.role == "user"
     {
         let raw_content = last_turn.content.clone();
         last_turn.content = compose_outgoing_user_turn_with_context(&preamble, &raw_content);
+        outgoing_user_turn_composed_content = Some(last_turn.content.clone());
         outgoing_user_turn_raw_content = Some(raw_content);
     }
 
@@ -10876,13 +10942,16 @@ async fn process_channel_message_body(
                     query: msg.content.clone(),
                     sessions: memory_sessions.clone(),
                     suppress: false,
-                    // The relevance floor stays the context's resolved copy;
-                    // the rerank stage settings thread from the live config.
+                    // The relevance floor stays the context's resolved copy, and
+                    // the rerank stage settings come from the startup config. The
+                    // recall limit comes from this turn's config snapshot, which
+                    // includes an accepted reload.
                     cfg: zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
                         min_relevance_score: ctx.min_relevance_score,
                         ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                             &ctx.prompt_config.memory,
-                            ctx.prompt_config
+                            runtime_defaults
+                                .config
                                 .effective_memory_recall_limit(&ctx.agent_alias),
                         )
                     },
@@ -11076,6 +11145,13 @@ async fn process_channel_message_body(
             .await;
     }
 
+    // A turn stopped at the iteration cap leaves the loop's synthetic summary
+    // prompt after this turn's user row; it must not reach the transcript.
+    drop_max_iteration_summary_prompts(
+        &mut history,
+        outgoing_user_turn_composed_content.as_deref(),
+    );
+
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
@@ -11088,6 +11164,7 @@ async fn process_channel_message_body(
         prior_turns_len_before_loop,
         &known_prefix,
         outgoing_user_turn_raw_content.as_deref(),
+        outgoing_user_turn_composed_content.as_deref(),
     );
 
     let turn_tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
@@ -19088,7 +19165,7 @@ fn strip_volatile_preamble_before_persist_restores_clean_content() {
     let retained = vec![old_turn.clone(), enriched_current_turn];
 
     let cleaned =
-        strip_volatile_preamble_before_persist(&retained, Some("what's the weather like?"));
+        strip_volatile_preamble_before_persist(&retained, Some("what's the weather like?"), None);
 
     assert_eq!(cleaned[0].content, old_turn.content);
     assert_eq!(
@@ -19104,7 +19181,7 @@ fn strip_volatile_preamble_before_persist_is_a_no_op_without_raw_content() {
     use zeroclaw_providers::ChatMessage;
 
     let retained = vec![ChatMessage::user("no preamble was injected this turn")];
-    let cleaned = strip_volatile_preamble_before_persist(&retained, None);
+    let cleaned = strip_volatile_preamble_before_persist(&retained, None, None);
 
     assert_eq!(cleaned[0].content, retained[0].content);
 }
@@ -19846,6 +19923,7 @@ fn caller_evicts_cache_and_does_not_guess_flag_when_trim_resync_fails() {
         1,     // prior_turns_len_before_loop
         &known_prefix,
         None,
+        None,
     );
 
     assert!(
@@ -20041,6 +20119,7 @@ fn stale_no_trim_completion_does_not_overwrite_a_newer_trims_flag() {
         false, // crumb_present_before_loop (worker A's stale snapshot)
         prior_len_a,
         &known_prefix_a,
+        None,
         None,
     );
     assert!(
@@ -20939,6 +21018,8 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    mod max_iteration_history;
 
     #[test]
     fn non_native_channel_prompt_keeps_send_via_routing_without_faking_a_turn() {
@@ -61787,6 +61868,40 @@ Done."#;
             active_run_status(&engine, &run_id),
             Some(zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval),
             "a sender admitted only through trusted_groups must not resolve the gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn sop_gate_text_reply_from_trusted_topic_requires_peer_authorization() {
+        let (router, engine, run_id) =
+            parked_channel_gate_router(Some("prod"), Some("telegram.home:-100200300:42"));
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                trusted_groups: vec!["-100200300:42".to_string()],
+                ..Default::default()
+            },
+        );
+        let msg = ChannelMessage {
+            channel: "telegram".to_string(),
+            channel_alias: Some("home".to_string()),
+            sender: "stranger".to_string(),
+            platform_sender_id: Some("777".to_string()),
+            reply_target: "-100200300:42".to_string(),
+            content: format!("approve {run_id}"),
+            internal_sop_event: None,
+            ..ChannelMessage::new("1", "stranger", "-100200300:42", "", "telegram", 0)
+        };
+
+        assert!(
+            dispatch_test_channel_sop_gate_with_config(&router, &msg, &config).await,
+            "a trusted-topic text reply must be consumed, not become an agent turn"
+        );
+        assert_eq!(
+            active_run_status(&engine, &run_id),
+            Some(zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval),
+            "a sender admitted only through a trusted topic must not resolve the gate"
         );
     }
 
