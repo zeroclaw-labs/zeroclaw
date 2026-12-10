@@ -2363,8 +2363,8 @@ mod tests {
     }
 
     /// A step turn is a model call the daemon starts on its own: under a stop
-    /// that refuses work, the step fails on the refusal before anything about
-    /// the turn is built, and it is recorded against no agent. The config is
+    /// that refuses work, the step fails on the refusal before its scope and
+    /// its model call are built, and it is recorded against no agent. The config is
     /// the one above whose step scope cannot be built, so a step that got past
     /// the stop would fail on the scope instead.
     #[tokio::test]
