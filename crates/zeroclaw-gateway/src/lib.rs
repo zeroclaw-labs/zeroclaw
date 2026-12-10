@@ -43,6 +43,7 @@ pub mod principal_gate;
 mod relay_ingress;
 pub mod security_headers;
 pub mod session_queue;
+mod session_title;
 pub mod sse;
 mod startup_health;
 pub mod static_files;
