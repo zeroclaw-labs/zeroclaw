@@ -39,11 +39,9 @@ fn executable_candidates(path: &Path, path_ext_env: Option<&OsStr>) -> Vec<PathB
         return candidates;
     };
     for extension in path_extensions.split(';').filter(|extension| {
-        extension.starts_with('.')
-            && extension.len() > 1
-            && extension[1..]
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric())
+        extension.strip_prefix('.').is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
     }) {
         let mut candidate = path.as_os_str().to_os_string();
         candidate.push(extension);

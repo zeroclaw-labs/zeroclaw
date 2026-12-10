@@ -262,13 +262,16 @@ impl AssistantOutput {
     /// The trimmed reply, starting at the first chunk that opens with
     /// `failure_marker` when one is declared and present.
     fn reply(&self, failure_marker: Option<&str>) -> &str {
-        let failure_start = failure_marker.and_then(|marker| {
-            self.chunk_starts
-                .iter()
-                .copied()
-                .find(|&start| self.text[start..].trim_start().starts_with(marker))
+        // Each chunk start is the length `text` had before that chunk was
+        // appended, so `get` always finds it.
+        let failure_reply = failure_marker.and_then(|marker| {
+            self.chunk_starts.iter().find_map(|&start| {
+                self.text
+                    .get(start..)
+                    .filter(|rest| rest.trim_start().starts_with(marker))
+            })
         });
-        self.text[failure_start.unwrap_or(0)..].trim()
+        failure_reply.unwrap_or(self.text.as_str()).trim()
     }
 }
 

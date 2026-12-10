@@ -1,4 +1,5 @@
 //! ModelProvider subsystem for model inference backends.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub(crate) mod acp_cli;
 pub mod anthropic;
@@ -1010,7 +1011,8 @@ pub(crate) fn truncate_api_error(input: &str) -> String {
         end -= 1;
     }
 
-    format!("{}...", &input[..end])
+    // The loop above stops on a character boundary, so `get` always succeeds.
+    format!("{}...", input.get(..end).unwrap_or_default())
 }
 
 /// Sanitize API error text by scrubbing secrets and truncating length.
@@ -1027,33 +1029,29 @@ pub fn sanitize_api_error(input: &str) -> String {
 /// Only a bare `tool` / `tools` token matches.
 fn mentions_tools_token(message: &str) -> bool {
     let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    // Every word character is ASCII, so testing the neighbouring byte is
+    // exact: no byte of a multi-byte character is ASCII.
     let bytes = message.as_bytes();
-    let mut search_from = 0usize;
 
-    while let Some(found) = message[search_from..].find("tool") {
-        let start = search_from + found;
-        let mut end = start + "tool".len();
+    message.match_indices("tool").any(|(start, token)| {
+        let mut end = start + token.len();
         // Accept the plural form as part of the same token.
-        if message[end..].starts_with('s') {
+        if bytes.get(end) == Some(&b's') {
             end += 1;
         }
 
-        let preceded_by_word_char = message[..start]
-            .chars()
-            .next_back()
+        let preceded_by_word_char = start
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .map(|byte| *byte as char)
             .is_some_and(is_word_char);
         let followed_by_word_char = bytes
             .get(end)
             .map(|byte| *byte as char)
             .is_some_and(is_word_char);
 
-        if !preceded_by_word_char && !followed_by_word_char {
-            return true;
-        }
-        search_from = start + "tool".len();
-    }
-
-    false
+        !preceded_by_word_char && !followed_by_word_char
+    })
 }
 
 /// Split a provider error message into independent clauses at `;`, newlines,
@@ -1073,12 +1071,21 @@ fn error_message_clauses(message: &str) -> Vec<&str> {
             '.' => bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace),
             _ => false,
         };
+        // `start` and `i` both come from `char_indices`, so `get` always
+        // succeeds. Were it ever to fail, no clause can satisfy a capability
+        // predicate, which is the safe answer.
         if is_boundary {
-            clauses.push(&message[start..i]);
+            let Some(clause) = message.get(start..i) else {
+                return Vec::new();
+            };
+            clauses.push(clause);
             start = i + c.len_utf8();
         }
     }
-    clauses.push(&message[start..]);
+    let Some(last) = message.get(start..) else {
+        return Vec::new();
+    };
+    clauses.push(last);
     clauses
 }
 
@@ -1442,12 +1449,10 @@ pub fn canonicalize_v2_model_provider_name(name: &str) -> &str {
 }
 
 fn split_v2_colon_url(name: &str) -> (&str, Option<&str>) {
-    if let Some(idx) = name.find(':') {
-        let (prefix, rest) = name.split_at(idx);
-        let url = &rest[1..];
-        if url.starts_with("http://") || url.starts_with("https://") {
-            return (prefix, Some(url));
-        }
+    if let Some((prefix, url)) = name.split_once(':')
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return (prefix, Some(url));
     }
     (name, None)
 }
@@ -1483,9 +1488,8 @@ fn create_model_provider_inner(
     api_url: Option<&str>,
     options: &ModelProviderRuntimeOptions,
 ) -> anyhow::Result<Box<dyn ModelProvider>> {
-    if let Some(idx) = raw_name.find(':') {
-        let prefix = &raw_name[..idx];
-        let url = raw_name[idx + 1..].trim();
+    if let Some((prefix, url)) = raw_name.split_once(':') {
+        let url = url.trim();
         if matches!(prefix, "custom" | "anthropic-custom")
             && (url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")))
         {
@@ -5076,12 +5080,6 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn provider_runtime_options_default_has_empty_extra_headers() {
-        let options = ModelProviderRuntimeOptions::default();
-        assert!(options.extra_headers.is_empty());
-    }
-
-    #[test]
     fn api_key_prefix_mismatch_error_does_not_split_a_multibyte_key() {
         // `sk-ant-` is seven bytes, so an eight-byte cut lands inside the `é`.
         let Err(error) = create_model_provider("openai", Some("sk-ant-é-not-a-real-key")) else {
@@ -5092,6 +5090,12 @@ model = "{MODEL}"
             message.contains("API key prefix mismatch: key \"sk-ant-...\""),
             "{message}"
         );
+    }
+
+    #[test]
+    fn provider_runtime_options_default_has_empty_extra_headers() {
+        let options = ModelProviderRuntimeOptions::default();
+        assert!(options.extra_headers.is_empty());
     }
 
     #[test]

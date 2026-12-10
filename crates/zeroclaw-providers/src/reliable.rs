@@ -664,7 +664,9 @@ fn embedded_status_code(message: &str, accept: impl Fn(u16) -> bool) -> Option<u
             end += 1;
         }
         if is_status_shaped_run(bytes, start)
-            && let Ok(code) = message[start..start + 3].parse::<u16>()
+            && let Some(code) = message
+                .get(start..start + 3)
+                .and_then(|digits| digits.parse::<u16>().ok())
             && accept(code)
         {
             return Some(code);
@@ -971,9 +973,8 @@ fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
 fn parse_stated_reset_ms(err: &anyhow::Error) -> Option<u64> {
     let msg = err.to_string();
     let number_after = |key: &str| -> Option<u64> {
-        let start = msg.find(key)? + key.len();
-        let rest =
-            msg[start..].trim_start_matches(|c: char| c == '"' || c == ':' || c.is_whitespace());
+        let (_, rest) = msg.split_once(key)?;
+        let rest = rest.trim_start_matches(|c: char| c == '"' || c == ':' || c.is_whitespace());
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         digits.parse::<u64>().ok()
     };
@@ -1250,7 +1251,8 @@ fn sanitized_url_endpoint(mut url: reqwest::Url) -> String {
 
 fn endpoint_from_error_text(text: &str) -> Option<String> {
     let start = text.find("https://").or_else(|| text.find("http://"))?;
-    let raw = text[start..]
+    let raw = text
+        .get(start..)?
         .split(|c: char| c.is_whitespace() || matches!(c, ')' | ',' | ';' | '"'))
         .next()
         .unwrap_or("");
@@ -1299,18 +1301,20 @@ fn http_status_from_error_text(text: &str) -> Option<u16> {
     for marker in ["api error (", "http "] {
         let mut scanned_to = 0;
         let mut remainder = text;
-        while let Some(start) = remainder.find(marker) {
-            let marker_at = scanned_to + start;
+        while let Some((before, after)) = remainder.split_once(marker) {
+            let marker_at = scanned_to + before.len();
             let status_at = marker_at + marker.len();
             if is_status_shaped_run(bytes, status_at)
-                && let Ok(code) = text[status_at..status_at + 3].parse::<u16>()
+                && let Some(code) = text
+                    .get(status_at..status_at + 3)
+                    .and_then(|digits| digits.parse::<u16>().ok())
                 && (400..600).contains(&code)
                 && outermost.is_none_or(|(at, _)| marker_at < at)
             {
                 outermost = Some((marker_at, code));
             }
             scanned_to = status_at;
-            remainder = &remainder[start + marker.len()..];
+            remainder = after;
         }
     }
     outermost.map(|(_, code)| code)
