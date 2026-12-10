@@ -1336,8 +1336,8 @@ impl CertLedger {
     /// the next [`CertLedger::record_issued`] fails at the ledger write, AFTER
     /// its audit event. Lets the callers' interrupted-issuance behaviour be
     /// tested without a production error hook.
-    #[cfg(test)]
-    pub(crate) fn detach_issued_certs_for_test(&self) -> Result<()> {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn detach_issued_certs_for_test(&self) -> Result<()> {
         self.conn
             .lock()
             .execute_batch("ALTER TABLE issued_certs RENAME TO issued_certs_detached")
@@ -1345,8 +1345,8 @@ impl CertLedger {
     }
 
     /// Undo [`CertLedger::detach_issued_certs_for_test`].
-    #[cfg(test)]
-    pub(crate) fn reattach_issued_certs_for_test(&self) -> Result<()> {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn reattach_issued_certs_for_test(&self) -> Result<()> {
         self.conn
             .lock()
             .execute_batch("ALTER TABLE issued_certs_detached RENAME TO issued_certs")

@@ -70,7 +70,7 @@ impl FirejailSandbox {
         let invalid = |key: &str, extra: &[(&str, &str)]| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                crate::i18n::get_required_cli_string_with_args(key, extra),
+                zeroclaw_i18n::get_required_cli_string_with_args(key, extra),
             )
         };
         args.iter()

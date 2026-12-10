@@ -61,6 +61,11 @@ import {
   nextUtcDayStart,
   nextUtcMonthStart,
 } from "@/pages/costBudget.logic";
+import {
+  healthBg,
+  healthBorder,
+  healthColor,
+} from "@/pages/dashboardHealth.logic";
 import DoctorFixModal from "@/components/DoctorFixModal";
 
 type CostWindow = "today" | "7d" | "30d" | "month" | "all";
@@ -362,48 +367,6 @@ function formatRelative(iso: string): string {
     return `${days}${t("dashboard.rel.days_ago")}`;
   } catch {
     return iso;
-  }
-}
-
-function healthColor(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "var(--color-status-success)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "var(--color-status-warning)";
-    default:
-      return "var(--color-status-error)";
-  }
-}
-
-function healthBorder(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "rgba(0, 230, 138, 0.2)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "rgba(255, 170, 0, 0.2)";
-    default:
-      return "rgba(255, 68, 102, 0.2)";
-  }
-}
-
-function healthBg(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "rgba(0, 230, 138, 0.05)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "rgba(255, 170, 0, 0.05)";
-    default:
-      return "rgba(255, 68, 102, 0.05)";
   }
 }
 
