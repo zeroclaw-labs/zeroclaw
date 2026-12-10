@@ -638,7 +638,7 @@ async fn serve_inner(
                         Err(error) => {
                             let key = error.chain()
                                 .map(|cause| cause.to_string())
-                                .find(|text| matches!(text.as_str(), "tool-native-ssh-connection" | "tool-native-ssh-latched" | "tool-native-ssh-host-key" | "tool-native-ssh-authentication"))
+                                .filter(|text| matches!(text.as_str(), "tool-native-ssh-connection" | "tool-native-ssh-latched" | "tool-native-ssh-host-key" | "tool-native-ssh-authentication")).last()
                                 .unwrap_or_else(|| "tool-native-ssh-denied".into());
                             let _ = write(&mut stream, &Reply {path:None, error:Some(key)}).await;
                         }
