@@ -20,7 +20,7 @@ trims, and the dashboard's Logs page works without further configuration.
 
 `log_persistence = "none"` disables persistence entirely but does not gate the broadcast stream used by dashboard SSE or native OTLP export. The optional typed `Observer` bridge is also independent of persistence, but it receives canonical log events only when explicitly bound; the current production bootstrap does not install that binding.
 
-Persistence is best-effort rather than a transactional audit guarantee. The Observer bridge, native OTLP queue, and broadcast delivery happen before the event is offered to a bounded background-writer queue. A full queue or worker write failure can leave an event out of JSONL. Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
+Persistence is not a transactional audit guarantee. The Observer bridge, native OTLP queue, and broadcast delivery happen before the event is offered to a bounded background-writer queue. A full queue makes the caller wait for the writer rather than lose the event. An event can still miss JSONL when the writer is stalled for 10 seconds or more, when its write fails, or when the process dies with events queued; the first two are counted and [recorded in the log](#events-that-were-not-written). Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
 
 ### Archive rotation (`log_persistence = "rotating"`)
 
@@ -243,8 +243,8 @@ time, whichever fires first, plus a final `sync_all` when the channel
 closes on normal shutdown. This trades per-event durability (the prior
 synchronous behaviour) for bounded write latency: a process crash may
 lose up to one sync interval of pending writes. If the worker falls
-behind, `record_event` drops the event with a `tracing::warn!` rather
-than blocking the async runtime. Workers are per-process singletons;
+behind and the channel fills, `record_event` waits for room instead of
+dropping the event. Workers are per-process singletons;
 disabling and re-enabling persistence via `init_from_config` drops the
 old worker (channel close triggers its final sync and thread exit) and
 spawns a fresh one.
@@ -268,6 +268,50 @@ Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
 | `message` | string \| omitted | Human-readable line body. |
 | `attributes` | object \| omitted | Free-form per-action payload. |
 | `schema_version` | u8 | Currently `2`. v1 rows migrate in-place on startup. |
+
+### Events that were not written
+
+The writer queue holds 1,024 events. A caller that finds it full waits,
+so a burst slows the callers down and loses nothing. The wait follows
+the writer's progress, not a clock: it lasts as long as the writer
+keeps taking events off the queue.
+
+If the writer takes nothing for 10 seconds, the disk is treated as
+stalled. Callers stop waiting, so the daemon keeps running, and each
+event that cannot be queued is counted. Waiting resumes as soon as the
+writer takes an event again. The same rule covers a config reload that
+does not finish while its 1,024-event buffer is full.
+
+Every event that does not reach the file is counted, and the writer
+adds a row for the count once it can write again, at most one per
+second:
+
+```json
+{
+  "severity_text": "WARN",
+  "event": { "category": "system", "action": "note", "outcome": "failure" },
+  "message": "12 log event(s) were not written to the trace log",
+  "attributes": {
+    "events_lost": 12,
+    "writer_stalled": 10,
+    "write_failed": 2,
+    "first_lost_at": "2026-12-10T16:20:11.412Z"
+  }
+}
+```
+
+| Attribute | Counts events that |
+| --- | --- |
+| `events_lost` | were not written, in total |
+| `writer_stalled` | met a full queue while the writer was stalled |
+| `reload_stalled` | met a full reload buffer while the reload was stalled |
+| `write_failed` | the writer took but could not write to the file |
+| `writer_stopped` | were offered after the writer thread had exited |
+
+A reason with a count of zero is left out. A count that cannot be
+written stays pending and is reported later, by the next writer if a
+reload replaces this one. A log with no such row lost nothing to these
+causes.
 
 ### `zeroclaw.*` attribution
 
