@@ -1913,7 +1913,10 @@ fn build_done_frame_json(
 ///
 /// Returns `true` when the client went away mid-turn. The turn still ran to
 /// completion and was persisted; the caller should stop servicing the socket.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "socket halves, approvals, ping timer and watermark are separate borrows"
+)]
 async fn process_chat_message(
     state: &AppState,
     agent: &mut zeroclaw_runtime::agent::Agent,

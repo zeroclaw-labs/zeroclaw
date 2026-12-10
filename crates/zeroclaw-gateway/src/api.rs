@@ -86,7 +86,7 @@ fn openrouter_credits_client(
 }
 
 fn integration_entry_json(
-    entry: &zeroclaw_runtime::integrations::IntegrationEntry,
+    entry: &zeroclaw_providers::integrations::IntegrationEntry,
 ) -> serde_json::Value {
     serde_json::json!({
         "name": &entry.name,
@@ -1089,7 +1089,7 @@ pub async fn handle_api_integrations(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let integrations: Vec<serde_json::Value> = entries.iter().map(integration_entry_json).collect();
 
@@ -1106,13 +1106,13 @@ pub async fn handle_api_integrations_settings(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let mut settings = serde_json::Map::new();
     for entry in &entries {
         let enabled = matches!(
             entry.status,
-            zeroclaw_runtime::integrations::IntegrationStatus::Active
+            zeroclaw_providers::integrations::IntegrationStatus::Active
         );
         settings.insert(
             entry.name.clone(),
@@ -3513,11 +3513,11 @@ pub(crate) mod tests {
 
     #[test]
     fn integration_entry_json_derives_category_label_from_category() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Browser".into(),
             description: "Run browser automation".into(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::ToolsAutomation,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Active,
+            category: zeroclaw_providers::integrations::IntegrationCategory::ToolsAutomation,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Active,
             key: None,
         };
 
@@ -3531,11 +3531,11 @@ pub(crate) mod tests {
 
     #[test]
     fn integration_entry_json_exposes_config_key() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Z.AI".into(),
             description: String::new(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::AiModel,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Available,
+            category: zeroclaw_providers::integrations::IntegrationCategory::AiModel,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Available,
             key: Some("zai".into()),
         };
 

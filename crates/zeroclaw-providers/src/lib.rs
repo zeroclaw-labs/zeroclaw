@@ -16,6 +16,7 @@ pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
 pub mod hailo_ollama;
+pub mod integrations;
 pub mod kilocli;
 pub mod model_pin;
 pub mod models_dev;

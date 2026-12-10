@@ -10,8 +10,6 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
 
-use crate::security::SecurityPolicy;
-use crate::security::policy::ToolOperation;
 use crate::verifiable_intent::error::ViError;
 use crate::verifiable_intent::types::{Constraint, Fulfillment, MandateMode};
 use crate::verifiable_intent::verification::{
@@ -19,6 +17,7 @@ use crate::verifiable_intent::verification::{
     verify_timestamps,
 };
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::policy::{SecurityPolicy, ToolOperation};
 
 /// Evaluates Verifiable Intent constraints and checks binding and timestamp
 /// primitives against values the caller provides.
@@ -274,7 +273,7 @@ fn constraint_result_json(r: &ConstraintCheckResult) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::SecurityPolicy;
+    use zeroclaw_config::policy::SecurityPolicy;
 
     fn test_tool() -> VerifiableIntentTool {
         let policy = Arc::new(SecurityPolicy::default());

@@ -950,7 +950,9 @@ mod auth;
 #[cfg(feature = "agent-runtime")]
 mod channels;
 #[cfg(feature = "agent-runtime")]
-mod cli_input;
+mod cli_input {
+    pub use zeroclaw::cli_input::*;
+}
 mod commands;
 #[cfg(feature = "agent-runtime")]
 mod rag {
