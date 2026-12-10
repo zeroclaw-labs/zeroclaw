@@ -234,7 +234,10 @@ impl BrowserTool {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the runtime passes the security policy and ten [browser] config values"
+    )]
     pub fn new_with_backend(
         security: Arc<SecurityPolicy>,
         allowed_domains: Vec<String>,
@@ -799,7 +802,6 @@ impl BrowserTool {
     }
 
     /// Execute a browser action via agent-browser CLI
-    #[allow(clippy::too_many_lines)]
     async fn execute_agent_browser_action(
         &self,
         action: BrowserAction,
@@ -938,7 +940,6 @@ impl BrowserTool {
         }
     }
 
-    #[allow(clippy::unused_async)]
     async fn execute_rust_native_action(
         &self,
         action: BrowserAction,
@@ -1573,7 +1574,6 @@ impl BrowserTool {
         }
     }
 
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
     fn to_result(&self, resp: AgentBrowserResponse) -> anyhow::Result<ToolResult> {
         if resp.success {
             let output = resp
@@ -1899,7 +1899,6 @@ mod native_backend {
             webdriver_endpoint_reachable(webdriver_url, Duration::from_millis(500))
         }
 
-        #[allow(clippy::too_many_lines)]
         pub async fn execute_action(
             &mut self,
             action: BrowserAction,
