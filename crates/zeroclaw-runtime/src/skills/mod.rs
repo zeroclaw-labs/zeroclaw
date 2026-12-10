@@ -1923,12 +1923,15 @@ pub(crate) fn skills_to_prompt_with_mode_and_availability(
     prompt
 }
 
+/// Build the tools `skills` declare for an agent. Shell and script tools run
+/// under `sandbox`, the sandbox the agent's shell tool runs under.
 pub fn skills_to_tools(
     skills: &[Skill],
     security: std::sync::Arc<crate::security::SecurityPolicy>,
+    sandbox: std::sync::Arc<dyn crate::security::Sandbox>,
     nat64_prefixes: &[zeroclaw_infra::net_guard::Nat64Prefix],
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
-    skills_to_tools_with_context(skills, security, &[], nat64_prefixes)
+    skills_to_tools_with_context(skills, security, &[], sandbox, nat64_prefixes)
 }
 
 fn resolve_elevated_tool(
@@ -1994,6 +1997,7 @@ pub fn skills_to_tools_with_context(
     skills: &[Skill],
     security: std::sync::Arc<crate::security::SecurityPolicy>,
     unfiltered_registry: &[std::sync::Arc<dyn zeroclaw_api::tool::Tool>],
+    sandbox: std::sync::Arc<dyn crate::security::Sandbox>,
     nat64_prefixes: &[zeroclaw_infra::net_guard::Nat64Prefix],
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
     skills_to_tools_with_context_and_runtime(
@@ -2001,6 +2005,7 @@ pub fn skills_to_tools_with_context(
         security,
         unfiltered_registry,
         std::sync::Arc::new(crate::platform::NativeRuntime::new()),
+        sandbox,
         nat64_prefixes,
     )
 }
@@ -2010,6 +2015,7 @@ pub fn skills_to_tools_with_context_and_runtime(
     security: std::sync::Arc<crate::security::SecurityPolicy>,
     unfiltered_registry: &[std::sync::Arc<dyn zeroclaw_api::tool::Tool>],
     runtime: std::sync::Arc<dyn crate::platform::RuntimeAdapter>,
+    sandbox: std::sync::Arc<dyn crate::security::Sandbox>,
     nat64_prefixes: &[zeroclaw_infra::net_guard::Nat64Prefix],
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
     skills_to_tools_with_context_and_runtime_optional_nat64(
@@ -2017,6 +2023,7 @@ pub fn skills_to_tools_with_context_and_runtime(
         security,
         unfiltered_registry,
         runtime,
+        sandbox,
         Some(nat64_prefixes),
     )
 }
@@ -2028,12 +2035,14 @@ pub(crate) fn skills_to_tools_with_context_and_runtime_optional_nat64(
     security: std::sync::Arc<crate::security::SecurityPolicy>,
     unfiltered_registry: &[std::sync::Arc<dyn zeroclaw_api::tool::Tool>],
     runtime: std::sync::Arc<dyn crate::platform::RuntimeAdapter>,
+    sandbox: std::sync::Arc<dyn crate::security::Sandbox>,
     nat64_prefixes: Option<&[zeroclaw_infra::net_guard::Nat64Prefix]>,
 ) -> Vec<Box<dyn zeroclaw_api::tool::Tool>> {
     prepare_skill_tools_with_runtime(
         skills,
         security,
         runtime,
+        sandbox,
         nat64_prefixes,
         |tool| tool,
         |skill_name, tool, kind_label| {
@@ -2044,10 +2053,13 @@ pub(crate) fn skills_to_tools_with_context_and_runtime_optional_nat64(
 
 /// Prepare a whole batch in the original constructor order. Scoped assembly can
 /// defer binding an elevation without substituting an executable placeholder.
+/// Shell and script tools run under `sandbox`, the sandbox the owning agent's
+/// shell tool runs under.
 pub(crate) fn prepare_skill_tools_with_runtime<T>(
     skills: &[Skill],
     security: std::sync::Arc<crate::security::SecurityPolicy>,
     runtime: std::sync::Arc<dyn crate::platform::RuntimeAdapter>,
+    sandbox: std::sync::Arc<dyn crate::security::Sandbox>,
     nat64_prefixes: Option<&[zeroclaw_infra::net_guard::Nat64Prefix]>,
     mut ready: impl FnMut(Box<dyn zeroclaw_api::tool::Tool>) -> T,
     mut resolve: impl FnMut(&str, &SkillTool, &str) -> Option<T>,
@@ -2087,6 +2099,7 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
                         tool,
                         security.clone(),
                         runtime.clone(),
+                        sandbox.clone(),
                     );
                     let wrapped =
                         zeroclaw_tools::wrappers::RateLimitedTool::new(inner, security.clone());
@@ -5159,11 +5172,15 @@ mod prompt_callable_name_tests {
             location: None,
         };
 
-        let registered: Vec<String> =
-            crate::skills::skills_to_tools(std::slice::from_ref(&skill), security, &[])
-                .iter()
-                .map(|t| t.name().to_string())
-                .collect();
+        let registered: Vec<String> = crate::skills::skills_to_tools(
+            std::slice::from_ref(&skill),
+            security,
+            std::sync::Arc::new(crate::security::NoopSandbox),
+            &[],
+        )
+        .iter()
+        .map(|t| t.name().to_string())
+        .collect();
 
         // shell registers; the target-less elevation tools do not - matching the
         // prompt predicate for each.
@@ -5201,6 +5218,7 @@ mod prompt_callable_name_tests {
             security,
             &[],
             std::sync::Arc::new(crate::platform::NativeRuntime::new()),
+            std::sync::Arc::new(crate::security::NoopSandbox),
             None,
         );
         let names: Vec<&str> = registered.iter().map(|tool| tool.name()).collect();
@@ -5242,6 +5260,7 @@ mod prompt_callable_name_tests {
                 std::sync::Arc::new(crate::security::SecurityPolicy::default()),
                 &[],
                 runtime,
+                std::sync::Arc::new(crate::security::NoopSandbox),
                 Some(&[]),
             );
             registered

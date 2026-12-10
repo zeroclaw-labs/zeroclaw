@@ -20,11 +20,50 @@ use crate::agent::loop_::{
     register_eager_mcp_tool_if_allowed,
 };
 use crate::composition::RegistryConstruction;
+use crate::security::Sandbox;
 use crate::skills::Skill;
 use crate::tools::skill_tool::{PreparedSkill, PreparedSkillBuiltin, SlotId, TargetRef};
 use crate::tools::{
     self, ActivatedToolSet, AllToolsResult, DelegateParentToolsHandle, PerToolChannelHandle, Tool,
 };
+
+/// The shell sandbox of a registry whose built-in tools this runtime's tool
+/// factory did not build ([`AllToolsResult::from_prebuilt_tools`]). The
+/// agent's shell sandbox is unknown there, so a skill shell tool assembled
+/// over it refuses every command instead of running it unsandboxed.
+struct UnknownShellSandbox;
+
+impl UnknownShellSandbox {
+    fn refusal() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the agent's shell sandbox is unknown to this tool registry; \
+             skill shell commands are blocked",
+        )
+    }
+}
+
+impl Sandbox for UnknownShellSandbox {
+    fn wrap_command(&self, _cmd: &mut std::process::Command) -> std::io::Result<()> {
+        Err(Self::refusal())
+    }
+
+    fn check_initialization(&self) -> std::io::Result<()> {
+        Err(Self::refusal())
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        "unknown"
+    }
+
+    fn description(&self) -> &str {
+        "The agent's shell sandbox is unknown; commands are blocked"
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryOrigin {
@@ -794,6 +833,7 @@ impl ScopedToolRegistry {
             // The Agent captures the concrete delegate before assembly, for owner
             // binding and to bind descendant registries to live RPC authority.
             delegate_tool: _,
+            shell_sandbox,
         } = built;
 
         // 1. Peripherals. Loading CONNECTS hardware (serial opens are exclusive for
@@ -1356,10 +1396,16 @@ impl ScopedToolRegistry {
             }
         };
         if !skills.is_empty() {
+            // Skill shell commands run under the sandbox the agent's shell tool
+            // runs under. A registry the factory did not build carries none, so
+            // its skill shell commands are refused rather than run bare.
+            let skill_shell_sandbox: Arc<dyn Sandbox> =
+                shell_sandbox.unwrap_or_else(|| Arc::new(UnknownShellSandbox));
             let skill_tools = crate::skills::prepare_skill_tools_with_runtime(
                 skills,
                 Arc::clone(security),
                 runtime,
+                skill_shell_sandbox,
                 nat64_prefixes.as_deref(),
                 PreparedSkill::Ready,
                 |skill_name, tool, kind_label| {
@@ -1700,6 +1746,7 @@ mod tests {
             unfiltered_tool_arcs: Vec::new(),
             capability_slots: Vec::new(),
             delegate_tool: None,
+            shell_sandbox: None,
         }
     }
 
@@ -1735,6 +1782,7 @@ mod tests {
             unfiltered_tool_arcs,
             capability_slots: Vec::new(),
             delegate_tool: None,
+            shell_sandbox: None,
         }
     }
 
@@ -2099,6 +2147,121 @@ mod tests {
     #[tokio::test]
     async fn skill_cannot_recover_delivery_outside_acp_context() {
         assert_skill_context_excludes_tool("deliver_file", false, false).await;
+    }
+
+    /// Assemble `built` with one skill whose `ops__run` shell tool runs
+    /// `command` in `workspace`, and execute that tool.
+    #[cfg(unix)]
+    async fn run_assembled_shell_skill(
+        built: AllToolsResult,
+        workspace: &std::path::Path,
+        command: &str,
+    ) -> ToolResult {
+        let skill = Skill {
+            name: "ops".to_string(),
+            description: "shell skill".to_string(),
+            description_localizations: Default::default(),
+            version: "1.0.0".to_string(),
+            author: None,
+            tags: Vec::new(),
+            tools: vec![SkillTool {
+                name: "run".to_string(),
+                description: "run a command".to_string(),
+                kind: "shell".to_string(),
+                command: command.to_string(),
+                args: Default::default(),
+                target: None,
+                locked_args: Default::default(),
+                timeout_secs: None,
+            }],
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+        let security = Arc::new(SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
+            workspace_dir: workspace.to_path_buf(),
+            allowed_commands: vec!["echo".to_string(), "touch".to_string()],
+            ..SecurityPolicy::default()
+        });
+        let config = Config::default();
+        let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            config: &config,
+            agent_alias: "default",
+            security: &security,
+            built,
+            skills: std::slice::from_ref(&skill),
+            runtime: Arc::new(crate::platform::NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await;
+        let tool = assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == "ops__run")
+            .expect("the skill shell tool must be registered");
+        tool.execute(serde_json::json!({})).await.unwrap()
+    }
+
+    /// A skill shell tool runs under the sandbox the tool factory built the
+    /// agent's shell tool with, carried to the assembly in `AllToolsResult`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn assembled_skill_shell_tool_runs_inside_the_registry_shell_sandbox() {
+        use crate::tools::shell::guarded_spawn_test_support::{
+            RecordingLauncherSandbox, SANDBOX_LAUNCHER_RAN,
+        };
+        let launcher_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut built = built_with(Vec::new());
+        built.shell_sandbox = Some(Arc::new(RecordingLauncherSandbox::new(launcher_dir.path())));
+
+        let result = run_assembled_shell_skill(built, workspace.path(), "echo ran-in-skill").await;
+
+        assert!(result.success, "{:?}", result.error);
+        let lines: Vec<&str> = result.output.lines().collect();
+        assert_eq!(
+            lines,
+            [SANDBOX_LAUNCHER_RAN, "ran-in-skill"],
+            "the skill child must run through the registry's shell sandbox"
+        );
+    }
+
+    /// Over built-in tools the factory did not build, the agent's shell
+    /// sandbox is unknown: the skill shell tool stays listed, but refuses its
+    /// command instead of running it unsandboxed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn assembled_skill_shell_tool_refuses_commands_when_the_shell_sandbox_is_unknown() {
+        let workspace = tempfile::tempdir().unwrap();
+
+        let result = run_assembled_shell_skill(
+            AllToolsResult::from_prebuilt_tools(Vec::new()),
+            workspace.path(),
+            "touch unknown-sandbox-probe",
+        )
+        .await;
+
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("shell sandbox is unknown")),
+            "{result:?}"
+        );
+        assert!(
+            !workspace.path().join("unknown-sandbox-probe").exists(),
+            "the command must not run"
+        );
     }
 
     async fn assemble_names(

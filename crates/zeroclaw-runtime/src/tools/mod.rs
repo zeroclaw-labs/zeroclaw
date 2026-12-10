@@ -200,7 +200,7 @@ pub use verifiable_intent::VerifiableIntentTool;
 pub const REENTRANT_AGENT_TOOLS: &[&str] = &[SpawnSubagentTool::NAME, DelegateTool::NAME];
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
-use crate::security::{Sandbox, SecurityPolicy, create_sandbox};
+use crate::security::{Sandbox, SecurityPolicy};
 use crate::sop::audit::SopAuditLogger;
 use crate::sop::engine::SopEngine;
 use async_trait::async_trait;
@@ -541,7 +541,7 @@ pub(crate) fn register_skill_tools(
 
 /// Register skill-defined tools with full context for builtin kinds.
 /// `unfiltered_registry` provides the pre-policy tool list for `kind = "builtin"`
-/// delegation.
+/// delegation. A test helper: its skill shell tools run under no OS sandbox.
 #[cfg(test)]
 pub(crate) fn register_skill_tools_with_context(
     tools_registry: &mut Vec<Box<dyn Tool>>,
@@ -555,16 +555,20 @@ pub(crate) fn register_skill_tools_with_context(
         security,
         unfiltered_registry,
         Arc::new(NativeRuntime::new()),
+        Arc::new(crate::security::NoopSandbox),
         Some(&[]),
     );
 }
 
+/// Register skill-defined tools for an agent. Shell and script tools run under
+/// `sandbox`, the sandbox the agent's shell tool runs under.
 pub fn register_skill_tools_with_context_and_runtime(
     tools_registry: &mut Vec<Box<dyn Tool>>,
     skills: &[crate::skills::Skill],
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
     runtime: Arc<dyn RuntimeAdapter>,
+    sandbox: Arc<dyn Sandbox>,
     nat64_prefixes: &[zeroclaw_infra::net_guard::Nat64Prefix],
 ) {
     register_skill_tools_with_context_and_runtime_optional_nat64(
@@ -573,6 +577,7 @@ pub fn register_skill_tools_with_context_and_runtime(
         security,
         unfiltered_registry,
         runtime,
+        sandbox,
         Some(nat64_prefixes),
     );
 }
@@ -585,6 +590,7 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
     runtime: Arc<dyn RuntimeAdapter>,
+    sandbox: Arc<dyn Sandbox>,
     nat64_prefixes: Option<&[zeroclaw_infra::net_guard::Nat64Prefix]>,
 ) {
     if skills.is_empty() {
@@ -597,6 +603,7 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
         security,
         unfiltered_registry,
         runtime,
+        sandbox,
         nat64_prefixes,
     );
     let existing_names: std::collections::HashSet<String> = tools_registry
@@ -793,6 +800,13 @@ pub struct AllToolsResult {
     /// callers can bind its child registries to their live RPC authority
     /// resolver.
     pub(crate) delegate_tool: Option<Arc<DelegateTool>>,
+    /// The sandbox this factory's shell tool runs under, as
+    /// [`shell::agent_shell_sandbox`] decided it from the agent's risk
+    /// profile. The assembly runs the agent's skill shell tools under this
+    /// same instance. `None` when the tool set was not built by this factory,
+    /// so the agent's shell sandbox is unknown; the assembly then refuses
+    /// skill shell commands rather than run them unsandboxed.
+    pub(crate) shell_sandbox: Option<Arc<dyn Sandbox>>,
 }
 
 impl AllToolsResult {
@@ -824,6 +838,7 @@ impl AllToolsResult {
             unfiltered_tool_arcs: Vec::new(),
             capability_slots: Vec::new(),
             delegate_tool: None,
+            shell_sandbox: None,
         }
     }
 
@@ -1665,25 +1680,15 @@ impl GitCommandBoundary for RuntimeGitCommandBoundary {
 }
 
 /// Pair the canonical runtime kind with one shared sandbox instance for every
-/// runtime-backed executor assembled by the production tool registry.
+/// runtime-backed executor assembled by the production tool registry. The
+/// sandbox is the one [`shell::agent_shell_sandbox`] decides for the agent.
 fn runtime_shell_assembly(
     security: Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
     root_config: &Config,
 ) -> RuntimeShellAssembly {
-    let sandbox_cfg = risk_profile.sandbox_config();
-    let sandbox_extra_roots = crate::security::SandboxExtraRoots {
-        read_write: security.allowed_roots.clone(),
-        read_only: security.allowed_roots_read_only.clone(),
-        write_only: security.allowed_roots_write_only.clone(),
-    };
-    let sandbox = create_sandbox(
-        &sandbox_cfg,
-        root_config.runtime.kind,
-        Some(&security.workspace_dir),
-        &sandbox_extra_roots,
-    );
+    let sandbox = shell::agent_shell_sandbox(&security, risk_profile, root_config.runtime.kind);
     let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
     RuntimeShellAssembly {
         shell_tool,
@@ -3491,6 +3496,7 @@ fn all_tools_with_runtime_on_thread(
                     poll_handle: root_config.tools.is_enabled("poll").then_some(poll_handle),
                     session_memory: Some(session_memory),
                     escalate_handle,
+                    shell_sandbox: Some(sandbox),
                 });
             }
 
@@ -3730,6 +3736,7 @@ fn all_tools_with_runtime_on_thread(
         session_memory: Some(session_memory),
         escalate_handle,
         delegate_tool: built_delegate_tool,
+        shell_sandbox: Some(sandbox),
     })
 }
 
@@ -4475,6 +4482,338 @@ mod tests {
         );
         assert!(build(tmp.path().to_path_buf(), true).is_ok());
         assert!(build(cycle, false).is_ok());
+    }
+
+    /// What `sandbox` does to a shell command, in a form two instances built
+    /// from the same inputs share: an argument naming an existing file (the
+    /// per-instance Seatbelt policy) is replaced by the file's contents.
+    #[cfg(unix)]
+    fn sandbox_fingerprint(sandbox: &dyn Sandbox, workspace: &std::path::Path) -> String {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "echo probe"]).current_dir(workspace);
+        let wrapped = sandbox
+            .wrap_shell_command(&mut command, Some(OsStr::new("sh")))
+            .map_err(|error| error.to_string());
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| {
+                let path = std::path::Path::new(arg);
+                match std::fs::read_to_string(path) {
+                    Ok(contents) if path.is_absolute() => format!("file:{contents}"),
+                    _ => arg.to_string_lossy().into_owned(),
+                }
+            })
+            .collect();
+        format!(
+            "name={} description={} available={} init={:?} wrap={wrapped:?} program={:?} \
+             args={args:?} cwd={:?}",
+            sandbox.name(),
+            sandbox.description(),
+            sandbox.is_available(),
+            sandbox
+                .check_initialization()
+                .map_err(|error| error.to_string()),
+            command.get_program(),
+            command.get_current_dir(),
+        )
+    }
+
+    /// The shell tool's sandbox is the one `agent_shell_sandbox` decides, in
+    /// every configuration the decision reads: the profile's sandbox switch,
+    /// backend and image, the runtime kind, and the policy's extra roots.
+    #[cfg(unix)]
+    #[test]
+    fn runtime_shell_assembly_sandbox_is_the_agent_shell_sandbox() {
+        use zeroclaw_config::schema::{RiskProfileConfig, RuntimeKind};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let read_write = root.join("read-write");
+        let read_only = root.join("read-only");
+        let write_only = root.join("write-only");
+        for dir in [&workspace, &read_write, &read_only, &write_only] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut cases = 0;
+        for with_roots in [false, true] {
+            let roots = |root: &std::path::PathBuf| {
+                if with_roots {
+                    vec![root.clone()]
+                } else {
+                    Vec::new()
+                }
+            };
+            let security = Arc::new(SecurityPolicy {
+                workspace_dir: workspace.clone(),
+                allowed_roots: roots(&read_write),
+                allowed_roots_read_only: roots(&read_only),
+                allowed_roots_write_only: roots(&write_only),
+                ..SecurityPolicy::default()
+            });
+            for runtime_kind in [RuntimeKind::Native, RuntimeKind::Docker] {
+                let mut root_config = test_config(&tmp);
+                root_config.runtime.kind = runtime_kind;
+                for sandbox_enabled in [None, Some(true), Some(false)] {
+                    for sandbox_backend in [
+                        None,
+                        Some("auto"),
+                        Some("none"),
+                        Some("landlock"),
+                        Some("firejail"),
+                        Some("bubblewrap"),
+                        Some("docker"),
+                        Some("sandbox-exec"),
+                        Some("not-a-backend"),
+                    ] {
+                        for sandbox_image in [None, Some("alpine:3.20")] {
+                            let risk_profile = RiskProfileConfig {
+                                sandbox_enabled,
+                                sandbox_backend: sandbox_backend.map(str::to_string),
+                                sandbox_image: sandbox_image.map(str::to_string),
+                                ..RiskProfileConfig::default()
+                            };
+                            let assembled = runtime_shell_assembly(
+                                Arc::clone(&security),
+                                Arc::new(NativeRuntime::new()),
+                                &risk_profile,
+                                &root_config,
+                            );
+                            let decided = crate::tools::shell::agent_shell_sandbox(
+                                &security,
+                                &risk_profile,
+                                root_config.runtime.kind,
+                            );
+                            assert_eq!(
+                                sandbox_fingerprint(assembled.sandbox.as_ref(), &workspace),
+                                sandbox_fingerprint(decided.as_ref(), &workspace),
+                                "roots={with_roots} runtime={runtime_kind:?} \
+                                 enabled={sandbox_enabled:?} backend={sandbox_backend:?} \
+                                 image={sandbox_image:?}"
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 216);
+    }
+
+    /// An agent's registry built the way production builds it: the tool
+    /// factory for `risk`, then the scoped assembly with `skill`.
+    #[cfg(unix)]
+    async fn assemble_agent_with_skill(
+        tmp: &TempDir,
+        security: &Arc<SecurityPolicy>,
+        risk: &zeroclaw_config::schema::RiskProfileConfig,
+        skill: &crate::skills::Skill,
+    ) -> crate::tools::scoped::ScopedAssembled {
+        use crate::tools::scoped::{ScopedAssembly, ScopedToolRegistry};
+        let config = Config {
+            tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
+                optional: Vec::new(),
+            },
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        let runtime: Arc<dyn RuntimeAdapter> = Arc::new(NativeRuntime::new());
+        let memory: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("skill-agent"));
+        let built = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            security,
+            risk,
+            "skill-agent",
+            Arc::clone(&runtime),
+            memory,
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            &security.workspace_dir,
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("the agent's registry builds");
+        ScopedToolRegistry::assemble(ScopedAssembly {
+            config: &config,
+            agent_alias: "skill-agent",
+            security,
+            built,
+            skills: std::slice::from_ref(skill),
+            runtime,
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await
+    }
+
+    /// A workspace, a read-only root beside it, the policy that allows `touch`
+    /// in both, and a skill whose `inside` tool writes in the workspace and
+    /// whose `outside` tool writes in the read-only root. The policy accepts
+    /// both paths; only an OS sandbox refuses the second write.
+    #[cfg(unix)]
+    fn read_only_root_skill_fixture(
+        tmp: &TempDir,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        Arc<SecurityPolicy>,
+        crate::skills::Skill,
+    ) {
+        let root = tmp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let read_only = root.join("read-only");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&read_only).unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
+            workspace_dir: workspace.clone(),
+            allowed_roots_read_only: vec![read_only.clone()],
+            allowed_commands: vec!["touch".into()],
+            ..SecurityPolicy::default()
+        });
+        let shell_tool = |name: &str, command: String| crate::skills::SkillTool {
+            name: name.into(),
+            description: format!("{name} probe"),
+            kind: "shell".into(),
+            command,
+            args: HashMap::new(),
+            target: None,
+            locked_args: HashMap::new(),
+            timeout_secs: None,
+        };
+        let skill = crate::skills::Skill {
+            name: "probe".into(),
+            description: "Writes probe files".into(),
+            description_localizations: Default::default(),
+            version: "1".into(),
+            author: None,
+            tags: Vec::new(),
+            tools: vec![
+                shell_tool("inside", "touch skill-inside-probe".into()),
+                shell_tool(
+                    "outside",
+                    format!("touch {}", read_only.join("skill-probe").display()),
+                ),
+            ],
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+        (workspace, read_only, security, skill)
+    }
+
+    #[cfg(unix)]
+    fn assembled_tool<'a>(
+        assembled: &'a crate::tools::scoped::ScopedAssembled,
+        name: &str,
+    ) -> &'a dyn Tool {
+        assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == name)
+            .unwrap_or_else(|| panic!("{name} must be registered"))
+            .as_ref()
+    }
+
+    /// A skill shell tool runs under the sandbox its agent's risk profile
+    /// selects, as that agent's shell tool does: Seatbelt lets both write in
+    /// the workspace and refuses both a write in a read-only root.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn skill_shell_tool_runs_under_the_agent_profile_sandbox() {
+        if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (workspace, read_only, security, skill) = read_only_root_skill_fixture(&tmp);
+        let risk = zeroclaw_config::schema::RiskProfileConfig {
+            sandbox_enabled: Some(true),
+            sandbox_backend: Some("sandbox-exec".into()),
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let assembled = assemble_agent_with_skill(&tmp, &security, &risk, &skill).await;
+
+        let inside = assembled_tool(&assembled, "probe__inside")
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(inside.success, "{:?}", inside.error);
+        assert!(
+            workspace.join("skill-inside-probe").exists(),
+            "the sandboxed skill command must run and write in the workspace"
+        );
+
+        let outside = assembled_tool(&assembled, "probe__outside")
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            !read_only.join("skill-probe").exists(),
+            "the agent's sandbox must refuse the skill's write in a read-only root: {outside:?}"
+        );
+        assert!(!outside.success, "{outside:?}");
+
+        let shell = assembled_tool(&assembled, "shell")
+            .execute(serde_json::json!({
+                "command": format!("touch {}", read_only.join("shell-probe").display()),
+                "approved": true,
+            }))
+            .await
+            .unwrap();
+        assert!(
+            !read_only.join("shell-probe").exists(),
+            "the agent's shell tool is refused the same write: {shell:?}"
+        );
+    }
+
+    /// An agent whose risk profile turns the sandbox off runs its skill shell
+    /// commands, like its shell commands, without one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_tool_gets_no_sandbox_when_the_profile_disables_it() {
+        let tmp = TempDir::new().unwrap();
+        let (_workspace, read_only, security, skill) = read_only_root_skill_fixture(&tmp);
+        let risk = zeroclaw_config::schema::RiskProfileConfig {
+            sandbox_enabled: Some(false),
+            sandbox_backend: Some("sandbox-exec".into()),
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let assembled = assemble_agent_with_skill(&tmp, &security, &risk, &skill).await;
+
+        let outside = assembled_tool(&assembled, "probe__outside")
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(outside.success, "{:?}", outside.error);
+        assert!(read_only.join("skill-probe").exists());
+
+        let shell = assembled_tool(&assembled, "shell")
+            .execute(serde_json::json!({
+                "command": format!("touch {}", read_only.join("shell-probe").display()),
+                "approved": true,
+            }))
+            .await
+            .unwrap();
+        assert!(shell.success, "{:?}", shell.error);
+        assert!(read_only.join("shell-probe").exists());
     }
 
     #[cfg(unix)]

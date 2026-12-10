@@ -17487,6 +17487,7 @@ This is an example, not an invocation."#;
             unfiltered_tool_arcs: Vec::new(),
             capability_slots: Vec::new(),
             delegate_tool: None,
+            shell_sandbox: None,
         };
         let skill = crate::skills::Skill {
             name: "ops".into(),
