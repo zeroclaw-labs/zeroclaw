@@ -1330,6 +1330,10 @@ impl OpenAiCompatibleModelProvider {
         if self.reasoning_effort_passthrough {
             return Some(effort.clone());
         }
+        if self.name == "MiniMax" && model.eq_ignore_ascii_case("MiniMax-M4") {
+            return matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+                .then(|| effort.clone());
+        }
         let id = model
             .rsplit('/')
             .next()
@@ -8814,9 +8818,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn minimax_m4_sends_supported_effort_in_chat_requests() {
+        let (mut provider, captured, server) = mock_non_streaming_response(serde_json::json!({
+            "choices": [{"message": {"content": "ok"}}]
+        }))
+        .await;
+        provider.name = "MiniMax".into();
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            provider.reasoning_effort = Some(effort.into());
+            provider
+                .chat_with_system(None, "hello", "MiniMax-M4", None)
+                .await
+                .unwrap();
+            let body = captured.lock().unwrap().pop().unwrap();
+            assert_eq!(body["model"], "MiniMax-M4");
+            assert_eq!(body["reasoning_effort"], effort);
+        }
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M3"), None);
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M40"), None);
+        provider.reasoning_effort = Some("minimal".into());
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        provider.reasoning_effort = None;
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        provider.name = "custom gateway".into();
+        provider.reasoning_effort = Some("high".into());
+        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        server.abort();
+    }
+
     // Opt-in reasoning-effort passthrough: the name filter is fail-closed
     // because some backends reject unknown request params, so only an
-    // explicit per-provider flag forwards effort to non-OpenAI model names.
+    // explicit per-provider flag forwards effort to unknown model names.
     #[test]
     fn reasoning_effort_passthrough_default_keeps_name_filter_for_glm_style_models() {
         let p = OpenAiCompatibleModelProvider::builder("test")
