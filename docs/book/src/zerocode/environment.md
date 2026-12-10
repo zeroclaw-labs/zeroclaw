@@ -90,5 +90,10 @@ useful when you want specific vars available regardless of whether zerocode is
 connected, for example on a headless server where the daemon itself has the
 vars set.
 
+A skill's `shell` and `script` tools and scheduled shell jobs get Layer 1
+only: zerocode's snapshot is never overlaid on them. A variable they need from
+the daemon's environment, such as a proxy setting or a token, must be named in
+`shell_env_passthrough`.
+
 Subagents cannot expand this list beyond what the parent policy allows: adding
 a var not present on the parent's list is rejected as a policy escalation.

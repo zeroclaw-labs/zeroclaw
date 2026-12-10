@@ -71,7 +71,7 @@ For `http_request`, private/local targets remain blocked by default. Use `[http_
 
 ### Environment
 
-The sandbox passes through only the env vars listed in `[risk_profiles.<alias>].shell_env_passthrough`. Inherited secrets do not reach sandboxed tools unless explicitly passed.
+A command from the shell tool, from a skill's `shell` or `script` tool, or from a scheduled shell job starts with an empty environment. ZeroClaw adds back a fixed list of safe variables from its own environment (on Unix: `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `USER`, `SHELL` and `TMPDIR`; Windows has its own list) and the variables named in `[risk_profiles.<alias>].shell_env_passthrough`, plus `ZEROCLAW_SESSION_ID` when the command runs inside a session's turn. This happens whether or not a sandbox backend is active. Inherited secrets, such as provider keys, do not reach these commands unless passed explicitly. The shell tool also overlays the environment a local zerocode client forwards; see [Environment variable pass-through](../zerocode/environment.md).
 
 ### Process limits
 
@@ -112,6 +112,8 @@ The same runtime selection is reported to the model. The system prompt's `## Run
 PowerShell policy accepts a bounded grammar: simple command invocations, plain or quoted arguments, and pipelines. Simple variable reads such as `$PSHOME` and `$PSVersionTable.PSVersion` are limited to a standalone `Write-Output`/`echo` command so they cannot hide filesystem paths from later commands. Expressions and alternate invocation forms, including subexpressions, parentheses, script blocks, type literals/static method calls, call operators, redirection, statement separators, backtick escapes, scoped variables such as `$env:NAME`, PowerShell provider paths, direct script execution, and nested command interpreters, are classified as high risk. PowerShell-only command names are not added to the cross-dialect default allowlist; add the cmdlets you need to `allowed_commands`, or opt into `"*"` with the corresponding approval and high-risk settings. Known mutation cmdlets follow the medium/high-risk approval gates; unknown bare commands and `Verb-Noun` cmdlets are high risk by default.
 
 Cron shell jobs inherit the global runtime boundary at both validation and execution time. Native jobs use the configured native shell, while Docker jobs run through the configured image, mount, network, CPU, memory, and read-only-root settings. A cron row stores the command, not a copied runtime or dialect. After a daemon reload recreates the scheduler and tool registry, existing jobs therefore use the newly loaded `[runtime]` configuration on their next run. Scheduled cron runs are revalidated and are never pre-approved.
+
+A scheduled shell job, declarative `[cron]` jobs included, is spawned the way the shell tool spawns a command. It runs in the owning agent's workspace, not the data directory. Its path arguments are checked against that workspace, following symlinks inside it. It runs under the sandbox the agent's risk profile selects, and it gets the environment described under [Environment](#environment). A skill's `shell` or `script` tool is spawned the same way, under the same sandbox. `sandbox_enabled = false` on the agent's risk profile removes that sandbox for the agent's shell tool, skill tools and scheduled shell jobs together; there is no separate setting for jobs or skills.
 
 Only applies to the native runtime kind. Docker uses its container's shell, and Android (always `/system/bin/sh`) ignores the setting and does not validate it.
 

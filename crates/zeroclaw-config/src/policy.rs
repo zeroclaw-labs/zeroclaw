@@ -5393,11 +5393,12 @@ impl SecurityPolicy {
     /// String-level command path guard: flags a path argument that is absolute
     /// and outside the workspace, uses `..` traversal, a `~user` form, or a
     /// forbidden prefix. Best-effort token parsing, intended as a safety gate
-    /// before command execution. Does NOT resolve symlinks, so it is safe for
-    /// callers whose working directory is NOT the workspace (e.g. cron jobs run
-    /// in `data_dir`). Shell/skill tools, which run IN the workspace, should use
-    /// [`SecurityPolicy::forbidden_workspace_path_argument`], which additionally
-    /// follows in-workspace symlinks to block escapes.
+    /// before command execution. Does NOT resolve symlinks. A command that runs
+    /// IN the workspace must be checked with
+    /// [`SecurityPolicy::forbidden_workspace_path_argument`] (or its `_in`
+    /// variant) instead, which additionally follows in-workspace symlinks to
+    /// block escapes; the shell tool, skill shell tools and scheduled shell
+    /// jobs all run in the workspace and use that check.
     pub fn forbidden_path_argument(&self, command: &str) -> Option<String> {
         #[cfg(target_os = "windows")]
         let dialect = ShellDialect::WindowsCmd;

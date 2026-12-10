@@ -7,7 +7,7 @@ ZeroClaw can run Python skills, but realistic Python work usually needs one of t
 
 The default configuration is intentionally conservative. It blocks many copy-paste Python patterns until you decide which trust boundary you want.
 
-This page covers Python scripts invoked through the built-in shell tool. If a `SKILL.toml` defines its own `[[tools]]` entry with `kind = "shell"` or `kind = "script"`, that skill tool currently executes as a host subprocess under shell policy, not through `runtime.kind = "docker"`. For containerized Python execution today, either have the skill instructions call Python scripts through the built-in shell tool, or make the skill tool command explicitly run the container boundary you want.
+This page covers Python scripts invoked through the built-in shell tool. If a `SKILL.toml` defines its own `[[tools]]` entry with `kind = "shell"` or `kind = "script"`, that skill tool is spawned the way the built-in shell tool spawns a command: through the configured `[runtime]`, in the agent's workspace, under the sandbox the agent's risk profile selects, and with the shell tool's rebuilt environment (see [Sandboxing](../security/sandboxing.md#environment)). A skill tool that writes outside the workspace and temporary directories, or needs network access the sandbox denies, fails the same way a shell tool command would.
 
 ## The Three Layers
 
