@@ -5,18 +5,19 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use wasmtime::component::{Component, ResourceTable};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
+use crate::component_limits::PluginResourceLimiter;
 use crate::config::ResolvedPluginConfig;
 use crate::egress::{AuthorizedEgress, EgressError, EgressHostService, build_tls_client_config};
 use crate::error::PluginError;
 use crate::host::AdmittedComponent;
 use crate::instance::PluginInstanceScope;
 use crate::services::{
-    ConfigLookupError, PluginHostServices, PluginStateError, PluginStateKey, PluginStateValue,
-    SecretLookupError,
+    AgentWakeError, ConfigLookupError, PluginHostServices, PluginStateError, PluginStateKey,
+    PluginStateValue, SecretLookupError,
 };
 use crate::wasi_http::PluginEgressHooks;
 use crate::{PluginCapability, PluginPermission};
@@ -72,7 +73,7 @@ impl InboundQueue {
     }
 }
 
-/// Resolved per-call execution limits applied to a plugin store. The host
+/// Resolved execution and allocation limits applied to a plugin store. The host
 /// builds this from `[plugins.limits]` config and hands it to `new_store`.
 /// There is deliberately no `Default`: limits always come from the config
 /// registry so no code path can construct an unsandboxed store by accident.
@@ -109,6 +110,7 @@ pub(crate) struct PluginStoreSpec {
     inbound: InboundQueue,
     http: bool,
     egress: Option<EgressHostService>,
+    caller_alias: Option<String>,
 }
 
 impl PluginStoreSpec {
@@ -126,7 +128,20 @@ impl PluginStoreSpec {
             inbound: InboundQueue::default(),
             http: false,
             egress: None,
+            caller_alias: None,
         }
+    }
+
+    /// Attach the host-owned alias of the agent whose turn runs this tool.
+    ///
+    /// The alias travels with the store rather than with the guest's arguments,
+    /// so a dispatch cannot claim to be a different agent than the one the host
+    /// admitted the call for. `None` (the default) means the store dispatches
+    /// without a caller identity, as the metadata probes do.
+    #[must_use]
+    pub(crate) fn with_caller_alias(mut self, caller_alias: Option<String>) -> Self {
+        self.caller_alias = caller_alias;
+        self
     }
 
     /// Attach HTTP only when this scope was granted `HttpClient`.
@@ -206,6 +221,13 @@ pub mod bindings {
             exports: { default: async },
         });
     }
+    pub mod observer {
+        wasmtime::component::bindgen!({
+            world: "observer-plugin",
+            path: "wit/v0",
+            exports: { default: async },
+        });
+    }
 }
 
 pub struct PluginState {
@@ -220,9 +242,12 @@ pub struct PluginState {
     /// `None` is deny-by-default, exactly as for `wasi:http`.
     egress: Option<EgressHostService>,
     inbound: InboundQueue,
-    limits: StoreLimits,
+    limits: PluginResourceLimiter,
     fuel_per_call: u64,
     call_timeout: Duration,
+    /// The host-owned alias of the agent whose turn owns this store, if any.
+    /// Forwarded to the wake backend as the dispatch's caller identity.
+    caller_alias: Option<String>,
 }
 
 /// The outbound-HTTP half of a store: wasmtime's per-store context paired with
@@ -294,13 +319,10 @@ impl PluginState {
             http,
             egress: spec.egress,
             inbound: spec.inbound,
-            limits: StoreLimitsBuilder::new()
-                .memory_size(spec.limits.max_memory_bytes)
-                .table_elements(spec.limits.max_table_elements)
-                .instances(spec.limits.max_instances)
-                .build(),
+            limits: PluginResourceLimiter::new(spec.limits),
             fuel_per_call: spec.limits.call_fuel,
             call_timeout: spec.limits.call_timeout,
+            caller_alias: spec.caller_alias,
         }
     }
 
@@ -571,6 +593,89 @@ impl PluginState {
         state.delete(&scope, &key, expected_revision).await
     }
 
+    /// Enqueue one asynchronous wake turn through the runtime's wake backend.
+    ///
+    /// This is the host half of the tool world's `dispatch` import. Every
+    /// check here is on state the guest cannot influence: the frame phase, the
+    /// frame's remaining host-call budget, the store's own admitted grants, and
+    /// the store's host-owned caller alias. Only the target and prompt cross
+    /// from the guest, and both are shape-validated before they do.
+    ///
+    /// The order matters. An exhausted frame or an unauthorized frame reports
+    /// [`AgentWakeError::Unavailable`] before any grant is inspected, matching
+    /// `state_get`, so a store that is not serving a tool call cannot report
+    /// access facts about itself. Validation runs after the grant check so an
+    /// ungranted instance learns nothing about the request grammar.
+    ///
+    /// # Errors
+    ///
+    /// - [`AgentWakeError::Unavailable`] outside a `ToolExecute` tool frame, or
+    ///   when the frame's host-call budget is spent.
+    /// - [`AgentWakeError::AccessDenied`] without the `agent_dispatch` grant.
+    /// - [`AgentWakeError::InvalidRequest`] for a target or prompt the host
+    ///   refuses by shape (see [`Self::valid_wake_target`] and
+    ///   [`Self::valid_wake_prompt`]).
+    /// - Whatever the runtime's backend reports, unchanged. A host path with no
+    ///   wake service wired fails closed with [`AgentWakeError::Unavailable`].
+    pub(crate) async fn wake_agent(
+        &mut self,
+        target_agent: String,
+        prompt: String,
+    ) -> Result<(), AgentWakeError> {
+        if !self.charge_host_call() || !self.instance_services_enabled() {
+            return Err(AgentWakeError::Unavailable);
+        }
+        if !matches!(
+            (self.call_config.phase(), self.scope.id().capability()),
+            (Some(PluginCallPhase::ToolExecute), PluginCapability::Tool)
+        ) {
+            return Err(AgentWakeError::Unavailable);
+        }
+        if !self.scope.grants().allows(PluginPermission::AgentDispatch) {
+            return Err(AgentWakeError::AccessDenied);
+        }
+        if !Self::valid_wake_target(&target_agent) || !Self::valid_wake_prompt(&prompt) {
+            return Err(AgentWakeError::InvalidRequest);
+        }
+        let scope = self.scope.clone();
+        let caller = self.caller_alias.as_deref();
+        self.services
+            .wake()
+            .wake(&scope, caller, &target_agent, &prompt)
+            .await
+    }
+
+    /// Whether `target` is a well-formed agent alias for one wake turn.
+    ///
+    /// The grammar is the one `[plugins.entries].dispatch_agents` validates
+    /// against, minus the `*` wildcard: an exact alias, 1 to 64 bytes of ASCII
+    /// alphanumerics, `_`, and `-`. Padding is rejected rather than trimmed, so
+    /// `" alpha"` and `"alpha "` are refused instead of silently collapsing to a
+    /// different agent than the guest wrote.
+    pub(crate) fn valid_wake_target(target: &str) -> bool {
+        !target.is_empty()
+            && target.trim() == target
+            && target.len() <= 64
+            && target
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    }
+
+    /// Whether `prompt` is a notification the host will deliver.
+    ///
+    /// At most 1024 bytes, not blank, and free of control characters except
+    /// newline and tab. The prompt reaches an agent transcript and possibly a
+    /// terminal, so an escape sequence, carriage return, or NUL is refused
+    /// rather than sanitized: a plugin that wants those bytes is asking for
+    /// something this channel does not do.
+    pub(crate) fn valid_wake_prompt(prompt: &str) -> bool {
+        !prompt.trim().is_empty()
+            && prompt.len() <= 1024
+            && !prompt
+                .bytes()
+                .any(|byte| (byte < 0x20 && !matches!(byte, b'\n' | b'\t')) || byte == 0x7f)
+    }
+
     /// Whether this state was built with outbound HTTP attached.
     pub(crate) fn http_enabled(&self) -> bool {
         self.http.is_some()
@@ -641,6 +746,7 @@ pub(crate) struct OptionalImports {
     pub(crate) http: bool,
     pub(crate) sockets: bool,
     pub(crate) websocket: bool,
+    pub(crate) dispatch: bool,
 }
 
 impl OptionalImports {
@@ -650,6 +756,7 @@ impl OptionalImports {
             http: state.http_enabled(),
             sockets: state.permission_enabled(PluginPermission::SocketClient),
             websocket: state.permission_enabled(PluginPermission::WebSocketClient),
+            dispatch: state.permission_enabled(PluginPermission::AgentDispatch),
         }
     }
 }
@@ -673,6 +780,12 @@ pub(crate) fn ensure_imports_coherent(
         PluginPermission::WebSocketClient,
         "zeroclaw:plugin/websocket",
         imports.websocket,
+    )?;
+    ensure_permission_coherent(
+        store,
+        PluginPermission::AgentDispatch,
+        "zeroclaw:plugin/dispatch",
+        imports.dispatch,
     )
 }
 
@@ -831,8 +944,21 @@ fn load_inner(component: &AdmittedComponent) -> wasmtime::Result<Component> {
 
 #[cfg(not(feature = "plugins-wasm-cranelift"))]
 fn load_inner(component: &AdmittedComponent) -> wasmtime::Result<Component> {
-    // SAFETY: the file is a wasmtime-produced `.cwasm` for this engine; a
-    // mismatched artifact is rejected by deserialize's version check.
+    load_precompiled(component)
+}
+
+#[cfg(any(test, not(feature = "plugins-wasm-cranelift")))]
+fn load_precompiled(component: &AdmittedComponent) -> wasmtime::Result<Component> {
+    if !component.has_trusted_native_builder_provenance() {
+        return Err(wasmtime::Error::msg(
+            "refusing to deserialize precompiled .cwasm artifact without trusted native-builder compiler provenance and verified payload sha256 digest",
+        ));
+    }
+    // SAFETY: `component.has_trusted_native_builder_provenance()` guarantees
+    // the manifest was cryptographically signed by a key explicitly trusted to
+    // attest Wasmtime-precompiled native artifacts (`trusted_native_builder_keys`,
+    // separate from ordinary plugin publishers) and the exact bytes matched the
+    // signed `wasm_sha256` digest.
     unsafe { Component::deserialize(engine(), component.bytes()) }
 }
 
@@ -1011,6 +1137,151 @@ mod tests {
             test_limits(call_fuel),
         )
         .with_granted_http()
+    }
+
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    const RESOURCE_COMPONENT: &str = r#"
+        (component
+          (core module $m
+            (memory 1 4) (memory 1 4)
+            (table 2 8 funcref) (table 2 8 funcref)
+            (func (export "memory-first") (param i32) (result i32)
+              local.get 0 memory.grow 0)
+            (func (export "memory-second") (param i32) (result i32)
+              local.get 0 memory.grow 1)
+            (func (export "table-first") (param i32) (result i32)
+              ref.null func local.get 0 table.grow 0)
+            (func (export "table-second") (param i32) (result i32)
+              ref.null func local.get 0 table.grow 1))
+          (core instance $i (instantiate $m))
+          (func (export "memory-first") (param "delta" u32) (result s32)
+            (canon lift (core func $i "memory-first")))
+          (func (export "memory-second") (param "delta" u32) (result s32)
+            (canon lift (core func $i "memory-second")))
+          (func (export "table-first") (param "delta" u32) (result s32)
+            (canon lift (core func $i "table-first")))
+          (func (export "table-second") (param "delta" u32) (result s32)
+            (canon lift (core func $i "table-second"))))
+    "#;
+
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    fn resource_store() -> Store<PluginState> {
+        let mut spec = spec([], 1_000_000);
+        spec.limits.max_memory_bytes = 3 * 65536;
+        spec.limits.max_table_elements = 6;
+        new_store(spec)
+    }
+
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    #[tokio::test]
+    async fn store_resource_budget_spans_memories() {
+        let component =
+            Component::new(engine(), wat::parse_str(RESOURCE_COMPONENT).unwrap()).unwrap();
+        let linker = wasmtime::component::Linker::new(engine());
+        let mut store = resource_store();
+        let instance = linker
+            .instantiate_async(&mut store, &component)
+            .await
+            .unwrap();
+        for (name, delta, expected) in [
+            ("memory-first", 1, 1),
+            ("memory-second", 1, -1),
+            ("memory-second", 0, 1),
+        ] {
+            set_call_fuel(&mut store, 1_000_000);
+            let func = instance
+                .get_typed_func::<(u32,), (i32,)>(&mut store, name)
+                .unwrap();
+            assert_eq!(
+                func.call_async(&mut store, (delta,)).await.unwrap(),
+                (expected,),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    #[tokio::test]
+    async fn store_resource_budget_spans_tables() {
+        let component =
+            Component::new(engine(), wat::parse_str(RESOURCE_COMPONENT).unwrap()).unwrap();
+        let linker = wasmtime::component::Linker::new(engine());
+        let mut store = resource_store();
+        let instance = linker
+            .instantiate_async(&mut store, &component)
+            .await
+            .unwrap();
+        for (name, delta, expected) in [
+            ("table-first", 2, 2),
+            ("table-second", 1, -1),
+            ("table-second", 0, 2),
+        ] {
+            set_call_fuel(&mut store, 1_000_000);
+            let func = instance
+                .get_typed_func::<(u32,), (i32,)>(&mut store, name)
+                .unwrap();
+            assert_eq!(
+                func.call_async(&mut store, (delta,)).await.unwrap(),
+                (expected,),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    #[tokio::test]
+    async fn store_resource_budget_includes_initial_allocations() {
+        let component =
+            Component::new(engine(), wat::parse_str(RESOURCE_COMPONENT).unwrap()).unwrap();
+        let linker = wasmtime::component::Linker::new(engine());
+        for memory_budget in [true, false] {
+            let mut spec = spec([], 1_000_000);
+            if memory_budget {
+                spec.limits.max_memory_bytes = 65536;
+            } else {
+                spec.limits.max_table_elements = 3;
+            }
+            let mut store = new_store(spec);
+            assert!(
+                linker
+                    .instantiate_async(&mut store, &component)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    #[tokio::test]
+    async fn store_resource_budget_spans_instances_but_not_stores() {
+        let component =
+            Component::new(engine(), wat::parse_str(RESOURCE_COMPONENT).unwrap()).unwrap();
+        let linker = wasmtime::component::Linker::new(engine());
+        for (bytes, elements, instances) in [
+            (3 * 65536, 100, 10),
+            (1024 * 1024, 6, 10),
+            (1024 * 1024, 100, 1),
+        ] {
+            // Each store admits one instance, then reaches exactly one of the
+            // aggregate memory, aggregate table, or configured instance limits.
+            for _ in 0..2 {
+                let mut spec = spec([], 1_000_000);
+                spec.limits.max_memory_bytes = bytes;
+                spec.limits.max_table_elements = elements;
+                spec.limits.max_instances = instances;
+                let mut store = new_store(spec);
+                linker
+                    .instantiate_async(&mut store, &component)
+                    .await
+                    .unwrap();
+                assert!(
+                    linker
+                        .instantiate_async(&mut store, &component)
+                        .await
+                        .is_err()
+                );
+            }
+        }
     }
 
     fn secret_manifest(capability: PluginCapability) -> PluginManifest {
@@ -1819,6 +2090,7 @@ mod tests {
                     http: false,
                     sockets: true,
                     websocket: false,
+                    dispatch: false,
                 }
             )
             .is_err(),
@@ -1827,6 +2099,285 @@ mod tests {
         assert!(
             plain.data().egress_service().is_none(),
             "a store built without an egress authority has no reach"
+        );
+    }
+
+    #[test]
+    fn dispatch_import_follows_the_admitted_grant() {
+        let granted = new_store(spec([PluginPermission::AgentDispatch], 0));
+        let imports = OptionalImports::for_store(granted.data());
+        assert!(
+            imports.dispatch,
+            "an agent_dispatch grant must link the dispatch import"
+        );
+        assert!(ensure_imports_coherent(&granted, imports).is_ok());
+
+        let plain = new_store(spec([], 0));
+        assert!(
+            !OptionalImports::for_store(plain.data()).dispatch,
+            "no grant must leave the dispatch import unlinked"
+        );
+        assert!(
+            !OptionalImports::for_store(plain.data()).sockets,
+            "a dispatch grant must not widen any other optional import"
+        );
+    }
+
+    #[test]
+    fn dispatch_coherence_rejects_a_store_linker_mismatch() {
+        let granted = new_store(spec([PluginPermission::AgentDispatch], 0));
+        assert!(
+            ensure_imports_coherent(
+                &granted,
+                OptionalImports {
+                    dispatch: false,
+                    ..OptionalImports::for_store(granted.data())
+                }
+            )
+            .is_err(),
+            "a granted store must not be paired with a linker missing dispatch"
+        );
+
+        let plain = new_store(spec([], 0));
+        let error = ensure_imports_coherent(
+            &plain,
+            OptionalImports {
+                dispatch: true,
+                ..OptionalImports::for_store(plain.data())
+            },
+        )
+        .expect_err("an ungranted store must never be linked with dispatch");
+        assert!(
+            error.to_string().contains("zeroclaw:plugin/dispatch"),
+            "the refusal must name the import: {error}"
+        );
+    }
+
+    /// Durable identity for the wake tests: a tool instance granted
+    /// `agent_dispatch`, and a recording backend behind the store's services.
+    fn wake_state(
+        binding: &str,
+        grants: impl IntoIterator<Item = PluginPermission>,
+        caller_alias: Option<&str>,
+    ) -> (PluginState, crate::services::RecordingWake) {
+        let (wake, recorder) = crate::services::RecordingWake::service();
+        let services = crate::services::test_host_services_with_wake(wake);
+        let spec = PluginStoreSpec::new(scope(binding, grants), services, test_limits(1_000))
+            .with_caller_alias(caller_alias.map(ToOwned::to_owned));
+        (PluginState::new(spec), recorder)
+    }
+
+    #[tokio::test]
+    async fn wake_agent_is_unavailable_outside_a_tool_execute_frame() {
+        for phase in [PluginCallPhase::Standard, PluginCallPhase::ChannelService] {
+            let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+            state.start_call(phase);
+            assert_eq!(
+                state
+                    .wake_agent("alpha".to_string(), "go".to_string())
+                    .await,
+                Err(AgentWakeError::Unavailable),
+                "a {phase:?} frame must not dispatch a wake"
+            );
+            state.finish_call();
+            assert!(
+                recorder.recorded().is_empty(),
+                "an unavailable frame must not reach the backend"
+            );
+        }
+
+        // No frame at all: the store is inactive.
+        let (mut inactive, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+        assert_eq!(
+            inactive
+                .wake_agent("alpha".to_string(), "go".to_string())
+                .await,
+            Err(AgentWakeError::Unavailable),
+            "an inactive store must not dispatch a wake"
+        );
+        assert!(recorder.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wake_agent_is_unavailable_once_the_host_call_budget_is_spent() {
+        let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+        state.start_call(PluginCallPhase::ToolExecute);
+        state.host_calls_remaining = 0;
+
+        assert_eq!(
+            state
+                .wake_agent("alpha".to_string(), "go".to_string())
+                .await,
+            Err(AgentWakeError::Unavailable),
+            "an exhausted frame budget must be unavailable, not a validation error"
+        );
+        assert!(recorder.recorded().is_empty());
+        state.finish_call();
+    }
+
+    #[tokio::test]
+    async fn wake_agent_spends_the_last_host_call_then_is_unavailable() {
+        let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+        state.start_call(PluginCallPhase::ToolExecute);
+        state.host_calls_remaining = 1;
+
+        assert_eq!(
+            state
+                .wake_agent("alpha".to_string(), "first".to_string())
+                .await,
+            Ok(()),
+            "the frame's last host call may still dispatch"
+        );
+        assert_eq!(
+            state
+                .wake_agent("alpha".to_string(), "second".to_string())
+                .await,
+            Err(AgentWakeError::Unavailable),
+            "the call after the last one must be refused"
+        );
+        assert_eq!(
+            recorder.recorded().len(),
+            1,
+            "only the budgeted call reaches the backend"
+        );
+        state.finish_call();
+    }
+
+    #[tokio::test]
+    async fn wake_agent_denies_a_tool_frame_without_the_grant() {
+        let (mut state, recorder) = wake_state("main", [], None);
+        state.start_call(PluginCallPhase::ToolExecute);
+
+        assert_eq!(
+            state
+                .wake_agent("alpha".to_string(), "go".to_string())
+                .await,
+            Err(AgentWakeError::AccessDenied),
+            "an ungranted tool frame must be refused, not served"
+        );
+        assert!(recorder.recorded().is_empty());
+        state.finish_call();
+    }
+
+    #[tokio::test]
+    async fn wake_agent_rejects_invalid_targets() {
+        for target in [
+            "".to_string(),
+            " alpha".to_string(),
+            "alpha ".to_string(),
+            "a".repeat(65),
+            "alpha.beta".to_string(),
+            "alpha/beta".to_string(),
+            "alpha\nbeta".to_string(),
+            "alphä".to_string(),
+        ] {
+            let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+            state.start_call(PluginCallPhase::ToolExecute);
+            assert_eq!(
+                state.wake_agent(target.clone(), "go".to_string()).await,
+                Err(AgentWakeError::InvalidRequest),
+                "{target:?} must be rejected before reaching the backend"
+            );
+            state.finish_call();
+            assert!(recorder.recorded().is_empty());
+        }
+
+        // The accepted shape, at the length ceiling.
+        let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+        state.start_call(PluginCallPhase::ToolExecute);
+        let target = "a".repeat(64);
+        assert_eq!(
+            state.wake_agent(target, "go".to_string()).await,
+            Ok(()),
+            "a 64-byte alphanumeric target is the longest accepted alias"
+        );
+        state.finish_call();
+        assert_eq!(recorder.recorded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wake_agent_rejects_invalid_prompts() {
+        for prompt in [
+            String::new(),
+            "   ".to_string(),
+            "\n\t ".to_string(),
+            "p".repeat(1025),
+            // 513 two-byte characters: under 1024 characters, over 1024 bytes.
+            "é".repeat(513),
+            "bell\u{7}".to_string(),
+            "cr\r".to_string(),
+            "escape\u{1b}[2J".to_string(),
+            "delete\u{7f}".to_string(),
+        ] {
+            let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+            state.start_call(PluginCallPhase::ToolExecute);
+            assert_eq!(
+                state.wake_agent("alpha".to_string(), prompt.clone()).await,
+                Err(AgentWakeError::InvalidRequest),
+                "{prompt:?} must be rejected before reaching the backend"
+            );
+            state.finish_call();
+            assert!(recorder.recorded().is_empty());
+        }
+
+        // Newlines and tabs are the two permitted control characters, and 1024
+        // bytes is the ceiling.
+        let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+        state.start_call(PluginCallPhase::ToolExecute);
+        let mut prompt = String::from("line one\nline two\t");
+        prompt.push_str(&"p".repeat(1024 - prompt.len()));
+        assert_eq!(prompt.len(), 1024);
+        assert_eq!(
+            state.wake_agent("alpha".to_string(), prompt.clone()).await,
+            Ok(())
+        );
+        state.finish_call();
+        assert_eq!(
+            recorder.recorded(),
+            vec![crate::services::RecordedWake {
+                caller_alias: None,
+                target_agent: "alpha".to_string(),
+                prompt,
+            }]
+        );
+
+        // The ceiling counts UTF-8 bytes: 512 two-byte characters fit exactly.
+        let (mut state, recorder) = wake_state("main", [PluginPermission::AgentDispatch], None);
+        state.start_call(PluginCallPhase::ToolExecute);
+        let multibyte = "é".repeat(512);
+        assert_eq!(multibyte.len(), 1024);
+        assert_eq!(
+            state.wake_agent("alpha".to_string(), multibyte).await,
+            Ok(())
+        );
+        state.finish_call();
+        assert_eq!(recorder.recorded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wake_agent_forwards_the_host_owned_caller_alias() {
+        let (mut state, recorder) = wake_state(
+            "redaction-primary",
+            [PluginPermission::AgentDispatch],
+            Some("redaction-primary"),
+        );
+        state.start_call(PluginCallPhase::ToolExecute);
+
+        assert_eq!(
+            state
+                .wake_agent("alpha-1_b".to_string(), "review the diff".to_string())
+                .await,
+            Ok(())
+        );
+        state.finish_call();
+        assert_eq!(
+            recorder.recorded(),
+            vec![crate::services::RecordedWake {
+                caller_alias: Some("redaction-primary".to_string()),
+                target_agent: "alpha-1_b".to_string(),
+                prompt: "review the diff".to_string(),
+            }],
+            "the store must forward its own alias, never a guest-supplied one"
         );
     }
 
@@ -2040,5 +2591,76 @@ mod tests {
             rendered.contains(WIT_DRIFT_HINT),
             "must append the wit/v0 drift hint: {rendered}"
         );
+    }
+
+    #[test]
+    fn load_component_requires_native_builder_provenance_distinct_from_publisher() {
+        use crate::host::PluginHost;
+        use crate::signature::{self, SignatureMode};
+        use tempfile::tempdir;
+
+        // 1. Unsigned bytes are refused before `Component::deserialize`.
+        let unsigned = AdmittedComponent::test_component(b"unverified-cwasm-bytes");
+        let err = load_precompiled(&unsigned).expect_err("unsigned .cwasm must be refused");
+        assert!(
+            format!("{err:#}").contains("native-builder compiler provenance"),
+            "unexpected error: {err:#}"
+        );
+
+        // Sign an engine-produced component when a compiler is available.
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("native-pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        #[cfg(feature = "plugins-wasm-cranelift")]
+        let payload = engine()
+            .precompile_component(&wat::parse_str("(component)").unwrap())
+            .unwrap();
+        #[cfg(not(feature = "plugins-wasm-cranelift"))]
+        let payload = b"admission-only fixture".to_vec();
+        std::fs::write(pkg.join("plugin.cwasm"), &payload).unwrap();
+        let digest = signature::sha256_hex(&payload);
+        let (priv_key, pub_key) = signature::generate_signing_key().unwrap();
+        let unsigned_manifest = format!(
+            "name = \"native-pkg\"\nversion = \"0.1.0\"\nwasm_path = \"plugin.cwasm\"\nwasm_sha256 = \"{digest}\"\ncapabilities = [\"tool\"]\n"
+        );
+        let sig = signature::sign_manifest(&unsigned_manifest, &priv_key).unwrap();
+        let signed_manifest =
+            format!("{unsigned_manifest}signature = \"{sig}\"\npublisher_key = \"{pub_key}\"\n");
+        std::fs::write(pkg.join("manifest.toml"), &signed_manifest).unwrap();
+
+        // 2. Trusted plugin publisher alone does NOT grant native compiler provenance.
+        let publisher_only_host = PluginHost::from_plugins_dir_with_security(
+            dir.path(),
+            SignatureMode::Strict,
+            vec![pub_key.clone()],
+        )
+        .unwrap();
+        let admitted_pub = publisher_only_host
+            .admitted_component("native-pkg")
+            .expect("package discovered under strict publisher mode");
+        assert!(!admitted_pub.has_trusted_native_builder_provenance());
+        let err = load_precompiled(admitted_pub)
+            .expect_err("publisher trust alone must not authorize native deserialization");
+        assert!(
+            format!("{err:#}").contains("native-builder compiler provenance"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. Explicit builder trust and the signed digest grant admission; when a
+        // real compiler is available, exercise `Component::deserialize` on valid
+        // engine-precompiled bytes and confirm it loads cleanly.
+        let builder_host = PluginHost::from_plugins_dir_with_native_builders(
+            dir.path(),
+            SignatureMode::Strict,
+            vec![pub_key.clone()],
+            vec![pub_key],
+        )
+        .unwrap();
+        let admitted_builder = builder_host
+            .admitted_component("native-pkg")
+            .expect("package discovered under native builder host");
+        assert!(admitted_builder.has_trusted_native_builder_provenance());
+        #[cfg(feature = "plugins-wasm-cranelift")]
+        load_precompiled(admitted_builder).expect("trusted compiled component should load");
     }
 }

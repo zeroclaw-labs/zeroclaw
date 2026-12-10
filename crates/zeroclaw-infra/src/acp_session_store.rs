@@ -13,6 +13,18 @@ use zeroclaw_log::{Action, EventOutcome};
 
 const MAX_PERSISTED_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
+/// A session already owns the requested ACP session ID.
+#[derive(Debug)]
+pub struct AcpSessionIdConflict;
+
+impl std::fmt::Display for AcpSessionIdConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ACP session ID already exists")
+    }
+}
+
+impl std::error::Error for AcpSessionIdConflict {}
+
 /// Internal discriminator for `acp_tool_calls.event_kind`. The 'in' row
 /// records the call args; the 'out' row records the result. Two append-only
 /// rows per call, correlated by the provider-issued `tool_call_id`.
@@ -61,6 +73,51 @@ fn open_calls_after(events: impl IntoIterator<Item = ToolEventKind>) -> usize {
 /// Keep in sync with the runtime constant.
 const HISTORY_TRIM_BREADCRUMB_CANONICAL: &str = "[earlier turns omitted to fit the context window]";
 const SYNTHETIC_INTERRUPTION_ROLE: &str = "__zeroclaw_turn_stream_interrupted__";
+
+/// One visible transcript row as persisted, with the `acp_tool_calls` rows
+/// that hang off it. `replace_messages_inner` reads the old and the new
+/// transcript in this shape to carry `created_at` over to the rows a
+/// replacement keeps; it is not a transcript reader (`load_messages` is).
+#[derive(Debug, Clone)]
+struct StoredEntry {
+    message_id: i64,
+    role: String,
+    content: String,
+    created_at: String,
+    children: Vec<StoredChild>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredChild {
+    id: i64,
+    tool_call_id: String,
+    tool_name: String,
+    event_kind: String,
+    created_at: String,
+}
+
+impl StoredEntry {
+    /// The tool-call rows of both entries are the same events, in order:
+    /// kind and call id, plus the tool name of an `in` row. Payloads are left
+    /// out on purpose: `append_turn` bounds a tool output and a replacement
+    /// does not, so the same result is stored with different payloads.
+    fn same_children(&self, other: &Self) -> bool {
+        self.children.len() == other.children.len()
+            && self.children.iter().zip(&other.children).all(|(a, b)| {
+                a.event_kind == b.event_kind
+                    && a.tool_call_id == b.tool_call_id
+                    && (a.event_kind != ToolEventKind::In.as_str() || a.tool_name == b.tool_name)
+            })
+    }
+
+    /// Whether both rows are the same persisted message: role, text and the
+    /// events hanging off it. `reasoning_content` is not part of the identity
+    /// (it is a by-product of the model call, and the replacement rewrites it
+    /// either way).
+    fn same_entry(&self, other: &Self) -> bool {
+        self.role == other.role && self.content == other.content && self.same_children(other)
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RetainedContextRecord {
@@ -188,6 +245,93 @@ const ACP_SESSION_CURSOR_VERSION: u8 = 1;
 const ACP_SESSION_MAX_PAGE_SIZE: usize = 1_000;
 
 impl AcpSessionStore {
+    /// Copy legacy gateway sessions at cutover, after legacy writers have stopped.
+    /// Record each processed key with its destination row and transcript in
+    /// one transaction. Existing ACP rows take precedence, including killed
+    /// sessions. Deleting a destination row does not make the key eligible
+    /// for import again.
+    pub fn import_legacy_gateway_sessions(
+        &self,
+        legacy: &dyn crate::session_backend::SessionBackend,
+        resolve_agent: impl Fn(Option<&str>) -> (String, std::path::PathBuf),
+    ) -> Result<usize> {
+        let mut imported = 0;
+        for metadata in legacy.list_sessions_with_metadata() {
+            let Some(id) = metadata.key.strip_prefix("gw_").filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let marked = tx.execute(
+                "INSERT INTO acp_legacy_gateway_imports (legacy_key)
+                 VALUES (?1) ON CONFLICT(legacy_key) DO NOTHING",
+                params![metadata.key],
+            )?;
+            if marked == 0 {
+                continue;
+            }
+            let (alias, workspace) = resolve_agent(metadata.agent_alias.as_deref());
+            let changed = tx.execute(
+                "INSERT INTO acp_sessions
+                    (session_uuid, agent_alias, workspace_dir, name, interaction_surface,
+                     created_at, last_activity, principal_id)
+                 VALUES (?1, ?2, ?3, ?4, 'webchat', ?5, ?6, ?7)
+                 ON CONFLICT(session_uuid) DO NOTHING",
+                params![
+                    id,
+                    alias,
+                    workspace.to_string_lossy(),
+                    metadata.name,
+                    metadata.created_at.to_rfc3339(),
+                    metadata.last_activity.to_rfc3339(),
+                    metadata.principal_id,
+                ],
+            )?;
+            if changed == 0 {
+                tx.commit()?;
+                continue;
+            }
+            let session_row = tx.last_insert_rowid();
+            let messages = legacy.try_load(&metadata.key)?;
+            let timestamped = legacy.load_with_timestamps(&metadata.key);
+            anyhow::ensure!(
+                messages.len() == timestamped.len()
+                    && messages.iter().zip(&timestamped).all(|(message, row)| {
+                        message.role == row.message.role && message.content == row.message.content
+                    }),
+                "Legacy transcript changed or could not be read for session {id}"
+            );
+            // Legacy WebChat restores an unrecorded flag as false. ACP reserves NULL
+            // for old ACP rows whose provenance must be inferred from message text.
+            let breadcrumb = legacy
+                .get_session_trim_breadcrumb(&metadata.key)?
+                .unwrap_or(false);
+            for row in timestamped {
+                let timestamp = row
+                    .created_at
+                    .unwrap_or(metadata.last_activity)
+                    .to_rfc3339();
+                tx.execute(
+                    "INSERT INTO acp_messages (session_id, role, content, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        session_row,
+                        row.message.role,
+                        row.message.content,
+                        timestamp
+                    ],
+                )?;
+            }
+            tx.execute(
+                "UPDATE acp_sessions SET trim_breadcrumb = ?1 WHERE id = ?2",
+                params![breadcrumb, session_row],
+            )?;
+            tx.commit()?;
+            imported += 1;
+        }
+        Ok(imported)
+    }
+
     pub fn new(workspace_dir: &Path) -> Result<Self> {
         let sessions_dir = workspace_dir.join("sessions");
         std::fs::create_dir_all(&sessions_dir).context("Failed to create sessions directory")?;
@@ -213,6 +357,7 @@ impl AcpSessionStore {
                  session_uuid  TEXT NOT NULL UNIQUE,
                  agent_alias   TEXT NOT NULL,
                  workspace_dir TEXT NOT NULL,
+                 name          TEXT,
                  interaction_surface TEXT,
                  token_count   INTEGER NOT NULL DEFAULT 0,
                  killed_at     TEXT,
@@ -223,6 +368,10 @@ impl AcpSessionStore {
              );
              CREATE INDEX IF NOT EXISTS idx_acp_sessions_uuid  ON acp_sessions(session_uuid);
              CREATE INDEX IF NOT EXISTS idx_acp_sessions_alias ON acp_sessions(agent_alias);
+
+             CREATE TABLE IF NOT EXISTS acp_legacy_gateway_imports (
+                 legacy_key TEXT PRIMARY KEY NOT NULL
+             );
 
              CREATE TABLE IF NOT EXISTS acp_messages (
                  id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -280,6 +429,7 @@ impl AcpSessionStore {
 
         Self::ensure_interaction_surface_column(&conn)
             .context("Failed to migrate ACP session interaction surface")?;
+        Self::ensure_name_column(&conn).context("Failed to migrate ACP session name")?;
 
         Self::ensure_projected_message_count_columns(&conn)
             .context("Failed to migrate ACP session projected message count")?;
@@ -407,6 +557,29 @@ impl AcpSessionStore {
                 Ok(())
             }
             Err(e) => Err(e).context("Failed to add ACP session plan column"),
+        }
+    }
+
+    fn ensure_name_column(conn: &Connection) -> Result<()> {
+        if conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('acp_sessions') WHERE name = 'name'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        {
+            return Ok(());
+        }
+        match conn.execute("ALTER TABLE acp_sessions ADD COLUMN name TEXT", []) {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref message)))
+                if message == "duplicate column name: name" =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -672,7 +845,8 @@ impl AcpSessionStore {
     }
 
     /// Record a session with an optional host-validated interaction surface,
-    /// stamped with its owning principal (RFC 7141).
+    /// stamped with its owning principal (RFC 7141). A duplicate ID returns
+    /// [`AcpSessionIdConflict`].
     pub fn create_session_with_interaction_surface(
         &self,
         session_uuid: &str,
@@ -683,10 +857,11 @@ impl AcpSessionStore {
     ) -> Result<i64> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock();
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO acp_sessions
                (session_uuid, agent_alias, workspace_dir, interaction_surface, token_count, created_at, last_activity, trim_breadcrumb, principal_id)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, 0, ?6)",
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, 0, ?6)
+             ON CONFLICT(session_uuid) DO NOTHING",
             params![
                 session_uuid,
                 agent_alias,
@@ -697,6 +872,7 @@ impl AcpSessionStore {
             ],
         )
         .context("Failed to create ACP session")?;
+        anyhow::ensure!(inserted != 0, AcpSessionIdConflict);
         Ok(conn.last_insert_rowid())
     }
 
@@ -722,6 +898,27 @@ impl AcpSessionStore {
             )
             .optional()?
             .flatten())
+    }
+
+    /// Rename a live session under the same exact-owner check as deletion.
+    pub fn rename_session_authorized<G>(
+        &self,
+        session_uuid: &str,
+        name: &str,
+        expected_owner: Option<&str>,
+        authorize: impl FnOnce(Option<&str>) -> Result<G>,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner = Self::effect_owner(&tx, session_uuid)?;
+        let _authority = authorize(owner.as_deref())?;
+        let rows = tx.execute(
+            "UPDATE acp_sessions SET name = ?1
+             WHERE session_uuid = ?2 AND principal_id IS ?3 AND killed_at IS NULL",
+            params![name, session_uuid, expected_owner],
+        )?;
+        tx.commit()?;
+        Ok(rows > 0)
     }
 
     /// Exact-owner deletion with a caller-owned guard at the write boundary.
@@ -763,7 +960,6 @@ impl AcpSessionStore {
     /// (RFC 7141 F2) without hydrating its full message history. Returns
     /// `Ok(None)` when the session does not exist, `Ok(Some(None))` for a
     /// NULL-owner (unscoped/legacy) row, and `Ok(Some(Some(id)))` when owned.
-    #[allow(clippy::option_option)]
     pub fn session_principal(&self, session_uuid: &str) -> Result<Option<Option<String>>> {
         let conn = self.conn.lock();
         let row = conn.query_row(
@@ -1216,7 +1412,37 @@ impl AcpSessionStore {
     /// for runtime restore paths.
     pub fn load_session_for_restore(&self, session_uuid: &str) -> Result<AcpSessionRestore> {
         let conn = self.conn.lock();
+        Self::load_restorable_session(&conn, session_uuid)
+    }
 
+    /// `None` means the row belongs to another principal. A missing row is
+    /// reported separately so callers can safely decide whether to create it.
+    pub fn load_session_for_restore_owned(
+        &self,
+        session_uuid: &str,
+        expected_owner: Option<&str>,
+    ) -> Result<Option<AcpSessionRestore>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner = tx
+            .query_row(
+                "SELECT principal_id FROM acp_sessions WHERE session_uuid = ?1",
+                params![session_uuid],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        let result = match owner {
+            None => Some(AcpSessionRestore::Missing),
+            Some(owner) if owner.as_deref() == expected_owner => {
+                Some(Self::load_restorable_session(&tx, session_uuid)?)
+            }
+            Some(_) => None,
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn load_restorable_session(conn: &Connection, session_uuid: &str) -> Result<AcpSessionRestore> {
         let row = conn.query_row(
             "SELECT id, agent_alias, workspace_dir, interaction_surface, token_count, created_at, last_activity, killed_at, trim_breadcrumb, principal_id
              FROM acp_sessions WHERE session_uuid = ?1",
@@ -1260,13 +1486,13 @@ impl AcpSessionStore {
 
         let created_at = parse_ts(&created_at_s, "created_at", session_uuid);
         let last_activity = parse_ts(&last_activity_s, "last_activity", session_uuid);
-        let messages = Self::load_messages(&conn, session_id)?;
-        let retained_context = Self::load_retained_context(&conn, session_id)?;
+        let messages = Self::load_messages(conn, session_id)?;
+        let retained_context = Self::load_retained_context(conn, session_id)?;
         let trim_breadcrumb = match trim_breadcrumb_raw {
             Some(v) => v != 0,
             None => {
                 let inferred = Self::infer_legacy_trim_breadcrumb(&messages);
-                Self::record_inferred_trim_breadcrumb(&conn, session_uuid, inferred)?;
+                Self::record_inferred_trim_breadcrumb(conn, session_uuid, inferred)?;
                 inferred
             }
         };
@@ -1293,6 +1519,21 @@ impl AcpSessionStore {
     /// Stale projected counts are rescored from the rows first, so the listing
     /// never reports a cache another writer left behind.
     pub fn list_sessions(&self) -> Result<Vec<AcpSessionSummary>> {
+        self.list_live_sessions(None)
+            .map(|rows| rows.into_iter().map(|(summary, _)| summary).collect())
+    }
+
+    pub fn list_sessions_owned(
+        &self,
+        owner: Option<&str>,
+    ) -> Result<Vec<(AcpSessionSummary, Option<String>)>> {
+        self.list_live_sessions(Some(owner))
+    }
+
+    fn list_live_sessions(
+        &self,
+        owner_filter: Option<Option<&str>>,
+    ) -> Result<Vec<(AcpSessionSummary, Option<String>)>> {
         let mut conn = self.conn.lock();
         Self::refresh_stale_projected_counts(&mut conn, ProjectedCountScope::Live)?;
         let mut stmt = conn
@@ -1304,26 +1545,31 @@ impl AcpSessionStore {
                         s.created_at,
                         s.last_activity,
                         s.projected_message_count AS message_count,
-                        s.principal_id
+                        s.principal_id,
+                        s.name
                  FROM acp_sessions s
-                 WHERE s.killed_at IS NULL
-                 ORDER BY s.last_activity DESC",
+                 WHERE s.killed_at IS NULL AND (NOT ?1 OR s.principal_id IS ?2)
+                 ORDER BY s.last_activity DESC, s.session_uuid",
             )
             .context("Failed to prepare ACP session list query")?;
 
         let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                ))
-            })
+            .query_map(
+                params![owner_filter.is_some(), owner_filter.flatten()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                    ))
+                },
+            )
             .context("Failed to query ACP sessions")?;
 
         let mut out = Vec::new();
@@ -1337,17 +1583,21 @@ impl AcpSessionStore {
                 activity_s,
                 msg_count,
                 principal_id,
+                name,
             ) = row.context("Failed to read ACP session row")?;
-            out.push(AcpSessionSummary {
-                created_at: parse_ts(&created_s, "created_at", &session_uuid),
-                last_activity: parse_ts(&activity_s, "last_activity", &session_uuid),
-                session_uuid,
-                principal_id,
-                agent_alias,
-                workspace_dir,
-                token_count: token_count.max(0) as u64,
-                message_count: msg_count.max(0) as usize,
-            });
+            out.push((
+                AcpSessionSummary {
+                    created_at: parse_ts(&created_s, "created_at", &session_uuid),
+                    last_activity: parse_ts(&activity_s, "last_activity", &session_uuid),
+                    session_uuid,
+                    principal_id,
+                    agent_alias,
+                    workspace_dir,
+                    token_count: token_count.max(0) as u64,
+                    message_count: msg_count.max(0) as usize,
+                },
+                name,
+            ));
         }
         Ok(out)
     }
@@ -1982,6 +2232,13 @@ impl AcpSessionStore {
     /// Replace a session's visible transcript while keeping message identity
     /// local to the transcript. Native retained provider context uses a
     /// separate projection and never calls this method for a trim.
+    ///
+    /// Row ids are renumbered, but a row the new transcript carries forward
+    /// (see `align_retained_entries`) keeps the `created_at` it was first
+    /// persisted with, tool-call rows included; only new rows get the time of
+    /// the replacement. A row whose text was rewritten counts as new, and so
+    /// do the rows after it, and identical rows that cannot be told apart take
+    /// the earliest candidate's time.
     pub fn replace_messages(
         &self,
         session_uuid: &str,
@@ -1999,6 +2256,166 @@ impl AcpSessionStore {
         self.replace_messages_inner(session_uuid, messages, Some(breadcrumb_present))
     }
 
+    /// Read a session's visible rows as [`StoredEntry`] values, in transcript
+    /// order, with the `acp_tool_calls` rows hanging off each. Rows
+    /// `insert_messages` never writes (`system` and the interruption marker)
+    /// are left out, so the old and the new transcript are read in the same
+    /// shape. Tool-call payloads are not read: they play no part in
+    /// [`StoredEntry::same_entry`], and tool outputs are the large part.
+    fn load_stored_entries(conn: &Connection, session_id: i64) -> Result<Vec<StoredEntry>> {
+        let mut entries: Vec<StoredEntry> = Vec::new();
+        let mut index_of: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+        let mut msg_stmt = conn
+            .prepare(
+                "SELECT id, role, content, created_at FROM acp_messages
+                  WHERE session_id = ?1 AND role != 'system' AND role != ?2
+                  ORDER BY id ASC",
+            )
+            .context("Failed to prepare stored message query")?;
+        let msg_rows = msg_stmt
+            .query_map(params![session_id, SYNTHETIC_INTERRUPTION_ROLE], |row| {
+                Ok(StoredEntry {
+                    message_id: row.get(0)?,
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                    created_at: row.get(3)?,
+                    children: Vec::new(),
+                })
+            })
+            .context("Failed to read stored message rows")?;
+        for row in msg_rows {
+            let entry = row.context("Failed to read stored message row")?;
+            index_of.insert(entry.message_id, entries.len());
+            entries.push(entry);
+        }
+        let mut child_stmt = conn
+            .prepare(
+                "SELECT tc.message_id, tc.id, tc.tool_call_id, tc.tool_name, tc.event_kind,
+                        tc.created_at
+                   FROM acp_tool_calls tc JOIN acp_messages m ON m.id = tc.message_id
+                  WHERE m.session_id = ?1
+                  ORDER BY tc.id ASC",
+            )
+            .context("Failed to prepare stored tool-call query")?;
+        let child_rows = child_stmt
+            .query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    StoredChild {
+                        id: row.get(1)?,
+                        tool_call_id: row.get(2)?,
+                        tool_name: row.get(3)?,
+                        event_kind: row.get(4)?,
+                        created_at: row.get(5)?,
+                    },
+                ))
+            })
+            .context("Failed to read stored tool-call rows")?;
+        for row in child_rows {
+            let (message_id, child) = row.context("Failed to read stored tool-call row")?;
+            if let Some(&index) = index_of.get(&message_id) {
+                entries[index].children.push(child);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// For each entry of the `new` transcript, the index of the `old` entry
+    /// it carries forward (and so its `created_at`), or `None` for an entry
+    /// that is new. The breadcrumb is identified by the stored and the
+    /// incoming provenance flags, never by text, and the body is aligned by
+    /// the longest run of the old body that is a prefix of the new body (an
+    /// append, a trim from the front, and a trim followed by new turns all
+    /// have that shape). On a tie the earliest run wins, so a repeated
+    /// message after a trim may take the time of an earlier twin. Only one
+    /// run is carried forward: a row whose text changed ends it, and the
+    /// rows after it are treated as new even when they are untouched.
+    fn align_retained_entries(
+        old: &[StoredEntry],
+        new: &[StoredEntry],
+        old_has_breadcrumb: bool,
+        new_has_breadcrumb: bool,
+    ) -> Vec<Option<usize>> {
+        let mut sources: Vec<Option<usize>> = vec![None; new.len()];
+        let old_skip = usize::from(old_has_breadcrumb && !old.is_empty());
+        let new_skip = usize::from(new_has_breadcrumb && !new.is_empty());
+        if old_skip == 1 && new_skip == 1 {
+            sources[0] = Some(0);
+        }
+        let old_body = &old[old_skip..];
+        let new_body = &new[new_skip..];
+        if old_body.is_empty() || new_body.is_empty() {
+            return sources;
+        }
+        // Knuth-Morris-Pratt over entries: `failure[i]` is the length of the
+        // longest proper prefix of `new_body[..=i]` that is also its suffix.
+        let mut failure = vec![0usize; new_body.len()];
+        let mut matched = 0usize;
+        for i in 1..new_body.len() {
+            while matched > 0 && !new_body[i].same_entry(&new_body[matched]) {
+                matched = failure[matched - 1];
+            }
+            if new_body[i].same_entry(&new_body[matched]) {
+                matched += 1;
+            }
+            failure[i] = matched;
+        }
+        let (mut best_len, mut best_start) = (0usize, 0usize);
+        matched = 0;
+        for (index, entry) in old_body.iter().enumerate() {
+            while matched > 0
+                && (matched == new_body.len() || !entry.same_entry(&new_body[matched]))
+            {
+                matched = failure[matched - 1];
+            }
+            if entry.same_entry(&new_body[matched]) {
+                matched += 1;
+            }
+            if matched > best_len {
+                best_len = matched;
+                best_start = index + 1 - matched;
+            }
+        }
+        for offset in 0..best_len {
+            sources[new_skip + offset] = Some(old_skip + best_start + offset);
+        }
+        sources
+    }
+
+    /// Copy the stored `created_at` of every carried-forward entry (and of
+    /// its tool-call rows) onto the freshly inserted rows. Row ids are not
+    /// touched: they stay renumbered, as the cursor contract requires.
+    fn restamp_retained_entries(
+        tx: &Transaction<'_>,
+        old: &[StoredEntry],
+        new: &[StoredEntry],
+        sources: &[Option<usize>],
+    ) -> Result<()> {
+        let mut message_stmt = tx
+            .prepare("UPDATE acp_messages SET created_at = ?1 WHERE id = ?2")
+            .context("Failed to prepare message restamp")?;
+        let mut child_stmt = tx
+            .prepare("UPDATE acp_tool_calls SET created_at = ?1 WHERE id = ?2")
+            .context("Failed to prepare tool-call restamp")?;
+        for (entry, source) in new.iter().zip(sources) {
+            let Some(source) = source else { continue };
+            let previous = old
+                .get(*source)
+                .context("Alignment pointed past the stored transcript")?;
+            message_stmt
+                .execute(params![previous.created_at, entry.message_id])
+                .context("Failed to restore a message created_at")?;
+            if previous.same_children(entry) {
+                for (fresh, kept) in entry.children.iter().zip(&previous.children) {
+                    child_stmt
+                        .execute(params![kept.created_at, fresh.id])
+                        .context("Failed to restore a tool-call created_at")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn replace_messages_inner(
         &self,
         session_uuid: &str,
@@ -2008,9 +2425,38 @@ impl AcpSessionStore {
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock();
         let session_id = Self::session_id(&conn, session_uuid)?;
+        // IMMEDIATE: the transaction reads the rows it is about to replace, so
+        // it takes the write lock up front like the other read-then-write
+        // paths of this store, instead of upgrading a read lock later.
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("Failed to begin replace_messages_and_breadcrumb transaction")?;
+        // Read what is about to be deleted: a row the new transcript carries
+        // forward keeps the time it was first persisted.
+        let old_entries = Self::load_stored_entries(&tx, session_id)?;
+        let old_has_breadcrumb = if old_entries.is_empty() {
+            false
+        } else {
+            let stored: Option<i64> = tx
+                .query_row(
+                    "SELECT trim_breadcrumb FROM acp_sessions WHERE id = ?1",
+                    params![session_id],
+                    |row| row.get(0),
+                )
+                .context("Failed to read ACP session trim breadcrumb flag")?;
+            match stored {
+                Some(flag) => flag != 0,
+                // A session from before the column existed: the inference
+                // `infer_legacy_trim_breadcrumb` makes, from the first chat row
+                // (a row that opens no tool call).
+                None => old_entries
+                    .iter()
+                    .find(|entry| !entry.children.iter().any(|child| child.event_kind == "in"))
+                    .is_some_and(|first| {
+                        first.role == "user" && first.content == HISTORY_TRIM_BREADCRUMB_CANONICAL
+                    }),
+            }
+        };
         tx.execute(
             "DELETE FROM acp_messages WHERE session_id = ?1",
             params![session_id],
@@ -2021,6 +2467,19 @@ impl AcpSessionStore {
         // its return value is the projected entry count of the new
         // transcript as a whole: the counter is set to it, not incremented.
         let projected_count = Self::insert_messages(&tx, session_id, messages, &now)?;
+        if !old_entries.is_empty() {
+            // Both sides are read back from the rows, so they have the same
+            // persisted shape whatever the input did (omitted system rows,
+            // tool names resolved from the stored calls).
+            let new_entries = Self::load_stored_entries(&tx, session_id)?;
+            let sources = Self::align_retained_entries(
+                &old_entries,
+                &new_entries,
+                old_has_breadcrumb,
+                breadcrumb_present.unwrap_or(old_has_breadcrumb),
+            );
+            Self::restamp_retained_entries(&tx, &old_entries, &new_entries, &sources)?;
+        }
         // The new transcript is authoritative, so the cache pair is set from
         // it: the count to its projection and the watermark to the rows just
         // written (NULL for an empty transcript, valid at 0).
@@ -4071,6 +4530,364 @@ mod tests {
     }
 
     #[test]
+    fn legacy_gateway_import_is_repeatable_and_preserves_history() {
+        use crate::session_backend::SessionBackend;
+        let (dir, store) = open_store();
+        let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
+        legacy
+            .append("gw_team_alpha", &ChatMessage::user("question"))
+            .unwrap();
+        legacy
+            .append("gw_team_alpha", &ChatMessage::assistant("answer"))
+            .unwrap();
+        legacy
+            .append("discord_other", &ChatMessage::user("unrelated"))
+            .unwrap();
+        let import = || {
+            store.import_legacy_gateway_sessions(&legacy, |alias| {
+                (alias.unwrap_or("alpha").to_owned(), "/workspace".into())
+            })
+        };
+        assert_eq!(import().unwrap(), 1);
+        let data = store.load_session("team_alpha").unwrap().unwrap();
+        assert_eq!(data.agent_alias, "alpha");
+        assert_eq!(data.workspace_dir, "/workspace");
+        assert_eq!(data.interaction_surface.as_deref(), Some("webchat"));
+        assert_eq!(data.messages.len(), 2);
+        for (message, expected) in data.messages.iter().zip(["question", "answer"]) {
+            assert!(matches!(message, ConversationMessage::Chat(chat) if chat.content == expected));
+        }
+        store
+            .append_turn(
+                "team_alpha",
+                &[ConversationMessage::Chat(ChatMessage::user("new"))],
+            )
+            .unwrap();
+        assert_eq!(import().unwrap(), 0);
+        assert_eq!(
+            store
+                .load_session("team_alpha")
+                .unwrap()
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
+        assert_eq!(legacy.try_load("gw_team_alpha").unwrap().len(), 2);
+        assert!(store.load_session("discord_other").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_gateway_import_preserves_owner_name_and_timestamps() {
+        use crate::session_backend::SessionBackend;
+        use crate::session_sqlite::SqliteSessionBackend;
+
+        let (dir, store) = open_store();
+        let legacy = SqliteSessionBackend::new(dir.path()).unwrap();
+        let key = "gw_private";
+        let created = "2026-01-01T10:00:00+00:00";
+        let replied = "2026-01-01T10:02:00+00:00";
+        legacy.append(key, &ChatMessage::user("question")).unwrap();
+        legacy
+            .append(key, &ChatMessage::assistant("answer"))
+            .unwrap();
+        legacy.set_session_principal(key, "owner").unwrap();
+        legacy.set_session_name(key, "Project").unwrap();
+        let fixture = Connection::open(SqliteSessionBackend::db_path(dir.path())).unwrap();
+        fixture.execute(
+            "UPDATE sessions SET created_at = CASE role WHEN 'user' THEN ?2 ELSE ?3 END WHERE session_key = ?1",
+            params![key, created, replied],
+        ).unwrap();
+        fixture.execute(
+            "UPDATE session_metadata SET created_at = ?2, last_activity = ?3 WHERE session_key = ?1",
+            params![key, created, replied],
+        ).unwrap();
+
+        assert_eq!(
+            store
+                .import_legacy_gateway_sessions(&legacy, |_| ("alpha".into(), "/workspace".into()))
+                .unwrap(),
+            1
+        );
+        assert!(store.list_sessions_owned(None).unwrap().is_empty());
+        assert!(
+            store
+                .load_session_for_restore_owned("private", None)
+                .unwrap()
+                .is_none()
+        );
+        let sessions = store.list_sessions_owned(Some("owner")).unwrap();
+        let [(session, name)] = sessions.as_slice() else {
+            panic!("expected the imported session for its owner");
+        };
+        assert_eq!(session.session_uuid, "private");
+        assert_eq!(name.as_deref(), Some("Project"));
+        assert_eq!(session.created_at.to_rfc3339(), created);
+        assert_eq!(session.last_activity.to_rfc3339(), replied);
+
+        let conn = store.conn.lock();
+        let times = conn
+            .prepare(
+                "SELECT m.created_at FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
+             WHERE s.session_uuid = 'private' ORDER BY m.id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(times, [created, replied]);
+    }
+
+    #[test]
+    fn legacy_gateway_import_does_not_restore_deleted_sessions() {
+        use crate::session_backend::SessionBackend;
+
+        let (dir, store) = open_store();
+        let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
+        for key in ["gw_deleted", "gw_agent_deleted"] {
+            legacy.append(key, &ChatMessage::user("original")).unwrap();
+        }
+        let resolve = |_: Option<&str>| ("alpha".into(), dir.path().into());
+        assert_eq!(
+            store
+                .import_legacy_gateway_sessions(&legacy, resolve)
+                .unwrap(),
+            2
+        );
+        assert!(
+            store
+                .delete_session_authorized("deleted", None, |_| Ok(()))
+                .unwrap()
+        );
+        assert_eq!(store.delete_sessions_by_agent("alpha").unwrap(), 1);
+        drop(store);
+
+        let reopened = AcpSessionStore::new(dir.path()).unwrap();
+        assert_eq!(
+            reopened
+                .import_legacy_gateway_sessions(&legacy, resolve)
+                .unwrap(),
+            0
+        );
+        assert!(reopened.list_sessions().unwrap().is_empty());
+        assert_eq!(legacy.try_load("gw_deleted").unwrap().len(), 1);
+        assert_eq!(legacy.try_load("gw_agent_deleted").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_gateway_import_preserves_trim_breadcrumb_provenance() {
+        use crate::session_backend::SessionBackend;
+
+        let (dir, store) = open_store();
+        let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
+        let cases = [
+            ("absent", None),
+            ("user", Some(false)),
+            ("trim", Some(true)),
+        ];
+        for (id, flag) in cases {
+            let key = format!("gw_{id}");
+            legacy
+                .append(&key, &ChatMessage::user(HISTORY_TRIM_BREADCRUMB_CANONICAL))
+                .unwrap();
+            if let Some(flag) = flag {
+                legacy.set_session_trim_breadcrumb(&key, flag).unwrap();
+            }
+        }
+
+        store
+            .import_legacy_gateway_sessions(&legacy, |_| ("alpha".into(), dir.path().into()))
+            .unwrap();
+        for (id, flag) in cases {
+            let session = store.load_session(id).unwrap().unwrap();
+            assert_eq!(session.trim_breadcrumb, flag.unwrap_or(false), "{id}");
+        }
+    }
+
+    #[test]
+    fn legacy_gateway_import_preserves_existing_live_and_killed_collisions() {
+        use crate::session_backend::SessionBackend;
+        let (dir, store) = open_store();
+        let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
+
+        // Pre-existing live ACP session colliding with gw_live_id.
+        store
+            .create_session_with_interaction_surface(
+                "live_id",
+                "acp-agent",
+                "/acp/ws",
+                Some("webchat"),
+                None,
+            )
+            .unwrap();
+        store
+            .append_turn(
+                "live_id",
+                &[ConversationMessage::Chat(ChatMessage::user("acp-only"))],
+            )
+            .unwrap();
+
+        // Pre-existing killed ACP session colliding with gw_killed_id.
+        store
+            .create_session("killed_id", "acp-agent", "/acp/ws", None)
+            .unwrap();
+        assert!(store.mark_session_killed("killed_id").unwrap());
+
+        legacy
+            .append("gw_live_id", &ChatMessage::user("legacy-live"))
+            .unwrap();
+        legacy
+            .append("gw_killed_id", &ChatMessage::user("legacy-killed"))
+            .unwrap();
+        legacy
+            .append("gw_fresh_id", &ChatMessage::user("legacy-fresh"))
+            .unwrap();
+
+        let imported = store
+            .import_legacy_gateway_sessions(&legacy, |alias| {
+                (alias.unwrap_or("alpha").to_owned(), "/workspace".into())
+            })
+            .unwrap();
+        assert_eq!(imported, 1, "only the non-colliding gw_fresh_id imports");
+
+        // Existing live session keeps its ACP transcript intact.
+        let live = store.load_session("live_id").unwrap().unwrap();
+        assert_eq!(live.messages.len(), 1);
+        assert!(matches!(
+            &live.messages[0],
+            ConversationMessage::Chat(c) if c.content == "acp-only"
+        ));
+
+        // Existing killed session stays killed and is not resurrected.
+        assert!(matches!(
+            store
+                .load_session_for_restore_owned("killed_id", None)
+                .unwrap(),
+            Some(AcpSessionRestore::Killed)
+        ));
+
+        // Fresh session imported cleanly.
+        let fresh = store.load_session("fresh_id").unwrap().unwrap();
+        assert_eq!(fresh.messages.len(), 1);
+    }
+
+    #[test]
+    fn legacy_gateway_import_rolls_back_session_row_when_transcript_load_fails() {
+        use crate::session_backend::{SessionBackend, SessionMetadata, TimestampedMessage};
+        struct FailingLegacyBackend;
+        impl SessionBackend for FailingLegacyBackend {
+            fn load(&self, _session_id: &str) -> Vec<ChatMessage> {
+                Vec::new()
+            }
+            fn try_load(&self, _session_id: &str) -> std::io::Result<Vec<ChatMessage>> {
+                Err(std::io::Error::other("simulated legacy read failure"))
+            }
+            fn load_with_timestamps(&self, _session_id: &str) -> Vec<TimestampedMessage> {
+                Vec::new()
+            }
+            fn append(&self, _session_id: &str, _message: &ChatMessage) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn remove_last(&self, _session_id: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn delete_session(&self, _session_id: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                vec!["gw_broken".into()]
+            }
+            fn list_sessions_with_metadata(&self) -> Vec<SessionMetadata> {
+                let now = chrono::Utc::now();
+                vec![SessionMetadata {
+                    key: "gw_broken".into(),
+                    created_at: now,
+                    last_activity: now,
+                    message_count: 1,
+                    name: Some("Broken".into()),
+                    agent_alias: Some("alpha".into()),
+                    channel_id: None,
+                    room_id: None,
+                    sender_id: None,
+                    principal_id: None,
+                }]
+            }
+            fn cleanup_stale(&self, _max_age_hours: u32) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+
+        let (dir, store) = open_store();
+        let err = store
+            .import_legacy_gateway_sessions(&FailingLegacyBackend, |alias| {
+                (alias.unwrap_or("alpha").to_owned(), "/workspace".into())
+            })
+            .expect_err("failed legacy read must fail the import");
+        assert!(err.to_string().contains("simulated legacy read failure"));
+        assert!(
+            store.load_session("broken").unwrap().is_none(),
+            "transaction rollback must leave no partial acp_sessions row"
+        );
+
+        let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
+        legacy
+            .append("gw_broken", &ChatMessage::user("readable on retry"))
+            .unwrap();
+        assert_eq!(
+            store
+                .import_legacy_gateway_sessions(&legacy, |_| ("alpha".into(), dir.path().into()))
+                .unwrap(),
+            1,
+            "the failed transaction must not mark the legacy key processed"
+        );
+    }
+
+    #[test]
+    fn rename_session_requires_exact_owner_and_authority() {
+        let (_tmp, store) = open_store();
+        store
+            .create_session_with_interaction_surface(
+                "named",
+                "alpha",
+                "/tmp/proj",
+                Some("webchat"),
+                Some("owner"),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .rename_session_authorized("named", "wrong", None, |_| Ok(()))
+                .unwrap()
+        );
+        assert!(
+            store
+                .rename_session_authorized("named", "denied", Some("owner"), |_| {
+                    Err::<(), _>(anyhow::Error::msg("denied"))
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .rename_session_authorized("named", "Project", Some("owner"), |owner| {
+                    assert_eq!(owner, Some("owner"));
+                    Ok(())
+                })
+                .unwrap()
+        );
+        let name: String = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT name FROM acp_sessions WHERE session_uuid = 'named'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "Project");
+    }
+
+    #[test]
     fn interaction_surface_round_trips_and_legacy_binding_is_one_way() {
         let (_tmp, store) = open_store();
         store
@@ -4651,6 +5468,79 @@ mod tests {
                     "call count={call_count}, result count={result_count}, unique peer={keep_unique_peer}"
                 );
                 assert_eq!(serde_json::to_value(&messages).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn persisted_tool_outputs_keep_utf8_boundaries_after_store_reopen() {
+        let (tmp, store) = open_store();
+        let mut expected_outputs = Vec::new();
+        for offset in 0..=3 {
+            let session = format!("unicode-cap-{offset}");
+            let (output, expected) = if offset == 0 {
+                let exact = format!("{}🦀", "x".repeat(MAX_PERSISTED_TOOL_OUTPUT_BYTES - 4));
+                (exact.clone(), exact)
+            } else {
+                let prefix = "x".repeat(MAX_PERSISTED_TOOL_OUTPUT_BYTES - offset);
+                (format!("{prefix}🦀结束"), format!("{prefix}…[truncated]"))
+            };
+            store
+                .create_session(&session, "default", "/tmp/workspace", None)
+                .unwrap();
+            store
+                .append_turn(
+                    &session,
+                    &[
+                        ConversationMessage::AssistantToolCalls {
+                            text: None,
+                            tool_calls: vec![ToolCall {
+                                id: "call-1".into(),
+                                name: "probe".into(),
+                                arguments: r#"{"text":"中文🦀"}"#.into(),
+                                extra_content: None,
+                            }],
+                            reasoning_content: None,
+                        },
+                        ConversationMessage::ToolResults(vec![ToolResultMessage {
+                            tool_call_id: "call-1".into(),
+                            tool_name: "probe".into(),
+                            content: output,
+                        }]),
+                    ],
+                )
+                .unwrap();
+
+            // Check the stored bytes before any transcript projection can run.
+            let persisted: String = store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT tc.payload FROM acp_tool_calls tc
+                 JOIN acp_messages m ON m.id = tc.message_id
+                 JOIN acp_sessions s ON s.id = m.session_id
+                 WHERE s.session_uuid = ?1 AND tc.event_kind = 'out'",
+                    [&session],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(persisted, expected, "offset {offset}");
+            expected_outputs.push((session, expected));
+        }
+        drop(store);
+
+        let reopened = AcpSessionStore::new(tmp.path()).unwrap();
+        for (session, expected) in expected_outputs {
+            let restored = reopened.load_session(&session).unwrap().unwrap();
+            assert_eq!(restored.messages.len(), 2);
+            match &restored.messages[1] {
+                ConversationMessage::ToolResults(results) => {
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].tool_call_id, "call-1");
+                    assert_eq!(results[0].tool_name, "probe");
+                    assert_eq!(results[0].content, expected, "{session}");
+                }
+                other => panic!("expected ToolResults, got {other:?}"),
             }
         }
     }
@@ -7395,6 +8285,855 @@ mod tests {
         assert!(
             !restored_cleared.trim_breadcrumb,
             "the flag must be explicitly clearable and not re-inferred from history text"
+        );
+    }
+
+    // ---- a transcript replacement keeps the `created_at` of the rows it retains ----
+
+    fn ca_user(text: &str) -> ConversationMessage {
+        ConversationMessage::Chat(ChatMessage::user(text))
+    }
+
+    fn ca_assistant(text: &str) -> ConversationMessage {
+        ConversationMessage::Chat(ChatMessage::assistant(text))
+    }
+
+    fn ca_tool_turn(reasoning: Option<&str>, output: &str) -> Vec<ConversationMessage> {
+        vec![
+            ca_user("run the tool"),
+            ConversationMessage::AssistantToolCalls {
+                text: Some("calling".into()),
+                tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "call-1".into(),
+                    name: "tool_a".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                reasoning_content: reasoning.map(str::to_owned),
+            },
+            ConversationMessage::ToolResults(vec![
+                zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: "call-1".into(),
+                    content: output.into(),
+                    tool_name: "tool_a".into(),
+                },
+            ]),
+        ]
+    }
+
+    /// `(id, content, created_at)` of a session's `acp_messages` rows, in id order.
+    fn ca_messages(store: &AcpSessionStore, uuid: &str) -> Vec<(i64, String, String)> {
+        let conn = store.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.content, m.created_at
+                   FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
+                  WHERE s.session_uuid = ?1 ORDER BY m.id",
+            )
+            .unwrap();
+        stmt.query_map(params![uuid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// `(id, tool_call_id, event_kind, created_at)` of a session's `acp_tool_calls` rows.
+    fn ca_children(store: &AcpSessionStore, uuid: &str) -> Vec<(i64, String, String, String)> {
+        let conn = store.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT tc.id, tc.tool_call_id, tc.event_kind, tc.created_at
+                   FROM acp_tool_calls tc
+                   JOIN acp_messages m ON m.id = tc.message_id
+                   JOIN acp_sessions s ON s.id = m.session_id
+                  WHERE s.session_uuid = ?1 ORDER BY tc.id",
+            )
+            .unwrap();
+        stmt.query_map(params![uuid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    fn ca_pause() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    #[test]
+    fn replace_keeps_created_at_when_the_transcript_only_grows() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1")])
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                ],
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[0].2, before[0].2, "q1 keeps its created_at");
+        assert_eq!(after[1].2, before[1].2, "a1 keeps its created_at");
+        assert!(
+            after[2].2 > before[1].2,
+            "q2 is new and gets the replace time"
+        );
+        assert_eq!(after[2].2, after[3].2);
+        // Row ids are renumbered on purpose (`cursor_rejects_transcript_replacement_...`).
+        assert!(after[0].0 > before[1].0, "ids are renumbered, not kept");
+    }
+
+    #[test]
+    fn replace_keeps_created_at_of_retained_tool_call_rows() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("s", &ca_tool_turn(None, "result"))
+            .unwrap();
+        let msgs_before = ca_messages(&store, "s");
+        let kids_before = ca_children(&store, "s");
+        assert_eq!(kids_before.len(), 2, "one 'in' and one 'out' row");
+        ca_pause();
+        let mut second = ca_tool_turn(None, "result");
+        second.push(ca_assistant("a2"));
+        store.replace_messages("s", &second).unwrap();
+        let msgs_after = ca_messages(&store, "s");
+        let kids_after = ca_children(&store, "s");
+        assert_eq!(kids_after.len(), 2);
+        assert_eq!(msgs_after[0].2, msgs_before[0].2, "user row kept");
+        assert_eq!(
+            msgs_after[1].2, msgs_before[1].2,
+            "assistant tool-call row kept"
+        );
+        assert_eq!(
+            kids_after[0].3, kids_before[0].3,
+            "'in' row created_at kept"
+        );
+        assert_eq!(
+            kids_after[1].3, kids_before[1].3,
+            "'out' row created_at kept"
+        );
+        assert_ne!(
+            kids_after[0].0, kids_before[0].0,
+            "child ids are renumbered"
+        );
+        assert!(
+            msgs_after[2].2 > msgs_before[1].2,
+            "the appended a2 row is new"
+        );
+    }
+
+    #[test]
+    fn replace_and_breadcrumb_keeps_created_at_and_leaves_the_session_time_alone() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let session_created = store.load_session("s").unwrap().unwrap().created_at;
+        store
+            .replace_messages_and_breadcrumb("s", &[ca_user("q1"), ca_assistant("a1")], false)
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[ca_user("q1"), ca_assistant("a1"), ca_user("q2")],
+                false,
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].2, before[0].2);
+        assert_eq!(after[1].2, before[1].2);
+        assert_eq!(
+            store.load_session("s").unwrap().unwrap().created_at,
+            session_created,
+            "acp_sessions.created_at is never rewritten"
+        );
+    }
+
+    #[test]
+    fn replace_and_breadcrumb_true_keeps_the_rows_after_the_breadcrumb() {
+        // The caller that sets the flag puts the breadcrumb row first: that row
+        // is new, and the rows it was inserted before keep their time.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let session_created = store.load_session("s").unwrap().unwrap().created_at;
+        store
+            .replace_messages_and_breadcrumb("s", &[ca_user("q1"), ca_assistant("a1")], false)
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    ca_user(HISTORY_TRIM_BREADCRUMB_CANONICAL),
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                ],
+                true,
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[1].2, before[0].2, "q1 keeps its created_at");
+        assert_eq!(after[2].2, before[1].2, "a1 keeps its created_at");
+        assert!(
+            after[0].2 > before[1].2,
+            "the breadcrumb is new: stamped at the replace"
+        );
+        assert_eq!(after[0].2, after[3].2, "q2 is new, same replace");
+        assert_eq!(
+            store.load_session("s").unwrap().unwrap().created_at,
+            session_created,
+            "acp_sessions.created_at is never rewritten"
+        );
+    }
+
+    #[test]
+    fn append_turn_control_keeps_created_at_and_ids() {
+        // Control: `append_turn` never deletes, so it already keeps both id and time.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .append_turn("s", &ca_tool_turn(None, "result"))
+            .unwrap();
+        let msgs_before = ca_messages(&store, "s");
+        let kids_before = ca_children(&store, "s");
+        ca_pause();
+        store.append_turn("s", &[ca_assistant("a2")]).unwrap();
+        let msgs_after = ca_messages(&store, "s");
+        assert_eq!(msgs_after[..msgs_before.len()], msgs_before[..]);
+        assert_eq!(ca_children(&store, "s"), kids_before);
+    }
+
+    #[test]
+    fn replace_after_trimming_the_oldest_turn_keeps_the_survivors_time() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                ],
+            )
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                ],
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[0].2, before[2].2, "q2 keeps the time it had as row 3");
+        assert_eq!(after[1].2, before[3].2, "a2 keeps the time it had as row 4");
+        assert!(after[2].2 > before[3].2, "q3 is new");
+    }
+
+    #[test]
+    fn replace_keeps_the_breadcrumb_time_across_two_trims() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let crumb = || ca_user(HISTORY_TRIM_BREADCRUMB_CANONICAL);
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                ],
+                false,
+            )
+            .unwrap();
+        let first = ca_messages(&store, "s");
+        ca_pause();
+        // First trim: q1/a1 dropped, the breadcrumb is inserted at the front.
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    crumb(),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                    ca_user("q4"),
+                    ca_assistant("a4"),
+                ],
+                true,
+            )
+            .unwrap();
+        let second = ca_messages(&store, "s");
+        assert_eq!(second.len(), 7);
+        assert_eq!(second[1].2, first[2].2, "q2 keeps its time");
+        assert_eq!(second[4].2, first[5].2, "a3 keeps its time");
+        assert!(
+            second[0].2 > first[5].2,
+            "the breadcrumb is new: stamped at the trim"
+        );
+        assert_eq!(second[0].2, second[5].2, "q4 is new, same replace");
+        ca_pause();
+        // Second trim: the breadcrumb row is already stored and stays first.
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    ca_user("[earlier turns omitted, reworded]"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                    ca_user("q4"),
+                    ca_assistant("a4"),
+                    ca_user("q5"),
+                    ca_assistant("a5"),
+                ],
+                true,
+            )
+            .unwrap();
+        let third = ca_messages(&store, "s");
+        assert_eq!(third.len(), 7);
+        assert_eq!(
+            third[0].2, second[0].2,
+            "the breadcrumb keeps the first trim's time"
+        );
+        assert_eq!(third[1].2, first[4].2, "q3 keeps its original time");
+        assert_eq!(
+            third[3].2, second[5].2,
+            "q4 keeps the time of the first trim"
+        );
+        assert!(third[5].2 > second[6].2, "q5 is new");
+    }
+
+    #[test]
+    fn replace_infers_the_breadcrumb_of_a_legacy_session_with_a_null_flag() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user(HISTORY_TRIM_BREADCRUMB_CANONICAL),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                ],
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .execute("UPDATE acp_sessions SET trim_breadcrumb = NULL", [])
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        // `replace_messages` passes no flag: the stored one (NULL, inferred from the
+        // canonical text) decides. The incoming breadcrumb is worded differently (a
+        // translated one), so only the flag can tell it is the same breadcrumb.
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("[earlier turns omitted, reworded]"),
+                    ca_user("q3"),
+                    ca_assistant("a3"),
+                    ca_user("q4"),
+                ],
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after[0].2, before[0].2,
+            "the breadcrumb keeps its time by provenance, not by text"
+        );
+        assert_eq!(after[1].2, before[1].2);
+        assert_eq!(after[2].2, before[2].2);
+        assert!(after[3].2 > before[2].2);
+    }
+
+    #[test]
+    fn replace_keeps_created_at_when_a_tool_output_was_bounded_on_append() {
+        // `append_turn` bounds a tool output; `replace_messages` stores the live,
+        // unbounded one. The two payloads differ, the message is the same.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let big = "x".repeat(MAX_PERSISTED_TOOL_OUTPUT_BYTES + 100);
+        store.append_turn("s", &ca_tool_turn(None, &big)).unwrap();
+        let msgs_before = ca_messages(&store, "s");
+        let kids_before = ca_children(&store, "s");
+        ca_pause();
+        store
+            .replace_messages("s", &ca_tool_turn(None, &big))
+            .unwrap();
+        let msgs_after = ca_messages(&store, "s");
+        let kids_after = ca_children(&store, "s");
+        assert_eq!(msgs_after[1].2, msgs_before[1].2);
+        assert_eq!(kids_after[0].3, kids_before[0].3, "'in' row kept");
+        assert_eq!(
+            kids_after[1].3, kids_before[1].3,
+            "'out' row kept despite the payload bound"
+        );
+    }
+
+    #[test]
+    fn replace_keeps_created_at_when_only_the_reasoning_differs() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let reasoning = |store: &AcpSessionStore| -> Option<String> {
+            store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT reasoning_content FROM acp_messages WHERE content = 'calling'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        store
+            .replace_messages("s", &ca_tool_turn(Some("thinking"), "result"))
+            .unwrap();
+        assert_eq!(reasoning(&store).as_deref(), Some("thinking"));
+        let before = ca_messages(&store, "s");
+        let kids_before = ca_children(&store, "s");
+        ca_pause();
+        store
+            .replace_messages("s", &ca_tool_turn(None, "result"))
+            .unwrap();
+        assert_eq!(
+            reasoning(&store),
+            None,
+            "the new reasoning is what is stored"
+        );
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after[1].2, before[1].2,
+            "reasoning is not part of message identity"
+        );
+        assert_eq!(ca_children(&store, "s")[0].3, kids_before[0].3);
+    }
+
+    #[test]
+    fn replace_treats_an_edited_row_as_new_and_keeps_the_rows_before_it() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1")])
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1 rewritten")])
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after[0].2, before[0].2, "unchanged q1 keeps its time");
+        assert!(
+            after[1].2 > before[1].2,
+            "a rewritten row has no known first-persist time"
+        );
+    }
+
+    #[test]
+    fn replace_prefers_the_longest_matching_run_over_an_earlier_lookalike() {
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("ok"),
+                    ca_assistant("one"),
+                    ca_user("ok"),
+                    ca_assistant("two"),
+                ],
+            )
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        // The first turn was trimmed: the surviving "ok" is the second one.
+        store
+            .replace_messages("s", &[ca_user("ok"), ca_assistant("two"), ca_user("next")])
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after[0].2, before[2].2,
+            "matched to the second `ok`, not the first"
+        );
+        assert_eq!(after[1].2, before[3].2);
+    }
+
+    #[test]
+    fn replace_gives_indistinguishable_rows_the_earliest_candidates_time() {
+        // Declared limit: after a trim, identical turns cannot be told apart, so the
+        // earliest candidate wins, even when the survivors are the later pair.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("ok"),
+                    ca_assistant("fine"),
+                    ca_user("ok"),
+                    ca_assistant("fine"),
+                ],
+            )
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages("s", &[ca_user("ok"), ca_assistant("fine"), ca_user("next")])
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after[0].2, before[0].2, "earliest candidate wins on a tie");
+        assert_eq!(
+            after[1].2, before[1].2,
+            "the whole run comes from that candidate"
+        );
+    }
+
+    #[test]
+    fn replace_ignores_stored_rows_it_never_reinserts_when_matching() {
+        // An interruption marker (written by the checkpoint path) and a legacy
+        // `system` row are not reinserted by a replacement. They sit between rows
+        // the new transcript keeps, so they must not cut the match short.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store.append_turn("s", &[ca_user("q1")]).unwrap();
+        {
+            let conn = store.conn.lock();
+            let sid: i64 = conn
+                .query_row(
+                    "SELECT id FROM acp_sessions WHERE session_uuid = 's'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            for (role, content) in [
+                (SYNTHETIC_INTERRUPTION_ROLE, "interrupted"),
+                ("system", "legacy system prompt"),
+            ] {
+                conn.execute(
+                    "INSERT INTO acp_messages (session_id, role, content, created_at)
+                     VALUES (?1, ?2, ?3, '2000-01-01T00:00:00+00:00')",
+                    params![sid, role, content],
+                )
+                .unwrap();
+            }
+        }
+        ca_pause();
+        store.append_turn("s", &[ca_assistant("a1")]).unwrap();
+        let before = ca_messages(&store, "s");
+        assert_eq!(before.len(), 4, "q1, marker, system row, a1");
+        ca_pause();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1"), ca_user("q2")])
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after.len(),
+            3,
+            "neither row is reinserted (unchanged behaviour)"
+        );
+        assert_eq!(after[0].2, before[0].2, "q1 keeps its time");
+        assert_eq!(
+            after[1].2, before[3].2,
+            "a1 keeps its time across the skipped rows"
+        );
+    }
+
+    #[test]
+    fn replace_failed_replace_keeps_rows() {
+        // Control: an orphan `ToolResults` makes the replacement fail and the
+        // transaction roll back; neither rows nor times change.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("s", &[ca_user("q1"), ca_assistant("a1")])
+            .unwrap();
+        let msgs = ca_messages(&store, "s");
+        let orphan = vec![
+            ca_user("q1"),
+            ConversationMessage::ToolResults(vec![
+                zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: "nope".into(),
+                    content: "x".into(),
+                    tool_name: "t".into(),
+                },
+            ]),
+        ];
+        assert!(store.replace_messages("s", &orphan).is_err());
+        assert_eq!(ca_messages(&store, "s"), msgs);
+    }
+
+    #[test]
+    fn replace_other_session_untouched() {
+        // Control: replacing one session never restamps another session's rows.
+        let (_tmp, store) = open_store();
+        store.create_session("a", "alpha", "/tmp/p", None).unwrap();
+        store.create_session("b", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages("b", &ca_tool_turn(None, "r"))
+            .unwrap();
+        let b_msgs = ca_messages(&store, "b");
+        let b_kids = ca_children(&store, "b");
+        store
+            .replace_messages("a", &[ca_user("q1"), ca_assistant("a1")])
+            .unwrap();
+        ca_pause();
+        store
+            .replace_messages("a", &[ca_user("q1"), ca_assistant("a1"), ca_user("q2")])
+            .unwrap();
+        assert_eq!(ca_messages(&store, "b"), b_msgs);
+        assert_eq!(ca_children(&store, "b"), b_kids);
+    }
+
+    // ---- `align_retained_entries` against a plain reference ----
+
+    /// Four distinguishable persisted entries: two roles, and one that carries an
+    /// `in` tool-call row with another tool name than a fifth would.
+    fn al_entry(kind: u8) -> StoredEntry {
+        let (role, content) = match kind {
+            0 => ("user", "a"),
+            1 => ("assistant", "a"),
+            _ => ("user", "b"),
+        };
+        let children = match kind {
+            2 => vec![StoredChild {
+                id: 0,
+                tool_call_id: "c".into(),
+                tool_name: "t1".into(),
+                event_kind: "in".into(),
+                created_at: String::new(),
+            }],
+            3 => vec![StoredChild {
+                id: 0,
+                tool_call_id: "c".into(),
+                tool_name: "t2".into(),
+                event_kind: "in".into(),
+                created_at: String::new(),
+            }],
+            _ => Vec::new(),
+        };
+        StoredEntry {
+            message_id: 0,
+            role: role.into(),
+            content: content.into(),
+            created_at: String::new(),
+            children,
+        }
+    }
+
+    /// The rule stated in plain terms, with no failure function: the body of the
+    /// old transcript is searched for the longest run that is a prefix of the body
+    /// of the new one, the earliest run winning a tie.
+    fn al_reference(
+        old: &[StoredEntry],
+        new: &[StoredEntry],
+        old_crumb: bool,
+        new_crumb: bool,
+    ) -> Vec<Option<usize>> {
+        let old_skip = usize::from(old_crumb && !old.is_empty());
+        let new_skip = usize::from(new_crumb && !new.is_empty());
+        let mut sources = vec![None; new.len()];
+        if old_skip == 1 && new_skip == 1 {
+            sources[0] = Some(0);
+        }
+        let (old_body, new_body) = (&old[old_skip..], &new[new_skip..]);
+        let (mut best_len, mut best_start) = (0usize, 0usize);
+        for start in 0..old_body.len() {
+            let mut len = 0;
+            while start + len < old_body.len()
+                && len < new_body.len()
+                && old_body[start + len].same_entry(&new_body[len])
+            {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_start = start;
+            }
+        }
+        for offset in 0..best_len {
+            sources[new_skip + offset] = Some(old_skip + best_start + offset);
+        }
+        sources
+    }
+
+    #[test]
+    fn align_retained_entries_matches_the_reference_on_every_short_sequence() {
+        // Every sequence of up to 4 entries over a 4-entry alphabet, on both
+        // sides and under all four flag combinations: 341 x 341 x 4 pairs.
+        let mut sequences: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut frontier: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for prefix in &frontier {
+                for kind in 0..4u8 {
+                    let mut sequence = prefix.clone();
+                    sequence.push(kind);
+                    next.push(sequence);
+                }
+            }
+            sequences.extend(next.iter().cloned());
+            frontier = next;
+        }
+        assert_eq!(sequences.len(), 341);
+        let built: Vec<Vec<StoredEntry>> = sequences
+            .iter()
+            .map(|sequence| sequence.iter().map(|kind| al_entry(*kind)).collect())
+            .collect();
+        for (old_kinds, old) in sequences.iter().zip(&built) {
+            for (new_kinds, new) in sequences.iter().zip(&built) {
+                for (old_crumb, new_crumb) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let got =
+                        AcpSessionStore::align_retained_entries(old, new, old_crumb, new_crumb);
+                    let want = al_reference(old, new, old_crumb, new_crumb);
+                    assert_eq!(
+                        got, want,
+                        "old={old_kinds:?} new={new_kinds:?} old_crumb={old_crumb} new_crumb={new_crumb}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn align_retained_entries_tells_tool_names_apart() {
+        // Same role, text and call id, a different tool name on the `in` row: not
+        // the same entry, so nothing is carried forward.
+        let old = vec![al_entry(2)];
+        let new = vec![al_entry(3)];
+        assert_eq!(
+            AcpSessionStore::align_retained_entries(&old, &new, false, false),
+            vec![None]
+        );
+        let same = vec![al_entry(2)];
+        assert_eq!(
+            AcpSessionStore::align_retained_entries(&old, &same, false, false),
+            vec![Some(0)]
+        );
+    }
+
+    #[test]
+    fn replace_treats_the_rows_after_a_rewritten_row_as_new() {
+        // Declared limit: one run is carried forward, so a rewritten row in the
+        // middle ends it and the untouched rows after it get the replace time.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                ],
+            )
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages(
+                "s",
+                &[
+                    ca_user("q1"),
+                    ca_assistant("a1 rewritten"),
+                    ca_user("q2"),
+                    ca_assistant("a2"),
+                ],
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(
+            after[0].2, before[0].2,
+            "the row before the rewrite is kept"
+        );
+        assert!(
+            after[2].2 > before[3].2,
+            "q2 is untouched but follows the rewrite"
+        );
+        assert!(after[3].2 > before[3].2);
+    }
+
+    #[test]
+    fn align_retained_entries_handles_the_breadcrumb_flags() {
+        // Expectations written out by hand: the breadcrumb is told by the flags.
+        let (crumb, reworded, x, y) = (al_entry(2), al_entry(3), al_entry(0), al_entry(1));
+        let align = AcpSessionStore::align_retained_entries;
+        // Both sides have one, worded differently: it carries over, then the body.
+        assert_eq!(
+            align(
+                &[crumb.clone(), x.clone(), y.clone()],
+                &[reworded.clone(), x.clone(), y.clone(), x.clone()],
+                true,
+                true
+            ),
+            vec![Some(0), Some(1), Some(2), None]
+        );
+        // The stored one is dropped, the incoming one has none.
+        assert_eq!(
+            align(
+                &[crumb.clone(), x.clone(), y.clone()],
+                &[x.clone(), y.clone()],
+                true,
+                false
+            ),
+            vec![Some(1), Some(2)]
+        );
+        // The incoming one is new.
+        assert_eq!(
+            align(
+                &[x.clone(), y.clone()],
+                &[crumb.clone(), x.clone(), y.clone()],
+                false,
+                true
+            ),
+            vec![None, Some(0), Some(1)]
+        );
+        // No flag on either side: the crumb-shaped entry is just a body entry.
+        assert_eq!(
+            align(
+                &[x.clone(), y.clone()],
+                &[crumb.clone(), x.clone(), y.clone()],
+                false,
+                false
+            ),
+            vec![None, None, None]
+        );
+        // An empty side carries nothing, with or without flags.
+        assert_eq!(align(&[], std::slice::from_ref(&x), true, true), vec![None]);
+        assert_eq!(
+            align(std::slice::from_ref(&x), &[], true, true),
+            Vec::<Option<usize>>::new()
         );
     }
 }

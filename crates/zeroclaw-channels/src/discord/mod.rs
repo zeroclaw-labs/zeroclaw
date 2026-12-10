@@ -81,7 +81,7 @@ pub struct DiscordChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     listen_to_bots: bool,
     mention_only: bool,
@@ -97,7 +97,8 @@ pub struct DiscordChannel {
     /// Voice transcription config — when set, audio attachments are
     /// downloaded, transcribed, and their text inlined into the message.
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager:
+        Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// Workspace directory for saving downloaded inbound media attachments.
     workspace_dir: Option<PathBuf>,
     /// Streaming mode: Off, Partial (draft edits), or MultiMessage (paragraph splits).
@@ -283,7 +284,7 @@ impl DiscordChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -293,7 +294,7 @@ impl DiscordChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -1214,7 +1215,7 @@ async fn process_attachments(
     attachments: &[serde_json::Value],
     client: &reqwest::Client,
     workspace_dir: Option<&Path>,
-    transcription_manager: Option<&super::transcription::TranscriptionManager>,
+    transcription_manager: Option<&zeroclaw_providers::transcription::TranscriptionManager>,
 ) -> (String, Vec<MediaAttachment>) {
     let mut text_parts: Vec<String> = Vec::new();
     let mut media: Vec<MediaAttachment> = Vec::new();
@@ -1571,6 +1572,19 @@ fn admit_discord_message(
     }
 
     Some(normalized)
+}
+
+/// A chat command addressed to the bot by mention: `<@bot> /model x` yields
+/// `/model x`. The shared command parser only recognizes a message that
+/// starts with `/`, and in a guild with `mention_only` the mention has to come
+/// first, so without this the command reaches the model as plain text.
+/// Anything that is not a command keeps its mention.
+fn discord_command_after_mention<'a>(content: &'a str, bot_user_id: &str) -> Option<&'a str> {
+    let rest = mention_tags(bot_user_id)
+        .iter()
+        .find_map(|tag| content.strip_prefix(tag.as_str()))?
+        .trim_start();
+    rest.starts_with('/').then_some(rest)
 }
 
 /// Minimal base64 decode (no extra dep) — only needs to decode the user ID portion
@@ -3329,6 +3343,11 @@ impl Channel for DiscordChannel {
                     ) else {
                         continue;
                     };
+                    let clean_content =
+                        match discord_command_after_mention(&clean_content, &bot_user_id) {
+                            Some(command) => command.to_string(),
+                            None => clean_content,
+                        };
 
                     let client = self.http_client();
                     let (attachment_text, media_attachments) = process_attachments(
@@ -6531,6 +6550,42 @@ mod tests {
     }
 
     #[test]
+    fn command_after_leading_mention_reaches_the_command_parser() {
+        assert_eq!(
+            discord_command_after_mention("<@42> /model gpt-x", "42"),
+            Some("/model gpt-x")
+        );
+        assert_eq!(
+            discord_command_after_mention("<@!42>   /thinking high", "42"),
+            Some("/thinking high"),
+            "nickname mentions and extra spaces are accepted"
+        );
+        assert_eq!(
+            discord_command_after_mention("<@42>/new", "42"),
+            Some("/new")
+        );
+    }
+
+    #[test]
+    fn mention_is_kept_when_no_command_follows_it() {
+        assert_eq!(
+            discord_command_after_mention("<@42> what is /model?", "42"),
+            None
+        );
+        assert_eq!(discord_command_after_mention("<@42> hello", "42"), None);
+        assert_eq!(
+            discord_command_after_mention("/model x <@42>", "42"),
+            None,
+            "a bare command needs no rewrite"
+        );
+        assert_eq!(
+            discord_command_after_mention("<@7> /model x", "42"),
+            None,
+            "a command addressed to another user is not ours"
+        );
+    }
+
+    #[test]
     fn admit_discord_message_requires_mention_when_enabled() {
         let cleaned = admit_discord_message("hello there", false, true, "12345");
         assert!(cleaned.is_none());
@@ -7085,9 +7140,9 @@ mod tests {
 
     #[tokio::test]
     async fn process_attachments_preserves_audio_when_transcription_fails() {
-        use crate::transcription::TranscriptionManager;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_providers::transcription::TranscriptionManager;
 
         let media_server = MockServer::start().await;
         let whisper_server = MockServer::start().await;
@@ -7135,9 +7190,9 @@ mod tests {
 
     #[tokio::test]
     async fn process_attachments_preserves_audio_when_transcription_is_empty() {
-        use crate::transcription::TranscriptionManager;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_providers::transcription::TranscriptionManager;
 
         let media_server = MockServer::start().await;
         let whisper_server = MockServer::start().await;
@@ -7186,6 +7241,7 @@ mod tests {
         zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: format!("{}/v1/transcribe", server.uri()),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -8311,7 +8367,7 @@ mod tests {
         );
     }
 
-    // ── [COMPONENTS:{json}] agent marker → interactive components (EPIC B) ──
+    // ── [COMPONENTS:{json}] agent marker → interactive components ──
 
     fn rendered_routing_ids(rows: &[components::DiscordActionRow]) -> Vec<String> {
         let mut ids = Vec::new();

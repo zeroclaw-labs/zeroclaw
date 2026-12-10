@@ -12,6 +12,31 @@ use zeroclaw_providers::ChatMessage;
 /// attach them to, and they belong to the turn they interrupt.
 pub(crate) const RUNTIME_FEEDBACK_PREFIXES: &[&str] = &["[Tool call parse error]"];
 
+/// Fixed tail of the synthetic user-role prompt the max-iteration exit
+/// appends to the loop history to ask for a tools-free final summary (see
+/// `turn/max_iter.rs`). It is runtime scaffolding, not something the user
+/// said, so transcript owners that persist the loop history use
+/// [`is_max_iteration_summary_prompt`] to keep it out of the stored
+/// conversation.
+pub const MAX_ITERATION_SUMMARY_PROMPT_SUFFIX: &str = ". Please provide your best answer based on \
+     the work completed so far. Summarize what you accomplished and what remains to be done.";
+
+/// Openings of the exhaustion explanations the max-iteration exit puts in
+/// front of [`MAX_ITERATION_SUMMARY_PROMPT_SUFFIX`].
+const MAX_ITERATION_SUMMARY_PROMPT_OPENINGS: &[&str] = &[
+    "Agent exceeded maximum tool iterations (",
+    "Agent exhausted the execution-tree iteration budget",
+];
+
+/// Whether `content` is the synthetic summary prompt the max-iteration exit
+/// appends to the loop history.
+pub fn is_max_iteration_summary_prompt(content: &str) -> bool {
+    content.ends_with(MAX_ITERATION_SUMMARY_PROMPT_SUFFIX)
+        && MAX_ITERATION_SUMMARY_PROMPT_OPENINGS
+            .iter()
+            .any(|opening| content.starts_with(opening))
+}
+
 /// Prefix of the prompt a live SOP step appends to the caller's history
 /// (`format_step_context` in the SOP engine). A step runs inside the caller's
 /// turn, so its prompt row belongs to that turn for retention: otherwise each
@@ -650,6 +675,24 @@ mod tests {
     }
     fn tool(c: &str) -> ChatMessage {
         ChatMessage::tool(c)
+    }
+
+    #[test]
+    fn max_iteration_summary_prompt_is_recognised_and_nothing_else() {
+        for exhaustion in [
+            "Agent exceeded maximum tool iterations (10)",
+            "Agent exhausted the execution-tree iteration budget",
+        ] {
+            assert!(is_max_iteration_summary_prompt(&format!(
+                "{exhaustion}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
+            )));
+        }
+        assert!(!is_max_iteration_summary_prompt(
+            "Please provide your best answer based on the work completed so far."
+        ));
+        assert!(!is_max_iteration_summary_prompt(&format!(
+            "my own words{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
+        )));
     }
 
     /// A declared native tool-result carrier for one image: the envelope the
