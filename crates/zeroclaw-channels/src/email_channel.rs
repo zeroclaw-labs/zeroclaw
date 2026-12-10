@@ -1,13 +1,3 @@
-#![allow(clippy::uninlined_format_args)]
-#![allow(clippy::map_unwrap_or)]
-#![allow(clippy::redundant_closure_for_method_calls)]
-#![allow(clippy::cast_lossless)]
-#![allow(clippy::trim_split_whitespace)]
-#![allow(clippy::doc_link_with_quotes)]
-#![allow(clippy::doc_markdown)]
-#![allow(clippy::too_many_lines)]
-#![allow(clippy::unnecessary_map_or)]
-
 use anyhow::{Context, Result};
 use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::Fetch;
@@ -409,7 +399,6 @@ impl EmailChannel {
             .unwrap_or_else(|| {
                 self.stable_missing_message_id(parsed, uid, uid_validity, &sender, &body_text)
             });
-        #[allow(clippy::cast_sign_loss)]
         let timestamp = parsed
             .date()
             .map(|d| {
