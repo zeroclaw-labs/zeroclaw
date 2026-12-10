@@ -996,6 +996,8 @@ mod plugin_registry;
 #[cfg(feature = "plugins-wasm")]
 mod plugins;
 mod providers;
+#[cfg(feature = "agent-runtime")]
+mod quickstart_editor;
 #[cfg(all(feature = "agent-runtime", feature = "plugins-wasm"))]
 mod quickstart_plugins;
 #[cfg(feature = "agent-runtime")]
@@ -1839,7 +1841,7 @@ async fn run_quickstart_cli(
     api_key: Option<String>,
     agent: Option<String>,
 ) -> anyhow::Result<()> {
-    use dialoguer::{Confirm, Editor, FuzzySelect, Input};
+    use dialoguer::{Confirm, FuzzySelect, Input};
     use zeroclaw_config::presets::{
         AgentIdentity, BuilderSubmission, ChannelQuickStart, MemoryChoice, ModelProviderChoice,
         RISK_PRESETS, SelectorChoice,
@@ -2771,12 +2773,12 @@ async fn run_quickstart_cli(
                 let edit = Confirm::new()
                     .with_prompt(t(
                         "cli-quickstart-edit-system-prompt",
-                        "Edit system prompt in $EDITOR? (blank if you skip)",
+                        "Edit system prompt in a text editor? (blank if you skip)",
                     ))
                     .default(false)
                     .interact_opt()?;
                 if let Some(true) = edit
-                    && let Some(edited) = Editor::new().edit(&system_prompt)?
+                    && let Some(edited) = quickstart_editor::edit_text(&system_prompt)
                 {
                     system_prompt = edited;
                 }
@@ -2824,18 +2826,18 @@ async fn run_quickstart_cli(
                         match self {
                             Self::StartWithTemplate => t(
                                 "cli-quickstart-personality-start-template",
-                                "Start with template (open in $EDITOR)",
+                                "Start with template (open in editor)",
                             ),
                             Self::StartFromScratch => {
                                 if has_staged {
                                     t(
                                         "cli-quickstart-personality-start-current",
-                                        "Start from current content (open in $EDITOR)",
+                                        "Start from current content (open in editor)",
                                     )
                                 } else {
                                     t(
                                         "cli-quickstart-personality-start-scratch",
-                                        "Start from scratch (open in $EDITOR)",
+                                        "Start from scratch (open in editor)",
                                     )
                                 }
                             }
@@ -2905,33 +2907,25 @@ async fn run_quickstart_cli(
                         idx -= 1;
                         continue;
                     };
-                    match actions[pick] {
+                    let edited = match actions[pick] {
                         PersonalityAction::StartWithTemplate => {
                             let seed = templates
                                 .get(filename)
                                 .cloned()
                                 .unwrap_or_else(|| staged.clone());
-                            if let Some(edited) = Editor::new().edit(&seed)?
-                                && !edited.trim().is_empty()
-                            {
-                                personality_results.insert(filename.to_string(), edited);
-                            }
+                            quickstart_editor::edit_text(&seed)
                         }
                         PersonalityAction::StartFromScratch => {
-                            if let Some(edited) = Editor::new().edit(&staged)?
-                                && !edited.trim().is_empty()
-                            {
-                                personality_results.insert(filename.to_string(), edited);
-                            }
+                            quickstart_editor::edit_text(&staged)
                         }
-                        PersonalityAction::Skip => {
-                            // Keep any previously-staged content rather than
-                            // dropping it silently.
-                            if has_staged {
-                                personality_results.insert(filename.to_string(), staged);
-                            }
-                        }
-                    }
+                        PersonalityAction::Skip => None,
+                    };
+                    quickstart_editor::stage_personality(
+                        &mut personality_results,
+                        filename,
+                        staged,
+                        edited,
+                    );
                     idx += 1;
                 }
                 if back_to_checklist {
@@ -2942,12 +2936,15 @@ async fn run_quickstart_cli(
                     files
                         .iter()
                         .filter_map(|filename| {
-                            personality_results.get(*filename).map(|content| {
-                                zeroclaw_config::presets::QuickstartPersonalityFile {
-                                    filename: (*filename).to_string(),
-                                    content: content.clone(),
-                                }
-                            })
+                            personality_results
+                                .get(*filename)
+                                .filter(|content| !content.trim().is_empty())
+                                .map(|content| {
+                                    zeroclaw_config::presets::QuickstartPersonalityFile {
+                                        filename: (*filename).to_string(),
+                                        content: content.clone(),
+                                    }
+                                })
                         })
                         .collect();
                 form.agent = Some(AgentChoice {
