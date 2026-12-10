@@ -2646,7 +2646,7 @@ mod tests {
         /// One parity case: the Fluent key, its arguments, and the substrings
         /// every locale's rendering must contain.
         type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [ParityCase; 8] = [
+        let cases: [ParityCase; 13] = [
             (
                 "cli-plugin-list-entry-loads",
                 &row,
@@ -2656,6 +2656,26 @@ mod tests {
                 "cli-plugin-list-entry-failed",
                 &failed_row,
                 &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-list-entry-signature-refused",
+                &failed_row,
+                &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-info-signature-refused",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            (
+                "cli-plugin-info-signature-refused-reason",
+                &[("reason", ERROR)],
+                &["signature_mode = strict", ERROR],
+            ),
+            (
+                "cli-plugin-info-signature-refused-exit",
+                &[("name", NAME)],
+                &[NAME],
             ),
             (
                 "cli-plugin-list-entry-no-component",
@@ -2670,6 +2690,11 @@ mod tests {
                 &["WIT", CONFIG_ERROR, KEY, "config_schema"],
             ),
             ("cli-plugin-info-load-not-applicable", &[], &[]),
+            (
+                "cli-plugin-info-load-signature-refused",
+                &[("error", ERROR)],
+                &[ERROR],
+            ),
             (
                 "cli-plugin-info-load-failed-exit",
                 &[("name", NAME)],

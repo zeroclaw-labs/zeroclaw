@@ -949,6 +949,7 @@ cli-plugin-namespace-changed = Se rechazó la operación del complemento porque 
 cli-plugin-list-entry-loads = {$name} v{$version} — {$description} [se carga]
 cli-plugin-list-entry-failed = {$name} v{$version} — {$description} [no se carga: {$error}]
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description} [sin componente que cargar]
+cli-plugin-list-entry-signature-refused = {$name} v{$version} — {$description} [no cargado: {$error}]
 cli-config-section-degraded = advertencia: la sección de configuración `{$section}` en {$path} está mal formada y se restableció a los valores predeterminados para esta ejecución. Los valores de esa sección NO están en efecto. Ejecuta `zeroclaw config migrate` para ver el error de análisis y luego repara el archivo.
 cli-config-migration-assumed-v1 = advertencia: {$path} no tiene `schema_version`, así que se leyó como esquema V1 y se migró desde ahí. La migración V1 reestructura las secciones escritas para una versión más reciente: las entradas de proveedores pueden quedar anidadas un nivel de más y las secciones de canales se combinan en un alias `default`. Si este archivo se escribió para un ZeroClaw más reciente, añade `schema_version` al principio con la versión para la que se escribió (restaura antes la copia `.backup` si `zeroclaw config migrate` ya lo reescribió).
 cli-config-retired-key-removed = advertencia: se eliminó la clave de configuración retirada `{$key}` de {$path}: {$reason}
@@ -961,6 +962,7 @@ cli-config-retired-reason-node-transport = se eliminó el transporte de nodos HM
 cli-config-retired-reason-wati = se eliminó la compatibilidad con WATI; migra a `[channels.whatsapp.<alias>]` con la Cloud API o WhatsApp Web y luego revoca el token de API de WATI que ya no se usa
 cli-config-retired-reason-irc = el canal IRC integrado pasó al plugin `irc`; ejecuta `zeroclaw plugin install irc` y `zeroclaw plugin bind irc --channel-alias <alias>`, vuelve a configurar sus ajustes y contraseñas, y reemplaza `irc.<alias>` por `plugin.<alias>` en los canales de los agentes y en los grupos de pares
 cli-config-retired-reason-twitch = el canal Twitch integrado pasó al plugin `twitch`; ejecuta `zeroclaw plugin install twitch` y `zeroclaw plugin bind twitch --channel-alias <alias> --egress declared`, vuelve a configurar sus ajustes y su token OAuth, y reemplaza `twitch.<alias>` por `plugin.<alias>` en los canales de los agentes y en los grupos de pares
+cli-config-retired-reason-voice-duplex = se eliminó el protocolo experimental de voz dúplex por WebSocket; ninguna versión publicada procesaba sus eventos
 cli-config-retired-reason-twitter = una sección `[twitter]` de nivel superior no se lee; configura el canal de Twitter como `[channels.twitter.<alias>]`
 cli-config-retired-reason-reddit = una sección `[reddit]` de nivel superior no se lee; configura el canal de Reddit como `[channels.reddit.<alias>]`
 cli-config-retired-reason-notion = una tabla `[channels.notion]` no se lee; Notion se configura en la sección `[notion]` de nivel superior, cuyo sondeo de la base de datos es el canal `notion`
@@ -1018,6 +1020,7 @@ cli-plugin-channel-bind-hint-egress = El paquete '{$name}' proporciona un canal 
 cli-plugin-not-found = No se encontró el complemento '{$name}'.
 cli-plugin-legacy-detected = Nota: los complementos en una ubicación heredada ({$path}) no se cargan en el agente. Ejecuta `zeroclaw plugin migrate` para moverlos a {$target}.
 cli-plugin-migrated = Se movieron {$count} complemento(s) de {$path} a {$target}.
+cli-plugin-migrate-skipped = Se omitió {$name} de {$path}: ya existe un paquete llamado {$name} en {$target}.
 cli-plugin-migrate-none = No hay nada que migrar.
 cli-plugin-install-already-installed = la instalación falló: '{$name}' ya está instalado, y la instalación nunca reemplaza un paquete. Actualízalo con: {$command}
 cli-plugin-list-displaced = Nota: una actualización interrumpida dejó '{$name}' desplazado, así que no se carga. Ejecuta `{$command}` para restaurarlo y actualizarlo desde el registro, o `{$local}` para restaurarlo y actualizarlo desde un directorio de paquete.
@@ -1083,7 +1086,11 @@ cli-plugin-info-load-failed =
     Carga: no. {$error}
     Recompila el complemento con el WIT que incluye este host (consulta wit/v0) y vuelve a instalarlo.
 cli-plugin-info-load-not-applicable = Carga: no aplicable. Es un complemento solo de skill, así que no hay ningún componente que instanciar.
+cli-plugin-info-load-signature-refused = Carga: no. La política de firma rechazó el paquete en la detección, antes de admitir el componente: {$error}
 cli-plugin-info-load-failed-exit = el complemento '{$name}' no se carga en este host
+cli-plugin-info-signature-refused = El complemento '{$name}' v{$version} está instalado pero no cargado.
+cli-plugin-info-signature-refused-reason = Rechazado por signature_mode = strict: {$reason}
+cli-plugin-info-signature-refused-exit = el complemento '{$name}' está instalado pero la política de confianza lo rechaza
 cli-plugin-info-load-config-refused =
     Carga: no. El componente se instancia con el mundo WIT de este host, pero el runtime rechaza su configuración: {$error}
     La configuración es el mapa `config` de la fila [[plugins.entries]] llamada '{$key}'. Ajústala al config_schema del paquete instalado, o elimina sus valores si el paquete no declara ninguno.
@@ -1357,6 +1364,10 @@ sop-rpc-decision-unauthorized = La identidad RPC no está autorizada para resolv
 sop-rpc-policy-missing = La política de aprobación de SOP '{$name}' no está configurada.
 sop-rpc-policy-unavailable = La política del SOP en espera no está disponible: {$reason}.
 tool-runtime-command-build-failed = No se pudo construir el comando de ejecución: {$error}
+tool-runtime-command-wait-failed = No se pudo esperar a que terminara el comando de ejecución: {$error}
+tool-shell-memory-unsupported = El supervisor de memoria de shell requiere un comando nativo de Linux, macOS o Windows sin un entorno aislado de Docker. Para los contenedores, use el límite de memoria del entorno de ejecución del contenedor.
+tool-shell-memory-exceeded = El comando superó su umbral de memoria residente de { $limit } MiB (se observaron { $rss } MiB) y se detuvo.
+tool-shell-memory-unavailable = El comando se detuvo porque falló la supervisión de la memoria residente: { $error }
 tool-runtime-command-docker-workspace-path = No se pudo construir el comando de ejecución: No se pudo canonicalizar la ruta del espacio de trabajo de Docker {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = No se pudo compilar el comando de ejecución: No se pudo canonizar la raíz del espacio de trabajo de Docker {$path}: {$cause}
 
