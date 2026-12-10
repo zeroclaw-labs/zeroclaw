@@ -22,6 +22,61 @@ const SSH: &str = "/usr/bin/ssh";
 const FOREGROUND: [&str; 2] = ["-o", "ForkAfterAuthentication=no"];
 const FRAME_LIMIT: u64 = 16_384;
 
+const STDERR_LIMIT: usize = 8192;
+
+#[derive(Default)]
+struct DiagnosticTail(Vec<u8>);
+impl DiagnosticTail {
+    fn push(&mut self, bytes: &[u8]) {
+        let keep = bytes.len().min(STDERR_LIMIT);
+        let retained = STDERR_LIMIT.saturating_sub(keep);
+        if self.0.len() > retained {
+            self.0.drain(..self.0.len() - retained);
+        }
+        self.0.extend_from_slice(&bytes[bytes.len() - keep..]);
+    }
+    // Only fixed categories leave this buffer. Raw OpenSSH text can contain
+    // operator secrets and command fragments and is never logged or returned.
+    fn failure_key(&self) -> &'static str {
+        let text = zeroize::Zeroizing::new(String::from_utf8_lossy(&self.0).to_lowercase());
+        if text.contains("host key verification failed")
+            || text.contains("remote host identification has changed")
+        {
+            "tool-native-ssh-host-key"
+        } else if text.contains("permission denied") || text.contains("authentication failed") {
+            "tool-native-ssh-authentication"
+        } else {
+            "tool-native-ssh-connection"
+        }
+    }
+}
+impl Drop for DiagnosticTail {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+    }
+}
+
+fn validate_state_root(path: &Path) -> Result<()> {
+    let info = path.symlink_metadata()?;
+    ensure!(
+        info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o077 == 0,
+        "insecure directory"
+    );
+    Ok(())
+}
+fn validate_socket_paths(dir: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    // sockaddr_un.sun_path includes the terminating NUL on Linux.
+    for name in ["broker", "012345678901234567890123"] {
+        ensure!(
+            dir.join(name).as_os_str().as_bytes().len() < 108,
+            "SSH socket path is too long"
+        );
+    }
+    Ok(())
+}
+
 fn openssh_path() -> Result<std::ffi::OsString> {
     let helper = std::env::current_exe()?.canonicalize()?;
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
@@ -159,7 +214,7 @@ async fn supervise_master(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
     let (end, mut ended) = tokio::sync::oneshot::channel();
@@ -226,7 +281,7 @@ fn supervised_master_command(command: &Command) -> Result<Command> {
     supervisor
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
     Ok(supervisor)
@@ -236,18 +291,47 @@ struct OwnedMaster {
     child: Child,
     input: Option<tokio::process::ChildStdin>,
     group: i32,
+    diagnostics: Arc<std::sync::Mutex<DiagnosticTail>>,
+    diagnostic_reader: tokio::task::JoinHandle<()>,
 }
 
 impl OwnedMaster {
     fn spawn(command: &mut Command) -> Result<Self> {
         let mut child = supervised_master_command(command)?.spawn()?;
         let input = child.stdin.take().context("missing supervisor lease")?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .context("missing supervisor diagnostics")?;
+        let diagnostics = Arc::new(std::sync::Mutex::new(DiagnosticTail::default()));
+        let tail = diagnostics.clone();
+        let diagnostic_reader = tokio::spawn(async move {
+            let mut buffer = zeroize::Zeroizing::new([0u8; 2048]);
+            loop {
+                match stderr.read(&mut buffer[..]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        if let Ok(mut tail) = tail.lock() {
+                            tail.push(&buffer[..count]);
+                        }
+                    }
+                }
+            }
+        });
         let group = child.id().context("missing SSH supervisor pid")? as i32;
         Ok(Self {
             child,
             input: Some(input),
             group,
+            diagnostics,
+            diagnostic_reader,
         })
+    }
+
+    fn diagnostic_key(&self) -> &'static str {
+        self.diagnostics
+            .lock()
+            .map_or("tool-native-ssh-connection", |tail| tail.failure_key())
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -286,6 +370,7 @@ impl OwnedMaster {
 
 impl Drop for OwnedMaster {
     fn drop(&mut self) {
+        self.diagnostic_reader.abort();
         drop(self.input.take());
         if self.group > 0 && matches!(self.try_wait(), Ok(None)) {
             unsafe {
@@ -350,13 +435,13 @@ async fn open(path: &Path, options: &[String], host: &str) -> Result<OwnedMaster
     let mut master = OwnedMaster::spawn(command.args(options).args(["--", host]))?;
     timeout(Duration::from_secs(15), async {
         while !path.exists() {
-            ensure!(master.try_wait()?.is_none(), "master exited");
+            ensure!(master.try_wait()?.is_none(), master.diagnostic_key());
             sleep(Duration::from_millis(25)).await;
         }
         Result::<()>::Ok(())
     })
     .await??;
-    ensure!(master.try_wait()?.is_none(), "master exited");
+    ensure!(master.try_wait()?.is_none(), master.diagnostic_key());
     Ok(master)
 }
 
@@ -420,7 +505,7 @@ async fn lease_entry(
         .or_default()
         .clone();
     let mut state = entry.lock().await;
-    ensure!(!state.failed, "failed connection");
+    ensure!(!state.failed, "tool-native-ssh-latched");
     if state.master.is_none() {
         state.failed = true;
         state.master = Some(connect.await.context("tool-native-ssh-connection")?);
@@ -449,12 +534,9 @@ async fn serve(id: &str) -> Result<()> {
     {
         return Err(e.into());
     }
-    let info = root.symlink_metadata()?;
-    ensure!(
-        info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o077 == 0,
-        "insecure directory"
-    );
+    validate_state_root(&root)?;
     let dir = root.join(id);
+    validate_socket_paths(&dir)?;
     let idle =
         std::env::var("ZEROCLAW_SSH_IDLE_TIMEOUT_SECS").map_or(Ok(1800), |s| s.parse::<u64>())?;
     ensure!((1..=86_400).contains(&idle), "invalid idle interval");
@@ -556,7 +638,7 @@ async fn serve_inner(
                         Err(error) => {
                             let key = error.chain()
                                 .map(|cause| cause.to_string())
-                                .find(|text| matches!(text.as_str(), "tool-native-ssh-connection"))
+                                .find(|text| matches!(text.as_str(), "tool-native-ssh-connection" | "tool-native-ssh-latched" | "tool-native-ssh-host-key" | "tool-native-ssh-authentication"))
                                 .unwrap_or_else(|| "tool-native-ssh-denied".into());
                             let _ = write(&mut stream, &Reply {path:None, error:Some(key)}).await;
                         }
@@ -580,7 +662,15 @@ async fn client(args: Vec<String>) -> Result<i32> {
     let error_key = reply
         .error
         .as_deref()
-        .filter(|key| matches!(*key, "tool-native-ssh-connection"))
+        .filter(|key| {
+            matches!(
+                *key,
+                "tool-native-ssh-connection"
+                    | "tool-native-ssh-latched"
+                    | "tool-native-ssh-host-key"
+                    | "tool-native-ssh-authentication"
+            )
+        })
         .unwrap_or("tool-native-ssh-denied");
     let path = reply.path.context(message(error_key))?;
     let status = Command::new(SSH)
@@ -729,6 +819,42 @@ mod tests {
             });
     }
 
+    #[test]
+    fn diagnostic_tail_is_bounded_and_never_returns_raw_text() {
+        let mut tail = super::DiagnosticTail::default();
+        tail.push(&vec![b'x'; 20000]);
+        assert_eq!(tail.0.len(), 8192);
+        tail.push(b"SYNTHETIC_SECRET Permission denied");
+        assert_eq!(tail.0.len(), 8192);
+        assert_eq!(tail.failure_key(), "tool-native-ssh-authentication");
+        tail.push(&vec![b'y'; 20000]);
+        tail.push(b"Host key verification failed");
+        assert_eq!(tail.failure_key(), "tool-native-ssh-host-key");
+    }
+
+    #[test]
+    fn private_directory_and_socket_length_are_checked_before_bind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(super::validate_state_root(dir.path()).is_ok());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::validate_state_root(dir.path()).is_err());
+        let link = dir.path().join("symlink");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(super::validate_state_root(&link).is_err());
+        assert!(
+            super::validate_socket_paths(std::path::Path::new(
+                "/tmp/z/12345678901234567890123456789012"
+            ))
+            .is_ok()
+        );
+        assert!(
+            super::validate_socket_paths(std::path::Path::new(&format!("/{}", "x".repeat(90))))
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn concurrent_leases_share_one_failed_connection_attempt() {
         use std::{
@@ -771,7 +897,7 @@ mod tests {
                 .err()
                 .expect("cached failure must be returned")
                 .to_string(),
-            "failed connection"
+            "tool-native-ssh-latched"
         );
         assert_eq!(attempts.get(), 1);
         let entry = pool.lock().await.get(path).unwrap().clone();
