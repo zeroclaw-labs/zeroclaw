@@ -625,7 +625,7 @@ impl HttpRequestTool {
         let credential: ScopedHttpCredential = serde_json::from_str(&plaintext).map_err(|_| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-invalid"))
         })?;
-        if !credential.http_allowed
+        if !credential.http_use_allowed
             || ScopedHttpCredential::https_origin(&target.url).as_deref()
                 != Some(credential.origin.as_str())
         {
@@ -1577,7 +1577,7 @@ mod tests {
             ScopedHttpCredential {
                 source: zeroclaw_config::schema::ScopedCredentialSource::Local,
                 origin: "https://example.com".into(),
-                http_allowed: true,
+                http_use_allowed: true,
                 auth: ScopedHttpAuth::ApiKey {
                     value: "fixture-token".into(),
                     header: ScopedApiKeyHeader::Token,
@@ -1627,7 +1627,7 @@ mod tests {
                 ScopedHttpCredential {
                     source: zeroclaw_config::schema::ScopedCredentialSource::Local,
                     origin: "https://example.com".into(),
-                    http_allowed: allowed,
+                    http_use_allowed: allowed,
                     auth: ScopedHttpAuth::UserPassword {
                         username: "fixture".into(),
                         password: "fixture-password".into(),
@@ -1684,7 +1684,7 @@ mod tests {
             dir.path(),
             ScopedHttpCredential {
                 source: zeroclaw_config::schema::ScopedCredentialSource::Local,
-                http_allowed: true,
+                http_use_allowed: true,
                 origin: "https://example.com".into(),
                 auth: ScopedHttpAuth::ApiKey {
                     value: "fixture-key".into(),
@@ -1780,7 +1780,7 @@ mod tests {
             )
             .unwrap();
             let mut credential: ScopedHttpCredential = serde_json::from_value(serde_json::json!({
-                "origin": "https://example.com", "http_allowed": true,
+                "origin": "https://example.com", "http_use_allowed": true,
                 "auth": {"kind": "api_key", "value": "kv/fixture/token", "header": "bearer"}
             }))
             .unwrap();
@@ -1817,7 +1817,7 @@ mod tests {
                     let stored = &config.http_request.scoped_credentials["TEST"];
                     let mut record: ScopedHttpCredential =
                         serde_json::from_str(&store.decrypt(stored).unwrap()).unwrap();
-                    record.http_allowed = false;
+                    record.http_use_allowed = false;
                     let replacement = store
                         .encrypt(&serde_json::to_string(&record).unwrap())
                         .unwrap();
@@ -1861,7 +1861,7 @@ mod tests {
             dir.path(),
             ScopedHttpCredential {
                 origin: "https://example.com".into(),
-                http_allowed: true,
+                http_use_allowed: true,
                 source: Default::default(),
                 auth: ScopedHttpAuth::ApiKey {
                     value: "fixture-key".into(),
@@ -1905,7 +1905,7 @@ mod tests {
             dir.path(),
             ScopedHttpCredential {
                 origin: "https://example.com".into(),
-                http_allowed: false,
+                http_use_allowed: false,
                 source: Default::default(),
                 auth: ScopedHttpAuth::ApiKey {
                     value: "fixture-key".into(),

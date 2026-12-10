@@ -482,7 +482,10 @@ pub(crate) async fn persist_and_swap(
         reason = "the error carries an axum Response so callers can forward its status and body"
     )
 )]
-#[expect(clippy::too_many_arguments, reason = "credential audit receives the request actor and mutation metadata")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "credential audit receives the request actor and mutation metadata"
+)]
 async fn persist_and_swap_retaining(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -1392,7 +1395,7 @@ struct HttpCredentialMutation {
 #[serde(deny_unknown_fields)]
 struct HttpCredentialPermissions {
     expected_revision: Option<String>,
-    http_allowed: Option<bool>,
+    http_use_allowed: Option<bool>,
     destinations: Option<Vec<zeroclaw_config::schema::SshCredentialDestination>>,
 }
 
@@ -1431,6 +1434,10 @@ impl ScopedCredentialAudit {
             "Scoped credential mutation"
         );
     }
+}
+
+fn credential_revision_token(revision: zeroclaw_config::live::ConfigRevision) -> String {
+    format!("v1:{}:{}", revision.epoch(), revision.sequence())
 }
 
 pub async fn list_http_credentials(
@@ -1479,12 +1486,12 @@ pub async fn list_http_credentials(
                     ScopedHttpAuth::SshKey { destinations, .. } => Some(destinations),
                     _ => None,
                 };
-                let http_allowed = record.origin.starts_with("https://")
-                    .then_some(record.http_allowed);
+                let http_use_allowed = record.origin.starts_with("https://")
+                    .then_some(record.http_use_allowed);
                 rows.push((
                     name,
                     serde_json::json!({
-                        "name": name, "revision": format!("{:?}", guard.published_revision()), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_allowed": http_allowed
+                        "name": name, "revision": credential_revision_token(guard.published_revision()), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_use_allowed": http_use_allowed
                     }),
                 ));
             }
@@ -1566,17 +1573,17 @@ pub async fn mutate_http_credential(
                     return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                 };
                 if permissions.expected_revision.as_deref()
-                    != Some(format!("{:?}", guard.published_revision()).as_str())
+                    != Some(credential_revision_token(guard.published_revision()).as_str())
                 {
                     return StatusCode::CONFLICT.into_response();
                 }
                 let grant = serde_json::json!({
-                    "http_allowed": permissions.http_allowed,
+                    "http_use_allowed": permissions.http_use_allowed,
                     "ssh_destination_count": permissions.destinations.as_ref().map(Vec::len),
                 });
                 match (
                     &mut record.auth,
-                    permissions.http_allowed,
+                    permissions.http_use_allowed,
                     permissions.destinations,
                 ) {
                     (ScopedHttpAuth::SshKey { destinations, .. }, None, Some(grants))
@@ -1589,7 +1596,7 @@ pub async fn mutate_http_credential(
                         Some(allowed),
                         None,
                     ) if ScopedHttpCredential::https_origin(&record.origin).is_some() => {
-                        record.http_allowed = allowed
+                        record.http_use_allowed = allowed
                     }
                     _ => return StatusCode::BAD_REQUEST.into_response(),
                 }
@@ -1652,7 +1659,7 @@ pub async fn mutate_http_credential(
             let kind;
             if let Some(mut credential) = mutation.credential {
                 kind = Some(scoped_credential_kind(&credential.auth));
-                credential.http_allowed = false;
+                credential.http_use_allowed = false;
                 if let Some(previous) = credentials.get(&mutation.name) {
                     let store = SecretStore::new(dir, true);
                     let decoded = if previous.starts_with("enc2:") {
@@ -1683,7 +1690,7 @@ pub async fn mutate_http_credential(
                     {
                         return StatusCode::BAD_REQUEST.into_response();
                     }
-                    credential.http_allowed = previous.http_allowed
+                    credential.http_use_allowed = previous.http_use_allowed
                         && (previous.origin == credential.origin
                             || ScopedHttpCredential::https_origin(&credential.origin)
                                 .is_some_and(|origin| origin == previous.origin));
