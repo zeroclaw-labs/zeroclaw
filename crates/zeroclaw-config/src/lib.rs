@@ -10,6 +10,7 @@ pub mod agent_bundle;
 pub mod alias_refs;
 pub mod api_error;
 pub mod autonomy;
+pub mod browse;
 pub mod builtin_tools;
 pub mod comment_writer;
 pub mod cost;
@@ -39,6 +40,7 @@ pub mod skill_bundles;
 pub mod traits;
 pub mod typed_value;
 pub mod validation_warnings;
+pub mod web_search_providers;
 pub mod write_lock;
 
 /// Shim module so `Configurable` derive macro's generated `crate::config::*` paths resolve.

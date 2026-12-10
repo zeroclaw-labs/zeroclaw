@@ -40,6 +40,8 @@ pub mod dashboard_core;
 pub mod dashboard_session;
 pub mod node_tool;
 pub mod nodes;
+#[cfg(test)]
+mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
@@ -52,8 +54,6 @@ mod startup_health;
 pub mod static_files;
 pub mod tls;
 pub mod version;
-#[cfg(feature = "gateway-voice-duplex")]
-pub mod voice_duplex;
 #[cfg(any(
     feature = "channel-linq",
     feature = "channel-nextcloud",
@@ -2245,7 +2245,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .filter(|p| !p.is_empty());
 
     // ── Tunnel ────────────────────────────────────────────────
-    let tunnel = match zeroclaw_runtime::tunnel::create_tunnel(&config.tunnel) {
+    let tunnel = match zeroclaw_tunnel::create_tunnel(&config.tunnel) {
         Ok(t) => t,
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -2274,7 +2274,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                 // own TLS; publish them as raw TCP passthrough where the
                 // provider supports it. Resolved from this run's config, the
                 // same source the daemon starts those listeners from.
-                let services = zeroclaw_runtime::tunnel::daemon_tcp_services(&config);
+                let services = zeroclaw_tunnel::daemon_tcp_services(&config);
                 match tun.publish_tcp_services(&services).await {
                     Ok(published) => {
                         for p in &published {
@@ -2675,7 +2675,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         // ── Web Dashboard API routes ──
         .route("/api/status", get(dashboard_core::status))
         .route("/api/version/check", get(version::handle_version_check))
-        .route("/api/version/upgrade", post(version::handle_version_upgrade))
+        .route(
+            "/api/version/upgrade",
+            post(version::handle_version_upgrade),
+        )
         .route(
             "/api/version/upgrade/status",
             get(version::handle_version_upgrade_status),
@@ -2693,10 +2696,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             "/api/sops/{name}/graph",
             get(api_sop_author::handle_sop_graph),
         )
-        .route(
-            "/api/sops/{name}/run",
-            post(api_sop_author::handle_sop_run),
-        )
+        .route("/api/sops/{name}/run", post(api_sop_author::handle_sop_run))
         .route(
             "/api/sops/{name}/rename",
             post(api_sop_author::handle_sop_rename),
