@@ -11072,6 +11072,14 @@ async fn process_channel_message_body(
         &mut history,
         outgoing_user_turn_composed_content.as_deref(),
     );
+    // The checkpoint owns a separate delta from the provider history. Synthetic
+    // closeout prompts are runtime input, never completed transcript evidence.
+    completed_turn_messages.retain(|message| {
+        message.role != "user"
+            || !zeroclaw_runtime::agent::history_trim::is_max_iteration_summary_prompt(
+                &message.content,
+            )
+    });
 
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
