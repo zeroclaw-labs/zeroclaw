@@ -1007,6 +1007,8 @@ async fn admit_wake_task(
                     .map(str::to_string)
                     .unwrap_or_else(|| package.to_string()),
             ),
+            session_id: None,
+            execution_epoch: 0,
             started_at: Utc::now().to_rfc3339(),
             finished_at: None,
         })
@@ -1393,6 +1395,8 @@ mod tests {
         assert_eq!(tasks.len(), 1, "one admitted wake registers one task");
         assert_eq!(tasks[0].originator_route.as_deref(), Some("plugin:waker"));
         assert_eq!(tasks[0].principal_id.as_deref(), Some("sender"));
+        assert_eq!(tasks[0].session_id, None);
+        assert_eq!(tasks[0].execution_epoch, 0);
         assert_eq!(tasks[0].depth, 1, "a root wake runs at depth one");
         await_terminal(store.as_ref(), &tasks[0].id).await;
     }
@@ -2572,7 +2576,7 @@ mod tests {
                 settle_failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 settle_failed: Arc::new(tokio::sync::Notify::new()),
             }),
-            boot_id: real.boot_id,
+            ..real
         };
         (gated, store)
     }
@@ -2598,7 +2602,7 @@ mod tests {
                 settle_failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 settle_failed: Arc::new(tokio::sync::Notify::new()),
             }),
-            boot_id: real.boot_id,
+            ..real
         };
         (flaky, store)
     }
@@ -2625,7 +2629,7 @@ mod tests {
                 settle_failing: Arc::clone(settle_failing),
                 settle_failed: Arc::clone(settle_failed),
             }),
-            boot_id: real.boot_id,
+            ..real
         };
         (flaky, store)
     }
