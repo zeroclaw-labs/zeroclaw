@@ -57,14 +57,14 @@ impl LinkedInClient {
     fn parse_env_value(raw: &str) -> String {
         let raw = raw.trim();
 
-        let unquoted = if raw.len() >= 2
-            && ((raw.starts_with('"') && raw.ends_with('"'))
-                || (raw.starts_with('\'') && raw.ends_with('\'')))
-        {
-            &raw[1..raw.len() - 1]
-        } else {
-            raw
-        };
+        let unquoted = raw
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .or_else(|| {
+                raw.strip_prefix('\'')
+                    .and_then(|rest| rest.strip_suffix('\''))
+            })
+            .unwrap_or(raw);
 
         // Strip inline comments in unquoted values: KEY=value # comment
         unquoted.split_once(" #").map_or_else(
@@ -1284,7 +1284,8 @@ impl ImageGenerator {
         // Truncate title to ~80 bytes for clean display without splitting UTF-8.
         let display_title = if title.len() > 80 {
             let end = title.floor_char_boundary(77);
-            format!("{}...", &title[..end])
+            let head = title.split_at_checked(end).map_or("", |(head, _)| head);
+            format!("{head}...")
         } else {
             title.to_string()
         };

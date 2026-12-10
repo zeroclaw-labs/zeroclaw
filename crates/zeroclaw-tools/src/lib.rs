@@ -1,5 +1,7 @@
 //! Tool implementations for agent-callable capabilities.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod attribution;
 pub mod helpers;
 pub(crate) mod i18n;

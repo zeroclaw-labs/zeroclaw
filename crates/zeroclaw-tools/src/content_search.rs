@@ -1096,7 +1096,8 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
     while end > 0 && !input.is_char_boundary(end) {
         end -= 1;
     }
-    &input[..end]
+    // The loop leaves `end` on a char boundary, so the split always succeeds.
+    input.split_at_checked(end).map_or("", |(head, _)| head)
 }
 
 #[cfg(test)]

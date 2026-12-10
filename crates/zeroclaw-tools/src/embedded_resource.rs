@@ -385,7 +385,8 @@ fn write_blob_content_addressed(
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!(".tmp-{}-{seq}-{}", std::process::id(), &hex[..16]);
+    let hex_prefix: String = hex.chars().take(16).collect();
+    let tmp = format!(".tmp-{}-{seq}-{hex_prefix}", std::process::id());
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
