@@ -44,7 +44,7 @@ pub mod spawn_subagent;
 mod subprocess_memory;
 pub mod todo_write;
 pub(crate) mod undeclared_arguments;
-pub mod verifiable_intent;
+pub use zeroclaw_tools::verifiable_intent_tool as verifiable_intent;
 
 // Tool types from zeroclaw-tools (direct imports, no shims)
 pub use zeroclaw_tools::a2a_client::{
