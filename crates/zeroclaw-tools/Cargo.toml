@@ -9,6 +9,7 @@ homepage.workspace = true
 publish = true
 
 [dependencies]
+zeroize = { workspace = true, optional = true }
 zeroclaw-log.workspace = true
 zeroclaw-api.workspace = true
 zeroclaw-spawn.workspace = true
@@ -73,7 +74,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_F
 libc = "0.2"
 
 [features]
-task-ssh-broker = ["tokio/signal"]
+task-ssh-broker = ["tokio/signal", "dep:zeroize"]
 default = []
 browser-native = ["tools-external", "dep:fantoccini"]
 tools-external = ["zeroclaw-config/tools-external"]
