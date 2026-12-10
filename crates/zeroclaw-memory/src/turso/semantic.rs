@@ -58,7 +58,6 @@ fn validate_config(config: &MemoryConfig, r: &ResolvedEmbeddingConfig) -> Result
 }
 
 impl Search {
-    #[allow(clippy::cast_possible_truncation)] // shared merge takes f32 weights, as on SQLite
     pub(crate) fn from_config(
         config: &MemoryConfig,
         r: &ResolvedEmbeddingConfig,
@@ -269,7 +268,7 @@ impl Search {
             scope.append(&mut sql, &mut args, vector_live);
             let mut rows = tx.query(sql, args).await?;
             while let Some(r) = rows.next().await? {
-                #[allow(clippy::cast_possible_truncation)]
+                // Hybrid ranking consumes f32 scores, as in the SQLite backend.
                 let score = r.get::<f64>(1)? as f32;
                 ks.push((r.get::<String>(0)?, score));
             }
