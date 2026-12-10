@@ -15,11 +15,8 @@ pub mod embedding;
 pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
-pub mod transcription;
-pub mod tts;
-pub mod turn_accounting;
-// glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
+pub mod integrations;
 pub mod kilocli;
 pub mod model_pin;
 pub mod models_dev;
@@ -38,6 +35,9 @@ pub mod safeguard_notice;
 pub(crate) mod stream_guard;
 pub mod telnyx;
 pub mod traits;
+pub mod transcription;
+pub mod tts;
+pub mod turn_accounting;
 pub mod vision_override;
 
 pub use anthropic::AnthropicRefusalError;
