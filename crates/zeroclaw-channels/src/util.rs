@@ -435,6 +435,24 @@ pub(crate) fn parse_attachment_markers_of_kinds(
     (cleaned.trim().to_string(), attachments)
 }
 
+/// Longest caption WhatsApp and Telegram accept on an outbound media message.
+/// Both APIs reject a longer caption rather than truncating it, so a message
+/// above the limit keeps its text in a separate message instead of losing the
+/// media message to a rejection.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
+
+/// The caption `text` can be sent as on a media message, or `None` when it
+/// cannot ride as one.
+///
+/// Surrounding blank lines belong to the message layout rather than to the
+/// caption the recipient reads, so the returned caption is trimmed.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+pub(crate) fn media_caption(text: &str) -> Option<&str> {
+    let caption = text.trim();
+    (!caption.is_empty() && caption.chars().count() <= MAX_MEDIA_CAPTION_CHARS).then_some(caption)
+}
+
 /// Minimum reply size, in bytes, that earns a voice note. Byte-measured, so a
 /// non-ASCII reply clears the floor with fewer characters than an ASCII one.
 #[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
