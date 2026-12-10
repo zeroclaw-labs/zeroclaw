@@ -120,7 +120,6 @@ fn installation_method_cooldowns(bot_token: &str) -> MethodCooldowns {
 }
 
 /// Slack channel — polls conversations.history via Web API
-#[allow(clippy::struct_excessive_bools)]
 pub struct SlackChannel {
     bot_token: String,
     app_token: Option<String>,
@@ -681,7 +680,7 @@ impl SlackChannel {
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
+                    .with_attrs(::serde_json::json!({"error": err})),
                 "chat.delete failed"
             );
         }
@@ -1603,9 +1602,7 @@ impl SlackChannel {
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(
-                        ::serde_json::json!({"error": format!("{}", err), "user_id": user_id})
-                    ),
+                    .with_attrs(::serde_json::json!({"error": err, "user_id": user_id})),
                 "users.info returned error for"
             );
             return None;
@@ -2687,9 +2684,7 @@ impl SlackChannel {
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(
-                        ::serde_json::json!({"error": format!("{}", err), "file_id": file_id})
-                    ),
+                    .with_attrs(::serde_json::json!({"error": err, "file_id": file_id})),
                 "files.info returned error for"
             );
             return None;
@@ -4849,7 +4844,13 @@ impl SlackChannel {
                     .get("error")
                     .and_then(|e| e.as_str())
                     .unwrap_or("unknown");
-                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error": format!("{}", err), "channel_id": channel_id})), "history error for channel");
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": err, "channel_id": channel_id})),
+                    "history error for channel"
+                );
                 return None;
             }
 
@@ -5548,7 +5549,7 @@ impl Channel for SlackChannel {
                                 module_path!(),
                                 ::zeroclaw_log::Action::Note
                             )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
+                            .with_attrs(::serde_json::json!({"error": err})),
                             "chat.update (draft) failed"
                         );
                     }
@@ -5698,7 +5699,7 @@ impl Channel for SlackChannel {
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
+                .with_attrs(::serde_json::json!({"error": err})),
             "chat.update (finalize) failed; falling back to delete+send"
         );
 
