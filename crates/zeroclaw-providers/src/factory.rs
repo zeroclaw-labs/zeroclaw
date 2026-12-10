@@ -1539,12 +1539,13 @@ impl FamilyProviderFactory for TelnyxModelProviderConfig {
         _api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::telnyx::TelnyxModelProvider::builder(alias)
-                .api_key(key)
-                .max_tokens(opts.provider_max_tokens)
-                .build(),
-        ))
+        let mut b = crate::telnyx::TelnyxModelProvider::builder(alias)
+            .api_key(key)
+            .max_tokens(opts.provider_max_tokens);
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 }
 
@@ -3116,6 +3117,63 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "request waited for the server response instead of using configured timeout: {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn telnyx_factory_forwards_timeout_and_filters_zero_max_tokens() -> anyhow::Result<()> {
+        use serde_json::{Value, json};
+        use std::time::Duration;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        for (model, delay) in [("fast", Duration::ZERO), ("slow", Duration::from_secs(3))] {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .and(body_partial_json(json!({"model": model})))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                        .set_delay(delay),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let config = TelnyxModelProviderConfig::default();
+        let create_provider = |cap| {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(1),
+                provider_max_tokens: Some(cap),
+                ..Default::default()
+            };
+            crate::telnyx::TEST_BASE_URL.sync_scope(server.uri(), || {
+                config.create_provider("test", Some("test-key"), None, &opts)
+            })
+        };
+        let capped = create_provider(256)?;
+        assert_eq!(capped.simple_chat("hello", "fast", None).await?, "ok");
+        let uncapped = create_provider(0)?;
+        assert_eq!(uncapped.simple_chat("hello", "fast", None).await?, "ok");
+        let error = capped
+            .simple_chat("hello", "slow", None)
+            .await
+            .expect_err("factory should forward the one-second timeout");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        let [capped, uncapped, _slow] = requests.as_slice() else {
+            panic!("expected three requests, got {}", requests.len());
+        };
+        assert_eq!(capped.body_json::<Value>()?["max_tokens"], 256);
+        assert!(uncapped.body_json::<Value>()?.get("max_tokens").is_none());
+        Ok(())
     }
 
     #[tokio::test]
