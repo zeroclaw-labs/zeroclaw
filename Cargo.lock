@@ -15032,6 +15032,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "log",
+ "memchr",
  "parking_lot",
  "serde",
  "serde_json",
