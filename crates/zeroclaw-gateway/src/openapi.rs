@@ -1202,6 +1202,13 @@ mod tests {
         let spec = build_spec();
         let path = &spec["paths"]["/api/config/http-credentials"];
         assert!(path["get"]["responses"]["200"].is_object());
+        assert!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+                ["credentials"]["items"]["properties"]["header"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("token"))
+        );
         assert!(path["post"]["responses"]["204"].is_object());
         assert!(path["post"]["responses"]["409"].is_object());
         assert!(path["post"]["responses"]["422"].is_object());
