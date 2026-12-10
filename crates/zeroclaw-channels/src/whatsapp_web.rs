@@ -3380,20 +3380,20 @@ fn render_outbound_mentions(text: &str) -> (String, Vec<String>) {
     let mut i = 0;
 
     while i < text.len() {
-        if text[i..].starts_with("@[") {
-            if let Some((display, jid, end)) = parse_mention_annotation(text, i) {
-                rendered.push('@');
-                if display.is_empty() {
-                    rendered.push_str(jid.strip_suffix("@s.whatsapp.net").unwrap_or(jid));
-                } else {
-                    rendered.push_str(display);
-                }
-                if !jids.iter().any(|known| known == jid) {
-                    jids.push(jid.to_string());
-                }
-                i = end;
-                continue;
+        if text[i..].starts_with("@[")
+            && let Some((display, jid, end)) = parse_mention_annotation(text, i)
+        {
+            rendered.push('@');
+            if display.is_empty() {
+                rendered.push_str(jid.strip_suffix("@s.whatsapp.net").unwrap_or(jid));
+            } else {
+                rendered.push_str(display);
             }
+            if !jids.iter().any(|known| known == jid) {
+                jids.push(jid.to_string());
+            }
+            i = end;
+            continue;
         }
         let Some(ch) = text[i..].chars().next() else {
             break;
