@@ -57,8 +57,8 @@ pub mod skills;
 pub mod sop;
 pub mod subagent;
 pub mod tools;
-pub use zeroclaw_tunnel as tunnel;
 pub use zeroclaw_tools::verifiable_intent;
+pub use zeroclaw_tunnel as tunnel;
 
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};
 
