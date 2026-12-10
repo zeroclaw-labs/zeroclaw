@@ -756,6 +756,7 @@ pub struct GmailPushConfig {
     #[serde(default)]
     pub webhook_url: String,
     #[serde(default)]
+    #[secret]
     pub webhook_secret: String,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -867,6 +868,7 @@ pub struct VoiceCallConfig {
     #[serde(default)]
     pub model_provider: VoiceProvider,
     pub account_id: String,
+    #[secret]
     pub auth_token: String,
     pub from_number: String,
     #[serde(default = "default_webhook_port")]

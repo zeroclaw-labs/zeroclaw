@@ -41990,6 +41990,189 @@ default_model = "legacy-model"
         let _ = fs::remove_dir_all(temp_home).await;
     }
 
+    const VOICE_CALL_AUTH_TOKEN: &str = "voice-call-auth-token-test-value";
+    const GMAIL_PUSH_WEBHOOK_SECRET: &str = "gmail-push-webhook-secret-test-value";
+
+    fn config_with_voice_call_and_gmail_push_credentials() -> Config {
+        let mut config = Config::default();
+        config.channels.voice_call.insert(
+            "default".into(),
+            crate::scattered_types::VoiceCallConfig {
+                account_id: "AC-test-account".into(),
+                auth_token: VOICE_CALL_AUTH_TOKEN.into(),
+                from_number: "+15550000000".into(),
+                ..Default::default()
+            },
+        );
+        config.channels.gmail_push.insert(
+            "default".into(),
+            crate::scattered_types::GmailPushConfig {
+                topic: "projects/test/topics/gmail".into(),
+                webhook_secret: GMAIL_PUSH_WEBHOOK_SECRET.into(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    /// `channels.voice_call.<alias>.auth_token` and
+    /// `channels.gmail_push.<alias>.webhook_secret` are credentials, so every
+    /// surface the `#[secret]` walkers drive must protect them: the property
+    /// listing and readback (config API, RPC, `config list`), the masked
+    /// whole-config snapshot, and encryption at rest.
+    #[test]
+    async fn voice_call_auth_token_and_gmail_push_webhook_secret_are_secret() {
+        let config = config_with_voice_call_and_gmail_push_credentials();
+        let paths = [
+            (
+                "channels.voice_call.default.auth_token",
+                VOICE_CALL_AUTH_TOKEN,
+            ),
+            (
+                "channels.gmail_push.default.webhook_secret",
+                GMAIL_PUSH_WEBHOOK_SECRET,
+            ),
+        ];
+
+        let fields = config.prop_fields();
+        for (path, value) in paths {
+            assert!(Config::prop_is_secret(path), "{path} must be secret");
+            let field = fields
+                .iter()
+                .find(|field| field.name == path)
+                .unwrap_or_else(|| panic!("{path} must be a property"));
+            assert!(field.is_secret, "{path} must be listed as secret");
+            assert!(
+                !field.display_value.contains(value),
+                "{path} must not be listed in clear"
+            );
+            let readback = config.get_prop(path).unwrap();
+            assert!(
+                !readback.contains(value),
+                "{path} must not read back in clear"
+            );
+        }
+
+        let mut masked = config.clone();
+        crate::traits::MaskSecrets::mask_secrets(&mut masked);
+        let masked_json = serde_json::to_string(&masked).unwrap();
+        for (path, value) in paths {
+            assert!(!masked_json.contains(value), "{path} survives masking");
+        }
+
+        let dir = TempDir::new().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let mut at_rest = config.clone();
+        at_rest.encrypt_secrets(&store).unwrap();
+        let at_rest_toml = toml::to_string(&at_rest).unwrap();
+        for (path, value) in paths {
+            assert!(
+                !at_rest_toml.contains(value),
+                "{path} is written in plaintext"
+            );
+        }
+        assert!(crate::secrets::SecretStore::is_secure_encrypted(
+            &at_rest.channels.voice_call["default"].auth_token
+        ));
+        assert!(crate::secrets::SecretStore::is_secure_encrypted(
+            &at_rest.channels.gmail_push["default"].webhook_secret
+        ));
+
+        at_rest.decrypt_secrets(&store).unwrap();
+        assert_eq!(
+            at_rest.channels.voice_call["default"].auth_token,
+            VOICE_CALL_AUTH_TOKEN
+        );
+        assert_eq!(
+            at_rest.channels.gmail_push["default"].webhook_secret,
+            GMAIL_PUSH_WEBHOOK_SECRET
+        );
+    }
+
+    /// An install whose config.toml already holds these two credentials in
+    /// plaintext keeps working: the load hands the clear value to the
+    /// channel, the next save with encryption on rewrites both as `enc2:`
+    /// ciphertext that loads back to the same value, and with encryption off
+    /// the save keeps them in plaintext, as it does every secret.
+    #[test]
+    async fn plaintext_voice_call_and_gmail_push_credentials_load_and_encrypt_on_save() {
+        let _env_guard = env_override_lock().await;
+        let temp_home =
+            std::env::temp_dir().join(format!("zeroclaw_test_home_{}", uuid::Uuid::new_v4()));
+        let config_dir = temp_home.join(".zeroclaw");
+        let config_path = config_dir.join("config.toml");
+        fs::create_dir_all(&config_dir).await.unwrap();
+
+        let original_home = std::env::var("HOME").ok();
+        // SAFETY: test-only, single-threaded test runner.
+        unsafe { std::env::set_var("HOME", &temp_home) };
+        // SAFETY: test-only, single-threaded test runner.
+        unsafe { std::env::remove_var("ZEROCLAW_WORKSPACE") };
+
+        // Write the file as an install that predates the `#[secret]` marking
+        // holds it: both values in plaintext, encryption at rest on.
+        let mut seed = Config {
+            config_path: config_path.clone(),
+            data_dir: config_dir.join("workspace"),
+            ..config_with_voice_call_and_gmail_push_credentials()
+        };
+        seed.secrets.encrypt = false;
+        seed.save().await.unwrap();
+        let plaintext_file = fs::read_to_string(&config_path).await.unwrap();
+        assert!(plaintext_file.contains(VOICE_CALL_AUTH_TOKEN));
+        assert!(plaintext_file.contains(GMAIL_PUSH_WEBHOOK_SECRET));
+        let encryption_on_file = plaintext_file.replace("encrypt = false", "encrypt = true");
+        assert_ne!(encryption_on_file, plaintext_file);
+        fs::write(&config_path, &encryption_on_file).await.unwrap();
+
+        let loaded = Box::pin(Config::load_or_init()).await.unwrap();
+        assert!(loaded.secrets.encrypt);
+        assert_eq!(
+            loaded.channels.voice_call["default"].auth_token,
+            VOICE_CALL_AUTH_TOKEN
+        );
+        assert_eq!(
+            loaded.channels.gmail_push["default"].webhook_secret,
+            GMAIL_PUSH_WEBHOOK_SECRET
+        );
+
+        loaded.save().await.unwrap();
+        let encrypted_file = fs::read_to_string(&config_path).await.unwrap();
+        assert!(
+            !encrypted_file.contains(VOICE_CALL_AUTH_TOKEN),
+            "voice_call auth_token stays plaintext after a save with encryption on"
+        );
+        assert!(
+            !encrypted_file.contains(GMAIL_PUSH_WEBHOOK_SECRET),
+            "gmail_push webhook_secret stays plaintext after a save with encryption on"
+        );
+
+        let mut reloaded = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(
+            reloaded.channels.voice_call["default"].auth_token,
+            VOICE_CALL_AUTH_TOKEN
+        );
+        assert_eq!(
+            reloaded.channels.gmail_push["default"].webhook_secret,
+            GMAIL_PUSH_WEBHOOK_SECRET
+        );
+
+        reloaded.secrets.encrypt = false;
+        reloaded.save().await.unwrap();
+        let decrypted_file = fs::read_to_string(&config_path).await.unwrap();
+        assert!(decrypted_file.contains(VOICE_CALL_AUTH_TOKEN));
+        assert!(decrypted_file.contains(GMAIL_PUSH_WEBHOOK_SECRET));
+
+        if let Some(home) = original_home {
+            // SAFETY: test-only, single-threaded test runner.
+            unsafe { std::env::set_var("HOME", home) };
+        } else {
+            // SAFETY: test-only, single-threaded test runner.
+            unsafe { std::env::remove_var("HOME") };
+        }
+        let _ = fs::remove_dir_all(temp_home).await;
+    }
+
     #[test]
     async fn load_or_init_logs_existing_config_as_initialized() {
         let _env_guard = env_override_lock().await;
