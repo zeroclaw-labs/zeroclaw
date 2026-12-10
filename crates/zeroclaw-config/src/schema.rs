@@ -17672,7 +17672,6 @@ impl ChannelsConfig {
             "git" => excluded!(git),
             "voice_call" => excluded!(voice_call),
             "voice_wake" => excluded!(voice_wake),
-            "voice_duplex" => excluded!(voice_duplex),
             "mqtt" => excluded!(mqtt),
             "amqp" => excluded!(amqp),
             "filesystem" => excluded!(filesystem),
