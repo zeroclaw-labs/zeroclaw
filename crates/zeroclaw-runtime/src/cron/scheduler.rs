@@ -1311,19 +1311,14 @@ fn run_agent_job<'a>(
 /// Run an agent job with supplied capabilities: the turn and the
 /// isolated-session purge both obtain their provider and memory from
 /// `capabilities`.
-pub async fn run_agent_job_with_capabilities(
-    config: &Config,
-    capabilities: &crate::composition::RuntimeCapabilities,
-    security: &SecurityPolicy,
-    agent_alias: &str,
-    job: &CronJob,
-) -> (bool, String) {
-    // A public entry point that runs a model turn asks the stop itself: it
-    // does not go through the attempt loop that asks for the scheduler.
-    if let Err(denied) = stop_refusal(job) {
-        return (false, denied.to_string());
-    }
-    run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None).await
+pub fn run_agent_job_with_capabilities<'a>(
+    config: &'a Config,
+    capabilities: &'a crate::composition::RuntimeCapabilities,
+    security: &'a SecurityPolicy,
+    agent_alias: &'a str,
+    job: &'a CronJob,
+) -> impl std::future::Future<Output = (bool, String)> + 'a {
+    run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None)
 }
 
 async fn run_agent_job_inner(
@@ -1334,6 +1329,13 @@ async fn run_agent_job_inner(
     job: &CronJob,
     execution_admission: Option<AgentExecutionAdmission>,
 ) -> (bool, String) {
+    // Every entry point that runs a model turn ends here, so the stop is asked
+    // here: the public entry points return this future without an `async fn`
+    // layer of their own, and the attempt loop that asks for the scheduler is
+    // not on their path.
+    if let Err(denied) = stop_refusal(job) {
+        return (false, denied.to_string());
+    }
     if !security.can_act() {
         return (
             false,

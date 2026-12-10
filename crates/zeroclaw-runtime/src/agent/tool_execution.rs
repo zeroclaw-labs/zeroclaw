@@ -206,11 +206,11 @@ pub(crate) fn undispatchable_tool_outcome(
             // does just before the tool body, and only refuses early, so the
             // refusal is reported without running anything. A name this check
             // lets through is not thereby allowed: the gate is asked again there.
-            let _ = &resolved;
-            match zeroclaw_api::dispatch_gate::check_tool(call_name) {
+            let tool_name = resolved.tool().name();
+            match zeroclaw_api::dispatch_gate::check_tool(tool_name) {
                 Ok(()) => return None,
                 Err(refusal) => {
-                    denied = Some((call_name.to_owned(), refusal));
+                    denied = Some((tool_name.to_owned(), refusal));
                     false
                 }
             }
@@ -2488,7 +2488,9 @@ mod tests {
         .expect("the tool's own name is frozen, so the call is refused before approval");
         assert!(!refused.success);
         assert!(
-            refused.output.contains("Error executing probe_server__probe:"),
+            refused
+                .output
+                .contains("Error executing probe_server__probe:"),
             "{}",
             refused.output
         );
