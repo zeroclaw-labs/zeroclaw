@@ -950,7 +950,9 @@ mod auth;
 #[cfg(feature = "agent-runtime")]
 mod channels;
 #[cfg(feature = "agent-runtime")]
-mod cli_input;
+mod cli_input {
+    pub use zeroclaw::cli_input::*;
+}
 mod commands;
 #[cfg(feature = "agent-runtime")]
 mod rag {
@@ -1010,8 +1012,6 @@ mod skills;
 mod sop;
 #[cfg(feature = "agent-runtime")]
 mod tools;
-#[cfg(feature = "agent-runtime")]
-mod trust;
 #[cfg(feature = "agent-runtime")]
 mod tunnel;
 #[cfg(feature = "agent-runtime")]
@@ -3835,6 +3835,12 @@ enum PluginLoadStatus {
     },
     /// A skill-only package ships no component, so there is nothing to load.
     NoComponent,
+    /// The package is present on disk, but signature policy refused it before
+    /// component admission, so there is no component to type-check. Carries
+    /// admission's own refusal reason. `plugin list --verify` reports these
+    /// rows; the load check itself never produces one, because a refused
+    /// package is not in the host's admitted set.
+    SignatureRefused(String),
 }
 
 #[cfg(feature = "plugins-wasm")]
@@ -3845,7 +3851,10 @@ impl PluginLoadStatus {
     const fn is_load_failure(&self) -> bool {
         matches!(
             self,
-            Self::Fails(_) | Self::ConfigRefused { .. } | Self::NameRefused { .. }
+            Self::Fails(_)
+                | Self::ConfigRefused { .. }
+                | Self::NameRefused { .. }
+                | Self::SignatureRefused(_)
         )
     }
 }
@@ -3993,6 +4002,16 @@ fn plugin_list_lines(
                 &args,
                 format!("{identity} [no component to load]"),
             ),
+            PluginLoadStatus::SignatureRefused(reason) => {
+                let cause = first_line(reason);
+                let mut args = args.to_vec();
+                args.push(("error", cause));
+                ta(
+                    "cli-plugin-list-entry-signature-refused",
+                    &args,
+                    format!("{identity} [not loaded: {cause}]"),
+                )
+            }
         };
         lines.push(format!("  {row}"));
     }
@@ -4137,6 +4156,17 @@ fn plugin_info_lines(
         PluginLoadStatus::NoComponent => t(
             "cli-plugin-info-load-not-applicable",
             "Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.",
+        ),
+        // `plugin info` reports a refused package before this rendering and
+        // never reaches it with one, because the package is not in the
+        // admitted set; the arm keeps the verdict complete for the list rows
+        // the variant is built for.
+        PluginLoadStatus::SignatureRefused(reason) => ta(
+            "cli-plugin-info-load-signature-refused",
+            &[("error", reason)],
+            format!(
+                "Loads: no. Signature policy refused the package at discovery, before component admission: {reason}"
+            ),
         ),
     });
     lines
@@ -7578,15 +7608,192 @@ async fn install_admitted_source(
     .await
 }
 
+#[cfg(feature = "schema-export")]
+mod config_schema {
+    use serde_json::{Map, Value};
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, HashSet};
+
+    pub(super) fn fragment(root: &Value, prop_path: &str) -> anyhow::Result<Value> {
+        let mut target = root;
+        for segment in prop_path.split('.') {
+            if segment.trim().is_empty() {
+                anyhow::bail!("Unknown property '{prop_path}'");
+            }
+            let Some(next) = property(root, target, segment) else {
+                anyhow::bail!("Unknown property '{prop_path}'");
+            };
+            target = next;
+        }
+
+        let mut fragment = inline_reference(root, target, &mut HashSet::new())?;
+        let mut definitions = BTreeMap::new();
+        collect_definitions(root, fragment.as_value(), &mut definitions)?;
+
+        let schema = fragment.ensure_object();
+        // Use the original dialect when the fragment is read as a document.
+        if let Some(dialect) = root.get("$schema") {
+            schema
+                .entry("$schema".to_owned())
+                .or_insert_with(|| dialect.clone());
+        }
+        schema.extend(
+            definitions
+                .into_iter()
+                .map(|(keyword, group)| (keyword, Value::Object(group))),
+        );
+        schema.insert("x-zeroclaw-requested-path".into(), prop_path.into());
+        Ok(fragment.to_value())
+    }
+
+    fn property<'a>(root: &'a Value, schema: &'a Value, segment: &str) -> Option<&'a Value> {
+        let snake_case = zeroclaw_config::helpers::kebab_to_snake(segment);
+        let mut pending = vec![schema];
+        let mut visited = HashSet::new();
+        let mut normalized = None;
+        let mut map_value = None;
+        while let Some(schema) = pending.pop() {
+            if let Some(properties) = schema.get("properties") {
+                if let Some(value) = properties.get(segment) {
+                    return Some(value);
+                }
+                normalized = normalized.or_else(|| properties.get(&snake_case));
+            }
+            // Prefer named properties across all branches to arbitrary map keys.
+            map_value = map_value.or_else(|| {
+                schema
+                    .get("additionalProperties")
+                    .filter(|value| value.is_object())
+            });
+
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    pending.extend(branches.iter().rev());
+                }
+            }
+            if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+                && visited.insert(reference)
+                && let Some(definition) =
+                    definition_pointer(reference).and_then(|pointer| root.pointer(&pointer))
+            {
+                pending.push(definition);
+            }
+        }
+        normalized.or(map_value)
+    }
+
+    fn definition_pointer(reference: &str) -> Option<Cow<'_, str>> {
+        let pointer = urlencoding::decode(reference.strip_prefix('#')?).ok()?;
+        (pointer.starts_with("/$defs/") || pointer.starts_with("/definitions/")).then_some(pointer)
+    }
+
+    fn inline_reference<'a>(
+        root: &'a Value,
+        target: &'a Value,
+        visited: &mut HashSet<&'a str>,
+    ) -> anyhow::Result<schemars::Schema> {
+        let Some(reference) = target.get("$ref").and_then(Value::as_str) else {
+            return Ok(schemars::Schema::try_from(target.clone())?);
+        };
+        anyhow::ensure!(
+            visited.insert(reference),
+            "Cyclic JSON Schema reference '{reference}'"
+        );
+        let definition = definition_pointer(reference)
+            .and_then(|pointer| root.pointer(&pointer))
+            .ok_or_else(|| {
+                anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"))
+            })?;
+        let mut schema = inline_reference(root, definition, visited)?;
+        if let Some(wrapper) = target.as_object() {
+            // The property's description and default take precedence over the type's.
+            schema.ensure_object().extend(
+                wrapper
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "$ref")
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        Ok(schema)
+    }
+
+    fn collect_definitions(
+        root: &Value,
+        schema: &Value,
+        definitions: &mut BTreeMap<String, Map<String, Value>>,
+    ) -> anyhow::Result<()> {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let unresolved =
+                || anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"));
+            let pointer = definition_pointer(reference).ok_or_else(unresolved)?;
+            let (keyword, path) = pointer
+                .strip_prefix('/')
+                .and_then(|path| path.split_once('/'))
+                .ok_or_else(unresolved)?;
+            let name = path
+                .split('/')
+                .next()
+                .ok_or_else(unresolved)?
+                .replace("~1", "/")
+                .replace("~0", "~");
+            let definition = root
+                .get(keyword)
+                .and_then(|group| group.get(&name))
+                .ok_or_else(unresolved)?;
+            anyhow::ensure!(
+                root.pointer(&pointer).is_some(),
+                "Unresolved JSON Schema reference '{reference}'"
+            );
+
+            // Insert before following nested references so recursive types close the cycle.
+            let group = definitions.entry(keyword.to_owned()).or_default();
+            if let serde_json::map::Entry::Vacant(entry) = group.entry(name) {
+                entry.insert(definition.clone());
+                collect_definitions(root, definition, definitions)?;
+            }
+        }
+        if let Some(object) = schema.as_object() {
+            for (keyword, child) in object {
+                match keyword.as_str() {
+                    "properties" | "patternProperties" | "dependentSchemas" | "dependencies" => {
+                        if let Some(properties) = child.as_object() {
+                            for subschema in properties.values() {
+                                collect_definitions(root, subschema, definitions)?;
+                            }
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" => {
+                        if let Some(branches) = child.as_array() {
+                            for branch in branches {
+                                collect_definitions(root, branch, definitions)?;
+                            }
+                        } else {
+                            collect_definitions(root, child, definitions)?;
+                        }
+                    }
+                    "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "contains"
+                    | "additionalProperties"
+                    | "propertyNames"
+                    | "additionalItems"
+                    | "unevaluatedProperties"
+                    | "unevaluatedItems" => collect_definitions(root, child, definitions)?,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
-    /// Dump the full configuration JSON Schema to stdout. With `--path`, returns
-    /// the schema fragment for that property only — same payload `OPTIONS
-    /// /api/config/prop?path=...` returns over HTTP.
+    /// Print the configuration JSON Schema to stdout.
     Schema {
-        /// Property path to scope the schema dump (e.g.
-        /// `agents.researcher.model_provider`). Without it, dumps the
-        /// whole-config schema.
+        /// Print only the schema for this dotted property path (e.g. `agents.researcher.model_provider`).
         #[arg(long)]
         path: Option<String>,
     },
@@ -11031,6 +11238,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     }
                     (Some(engine), Some(audit))
                 } else {
+                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
+                        &current_config.sop,
+                        &current_config.install_root_dir(),
+                    );
                     let unsettled = std::mem::take(&mut carried_unsettled_sop_runs);
                     if !unsettled.is_empty() {
                         ::zeroclaw_log::record!(
@@ -12576,6 +12787,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                     );
                     (Some(engine), Some(audit))
                 } else {
+                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
+                        &config.sop,
+                        &config.install_root_dir(),
+                    );
                     (None, None)
                 };
                 // SOP maintenance + cron: same tick as the full daemon path.
@@ -12977,21 +13192,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "schema-export")]
                 {
                     let schema = schemars::schema_for!(config::Config);
+                    let value =
+                        serde_json::to_value(&schema).context("failed to serialize JSON Schema")?;
                     let value = match path.as_deref() {
-                        None => serde_json::to_value(&schema)
-                            .context("failed to serialize JSON Schema")?,
-                        Some(prop_path) => {
-                            let full = serde_json::to_value(&schema)
-                                .context("failed to serialize JSON Schema")?;
-                            let mut out = full;
-                            if let serde_json::Value::Object(ref mut map) = out {
-                                map.insert(
-                                    "x-zeroclaw-requested-path".into(),
-                                    serde_json::Value::String(prop_path.into()),
-                                );
-                            }
-                            out
-                        }
+                        Some(prop_path) => config_schema::fragment(&value, prop_path)?,
+                        None => value,
                     };
                     println!("{}", serde_json::to_string_pretty(&value)?);
                     Ok(())
@@ -14056,6 +14261,17 @@ Add pricing to the active provider profile or supply a catalog entry."
                             Some(installed_plugin_load_status(&host, info, limits, &config).await?),
                         ));
                     }
+                    // A package trust policy refuses never enters the admitted
+                    // set, but it is still installed: list it with its refusal
+                    // rather than report an empty installation.
+                    for refusal in host.discover_signature_refusals()? {
+                        entries.push((
+                            refusal.info().clone(),
+                            Some(PluginLoadStatus::SignatureRefused(
+                                refusal.reason().to_string(),
+                            )),
+                        ));
+                    }
                     for line in plugin_list_lines(&entries) {
                         println!("{line}");
                     }
@@ -14349,12 +14565,54 @@ Add pricing to the active provider profile or supply a catalog entry."
                     }
                     // A name that is not installed is an error, not a report:
                     // a script asking about a plugin must not read exit 0 as
-                    // "it is here and loads".
-                    None => bail!(ta(
-                        "cli-plugin-not-found",
-                        &[("name", &name)],
-                        "Plugin not found"
-                    )),
+                    // "it is here and loads". A package present on disk but
+                    // refused by signature policy is not missing either:
+                    // report the refusal and the setting behind it. Only the
+                    // strict mode refuses, so the setting the report names is
+                    // the one in effect whenever a refusal exists.
+                    None => {
+                        if let Some(refusal) = host.discover_signature_refusal(&name)? {
+                            println!(
+                                "{}",
+                                ta(
+                                    "cli-plugin-info-signature-refused",
+                                    &[
+                                        ("name", &refusal.info().name),
+                                        ("version", &refusal.info().version),
+                                    ],
+                                    format!(
+                                        "Plugin '{}' v{} is installed but not loaded.",
+                                        refusal.info().name,
+                                        refusal.info().version,
+                                    ),
+                                )
+                            );
+                            println!(
+                                "{}",
+                                ta(
+                                    "cli-plugin-info-signature-refused-reason",
+                                    &[("reason", refusal.reason())],
+                                    format!(
+                                        "Refused by signature_mode = strict: {}",
+                                        refusal.reason()
+                                    ),
+                                )
+                            );
+                            bail!(ta(
+                                "cli-plugin-info-signature-refused-exit",
+                                &[("name", &refusal.info().name)],
+                                format!(
+                                    "plugin '{}' is installed but trust policy refuses it",
+                                    refusal.info().name
+                                ),
+                            ));
+                        }
+                        bail!(ta(
+                            "cli-plugin-not-found",
+                            &[("name", &name)],
+                            "Plugin not found"
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -14382,15 +14640,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let target_str = target.display().to_string();
                 let legacy_dirs = crate::config::schema::legacy_plugin_dirs_with_entries(&config);
                 let mut total = 0usize;
+                let mut skipped = 0usize;
                 for legacy in &legacy_dirs {
-                    let moved = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
-                    if moved > 0 {
+                    let report = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
+                    if report.moved > 0 {
                         println!(
                             "{}",
                             ta(
                                 "cli-plugin-migrated",
                                 &[
-                                    ("count", &moved.to_string()),
+                                    ("count", &report.moved.to_string()),
                                     ("path", &legacy.display().to_string()),
                                     ("target", &target_str),
                                 ],
@@ -14398,9 +14657,27 @@ Add pricing to the active provider profile or supply a catalog entry."
                             )
                         );
                     }
-                    total += moved;
+                    for name in &report.skipped {
+                        println!(
+                            "{}",
+                            ta(
+                                "cli-plugin-migrate-skipped",
+                                &[
+                                    ("name", name),
+                                    ("path", &legacy.display().to_string()),
+                                    ("target", &target_str),
+                                ],
+                                format!(
+                                    "Skipped {name} from {}: a package named {name} already exists in {target_str}.",
+                                    legacy.display()
+                                ),
+                            )
+                        );
+                    }
+                    skipped += report.skipped.len();
+                    total += report.moved;
                 }
-                if total == 0 {
+                if total == 0 && skipped == 0 {
                     println!("{}", t("cli-plugin-migrate-none", "Nothing to migrate."));
                 }
                 Ok(())
@@ -17079,6 +17356,183 @@ mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
     use std::net::TcpListener;
+
+    #[cfg(feature = "schema-export")]
+    mod config_schema_tests {
+        use super::{Config, config_schema::fragment};
+        use serde_json::{Value, json};
+
+        fn full_schema() -> Value {
+            serde_json::to_value(schemars::schema_for!(Config)).expect("serialize config schema")
+        }
+
+        #[test]
+        fn exports_scalar_for_snake_and_kebab_case() {
+            let root = full_schema();
+            for path in [
+                "runtime_profiles.bench.max_actions_per_hour",
+                "runtime_profiles.bench.max-actions-per-hour",
+            ] {
+                let schema = fragment(&root, path).expect("runtime profile field");
+                assert_eq!(schema["type"], "integer");
+                assert!(schema["description"].as_str().is_some_and(|description| {
+                    description.starts_with("Maximum actions allowed per hour.")
+                }));
+                assert_eq!(schema["x-zeroclaw-requested-path"], path);
+                assert!(schema.get("$defs").is_none());
+                assert!(serde_json::to_vec_pretty(&schema).unwrap().len() < 1_024);
+            }
+        }
+
+        #[test]
+        fn exports_section_and_keeps_property_annotations() {
+            let root = full_schema();
+            let schema = fragment(&root, "gateway").expect("gateway section");
+            assert_eq!(schema["type"], "object");
+            assert!(schema["properties"]["port"].is_object());
+            assert_eq!(
+                schema["description"],
+                root["properties"]["gateway"]["description"]
+            );
+            assert_eq!(schema["default"], root["properties"]["gateway"]["default"]);
+            assert_eq!(schema["x-zeroclaw-requested-path"], "gateway");
+            assert!(schema.get("$ref").is_none());
+            assert!(
+                serde_json::to_vec_pretty(&schema).unwrap().len()
+                    < serde_json::to_vec_pretty(&root).unwrap().len() / 10
+            );
+        }
+
+        #[test]
+        fn exports_map_entries_and_descendant_fields() {
+            let root = full_schema();
+            let agent = fragment(&root, "agents.bench").expect("agent map value");
+            assert_eq!(agent["type"], "object");
+            assert_eq!(agent["properties"]["enabled"]["type"], "boolean");
+            assert_eq!(agent["x-zeroclaw-requested-path"], "agents.bench");
+            assert!(agent.get("$ref").is_none());
+            assert!(
+                agent["$defs"].as_object().unwrap().len()
+                    < root["$defs"].as_object().unwrap().len()
+            );
+
+            fn check_refs(root: &Value, schema: &Value) {
+                if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+                    let pointer = reference.strip_prefix('#').expect("local schema reference");
+                    assert!(root.pointer(pointer).is_some(), "missing {reference}");
+                }
+                match schema {
+                    Value::Object(object) => {
+                        object.values().for_each(|child| check_refs(root, child));
+                    }
+                    Value::Array(array) => array.iter().for_each(|child| check_refs(root, child)),
+                    _ => {}
+                }
+            }
+            check_refs(&agent, &agent);
+
+            let tools =
+                fragment(&root, "risk_profiles.bench.allowed_tools").expect("risk profile field");
+            assert_eq!(tools["type"], "array");
+            assert_eq!(tools["items"]["type"], "string");
+            assert!(tools.get("$defs").is_none());
+
+            let provider =
+                fragment(&root, "providers.models.openai.bench").expect("provider map value");
+            assert!(provider["properties"]["model"].is_object());
+        }
+
+        #[test]
+        fn rejects_unknown_and_empty_path_segments() {
+            let root = full_schema();
+            for path in [
+                "nonsense.key",
+                "autonomy",
+                "autonomy.max_actions_per_hour",
+                "autonomy.no_such_field",
+                "autonomy..max_actions_per_hour",
+                "gateway.no_such_field",
+                "agents.bench.no_such_field",
+                "",
+                "  ",
+                ".gateway",
+                "gateway.",
+                "gateway..port",
+                "runtime_profiles. .max_actions_per_hour",
+            ] {
+                let error = fragment(&root, path).expect_err("reject invalid property path");
+                assert_eq!(error.to_string(), format!("Unknown property '{path}'"));
+            }
+
+            let unrestricted =
+                schemars::schema_for!(std::collections::HashMap<String, Value>).to_value();
+            assert_eq!(unrestricted["additionalProperties"], true);
+            assert!(fragment(&unrestricted, "arbitrary").is_err());
+        }
+
+        #[test]
+        fn looks_through_wrappers_and_prefers_named_properties() {
+            let root = json!({
+                "properties": {
+                    "optional": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Entry"}]},
+                },
+                "$defs": {
+                    "Entry": {"allOf": [{"oneOf": [
+                        {"additionalProperties": {"type": "boolean"}},
+                        {"properties": {"max_count": {"type": "number"}}},
+                        {"properties": {"max-count": {"type": "integer"}}},
+                    ]}]},
+                },
+            });
+            assert_eq!(
+                fragment(&root, "optional.max_count").unwrap()["type"],
+                "number"
+            );
+            assert_eq!(
+                fragment(&root, "optional.max-count").unwrap()["type"],
+                "integer"
+            );
+            assert_eq!(
+                fragment(&root, "optional.alias").unwrap()["type"],
+                "boolean"
+            );
+        }
+
+        #[test]
+        fn includes_only_transitive_definitions_and_handles_recursive_types() {
+            let root = json!({
+                "properties": {
+                    "entry": {"$ref": "#/definitions/Entry"},
+                    "cycle": {"$ref": "#/definitions/Cycle"},
+                },
+                "definitions": {
+                    "Entry": {"properties": {"field": {"$ref": "#/definitions/Outer~1%20~0"}}},
+                    "Outer/ ~": {"items": {"$ref": "#/definitions/Inner"}},
+                    "Inner": {"properties": {"next": {"$ref": "#/definitions/Outer~1%20~0"}}},
+                    "Unused": {"type": "boolean"},
+                    "Cycle": {"$ref": "#/definitions/Cycle"},
+                },
+            });
+            let schema = fragment(&root, "entry").expect("recursive fragment");
+            assert_eq!(
+                schema["definitions"],
+                json!({
+                    "Outer/ ~": root["definitions"]["Outer/ ~"],
+                    "Inner": root["definitions"]["Inner"],
+                })
+            );
+            assert!(
+                fragment(&root, "cycle")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Cyclic JSON Schema reference")
+            );
+            assert_eq!(
+                fragment(&root, "cycle.missing").unwrap_err().to_string(),
+                "Unknown property 'cycle.missing'"
+            );
+        }
+    }
 
     #[cfg(feature = "plugins-wasm")]
     #[test]
