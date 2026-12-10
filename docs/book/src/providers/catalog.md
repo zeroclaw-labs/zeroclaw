@@ -519,7 +519,7 @@ api_key = "..."   # a ZeroRouter key (prefix `zcr_`); or inject from the env
 ```
 
 OpenAI-compatible LLM gateway; Bearer-token auth. ZeroRouter is currently in
-beta. The slot defaults to the public hosted deployment at
+beta. [Create a hosted ZeroRouter account](https://zerorouter.ai/?utm_source=zeroclaw&utm_medium=docs&utm_campaign=provider-catalog) to get an API key. The slot defaults to the public hosted deployment at
 `https://zerorouter.ai/v1`, so model discovery works with no configuration at
 all. ZeroRouter is also self-hostable (AGPL); to reach your own router,
 locally at `http://localhost:8080/v1` or anywhere else, set `uri` explicitly.
