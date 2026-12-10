@@ -303,9 +303,6 @@ tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
 tool-ssh-task-readiness-invalid = Invalid task SSH readiness
 tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
 tool-ssh-task-state-directory = Task SSH owner omitted state directory
-tool-ssh-task-cleanup-timeout = Task SSH cleanup timed out
-tool-ssh-task-cleanup-failed = Task SSH cleanup failed
-tool-ssh-task-cleanup-status = Task SSH cleanup helper failed
 
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
