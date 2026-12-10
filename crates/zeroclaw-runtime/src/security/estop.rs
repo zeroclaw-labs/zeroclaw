@@ -890,8 +890,10 @@ mod tests {
         let state = dir.path().join("estop-state.json");
         let authority = EstopAuthority::new(&estop_config(&state), dir.path(), None).unwrap();
         let config_with = |estop: EstopConfig| {
-            let mut config = zeroclaw_config::schema::Config::default();
-            config.config_path = dir.path().join("config.toml");
+            let mut config = zeroclaw_config::schema::Config {
+                config_path: dir.path().join("config.toml"),
+                ..Default::default()
+            };
             config.security.estop = estop;
             config
         };
