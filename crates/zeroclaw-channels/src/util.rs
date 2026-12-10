@@ -108,13 +108,11 @@ pub(crate) fn localized_lifecycle_progress(event: ProgressEvent) -> String {
 
 /// Truncate a string to `max_chars` Unicode characters, appending "..." if truncated.
 pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => {
-            let truncated = &s[..idx];
-            format!("{}...", truncated.trim_end())
-        }
-        None => s.to_string(),
+    if s.chars().nth(max_chars).is_none() {
+        return s.to_string();
     }
+    let truncated: String = s.chars().take(max_chars).collect();
+    format!("{}...", truncated.trim_end())
 }
 
 /// Returns the largest UTF-8 character boundary at or before `max_bytes`.
@@ -396,19 +394,17 @@ pub(crate) fn parse_attachment_markers_of_kinds(
 ) -> (String, Vec<(String, String)>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind_upper = kind.trim().to_ascii_uppercase();
@@ -422,15 +418,15 @@ pub(crate) fn parse_attachment_markers_of_kinds(
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
 
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -462,11 +458,9 @@ fn leading_bracket_skip_reason(content: &str) -> Option<&'static str> {
     }
 
     // No closing bracket at all, so nothing identifies this as a tag.
-    let Some(close) = after_open.find(']') else {
+    let Some((inner, tail)) = after_open.split_once(']') else {
         return Some("unclosed_bracket");
     };
-    let inner = &after_open[..close];
-    let tail = &after_open[close + 1..];
 
     // Attachment markers always carry `:` (`[IMAGE:/path]`), because both
     // parsers key on `split_once(':')`. Audio tags never do, so the colon is
@@ -540,10 +534,9 @@ impl WhatsAppLocation {
         fn next_field(s: &str) -> (&str, &str) {
             let s = s.trim();
             if let Some(inner) = s.strip_prefix('"') {
-                if let Some(end) = inner.find('"') {
+                if let Some((field, after_quote)) = inner.split_once('"') {
                     // Quoted field: grab everything up to the closing quote.
-                    let field = &inner[..end];
-                    let rest = inner[end + 1..].trim();
+                    let rest = after_quote.trim();
                     let rest = match rest.strip_prefix(',') {
                         Some(s) => s.trim(),
                         None => "",
@@ -554,8 +547,8 @@ impl WhatsAppLocation {
                 return (inner, "");
             }
             // Plain field: split on the first comma.
-            match s.find(',') {
-                Some(pos) => (s[..pos].trim(), s[pos + 1..].trim()),
+            match s.split_once(',') {
+                Some((field, rest)) => (field.trim(), rest.trim()),
                 None => (s, ""),
             }
         }
@@ -1471,6 +1464,90 @@ mod tests {
         assert_eq!(
             format_location_content(40.7128, -74.0060, None),
             "[Location: 40.712800, -74.006000]"
+        );
+    }
+
+    // Multi-byte text around every split point of the helpers below, pinned
+    // against the byte-indexed implementations they replaced.
+
+    #[test]
+    fn truncate_with_ellipsis_counts_characters_in_multibyte_text() {
+        assert_eq!(truncate_with_ellipsis("日本語テキスト", 3), "日本語...");
+        assert_eq!(truncate_with_ellipsis("日本語", 3), "日本語");
+        assert_eq!(truncate_with_ellipsis("ab 日本", 3), "ab...");
+        assert_eq!(truncate_with_ellipsis("🌍🌍🌍", 2), "🌍🌍...");
+        assert_eq!(truncate_with_ellipsis("日", 0), "...");
+        assert_eq!(truncate_with_ellipsis("", 0), "");
+    }
+
+    #[test]
+    fn parse_attachment_markers_handles_multibyte_text_around_markers() {
+        assert_eq!(
+            parse_attachment_markers("前[IMAGE:/tmp/写真.png]後[注意]終"),
+            (
+                "前後[注意]終".to_string(),
+                vec![("IMAGE".to_string(), "/tmp/写真.png".to_string())]
+            )
+        );
+        assert_eq!(
+            parse_attachment_markers("前[IMAGE:写真"),
+            ("前[IMAGE:写真".to_string(), Vec::new())
+        );
+        assert_eq!(
+            parse_attachment_markers("[[IMAGE:写]真]"),
+            ("[[IMAGE:写]真]".to_string(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn leading_bracket_classifier_handles_multibyte_tags() {
+        assert_eq!(leading_bracket_skip_reason("[ささやき]こんにちは"), None);
+        assert_eq!(
+            leading_bracket_skip_reason("[長い長い長い長い長い長]本文"),
+            Some("bracketed_prefix")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[画像:/tmp/写真]"),
+            Some("attachment_marker")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[リンク](https://example.com)"),
+            Some("markdown_link")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[未完"),
+            Some("unclosed_bracket")
+        );
+    }
+
+    #[test]
+    fn location_marker_parses_multibyte_name_and_address() {
+        assert_eq!(
+            WhatsAppLocation::parse("35.6, 139.7, \"東京, タワー\", 住所 日本"),
+            Some(WhatsAppLocation {
+                lat: 35.6,
+                lng: 139.7,
+                name: Some("東京, タワー".to_string()),
+                address: Some("住所 日本".to_string()),
+            })
+        );
+        assert_eq!(
+            WhatsAppLocation::parse("1,2,名前,住所, 二"),
+            Some(WhatsAppLocation {
+                lat: 1.0,
+                lng: 2.0,
+                name: Some("名前".to_string()),
+                address: Some("住所, 二".to_string()),
+            })
+        );
+        assert_eq!(
+            WhatsAppLocation::parse("1,2,\"未完の名前"),
+            Some(WhatsAppLocation {
+                lat: 1.0,
+                lng: 2.0,
+                name: Some("未完の名前".to_string()),
+                address: None,
+            })
         );
     }
 

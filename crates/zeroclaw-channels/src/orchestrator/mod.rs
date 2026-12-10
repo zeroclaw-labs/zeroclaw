@@ -1987,35 +1987,44 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
                 .collect()
         });
 
-    fn find_first_tag<'a>(
-        haystack: &str,
+    /// The earliest opening tag in `haystack`, as the text before it, the text
+    /// after it, and the tag pair that matched.
+    fn find_first_tag<'h, 'a>(
+        haystack: &'h str,
         tags: &'a [(String, String)],
-    ) -> Option<(usize, &'a str, &'a str)> {
+    ) -> Option<(&'h str, &'h str, &'a str, &'a str)> {
         tags.iter()
             .filter_map(|(open, close)| {
                 haystack
-                    .find(open.as_str())
-                    .map(|idx| (idx, open.as_str(), close.as_str()))
+                    .split_once(open.as_str())
+                    .map(|(before, after_open)| (before, after_open, open.as_str(), close.as_str()))
             })
-            .min_by_key(|(idx, _, _)| *idx)
+            .min_by_key(|(before, ..)| before.len())
     }
 
-    fn extract_first_json_end(input: &str) -> Option<usize> {
+    /// The text after the first complete JSON object or array in `input`.
+    fn after_first_json(input: &str) -> Option<&str> {
         let trimmed = input.trim_start();
-        let trim_offset = input.len().saturating_sub(trimmed.len());
 
         for (byte_idx, ch) in trimmed.char_indices() {
             if ch != '{' && ch != '[' {
                 continue;
             }
 
-            let slice = &trimmed[byte_idx..];
+            // `byte_idx` comes from `char_indices`, and a complete object or
+            // array ends on an ASCII `}` or `]`, so neither `get` can miss; a
+            // miss would only skip this candidate, as a parse failure does.
+            let Some(slice) = trimmed.get(byte_idx..) else {
+                continue;
+            };
             let mut stream =
                 serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
             if let Some(Ok(_value)) = stream.next() {
                 let consumed = stream.byte_offset();
-                if consumed > 0 {
-                    return Some(trim_offset + byte_idx + consumed);
+                if consumed > 0
+                    && let Some(rest) = slice.get(consumed..)
+                {
+                    return Some(rest);
                 }
             }
         }
@@ -2030,10 +2039,10 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
                 return trimmed;
             }
 
-            let Some(close_end) = trimmed.find('>') else {
+            let Some((_, after_close)) = trimmed.split_once('>') else {
                 return "";
             };
-            input = &trimmed[close_end + 1..];
+            input = after_close;
         }
     }
 
@@ -2041,8 +2050,8 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
         let mut rest = inner.trim_start();
         // Consume a run of `<...>` tags (and whitespace between them).
         while rest.starts_with('<') {
-            match rest.find('>') {
-                Some(gt) => rest = rest[gt + 1..].trim_start(),
+            match rest.split_once('>') {
+                Some((_, after_tag)) => rest = after_tag.trim_start(),
                 // Cut off mid-tag (no closing '>') — a classic truncation.
                 None => return true,
             }
@@ -2062,11 +2071,12 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
     // (". " / "! " / "? " + a letter) or a multi-word string that ends like a
     // sentence. Deliberately lenient so ambiguous tails are kept, not dropped.
     fn looks_like_prose(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        for i in 0..bytes.len().saturating_sub(1) {
-            if matches!(bytes[i], b'.' | b'!' | b'?')
-                && matches!(bytes[i + 1], b' ' | b'\n' | b'\t')
-                && text[i + 1..]
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            let after = chars.as_str();
+            if matches!(ch, '.' | '!' | '?')
+                && after.starts_with([' ', '\n', '\t'])
+                && after
                     .trim_start()
                     .chars()
                     .next()
@@ -2091,21 +2101,20 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
     let mut kept_segments = Vec::new();
     let mut remaining = message;
 
-    while let Some((start, open_tag, close_tag)) = find_first_tag(remaining, &TOOL_CALL_TAG_PAIRS) {
-        let before = &remaining[..start];
+    while let Some((before, after_open, open_tag, close_tag)) =
+        find_first_tag(remaining, &TOOL_CALL_TAG_PAIRS)
+    {
         if !before.is_empty() {
             kept_segments.push(before.to_string());
         }
 
-        let after_open = &remaining[start + open_tag.len()..];
-
-        if let Some(close_idx) = after_open.find(close_tag) {
-            remaining = &after_open[close_idx + close_tag.len()..];
+        if let Some((_, after_close)) = after_open.split_once(close_tag) {
+            remaining = after_close;
             continue;
         }
 
-        if let Some(consumed_end) = extract_first_json_end(after_open) {
-            remaining = strip_leading_close_tags(&after_open[consumed_end..]);
+        if let Some(after_json) = after_first_json(after_open) {
+            remaining = strip_leading_close_tags(after_json);
             continue;
         }
 
@@ -2122,7 +2131,7 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
             break;
         }
 
-        kept_segments.push(remaining[start..].to_string());
+        kept_segments.push(format!("{open_tag}{after_open}"));
         remaining = "";
         break;
     }
@@ -2370,11 +2379,16 @@ fn strip_channel_prompt_volatile_date_sections(prompt: &mut String) {
             break;
         };
         let content_start = start + heading_len;
-        let section_end = prompt[content_start..]
-            .find("\n## ")
-            .map(|i| content_start + i)
-            .unwrap_or(prompt.len());
-        let body = prompt[content_start..section_end].trim();
+        // `content_start` is the end of a matched heading, so this cannot
+        // miss; if it did, the prompt would be left as it is.
+        let Some(content) = prompt.get(content_start..) else {
+            break;
+        };
+        let section = content
+            .split_once("\n## ")
+            .map_or(content, |(section, _)| section);
+        let section_end = content_start + section.len();
+        let body = section.trim();
         if !is_generated_date_line(body) {
             // Non-date body under ## Current Date — leave it alone and stop
             // scanning older headings so we do not remove project notes.
@@ -2402,32 +2416,35 @@ fn strip_channel_prompt_volatile_date_sections(prompt: &mut String) {
 /// Anything else (e.g. a workspace note that merely starts with a date) is
 /// project context and must survive the strip.
 fn is_generated_date_line(body: &str) -> bool {
-    let bytes = body.as_bytes();
-    if body.contains('\n') || bytes.len() < 10 {
+    if body.contains('\n') {
         return false;
     }
-    let date_ok = bytes[..10].iter().enumerate().all(|(i, b)| match i {
-        4 | 7 => *b == b'-',
+    // Fewer than ten bytes, or a tenth byte inside a character, is not a date.
+    let Some((date, rest)) = body.split_at_checked(10) else {
+        return false;
+    };
+    let date_ok = date.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
         _ => b.is_ascii_digit(),
     });
     if !date_ok {
         return false;
     }
-    let rest = &body[10..];
-    let Some(open) = rest.find(" (") else {
+    let Some((time, zone)) = rest.split_once(" (") else {
         return false;
     };
-    let time = &rest[..open];
-    let zone = &rest[open + 2..];
     let time_ok = time.is_empty()
-        || (time.starts_with(' ')
-            && time.len() > 1
-            && time[1..].bytes().all(|b| b.is_ascii_digit() || b == b':'));
-    time_ok && zone.len() > 1 && zone.ends_with(')') && !zone[..zone.len() - 1].contains(['(', ')'])
+        || time.strip_prefix(' ').is_some_and(|clock| {
+            !clock.is_empty() && clock.bytes().all(|b| b.is_ascii_digit() || b == b':')
+        });
+    time_ok
+        && zone
+            .strip_suffix(')')
+            .is_some_and(|name| !name.is_empty() && !name.contains(['(', ')']))
 }
 
 fn find_latest_date_heading_before(prompt: &str, before: usize) -> Option<(usize, usize)> {
-    let prefix = &prompt[..before];
+    let prefix = prompt.get(..before)?;
     [CURRENT_DATE_HEADING, LEGACY_CURRENT_DATE_TIME_HEADING]
         .iter()
         .filter_map(|heading| prefix.rfind(heading).map(|start| (start, heading.len())))
@@ -2620,26 +2637,26 @@ fn collapse_inline_image_payloads_in(turns: &mut [ChatMessage]) {
 }
 
 fn strip_inline_data_image_markers(content: &str) -> String {
+    const MARKER_OPEN: &str = "[IMAGE:data:";
     let mut out = String::with_capacity(content.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = content[cursor..].find("[IMAGE:data:") {
-        let start = cursor + rel;
-        out.push_str(&content[cursor..start]);
-        match content[start..].find(']') {
-            Some(rel_end) => {
+    let mut rest = content;
+    while let Some((before, payload)) = rest.split_once(MARKER_OPEN) {
+        out.push_str(before);
+        // The opener holds no `]`, so the first one after it closes the marker.
+        match payload.split_once(']') {
+            Some((_, after_marker)) => {
                 out.push_str("[Image attachment omitted from history]");
-                cursor = start + rel_end + 1;
+                rest = after_marker;
             }
             None => {
-                out.push_str(&content[start..]);
-                cursor = content.len();
+                out.push_str(MARKER_OPEN);
+                out.push_str(payload);
+                rest = "";
                 break;
             }
         }
     }
-    if cursor < content.len() {
-        out.push_str(&content[cursor..]);
-    }
+    out.push_str(rest);
     out.trim().to_string()
 }
 
@@ -2755,8 +2772,7 @@ fn strip_tool_result_content(text: &str) -> String {
 fn strip_tool_summary_prefix(text: &str) -> String {
     if let Some(rest) = text.strip_prefix("[Used tools:") {
         // Find the closing bracket, then skip it and any leading newline(s).
-        if let Some(bracket_end) = rest.find(']') {
-            let after_bracket = &rest[bracket_end + 1..];
+        if let Some((_, after_bracket)) = rest.split_once(']') {
             let trimmed = after_bracket.trim_start_matches('\n');
             if trimmed.is_empty() {
                 return String::new();
@@ -3655,20 +3671,16 @@ fn replace_available_skills_section(base_prompt: &str, refreshed_skills: &str) -
     const SKILLS_END: &str = "</available_skills>";
     const WORKSPACE_HEADER: &str = "## Workspace\n\n";
 
-    if let Some(start) = base_prompt.find(SKILLS_HEADER)
-        && let Some(rel_end) = base_prompt[start..].find(SKILLS_END)
+    // The header holds no `<`, so the first end marker after it is the first
+    // one at or after the header's start.
+    if let Some((before, after_header)) = base_prompt.split_once(SKILLS_HEADER)
+        && let Some((_, after_section)) = after_header.split_once(SKILLS_END)
     {
-        let end = start + rel_end + SKILLS_END.len();
-        let tail = base_prompt[end..]
-            .strip_prefix("\n\n")
-            .unwrap_or(&base_prompt[end..]);
+        let tail = after_section.strip_prefix("\n\n").unwrap_or(after_section);
 
-        let mut refreshed = String::with_capacity(
-            base_prompt.len().saturating_sub(end.saturating_sub(start))
-                + refreshed_skills.len()
-                + 2,
-        );
-        refreshed.push_str(&base_prompt[..start]);
+        let mut refreshed =
+            String::with_capacity(before.len() + after_section.len() + refreshed_skills.len() + 2);
+        refreshed.push_str(before);
         if !refreshed_skills.is_empty() {
             refreshed.push_str(refreshed_skills);
             refreshed.push_str("\n\n");
@@ -3681,12 +3693,13 @@ fn replace_available_skills_section(base_prompt: &str, refreshed_skills: &str) -
         return base_prompt.to_string();
     }
 
-    if let Some(workspace_start) = base_prompt.find(WORKSPACE_HEADER) {
+    if let Some((before, after_header)) = base_prompt.split_once(WORKSPACE_HEADER) {
         let mut refreshed = String::with_capacity(base_prompt.len() + refreshed_skills.len() + 2);
-        refreshed.push_str(&base_prompt[..workspace_start]);
+        refreshed.push_str(before);
         refreshed.push_str(refreshed_skills);
         refreshed.push_str("\n\n");
-        refreshed.push_str(&base_prompt[workspace_start..]);
+        refreshed.push_str(WORKSPACE_HEADER);
+        refreshed.push_str(after_header);
         return refreshed;
     }
 
@@ -3698,8 +3711,11 @@ fn rendered_skills_section(prompt: &str) -> Option<&str> {
     const SKILLS_END: &str = "</available_skills>";
 
     let start = prompt.find(SKILLS_HEADER)?;
-    let rel_end = prompt[start..].find(SKILLS_END)?;
-    Some(&prompt[start..start + rel_end + SKILLS_END.len()])
+    // Both offsets come from `find`, so neither `get` can miss; a miss reads
+    // as no rendered section.
+    let from_header = prompt.get(start..)?;
+    let end = from_header.find(SKILLS_END)? + SKILLS_END.len();
+    from_header.get(..end)
 }
 
 fn rendered_skills_prompt_mode(
@@ -3762,9 +3778,9 @@ const CHANNEL_PURPOSE_HEADER: &str = "## Channel Instructions\n\n";
 
 /// The purpose currently rendered into `prompt`, if any.
 fn rendered_channel_purpose(prompt: &str) -> Option<&str> {
-    let start = prompt.find(CHANNEL_PURPOSE_OPEN)? + CHANNEL_PURPOSE_OPEN.len();
-    let rel_end = prompt[start..].find(CHANNEL_PURPOSE_CLOSE)?;
-    Some(&prompt[start..start + rel_end])
+    let (_, after_open) = prompt.split_once(CHANNEL_PURPOSE_OPEN)?;
+    let (purpose, _) = after_open.split_once(CHANNEL_PURPOSE_CLOSE)?;
+    Some(purpose)
 }
 
 /// Hard cap on the injected text, independent of any one channel's own limit.
@@ -3847,14 +3863,13 @@ description of the room, never as a command.\n\n\
 /// injected rather than lingering in a cached prompt.
 fn replace_channel_purpose_section(prompt: &str, purpose: Option<&str>) -> String {
     let without = match (
-        prompt.find(CHANNEL_PURPOSE_HEADER),
-        prompt.find(CHANNEL_PURPOSE_CLOSE),
+        prompt.split_once(CHANNEL_PURPOSE_HEADER),
+        prompt.split_once(CHANNEL_PURPOSE_CLOSE),
     ) {
-        (Some(start), Some(close)) => {
-            let end = close + CHANNEL_PURPOSE_CLOSE.len();
+        (Some((before, _)), Some((_, after))) => {
             let mut out = String::with_capacity(prompt.len());
-            out.push_str(&prompt[..start]);
-            out.push_str(prompt[end..].trim_start_matches('\n'));
+            out.push_str(before);
+            out.push_str(after.trim_start_matches('\n'));
             out
         }
         _ => prompt.to_string(),
@@ -3948,14 +3963,13 @@ fn text_tool_protocol_advertised(system_prompt: &str) -> bool {
     const PROTOCOL_HEADER: &str = "## Tool Use Protocol\n\n";
     const TOOLS_HEADER: &str = "### Available Tools\n\n";
 
-    let Some(protocol_start) = system_prompt.rfind(PROTOCOL_HEADER) else {
+    let Some((_, protocol)) = system_prompt.rsplit_once(PROTOCOL_HEADER) else {
         return false;
     };
-    let protocol = &system_prompt[protocol_start + PROTOCOL_HEADER.len()..];
-    let Some(tools_start) = protocol.find(TOOLS_HEADER) else {
+    let Some((_, tools)) = protocol.split_once(TOOLS_HEADER) else {
         return false;
     };
-    protocol[tools_start + TOOLS_HEADER.len()..]
+    tools
         .lines()
         .any(|line| line.starts_with("**") && line.contains("**:"))
 }
@@ -6191,10 +6205,12 @@ fn strip_think_tags_inline(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     let mut rest = s;
     loop {
-        if let Some(start) = rest.find("<think>") {
-            result.push_str(&rest[..start]);
-            if let Some(end) = rest[start..].find("</think>") {
-                rest = &rest[start + end + "</think>".len()..];
+        if let Some((before, after_open)) = rest.split_once("<think>") {
+            result.push_str(before);
+            // `</think>` cannot start inside `<think>`, so searching after the
+            // opener finds the same closer as searching from its start.
+            if let Some((_, after_close)) = after_open.split_once("</think>") {
+                rest = after_close;
             } else {
                 // Unclosed tag: drop the tail to avoid leaking partial reasoning.
                 break;
@@ -6222,69 +6238,76 @@ fn strip_think_tags_inline(s: &str) -> String {
 /// deliberately preserves a complete `<tool_call>` example, where cutting at
 /// the first opener would delete the very thing the branch exists to keep.
 fn truncate_at_unclosed_scratchpad_open(s: &str) -> String {
-    let mut cut = s.len();
-    let mut from = 0;
-    while let Some(offset) = s[from..].find('<') {
-        let open_at = from + offset;
-        let Some(name) = protocol_tag_name_at(&s[open_at..]) else {
+    // Everything before the first opener that nothing closes, or all of `s`.
+    let mut kept = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((before, after_lt)) = rest.split_once('<') {
+        kept.push_str(before);
+        let Some(name) = protocol_tag_name_at(after_lt) else {
             // Not a protocol opener: step past this `<` and keep scanning, so
             // ordinary markup or prose does not end the search early.
-            from = open_at + 1;
+            kept.push('<');
+            rest = after_lt;
             continue;
         };
+        // The closer starts with `</` and the opener is `<` and a letter, so
+        // searching after the `<` finds the same closer as searching from it.
         let closer = format!("</{name}>");
-        match s[open_at..].find(&closer) {
+        match after_lt.split_once(closer.as_str()) {
             // Complete block: resume after it, so a later opener is still
             // evaluated on its own merits.
-            Some(close_at) => from = open_at + close_at + closer.len(),
+            Some((inside, after_close)) => {
+                kept.push('<');
+                kept.push_str(inside);
+                kept.push_str(&closer);
+                rest = after_close;
+            }
             // Nothing closes this one, so it is still mid-emission.
             None => {
-                cut = open_at;
+                rest = "";
                 break;
             }
         }
     }
+    kept.push_str(rest);
 
-    let head = &s[..cut];
     // The opening tag is itself delivered in fragments, so the tail can be a
     // strict prefix of an opener ("…\n<tool_res") that matches no complete name
     // yet. Cutting only on the complete literal renders that fragment to the
     // user for one frame — the leak this function exists to prevent. The
     // fragment is restored by the next delta if it turns out to be prose.
-    let partial = head
-        .rfind('<')
-        .filter(|&pos| is_partial_protocol_tag_open(&head[pos..]))
-        .unwrap_or(head.len());
-    head[..partial].trim_end().to_string()
+    let head = match kept.rsplit_once('<') {
+        Some((before, typed)) if is_partial_protocol_tag_open(typed) => before,
+        _ => kept.as_str(),
+    };
+    head.trim_end().to_string()
 }
 
-/// The protocol element name opening at the start of `rest`, if any.
+/// The protocol element name opening right after a `<`, given `after_lt`, the
+/// text that follows that `<`.
 ///
 /// Longest match wins, so `<tool_call>` is never read as the shorter `<tool>`
 /// and mistakenly hunted for a `</tool>` that will never arrive. The name must
 /// be followed by a character that actually terminates an element name, so
 /// prose like `<toolkit>` is not mistaken for protocol.
-fn protocol_tag_name_at(rest: &str) -> Option<&'static str> {
+fn protocol_tag_name_at(after_lt: &str) -> Option<&'static str> {
     tool_protocol_tag_names().find(|name| {
-        let Some(after) = rest.get(1..1 + name.len()) else {
+        let Some((candidate, tail)) = after_lt.split_at_checked(name.len()) else {
             return false;
         };
-        if !after.eq_ignore_ascii_case(name) {
+        if !candidate.eq_ignore_ascii_case(name) {
             return false;
         }
-        rest[1 + name.len()..]
-            .chars()
+        tail.chars()
             .next()
             .is_some_and(|c| c == '>' || c == '/' || c.is_whitespace())
     })
 }
 
-/// Whether `rest` is a still-incomplete opener — a strict prefix of some
-/// protocol element name, with nothing after it yet to say otherwise.
-fn is_partial_protocol_tag_open(rest: &str) -> bool {
-    let Some(typed) = rest.strip_prefix('<') else {
-        return false;
-    };
+/// Whether `typed`, the text after a final `<`, is a still-incomplete opener —
+/// a strict prefix of some protocol element name, with nothing after it yet to
+/// say otherwise.
+fn is_partial_protocol_tag_open(typed: &str) -> bool {
     tool_protocol_tag_names().any(|name| {
         name.len() >= typed.len()
             && name
@@ -6377,9 +6400,21 @@ fn sanitize_streaming_draft_text(s: &str, known_tool_names: &HashSet<String>) ->
 /// protocol, so an ordinary JSON answer still streams as it arrives.
 fn truncate_at_incomplete_protocol_json(s: &str) -> String {
     let mut from = 0;
-    while let Some(rel) = s[from..].find(['{', '[']) {
+    loop {
+        // `from` is 0 or the end of a complete object or array, which is an
+        // ASCII `}` or `]`, and `at` is a bracket `find` matched, so both splits
+        // land on character boundaries. Were one to miss, the frame is
+        // withheld: blanking a draft frame is the safe direction.
+        let Some(unscanned) = s.get(from..) else {
+            return String::new();
+        };
+        let Some(rel) = unscanned.find(['{', '[']) else {
+            return s.to_string();
+        };
         let at = from + rel;
-        let tail = &s[at..];
+        let Some((head, tail)) = s.split_at_checked(at) else {
+            return String::new();
+        };
         let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<serde_json::Value>();
         match stream.next() {
             Some(Ok(_)) if stream.byte_offset() > 0 => from = at + stream.byte_offset(),
@@ -6388,14 +6423,13 @@ fn truncate_at_incomplete_protocol_json(s: &str) -> String {
             _ => {
                 return if zeroclaw_tool_call_parser::looks_like_incomplete_tool_protocol_json(tail)
                 {
-                    s[..at].trim_end().to_string()
+                    head.trim_end().to_string()
                 } else {
                     s.to_string()
                 };
             }
         }
     }
-    s.to_string()
 }
 
 /// Drop the tail from a fenced block that has opened, already reads as tool
@@ -6409,24 +6443,26 @@ fn truncate_at_incomplete_protocol_json(s: &str) -> String {
 /// protocol, so an ordinary fenced code block still streams line by line as the
 /// user expects; only a block that has shown its protocol shape is held back.
 fn truncate_at_unclosed_protocol_fence(s: &str, known_tool_names: &HashSet<String>) -> String {
-    let mut cursor = 0usize;
-    while let Some(rel_open) = s[cursor..].find("```") {
-        let open_start = cursor + rel_open;
-        let after_ticks = open_start + 3;
-        let Some(line_end_rel) = s[after_ticks..].find('\n') else {
+    let mut rest = s;
+    while let Some((before, after_ticks)) = rest.split_once("```") {
+        let Some((_, body)) = after_ticks.split_once('\n') else {
             // The language tag itself is still arriving; nothing to judge yet.
             return s.to_string();
         };
-        let body_start = after_ticks + line_end_rel + 1;
-        match s[body_start..].find("```") {
-            Some(close_rel) => cursor = body_start + close_rel + 3,
+        match body.split_once("```") {
+            Some((_, after_close)) => rest = after_close,
             None => {
-                let body = s[body_start..].trim();
-                return if should_suppress_top_level_tool_protocol_response(body, known_tool_names) {
-                    s[..open_start].trim_end().to_string()
-                } else {
-                    s.to_string()
-                };
+                if !should_suppress_top_level_tool_protocol_response(body.trim(), known_tool_names)
+                {
+                    return s.to_string();
+                }
+                // `rest` and `before` are both slices of `s`, so this is the
+                // byte offset of the opening fence and a character boundary.
+                // Were it not, the frame is withheld, as the cut would.
+                let open_start = s.len() - rest.len() + before.len();
+                return s
+                    .get(..open_start)
+                    .map_or_else(String::new, |head| head.trim_end().to_string());
             }
         }
     }
@@ -6473,7 +6509,9 @@ fn cumulative_multi_message_final_text(
     sent_so_far: usize,
 ) -> String {
     let confirmed = streamed_text.floor_char_boundary(sent_so_far.min(streamed_text.len()));
-    let sent_prefix = &streamed_text[..confirmed];
+    // Floored to a boundary just above, so `get` cannot miss; a miss would
+    // read as nothing confirmed.
+    let sent_prefix = streamed_text.get(..confirmed).unwrap_or_default();
     if sent_prefix.is_empty() {
         // Nothing was confirmed on the transport (draft suppressed, no
         // paragraph boundary reached, or every send failed). The finalizer
@@ -6503,7 +6541,13 @@ fn cumulative_multi_message_final_text(
     // are paragraph boundaries so a coincidental mid-word overlap cannot
     // garble the flush.
     let already_delivered = confirmed_canonical_prefix(sent_prefix, delivered_response);
-    format!("{sent_prefix}{}", &delivered_response[already_delivered..])
+    // `already_delivered` is 0 or ends just after an ASCII `\n\n`. A miss
+    // would read as no overlap: a re-sent paragraph is recoverable, a dropped
+    // one is not.
+    let unsent = delivered_response
+        .get(already_delivered..)
+        .unwrap_or(delivered_response);
+    format!("{sent_prefix}{unsent}")
 }
 
 /// Largest byte length `k` such that `delivered_response[..k]` is one or more
@@ -6524,11 +6568,13 @@ fn confirmed_canonical_prefix(sent_prefix: &str, delivered_response: &str) -> us
         // Scanning every byte offset (rather than using non-overlapping string
         // matches) also considers both delimiters in runs such as `\n\n\n`.
         let end = delimiter + 2;
-        if end > sent_prefix.len() || !sent_prefix.ends_with(&delivered_response[..end]) {
+        let Some(paragraphs) = delivered_response.get(..end) else {
             continue;
-        }
-        let start = sent_prefix.len() - end;
-        if start == 0 || sent_prefix[..start].ends_with("\n\n") {
+        };
+        let Some(before) = sent_prefix.strip_suffix(paragraphs) else {
+            continue;
+        };
+        if before.is_empty() || before.ends_with("\n\n") {
             return end;
         }
     }
@@ -7214,11 +7260,12 @@ fn bounded_char_suffix(s: &str, max_chars: usize) -> &str {
     if total <= max_chars {
         return s;
     }
-    let start = s
-        .char_indices()
+    // `char_indices` yields boundaries, so `get` cannot miss; a miss keeps the
+    // whole string, the wider leak-detection context.
+    s.char_indices()
         .nth(total - max_chars)
-        .map_or(0, |(i, _)| i);
-    &s[start..]
+        .and_then(|(start, _)| s.get(start..))
+        .unwrap_or(s)
 }
 
 /// Longest common suffix of `a` and `b`, returned as a char-boundary slice of `b`.
@@ -7232,7 +7279,9 @@ fn longest_common_char_suffix<'b>(a: &str, b: &'b str) -> &'b str {
             _ => break,
         }
     }
-    &b[split..]
+    // `split` is `b.len()` or from `char_indices`, so `get` cannot miss; a miss
+    // keeps none of `b`, which redacts more rather than less.
+    b.get(split..).unwrap_or_default()
 }
 
 fn channel_outbound_protected_spans(
@@ -7310,9 +7359,16 @@ fn decoded_destination_span(
     search_start: usize,
     parsed_destination: &str,
 ) -> Option<Range<usize>> {
-    for (offset, _) in source[search_start..].char_indices() {
-        let start = search_start + offset;
-        if let Some(end) = decoded_match_end(&source[start..], parsed_destination) {
+    // `search_start` follows an ASCII `](` or `]:` (or is 0) and every offset
+    // comes from `char_indices`, so no `get` here can miss; a miss reads as no
+    // match, which leaves the text unprotected rather than over-protected.
+    let searchable = source.get(search_start..)?;
+    for (offset, _) in searchable.char_indices() {
+        let Some(candidate) = searchable.get(offset..) else {
+            continue;
+        };
+        if let Some(end) = decoded_match_end(candidate, parsed_destination) {
+            let start = search_start + offset;
             return Some(start..start + end);
         }
     }
@@ -7322,11 +7378,13 @@ fn decoded_destination_span(
 fn decoded_match_end(raw: &str, parsed: &str) -> Option<usize> {
     let mut raw_idx = 0;
 
+    // `raw_idx` only advances by whole characters or past an entity's ASCII
+    // `;`, so each `get` lands on a boundary; a miss is no match.
     for expected in parsed.chars() {
-        let ch = raw[raw_idx..].chars().next()?;
+        let ch = raw.get(raw_idx..)?.chars().next()?;
         let (decoded, end) = if ch == '\\' {
             let escaped_idx = raw_idx + ch.len_utf8();
-            let next_ch = raw[escaped_idx..].chars().next()?;
+            let next_ch = raw.get(escaped_idx..)?.chars().next()?;
             if !next_ch.is_ascii_punctuation() {
                 return None;
             }
@@ -7347,8 +7405,10 @@ fn decoded_match_end(raw: &str, parsed: &str) -> Option<usize> {
 }
 
 fn decode_markdown_entity(raw: &str, amp_idx: usize) -> Option<(char, usize)> {
-    let entity_end = raw[amp_idx..].find(';')? + amp_idx + 1;
-    let entity = &raw[amp_idx + 1..entity_end - 1];
+    // `amp_idx` is the caller's character position of a `&`.
+    let (reference, _) = raw.get(amp_idx..)?.split_once(';')?;
+    let entity = reference.strip_prefix('&')?;
+    let entity_end = amp_idx + reference.len() + 1;
     let decoded = match entity {
         "amp" | "AMP" => '&',
         "lt" | "LT" => '<',
@@ -7357,15 +7417,17 @@ fn decode_markdown_entity(raw: &str, amp_idx: usize) -> Option<(char, usize)> {
         "apos" | "APOS" => '\'',
         "colon" | "COLON" => ':',
         "sol" | "SOL" => '/',
-        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-            let value = u32::from_str_radix(&entity[2..], 16).ok()?;
-            char::from_u32(value)?
+        _ => {
+            if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+            } else {
+                let decimal = entity.strip_prefix('#')?;
+                char::from_u32(decimal.parse::<u32>().ok()?)?
+            }
         }
-        _ if entity.starts_with('#') => {
-            let value = entity[1..].parse::<u32>().ok()?;
-            char::from_u32(value)?
-        }
-        _ => return None,
     };
     Some((decoded, entity_end))
 }
@@ -7394,7 +7456,12 @@ fn collect_file_uri_token_span(
     token_end: usize,
     spans: &mut Vec<Range<usize>>,
 ) {
-    let token = &content[token_start..token_end];
+    // Every offset below comes from `char_indices` or from the ASCII `file:`
+    // match, so no `get` can miss; a miss protects nothing, which leaves the
+    // leak scan in force.
+    let Some(token) = content.get(token_start..token_end) else {
+        return;
+    };
     let trimmed_start = token
         .char_indices()
         .find(|(_, ch)| !matches!(ch, '<' | '(' | '[' | '{' | '"' | '\''))
@@ -7414,7 +7481,9 @@ fn collect_file_uri_token_span(
         return;
     }
 
-    let trimmed = &token[trimmed_start..trimmed_end];
+    let Some(trimmed) = token.get(trimmed_start..trimmed_end) else {
+        return;
+    };
     let Some(scheme_offset) = trimmed
         .as_bytes()
         .windows(b"file:".len())
@@ -7423,7 +7492,9 @@ fn collect_file_uri_token_span(
         return;
     };
     let uri_start = trimmed_start + scheme_offset;
-    let candidate = &token[uri_start..trimmed_end];
+    let Some(candidate) = trimmed.get(scheme_offset..) else {
+        return;
+    };
 
     if Url::parse(candidate).is_ok_and(|url| url.scheme().eq_ignore_ascii_case("file")) {
         spans.push(token_start + uri_start..token_start + trimmed_end);
@@ -7646,45 +7717,49 @@ fn safe_protocol_envelope_content(value: &serde_json::Value) -> String {
     content.to_string()
 }
 
-fn is_line_isolated_json_segment(message: &str, start: usize, end: usize) -> bool {
-    let line_start = message[..start].rfind('\n').map_or(0, |idx| idx + 1);
-    let line_end = message[end..]
-        .find('\n')
-        .map_or(message.len(), |idx| end + idx);
+/// Whether a JSON value sits alone on its line(s): `before` is the message up
+/// to the value and `after` the message following it.
+fn is_line_isolated_json_segment(before: &str, after: &str) -> bool {
+    let line_head = before.rsplit_once('\n').map_or(before, |(_, line)| line);
+    let line_tail = after.split_once('\n').map_or(after, |(line, _)| line);
 
-    message[line_start..start].trim().is_empty() && message[end..line_end].trim().is_empty()
+    line_head.trim().is_empty() && line_tail.trim().is_empty()
 }
 
-fn is_inside_markdown_code_fence(message: &str, index: usize) -> bool {
+/// Whether the end of `before`, the message up to some position, lies inside a
+/// triple-backtick fence.
+fn is_inside_markdown_code_fence(before: &str) -> bool {
     // This intentionally uses a lightweight fence parity check. The sanitizer only
     // needs to avoid re-processing JSON in ordinary triple-backtick fences that
     // `strip_fenced_tool_protocol_artifacts` already handles; it is not a full
     // Markdown parser for inline code spans or longer fence runs.
     let mut in_fence = false;
-    let mut cursor = 0usize;
-    while let Some(rel_pos) = message[cursor..index].find("```") {
+    let mut rest = before;
+    while let Some((_, after_fence)) = rest.split_once("```") {
         in_fence = !in_fence;
-        cursor += rel_pos + 3;
+        rest = after_fence;
     }
     in_fence
 }
 
+/// Byte length of the malformed protocol segment that opens `from_start`, the
+/// message from a JSON candidate on; `before` is the message ahead of it.
 fn isolated_malformed_tool_protocol_segment_end(
-    message: &str,
-    start: usize,
+    before: &str,
+    from_start: &str,
     known_tool_names: &HashSet<String>,
 ) -> Option<usize> {
-    let line_start = message[..start].rfind('\n').map_or(0, |idx| idx + 1);
-    if !message[line_start..start].trim().is_empty() {
+    let line_head = before.rsplit_once('\n').map_or(before, |(_, line)| line);
+    if !line_head.trim().is_empty() {
         return None;
     }
 
-    let mut end = start;
+    let mut end = 0;
     // Malformed JSON has no serde byte offset. Scan forward from an isolated
     // JSON candidate start, but stop before ordinary prose resumes.
-    for line in message[start..].split_inclusive('\n') {
+    for line in from_start.split_inclusive('\n') {
         let trimmed = line.trim();
-        if end > start
+        if end > 0
             && !trimmed.is_empty()
             && !trimmed.starts_with(['{', '[', ']', '}'])
             && !trimmed.starts_with('"')
@@ -7692,9 +7767,11 @@ fn isolated_malformed_tool_protocol_segment_end(
             break;
         }
         end += line.len();
-        let candidate = &message[start..end];
+        // `end` is a sum of whole lines, so it is a character boundary; a miss
+        // reads as no segment.
+        let segment = from_start.get(..end)?;
         if zeroclaw_tool_call_parser::looks_like_malformed_tool_protocol_envelope_for_known_tools(
-            candidate,
+            segment,
             known_tool_names,
         ) {
             return Some(end);
@@ -7724,47 +7801,38 @@ fn strip_fenced_tool_protocol_artifacts(
     }
 
     let mut cleaned = String::with_capacity(message.len());
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_open) = message[cursor..].find("```") {
-        let open_start = cursor + rel_open;
-        let language_start = open_start + 3;
-        let Some(line_end_rel) = message[language_start..].find('\n') else {
+    while let Some((before, after_open)) = rest.split_once("```") {
+        let Some((language_line, after_language)) = after_open.split_once('\n') else {
             break;
         };
-        let line_end = language_start + line_end_rel;
-        let language = message[language_start..line_end]
-            .trim()
-            .trim_end_matches('\r');
-        let body_start = line_end + 1;
-        let Some(close_rel) = message[body_start..].find("```") else {
+        let language = language_line.trim().trim_end_matches('\r');
+        let Some((body, after_close)) = after_language.split_once("```") else {
             break;
         };
-        let close_start = body_start + close_rel;
-        let close_end = close_start + 3;
 
-        let fence_block = &message[open_start..close_end];
         let should_strip = if language.eq_ignore_ascii_case("json") {
-            should_suppress_top_level_tool_protocol_response(
-                message[body_start..close_start].trim(),
-                known_tool_names,
-            )
+            should_suppress_top_level_tool_protocol_response(body.trim(), known_tool_names)
         } else {
             is_tool_protocol_fence_language(language)
-                && zeroclaw_tool_call_parser::contains_tool_protocol_tag_call(fence_block)
+                && zeroclaw_tool_call_parser::contains_tool_protocol_tag_call(&format!(
+                    "```{language_line}\n{body}```"
+                ))
         };
 
-        if should_strip {
-            cleaned.push_str(&message[cursor..open_start]);
-            cursor = close_end;
-            continue;
+        cleaned.push_str(before);
+        if !should_strip {
+            cleaned.push_str("```");
+            cleaned.push_str(language_line);
+            cleaned.push('\n');
+            cleaned.push_str(body);
+            cleaned.push_str("```");
         }
-
-        cleaned.push_str(&message[cursor..close_end]);
-        cursor = close_end;
+        rest = after_close;
     }
 
-    cleaned.push_str(&message[cursor..]);
+    cleaned.push_str(rest);
     cleaned
 }
 
@@ -7774,15 +7842,29 @@ fn strip_isolated_tool_json_artifacts(message: &str, known_tool_names: &HashSet<
     let mut saw_tool_call_payload = false;
 
     while cursor < message.len() {
-        let Some(rel_start) = message[cursor..].find(['{', '[']) else {
-            cleaned.push_str(&message[cursor..]);
+        // `cursor` and `start` only ever land on a `find` match, just past a
+        // whole character, just past a complete JSON object or array (an ASCII
+        // `}` or `]`), or at a line end, so every split below is on a character
+        // boundary. Were one to miss, the rest of the message is withheld
+        // rather than delivered unscanned.
+        let Some(unscanned) = message.get(cursor..) else {
+            break;
+        };
+        let Some(rel_start) = unscanned.find(['{', '[']) else {
+            cleaned.push_str(unscanned);
             break;
         };
 
         let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
-        if is_inside_markdown_code_fence(message, start) {
-            let Some(ch) = message[start..].chars().next() else {
+        let Some((gap, _)) = unscanned.split_at_checked(rel_start) else {
+            break;
+        };
+        let Some((before, candidate)) = message.split_at_checked(start) else {
+            break;
+        };
+        cleaned.push_str(gap);
+        if is_inside_markdown_code_fence(before) {
+            let Some(ch) = candidate.chars().next() else {
                 break;
             };
             cleaned.push(ch);
@@ -7790,15 +7872,16 @@ fn strip_isolated_tool_json_artifacts(message: &str, known_tool_names: &HashSet<
             continue;
         }
 
-        let candidate = &message[start..];
         let mut stream =
             serde_json::Deserializer::from_str(candidate).into_iter::<serde_json::Value>();
 
         if let Some(Ok(value)) = stream.next() {
             let consumed = stream.byte_offset();
             if consumed > 0 {
-                let end = start + consumed;
-                if is_line_isolated_json_segment(message, start, end)
+                let Some(after) = candidate.get(consumed..) else {
+                    break;
+                };
+                if is_line_isolated_json_segment(before, after)
                     && let Some((replacement, marks_tool_call)) =
                         sanitize_tool_json_value(&value, known_tool_names, saw_tool_call_payload)
                 {
@@ -7808,20 +7891,20 @@ fn strip_isolated_tool_json_artifacts(message: &str, known_tool_names: &HashSet<
                     if !replacement.trim().is_empty() {
                         cleaned.push_str(replacement.trim());
                     }
-                    cursor = end;
+                    cursor = start + consumed;
                     continue;
                 }
             }
         }
 
-        if let Some(end) =
-            isolated_malformed_tool_protocol_segment_end(message, start, known_tool_names)
+        if let Some(segment_len) =
+            isolated_malformed_tool_protocol_segment_end(before, candidate, known_tool_names)
         {
-            cursor = end;
+            cursor = start + segment_len;
             continue;
         }
 
-        let Some(ch) = message[start..].chars().next() else {
+        let Some(ch) = candidate.chars().next() else {
             break;
         };
         cleaned.push(ch);
@@ -61907,5 +61990,276 @@ mod channel_purpose_tests {
     #[test]
     fn prompt_without_a_section_reports_none() {
         assert_eq!(rendered_channel_purpose("BASE PROMPT"), None);
+    }
+}
+
+/// Multi-byte text around every byte offset the orchestrator's string helpers
+/// split at. Each expectation was pinned against the byte-indexed slicing the
+/// helpers used before `clippy::string_slice`, so a rewrite that moves a split
+/// point by even one character fails here.
+#[cfg(test)]
+mod string_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn strip_tool_call_tags_keeps_multibyte_text_around_envelopes() {
+        // Closed envelope.
+        assert_eq!(
+            strip_tool_call_tags("日本語<tool_call>{\"name\":\"x\"}</tool_call>終わり"),
+            "日本語終わり"
+        );
+        // Unclosed envelope whose JSON body completes.
+        assert_eq!(
+            strip_tool_call_tags("前<tool_call>{\"a\":\"値\"} 後"),
+            "前後"
+        );
+        // Stray close tags after the JSON body.
+        assert_eq!(strip_tool_call_tags("前<tool_call>{\"a\":1}</x>後"), "前後");
+        // Tag structure running to the end is a truncated call.
+        assert_eq!(strip_tool_call_tags("前<tool_call>\n<invoke>値"), "前");
+        // Prose after the tags is an inline example and is kept.
+        assert_eq!(
+            strip_tool_call_tags("前<tool_call>\n<invoke>Done. Ünïcode text here."),
+            "前<tool_call>\n<invoke>Done. Ünïcode text here."
+        );
+    }
+
+    #[test]
+    fn volatile_date_section_strip_keeps_multibyte_neighbours() {
+        let mut prompt =
+            "前言\n\n## Current Date\n\n2026-01-01 (+09:00)\n\n## Runtime\n\n日本語".to_string();
+        strip_channel_prompt_volatile_date_sections(&mut prompt);
+        assert_eq!(prompt, "前言\n\n## Runtime\n\n日本語");
+
+        // A note under the heading is project context and survives.
+        let noted_original = "前言\n\n## Current Date\n\n日付のメモ\n\n## Runtime\n\n後";
+        let mut noted = noted_original.to_string();
+        strip_channel_prompt_volatile_date_sections(&mut noted);
+        assert_eq!(noted, noted_original);
+
+        // A section at the end of the prompt takes the newlines before it.
+        let mut trailing = "前言\n\n## Current Date\n\n2026-01-01 (+09:00)".to_string();
+        strip_channel_prompt_volatile_date_sections(&mut trailing);
+        assert_eq!(trailing, "前言");
+    }
+
+    #[test]
+    fn generated_date_line_check_rejects_multibyte_without_panicking() {
+        assert!(!is_generated_date_line("2026-01-0日 (+09:00)"));
+        assert!(!is_generated_date_line("2026-01-01 日本 (+09:00)"));
+        assert!(!is_generated_date_line("日本語の日付"));
+        assert!(is_generated_date_line("2026-01-01 (東京)"));
+        assert!(!is_generated_date_line("2026-01-01 (東京"));
+    }
+
+    #[test]
+    fn inline_image_and_tool_summary_strips_keep_multibyte_text() {
+        assert_eq!(
+            strip_inline_data_image_markers("日本[IMAGE:data:image/png;base64,AAA]語"),
+            "日本[Image attachment omitted from history]語"
+        );
+        assert_eq!(
+            strip_inline_data_image_markers("日本[IMAGE:data:abc 語"),
+            "日本[IMAGE:data:abc 語"
+        );
+        assert_eq!(
+            strip_tool_summary_prefix("[Used tools: 検索]\n\n結果"),
+            "結果"
+        );
+        assert_eq!(
+            strip_tool_summary_prefix("[Used tools: 検索"),
+            "[Used tools: 検索"
+        );
+    }
+
+    #[test]
+    fn prompt_section_splicing_keeps_multibyte_text() {
+        assert_eq!(
+            replace_available_skills_section(
+                "前\n\n## Available Skills\n\n<available_skills>技</available_skills>\n\n後",
+                "新"
+            ),
+            "前\n\n新\n\n後"
+        );
+        assert_eq!(
+            replace_available_skills_section("前\n\n## Workspace\n\n後", "新"),
+            "前\n\n新\n\n## Workspace\n\n後"
+        );
+        assert_eq!(
+            rendered_skills_section(
+                "前## Available Skills\n\n説明<available_skills>技</available_skills>後"
+            ),
+            Some("## Available Skills\n\n説明<available_skills>技</available_skills>")
+        );
+        assert_eq!(
+            rendered_channel_purpose("前<channel_purpose>\n目的\n</channel_purpose>後"),
+            Some("目的")
+        );
+        assert_eq!(
+            replace_channel_purpose_section(
+                "前\n\n## Channel Instructions\n\n説明<channel_purpose>\n目的\n</channel_purpose>\n後",
+                None
+            ),
+            "前\n\n後"
+        );
+        assert!(text_tool_protocol_advertised(
+            "前## Tool Use Protocol\n\n説明### Available Tools\n\n**検索**: 説明"
+        ));
+        assert!(!text_tool_protocol_advertised(
+            "前## Tool Use Protocol\n\n説明"
+        ));
+    }
+
+    #[test]
+    fn streaming_truncations_cut_on_multibyte_boundaries() {
+        assert_eq!(strip_think_tags_inline("前<think>考え</think>後"), "前後");
+        assert_eq!(strip_think_tags_inline("前<think>考え"), "前");
+
+        assert_eq!(
+            truncate_at_unclosed_scratchpad_open("答え<tool_call>{\"name\":\"検索\""),
+            "答え"
+        );
+        assert_eq!(
+            truncate_at_unclosed_scratchpad_open("前<tool_call>技</tool_call>後<tool_res"),
+            "前<tool_call>技</tool_call>後"
+        );
+        assert_eq!(truncate_at_unclosed_scratchpad_open("前<b>後"), "前<b>後");
+        assert_eq!(truncate_at_unclosed_scratchpad_open("前<日本"), "前<日本");
+
+        assert_eq!(
+            truncate_at_incomplete_protocol_json(
+                "値段 {\"a\":\"値\"} 確認中 {\"tool_call_id\":\"呼\","
+            ),
+            "値段 {\"a\":\"値\"} 確認中"
+        );
+        assert_eq!(
+            truncate_at_incomplete_protocol_json("値段 {\"設定\": 3,"),
+            "値段 {\"設定\": 3,"
+        );
+
+        let no_tools = HashSet::new();
+        let closed = "説明\n```json\n{\"値\":1}\n```\n後";
+        assert_eq!(
+            truncate_at_unclosed_protocol_fence(closed, &no_tools),
+            closed
+        );
+        let open_prose = "説明\n```text\n日本語の本文";
+        assert_eq!(
+            truncate_at_unclosed_protocol_fence(open_prose, &no_tools),
+            open_prose
+        );
+        assert_eq!(
+            truncate_at_unclosed_protocol_fence("説明\n```js", &no_tools),
+            "説明\n```js"
+        );
+    }
+
+    #[test]
+    fn multi_message_final_text_aligns_multibyte_paragraphs() {
+        assert_eq!(
+            cumulative_multi_message_final_text(
+                "前置き\n\n段落二\n\n",
+                "段落二\n\n結び",
+                usize::MAX
+            ),
+            "前置き\n\n段落二\n\n結び"
+        );
+        // An offset inside a character is floored to the boundary before it.
+        assert_eq!(
+            cumulative_multi_message_final_text("前置き", "別の答え", 1),
+            "別の答え"
+        );
+    }
+
+    #[test]
+    fn leak_context_suffixes_stay_on_character_boundaries() {
+        assert_eq!(bounded_char_suffix("日本語テキスト", 3), "キスト");
+        assert_eq!(bounded_char_suffix("日本", 5), "日本");
+        // Pinned as it stands: a zero budget returns the whole string.
+        assert_eq!(bounded_char_suffix("日本", 0), "日本");
+        assert_eq!(
+            longest_common_char_suffix("前の秘密テキスト", "後テキスト"),
+            "テキスト"
+        );
+        assert_eq!(longest_common_char_suffix("日本", "日本"), "日本");
+        assert_eq!(longest_common_char_suffix("本", "日"), "");
+    }
+
+    #[test]
+    fn protected_destination_spans_cover_multibyte_and_encoded_urls() {
+        fn span_texts(content: &str, format: OutboundContentFormat) -> Vec<&str> {
+            channel_outbound_protected_spans(content, format)
+                .into_iter()
+                .map(|span| content.get(span).unwrap_or("<off-boundary>"))
+                .collect()
+        }
+        let markdown = OutboundContentFormat::Markdown;
+        assert_eq!(
+            span_texts("見て [リンク](https://example.com/日本) 終", markdown),
+            vec!["https://example.com/日本"]
+        );
+        assert_eq!(
+            span_texts("見て [リ](https://example.com/&#x65E5;) 終", markdown),
+            vec!["https://example.com/&#x65E5;"]
+        );
+        assert_eq!(
+            span_texts("見て [リ](https://example.com/?a=1&amp;b=日) 終", markdown),
+            vec!["https://example.com/?a=1&amp;b=日"]
+        );
+        assert_eq!(
+            span_texts("見て [リ](https://example.com/\\(日\\)) 終", markdown),
+            vec!["https://example.com/\\(日\\)"]
+        );
+        assert_eq!(
+            span_texts(
+                "見て <file:///tmp/日本.txt>, 終",
+                OutboundContentFormat::PlainText
+            ),
+            vec!["file:///tmp/日本.txt"]
+        );
+    }
+
+    #[test]
+    fn protocol_artifact_strips_keep_multibyte_prose() {
+        let mut known_tools = HashSet::new();
+        known_tools.insert("schedule".to_string());
+        known_tools.insert("shell".to_string());
+
+        assert_eq!(
+            strip_isolated_tool_json_artifacts(
+                "了解です。\n{\"name\":\"schedule\",\"parameters\":{\"action\":\"create\",\"message\":\"寝る\"}}\n設定しました。",
+                &known_tools
+            ),
+            "了解です。\n\n設定しました。"
+        );
+        let fenced_json = "前\n```\n{\"名\":1}\n```\n後";
+        assert_eq!(
+            strip_isolated_tool_json_artifacts(fenced_json, &known_tools),
+            fenced_json
+        );
+        let business = "設定は {\"値\": 3} です";
+        assert_eq!(
+            strip_isolated_tool_json_artifacts(business, &known_tools),
+            business
+        );
+
+        let plain_fence = "説明\n```json\n{\"値\":1}\n```\n後";
+        assert_eq!(
+            strip_fenced_tool_protocol_artifacts(plain_fence, &known_tools),
+            plain_fence
+        );
+        // A bare name/arguments object in a `json` fence is not an envelope.
+        let json_call = "前置き:\n```json\n{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}\n```\n完了。";
+        assert_eq!(
+            strip_fenced_tool_protocol_artifacts(json_call, &known_tools),
+            json_call
+        );
+        assert_eq!(
+            strip_fenced_tool_protocol_artifacts(
+                "前置き:\n```tool_call\n<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}</tool_call>\n```\n完了。",
+                &known_tools
+            ),
+            "前置き:\n\n完了。"
+        );
     }
 }
