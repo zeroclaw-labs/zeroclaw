@@ -153,7 +153,8 @@ impl CronAddScheduleArg {
             Self::AfterSeconds(after_seconds) => {
                 let after_seconds = i64::try_from(after_seconds)
                     .map_err(|_| "Invalid schedule: after_seconds is too large")?;
-                let delay = ChronoDuration::seconds(after_seconds);
+                let delay = ChronoDuration::try_seconds(after_seconds)
+                    .ok_or("Invalid schedule: after_seconds is too large")?;
                 let at = Utc::now().checked_add_signed(delay).ok_or_else(|| {
                     "Invalid schedule: after_seconds overflowed DateTime arithmetic".to_string()
                 })?;
@@ -1032,6 +1033,34 @@ mod tests {
                 .unwrap_or_default()
                 .contains("after_seconds must be > 0")
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_after_schedule_beyond_a_duration_without_panicking() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        // i64::MAX fits the i64 conversion but not a chrono duration; the
+        // second value is the smallest that does not fit.
+        for after_seconds in [9_223_372_036_854_775_807_u64, 9_223_372_036_854_776] {
+            let result = tool
+                .execute(json!({
+                    "schedule": { "kind": "after", "after_seconds": after_seconds },
+                    "job_type": "agent",
+                    "prompt": "remind me"
+                }))
+                .await
+                .unwrap();
+
+            assert!(!result.success, "{after_seconds}");
+            assert_eq!(
+                result.error.as_deref(),
+                Some("Invalid schedule: after_seconds is too large"),
+                "{after_seconds}"
+            );
+        }
+        assert!(cron::list_jobs(&cfg).unwrap().is_empty());
     }
 
     #[tokio::test]
