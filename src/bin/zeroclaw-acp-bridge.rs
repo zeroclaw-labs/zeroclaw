@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
