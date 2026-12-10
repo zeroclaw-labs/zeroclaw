@@ -482,7 +482,10 @@ pub(crate) async fn persist_and_swap(
         reason = "the error carries an axum Response so callers can forward its status and body"
     )
 )]
-#[expect(clippy::too_many_arguments, reason = "credential audit receives the request actor and mutation metadata")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "credential audit receives the request actor and mutation metadata"
+)]
 async fn persist_and_swap_retaining(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -1391,7 +1394,7 @@ struct HttpCredentialMutation {
 #[serde(deny_unknown_fields)]
 struct HttpCredentialPermissions {
     expected_revision: Option<String>,
-    http_allowed: Option<bool>,
+    http_use_allowed: Option<bool>,
     http_origins: Option<Vec<String>>,
     browser: Option<BrowserCredentialPermission>,
     remote_files_grants: Option<Vec<zeroclaw_config::remote_files::RemoteFilesGrant>>,
@@ -1442,6 +1445,10 @@ impl ScopedCredentialAudit {
     }
 }
 
+fn credential_revision_token(revision: zeroclaw_config::live::ConfigRevision) -> String {
+    format!("v1:{}:{}", revision.epoch(), revision.sequence())
+}
+
 pub async fn list_http_credentials(
     State(state): State<AppState>,
     principal: RequestPrincipal,
@@ -1489,8 +1496,8 @@ pub async fn list_http_credentials(
                     ScopedHttpAuth::SshKey { destinations, .. } => Some(destinations),
                     _ => None,
                 };
-                let http_allowed = record.origin.starts_with("https://")
-                    .then_some(record.http_allowed);
+                let http_use_allowed = record.origin.starts_with("https://")
+                    .then_some(record.http_use_allowed);
                 let remote_files_resources: Vec<_> = config.remote_files.webdav.iter()
                     .filter(|resource| record.supports_local_webdav() && resource.credential_alias == *name)
                     .filter_map(|resource| {
@@ -1501,7 +1508,7 @@ pub async fn list_http_credentials(
                 rows.push((
                     name,
                     serde_json::json!({
-                        "name": name, "revision": format!("{:?}", guard.published_revision()), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_allowed": http_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>(), "remote_files_grants": record.remote_files_grants, "remote_files_resources": remote_files_resources
+                        "name": name, "revision": credential_revision_token(guard.published_revision()), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_use_allowed": http_use_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>(), "remote_files_grants": record.remote_files_grants, "remote_files_resources": remote_files_resources
                     }),
                 ));
             }
@@ -1581,12 +1588,12 @@ pub async fn mutate_http_credential(
                     return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                 };
                 if permissions.expected_revision.as_deref()
-                    != Some(format!("{:?}", guard.published_revision()).as_str())
+                    != Some(credential_revision_token(guard.published_revision()).as_str())
                 {
                     return StatusCode::CONFLICT.into_response();
                 }
                 let grant = serde_json::json!({
-                    "http_allowed": permissions.http_allowed,
+                    "http_use_allowed": permissions.http_use_allowed,
                     "http_origin_count": permissions.http_origins.as_ref().map(Vec::len),
                     "browser_grant": permissions.browser.as_ref().map(|value| value.origin.is_some() || value.origins.as_ref().is_some_and(|origins| !origins.is_empty())),
                     "ssh_destination_count": permissions.destinations.as_ref().map(Vec::len),
@@ -1598,7 +1605,7 @@ pub async fn mutate_http_credential(
                     };
                     let mut seen = std::collections::BTreeSet::new();
                     if permissions.http_origins.is_some() || permissions.browser.is_some()
-                        || permissions.http_allowed.is_some() || permissions.destinations.is_some()
+                        || permissions.http_use_allowed.is_some() || permissions.destinations.is_some()
                         || requested.len() > 32
                         || (!requested.is_empty() && !record.supports_local_webdav())
                         || requested.iter().any(|grant| {
@@ -1610,7 +1617,7 @@ pub async fn mutate_http_credential(
                     }
                     record.remote_files_grants = requested;
                 } else if let Some(requested) = permissions.http_origins {
-                    if permissions.browser.is_some() || permissions.http_allowed.is_some()
+                    if permissions.browser.is_some() || permissions.http_use_allowed.is_some()
                         || permissions.destinations.is_some()
                         || !matches!(&record.auth, ScopedHttpAuth::UserPassword { .. } | ScopedHttpAuth::ApiKey { .. })
                         || requested.len() > 32
@@ -1621,12 +1628,12 @@ pub async fn mutate_http_credential(
                     let mut origins: Vec<_> = requested.iter().filter_map(|origin| ScopedHttpCredential::https_origin(origin)).collect();
                     origins.sort_unstable();
                     origins.dedup();
-                    record.http_allowed = false;
+                    record.http_use_allowed = false;
                     record.http_origins = Some(origins);
                 } else {
                 match (
                     permissions.browser,
-                    permissions.http_allowed,
+                    permissions.http_use_allowed,
                     permissions.destinations,
                 ) {
                     (Some(browser), None, None) => {
@@ -1646,9 +1653,9 @@ pub async fn mutate_http_credential(
                         record.browser_origin = origins.first().cloned();
                         record.browser_origins = origins.into_iter().skip(1).collect();
                     }
-                    (None, http_allowed, destinations) => match (
+                    (None, http_use_allowed, destinations) => match (
                         &mut record.auth,
-                        http_allowed,
+                        http_use_allowed,
                         destinations,
                     ) {
                     (ScopedHttpAuth::SshKey { destinations, .. }, None, Some(grants))
@@ -1661,7 +1668,7 @@ pub async fn mutate_http_credential(
                         Some(allowed),
                         None,
                     ) if ScopedHttpCredential::https_origin(&record.origin).is_some() => {
-                        record.http_allowed = allowed;
+                        record.http_use_allowed = allowed;
                             record.http_origins = None;
                     }
                         _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -1730,7 +1737,7 @@ pub async fn mutate_http_credential(
             let kind;
             if let Some(mut credential) = mutation.credential {
                 kind = Some(scoped_credential_kind(&credential.auth));
-                credential.http_allowed = false;
+                credential.http_use_allowed = false;
                 credential.http_origins = None;
                 credential.browser_origin = None;
                 credential.browser_origins.clear();
@@ -1769,7 +1776,7 @@ pub async fn mutate_http_credential(
                         return StatusCode::BAD_REQUEST.into_response();
                     }
                     if previous.origin == credential.origin {
-                        credential.http_allowed = previous.http_allowed;
+                        credential.http_use_allowed = previous.http_use_allowed;
                         credential.http_origins = previous.http_origins;
                         credential.browser_origin = previous.browser_origin;
                         credential.browser_origins = previous.browser_origins;

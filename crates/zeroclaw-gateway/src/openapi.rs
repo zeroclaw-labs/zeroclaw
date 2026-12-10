@@ -276,7 +276,7 @@ pub fn build_spec() -> serde_json::Value {
                                 "kind": {"type": "string"},
                                 "source": {"type": "string"},
                                 "revision": {"type": "string", "description": "Accepted configuration revision, including its epoch. Treat this value as opaque."},
-                                "http_allowed": {"type": ["boolean", "null"]},
+                                "http_use_allowed": {"type": ["boolean", "null"]},
                                 "http_origins": {"type": "array", "items": {"type": "string"}},
                                 "browser_origin": {"type": ["string", "null"]},
                                 "browser_origins": {"type": "array", "items": {"type": "string"}},
@@ -347,7 +347,7 @@ pub fn build_spec() -> serde_json::Value {
                         "required": ["expected_revision"],
                         "properties": {
                             "expected_revision": {"type": "string", "description": "Use the revision from GET. Required when replacing http_origins, browser.origins, destinations, or remote_files_grants. A missing required or stale revision returns 409."},
-                            "http_allowed": {"type": "boolean"},
+                            "http_use_allowed": {"type": "boolean"},
                             "http_origins": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
                             "browser": {
                                 "type": "object",

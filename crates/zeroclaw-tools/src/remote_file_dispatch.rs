@@ -570,7 +570,7 @@ mod tests {
         config.secrets.encrypt = true;
         let mut record = serde_json::json!({
             "origin": "https://example.test",
-            "http_allowed": false,
+            "http_use_allowed": false,
             "remote_files_grants": [{
                 "resource": "REPORTS", "root": "https://files.test/dav/",
                 "rights": {"operations": ["list_directory"]}
