@@ -442,7 +442,14 @@ def select_required_jobs(
     except (OSError, ValueError, RuntimeError):
         # Invalid filesystem paths and symlink loops are unusable graph evidence.
         return run_all
-    owners = {"zeroclaw", "zeroclaw-channels", "zeroclaw-runtime", "zeroclaw-config", "zeroclaw-spawn"}
+    owners = {
+        "zeroclaw",
+        "zeroclaw-channels",
+        "zeroclaw-runtime",
+        "zeroclaw-service",
+        "zeroclaw-config",
+        "zeroclaw-spawn",
+    }
     if error is not None or not owners.issubset(reverse_dependents):
         return run_all
     selection = select_pull_request(changed_paths, repo_root, packages, reverse_dependents)
@@ -450,6 +457,7 @@ def select_required_jobs(
         return run_all
 
     manifests_affect_runtime = False
+    manifests_affect_service = False
     for path in changed_paths:
         if PurePosixPath(path).name not in {"Cargo.toml", "build.rs"}:
             continue
@@ -458,6 +466,7 @@ def select_required_jobs(
             return run_all
         closure = close_over_reverse_dependents({package.name}, reverse_dependents)
         manifests_affect_runtime |= "zeroclaw-runtime" in closure
+        manifests_affect_service |= "zeroclaw-service" in closure
 
     return {
         "windows_root": "zeroclaw" in selection.packages
@@ -468,14 +477,14 @@ def select_required_jobs(
             or path.startswith("crates/zeroclaw-runtime/src/control_plane/")
             for path in changed_paths
         ),
-        "windows_service": manifests_affect_runtime
-        or bool({"zeroclaw-config", "zeroclaw-spawn"} & set(selection.packages))
+        "windows_service": manifests_affect_service
+        or bool({"zeroclaw-service", "zeroclaw-config", "zeroclaw-spawn"} & set(selection.packages))
         or any(
             path in {
                 "crates/zeroclaw-runtime/src/lib.rs",
-                "crates/zeroclaw-runtime/examples/windows_service_smoke_fixture.rs",
+                "crates/zeroclaw-service/examples/windows_service_smoke_fixture.rs",
             }
-            or path.startswith("crates/zeroclaw-runtime/src/service/")
+            or path.startswith("crates/zeroclaw-service/src/")
             for path in changed_paths
         ),
     }

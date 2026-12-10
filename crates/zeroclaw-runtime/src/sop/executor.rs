@@ -214,13 +214,14 @@ pub(crate) fn fail_exhausted_step_budget(engine: &Arc<Mutex<SopEngine>>, run_id:
         guard.fail_headless_step_budget(run_id)
     };
     match terminal {
-        Ok(_) => ::zeroclaw_log::record!(
+        Ok(SopRunAction::Failed { .. }) => ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                 .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                 .with_attrs(::serde_json::json!({"run_id": run_id})),
             "SOP driver: step budget exhausted; run failed"
         ),
+        Ok(_) => {}
         Err(e) => ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
