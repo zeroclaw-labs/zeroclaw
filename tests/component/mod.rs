@@ -41,6 +41,8 @@ mod otel_dependency_feature_regression;
 mod plugin_feature_graph;
 mod provider_resolution;
 mod provider_schema;
+#[cfg(all(feature = "agent-runtime", unix))]
+mod quickstart_editor_cli;
 #[cfg(feature = "agent-runtime")]
 mod relay_claim_cli;
 mod reply_target_field_regression;
