@@ -1,0 +1,70 @@
+[package]
+name = "zeroclaw-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Security subsystem for ZeroClaw: OS sandboxes, audit logging, inbound authentication providers, certificate ledger, leak/prompt-injection defense, and tool approval."
+repository.workspace = true
+homepage.workspace = true
+publish = true
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+hex = "0.4"
+hmac = "0.12"
+parking_lot = "0.12"
+rand = "0.10"
+regex = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "__rustls-ring", "blocking", "multipart", "stream", "socks"] }
+ring = "0.17"
+rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+sha2 = "0.10"
+shellexpand = "3.1"
+thiserror = "2.0"
+tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "process", "io-std", "fs", "signal"] }
+uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+zeroclaw-api.workspace = true
+zeroclaw-config.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-infra.workspace = true
+zeroclaw-log.workspace = true
+zeroclaw-spawn.workspace = true
+zeroize = { version = "1.8", features = ["alloc"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { version = "0.4", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = []
+sandbox-landlock = ["dep:landlock"]
+sandbox-bubblewrap = []
+webauthn = []
+# Exposes test-only fault-injection hooks and probes (AuditLogger, CertLedger,
+# ingress policy probe, DockerSandbox launcher helper) to OTHER crates' test
+# builds (e.g. zeroclaw-runtime). Off by default and never enabled by any
+# production dependency edge.
+test-util = []
+
+[dev-dependencies]
+futures-util = "0.3"
+scopeguard = "1.2"
+tempfile = "3.26"
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "test-util"] }
+which = "8.0"
+wiremock = "0.6"
+zeroclaw-tls = { workspace = true, features = ["testing"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zeroclaw_root_crate)'] }

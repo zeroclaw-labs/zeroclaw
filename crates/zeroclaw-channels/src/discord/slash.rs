@@ -2,6 +2,7 @@
 //! command per `slash`-tagged skill). Discord delivers application-command
 //! interactions over the same Gateway WebSocket as INTERACTION_CREATE; this
 //! module owns deriving the desired command set from installed skills and
+//! reconciling it against the commands Discord has registered.
 
 use serde_json::json;
 

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use zeroclaw_config::schema::{Config, MultimodalConfig};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider, ProviderCapabilityError, multimodal};
 
 use crate::security::SecurityPolicy;
@@ -181,11 +182,37 @@ pub(crate) async fn resolve_vision_provider_with_allowed_refs(
                     "a turn built from a provider source has no config to resolve its vision route",
                 )),
                 (None, Some(config)) => {
-                    zeroclaw_providers::create_model_provider_from_ref_with_model(config, vp)
+                    let config_for_build = config.clone();
+                    let vp_for_build = vp.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        zeroclaw_providers::create_model_provider_from_ref_with_model(
+                            &config_for_build,
+                            &vp_for_build,
+                        )
                         .map(|resolved| (resolved.provider, resolved.model))
+                    })
+                    .await
+                    .map_err(|join_error| {
+                        anyhow::Error::msg(format!(
+                            "vision model provider construction task failed: {join_error}"
+                        ))
+                    })
+                    .and_then(|res| res)
                 }
-                (None, None) => zeroclaw_providers::create_model_provider(vp, None)
-                    .map(|provider| (provider, None)),
+                (None, None) => {
+                    let vp_for_build = vp.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        zeroclaw_providers::create_model_provider(&vp_for_build, None)
+                            .map(|provider| (provider, None))
+                    })
+                    .await
+                    .map_err(|join_error| {
+                        anyhow::Error::msg(format!(
+                            "vision model provider construction task failed: {join_error}"
+                        ))
+                    })
+                    .and_then(|res| res)
+                }
             }
             .map_err(|error| {
                 ::zeroclaw_log::record!(
@@ -362,9 +389,9 @@ async fn resolve_vision_provider(
     .await
 }
 
-pub(crate) async fn prepare_messages_for_iteration(
+pub(crate) async fn prepare_messages_for_iteration<'policy>(
     history: &[ChatMessage],
-    multimodal_config: &MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     image_cache: Option<&mut multimodal::LocalImageCache>,
 ) -> Result<multimodal::PreparedMessages> {
@@ -378,9 +405,9 @@ pub(crate) async fn prepare_messages_for_iteration(
     .map(|(prepared, _)| prepared)
 }
 
-pub(super) async fn prepare_messages_with_source_rows(
+pub(super) async fn prepare_messages_with_source_rows<'policy>(
     history: &[ChatMessage],
-    multimodal_config: &MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     image_cache: Option<&mut multimodal::LocalImageCache>,
 ) -> Result<(multimodal::PreparedMessages, Vec<usize>)> {

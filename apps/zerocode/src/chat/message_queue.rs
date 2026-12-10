@@ -55,6 +55,10 @@ impl MessageQueue {
         self.items.is_empty()
     }
 
+    pub(super) fn is_full(&self) -> bool {
+        self.items.len() >= Self::CAPACITY
+    }
+
     pub(super) fn pause_reason(&self) -> Option<QueuePauseReason> {
         self.paused
     }
@@ -112,7 +116,7 @@ impl MessageQueue {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err((AdmissionError::Empty, attachments));
         }
-        if self.items.len() >= Self::CAPACITY {
+        if self.is_full() {
             return Err((AdmissionError::Full, attachments));
         }
         let id = self.alloc_id();

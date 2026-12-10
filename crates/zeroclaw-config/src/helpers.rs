@@ -221,7 +221,10 @@ pub fn enum_variants<T: schemars::JsonSchema>() -> String {
 }
 
 /// Build a `PropFieldInfo` by reading the display value from a serialized TOML table.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the Configurable derive passes field metadata as separate arguments"
+)]
 pub fn make_prop_field(
     table: Option<&toml::Table>,
     name: &str,
