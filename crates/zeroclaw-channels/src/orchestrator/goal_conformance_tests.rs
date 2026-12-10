@@ -623,8 +623,11 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     assert_eq!(user["role"], "user");
     assert!(user["content"].as_str().unwrap().ends_with(objective));
     if scenario == SessionScenario::PrefixMatchesObjective {
-        assert_eq!(rows[2]["role"], "user");
-        assert_eq!(rows[2]["content"], objective);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[2]["role"], "assistant");
+        assert_eq!(rows[2]["content"], PREVIOUS_RESPONSE);
+        assert_eq!(rows[3]["role"], "user");
+        assert_eq!(rows[3]["content"], objective);
     }
     for index in (1..requests.len()).step_by(2) {
         let verifier: Value = serde_json::from_slice(&requests[index].body).unwrap();

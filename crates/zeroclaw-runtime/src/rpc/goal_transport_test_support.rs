@@ -712,8 +712,11 @@ impl ActiveGoalFixture {
         assert_eq!(first_user["role"], "user");
         assert!(first_user["content"].as_str().unwrap().ends_with(objective));
         if scenario == ResumeScenario::PrefixMatchesObjective {
-            assert_eq!(messages[2]["role"], "user");
-            assert_eq!(messages[2]["content"], objective);
+            assert_eq!(messages.len(), 4, "{messages:?}");
+            assert_eq!(messages[2]["role"], "assistant");
+            assert_eq!(messages[2]["content"], PREVIOUS_RESPONSE);
+            assert_eq!(messages[3]["role"], "user");
+            assert_eq!(messages[3]["content"], objective);
         }
         for index in (1..requests.len()).step_by(2) {
             let verifier: Value = serde_json::from_slice(&requests[index].body).unwrap();
