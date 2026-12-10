@@ -589,10 +589,12 @@ pub struct EmailConfig {
     #[serde(default)]
     pub smtp_username: Option<String>,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     #[serde(default)]
     pub smtp_password: Option<String>,
     pub username: String,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub password: String,
     /// From identity for outbound mail. Optional for the same reason as
     /// `smtp_host`: outbound sending requires both, and inbound-only channels
@@ -752,6 +754,7 @@ pub struct GmailPushConfig {
     pub label_filter: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_token: String,
     #[serde(default)]
     pub webhook_url: String,
@@ -800,6 +803,7 @@ pub struct ClawdTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub api_key: String,
     pub connection_id: String,
     pub from_number: String,
@@ -807,6 +811,7 @@ pub struct ClawdTalkConfig {
     pub allowed_destinations: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: Option<String>,
 
     /// Tools excluded from this channel's tool spec. When set, these tools

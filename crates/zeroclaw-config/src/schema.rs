@@ -1517,6 +1517,7 @@ pub struct QwenModelProviderConfig {
     /// the file-cache integration takes over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_refresh_token: Option<String>,
     /// Override of Qwen's published OAuth client_id. Most operators
     /// should leave this unset.
@@ -3039,6 +3040,7 @@ pub struct MinimaxModelProviderConfig {
     /// unset and populate `api_key` directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_refresh_token: Option<String>,
     /// Override of MiniMax's published OAuth client_id. Most operators
     /// should leave this unset; the runtime defaults to the
@@ -3249,10 +3251,12 @@ pub struct GeminiModelProviderConfig {
     /// its own client_id / client_secret into `~/.gemini/oauth_creds.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_client_id: Option<String>,
     /// Google OAuth app `client_secret`. Set alongside `oauth_client_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_client_secret: Option<String>,
     /// Pin a specific GCP project ID for the OAuth `loadCodeAssist`
     /// discovery call. When unset, the discovery probes for an
@@ -8983,6 +8987,7 @@ pub struct RelayConfig {
     #[serde(default)]
     #[secret]
     #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub token: String,
     /// PEM CA to trust for the relay's OWN (outer) TLS certificate. When set,
     /// this explicit CA takes precedence over remembered/TOFU relay pins. Empty
@@ -54081,7 +54086,7 @@ allowed_users = []
     mod credential_gate {
         use super::*;
         use crate::config::CredentialSurfaceClass;
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
         use tokio::test;
 
         /// Config fields whose names look like credentials and that are not
@@ -54323,16 +54328,30 @@ allowed_users = []
         /// does not list. Only leaves are returned: a path with named
         /// sub-fields is a section, and its sub-fields are returned instead.
         fn config_schema_field_paths() -> BTreeSet<String> {
+            leaf_field_paths(&config_schema_properties())
+        }
+
+        /// Every path [`config_schema_field_paths`] walks, sections included,
+        /// with the property schema found at that path: one entry for each
+        /// place the walk reaches it (an `anyOf` branch can declare the same
+        /// field again).
+        fn config_schema_properties() -> BTreeMap<String, Vec<serde_json::Value>> {
             let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
             let defs = schema
                 .get("$defs")
                 .and_then(serde_json::Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            let mut paths = BTreeSet::new();
-            walk_schema_fields(&schema, &defs, "", &mut Vec::new(), &mut paths);
-            let sections: BTreeSet<String> = paths
-                .iter()
+            let mut properties = BTreeMap::new();
+            walk_schema_fields(&schema, &defs, "", &mut Vec::new(), &mut properties);
+            properties
+        }
+
+        fn leaf_field_paths(
+            properties: &BTreeMap<String, Vec<serde_json::Value>>,
+        ) -> BTreeSet<String> {
+            let sections: BTreeSet<String> = properties
+                .keys()
                 .flat_map(|path| {
                     let segments: Vec<&str> = path.split('.').collect();
                     (1..segments.len())
@@ -54340,10 +54359,21 @@ allowed_users = []
                         .collect::<Vec<_>>()
                 })
                 .collect();
-            paths
-                .into_iter()
-                .filter(|path| !sections.contains(path))
+            properties
+                .keys()
+                .filter(|path| !sections.contains(*path))
+                .cloned()
                 .collect()
+        }
+
+        /// A schema path with each `*` replaced by the alias of the entry
+        /// [`config_with_every_section_present`] creates, so it names a
+        /// property row of that config.
+        fn concrete_path(path: &str) -> String {
+            path.split('.')
+                .map(|segment| if segment == "*" { ALIAS } else { segment })
+                .collect::<Vec<_>>()
+                .join(".")
         }
 
         fn walk_schema_fields(
@@ -54351,7 +54381,7 @@ allowed_users = []
             defs: &serde_json::Map<String, serde_json::Value>,
             path: &str,
             refs_in_progress: &mut Vec<String>,
-            paths: &mut BTreeSet<String>,
+            properties: &mut BTreeMap<String, Vec<serde_json::Value>>,
         ) {
             // Keywords that lead to sub-fields (walked below) or only annotate
             // or constrain a value. Any other keyword could hide fields from
@@ -54410,7 +54440,7 @@ allowed_users = []
                         panic!("schema reference `{reference}` has no definition")
                     });
                     refs_in_progress.push(name.to_string());
-                    walk_schema_fields(definition, defs, path, refs_in_progress, paths);
+                    walk_schema_fields(definition, defs, path, refs_in_progress, properties);
                     refs_in_progress.pop();
                 }
             }
@@ -54421,27 +54451,30 @@ allowed_users = []
                     .into_iter()
                     .flatten()
                 {
-                    walk_schema_fields(branch, defs, path, refs_in_progress, paths);
+                    walk_schema_fields(branch, defs, path, refs_in_progress, properties);
                 }
             }
-            if let Some(properties) = node
+            if let Some(declared) = node
                 .get("properties")
                 .and_then(serde_json::Value::as_object)
             {
-                for (name, property) in properties {
+                for (name, property) in declared {
                     let field_path = if path.is_empty() {
                         name.clone()
                     } else {
                         format!("{path}.{name}")
                     };
-                    paths.insert(field_path.clone());
-                    walk_schema_fields(property, defs, &field_path, refs_in_progress, paths);
+                    properties
+                        .entry(field_path.clone())
+                        .or_default()
+                        .push(property.clone());
+                    walk_schema_fields(property, defs, &field_path, refs_in_progress, properties);
                 }
             }
             for keyword in ["additionalProperties", "items"] {
                 if let Some(element) = node.get(keyword) {
                     let element_path = format!("{path}.*");
-                    walk_schema_fields(element, defs, &element_path, refs_in_progress, paths);
+                    walk_schema_fields(element, defs, &element_path, refs_in_progress, properties);
                 }
             }
         }
@@ -54504,11 +54537,7 @@ allowed_users = []
                 if !credential_shaped_field_name(name) {
                     continue;
                 }
-                let concrete = path
-                    .split('.')
-                    .map(|segment| if segment == "*" { ALIAS } else { segment })
-                    .collect::<Vec<_>>()
-                    .join(".");
+                let concrete = concrete_path(path);
                 // A field with a property row is judged by that row, which is
                 // what the config API and `config list` show; a field the
                 // property surface does not list is judged by the static
@@ -54577,6 +54606,76 @@ allowed_users = []
                 ));
             }
 
+            assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+        }
+
+        /// The exported JSON Schema marks a field `x-secret: true` exactly when
+        /// the field is secret. The gateway serves that schema to the
+        /// dashboard, `zeroclaw config schema` prints it, and the generated
+        /// config reference reads `x-secret` to show a field as a secret, so a
+        /// `#[secret]` field without it is presented as plain configuration
+        /// there. Secret means what the credential gate reads: the property
+        /// row, or the static secret lookup for a field the property surface
+        /// does not list. Every secret property row must also be a field the
+        /// schema walk reaches, so no secret escapes the comparison.
+        #[test]
+        async fn secret_config_fields_are_x_secret_in_the_exported_schema() {
+            let properties = config_schema_properties();
+            let field_paths = leaf_field_paths(&properties);
+            let config = config_with_every_section_present(&field_paths);
+            let prop_fields = config.prop_fields();
+            let rows: HashMap<&str, &crate::config::PropFieldInfo> = prop_fields
+                .iter()
+                .map(|field| (field.name.as_str(), field))
+                .collect();
+            let is_x_secret = |property: &serde_json::Value| {
+                property.get("x-secret") == Some(&serde_json::Value::Bool(true))
+            };
+
+            let mut secret_without_x_secret = Vec::new();
+            let mut x_secret_without_secret = Vec::new();
+            for path in &field_paths {
+                let concrete = concrete_path(path);
+                let is_secret = match rows.get(concrete.as_str()) {
+                    Some(row) => row.is_secret,
+                    None => Config::prop_is_secret(&concrete),
+                };
+                let declarations = &properties[path];
+                if is_secret && !declarations.iter().all(is_x_secret) {
+                    secret_without_x_secret.push(path.clone());
+                }
+                if !is_secret && declarations.iter().any(is_x_secret) {
+                    x_secret_without_secret.push(path.clone());
+                }
+            }
+            let reached: BTreeSet<String> = field_paths.iter().map(|p| concrete_path(p)).collect();
+            let secret_rows_not_reached: Vec<&str> = prop_fields
+                .iter()
+                .filter(|field| field.is_secret && !reached.contains(&field.name))
+                .map(|field| field.name.as_str())
+                .collect();
+
+            let mut problems = Vec::new();
+            if !secret_without_x_secret.is_empty() {
+                problems.push(format!(
+                    "secret config fields the exported schema does not mark \
+                     `x-secret`: add #[cfg_attr(feature = \"schema-export\", \
+                     schemars(extend(\"x-secret\" = true)))] to each: \
+                     {secret_without_x_secret:#?}"
+                ));
+            }
+            if !x_secret_without_secret.is_empty() {
+                problems.push(format!(
+                    "config fields marked `x-secret` in the exported schema that \
+                     are not secret: {x_secret_without_secret:#?}"
+                ));
+            }
+            if !secret_rows_not_reached.is_empty() {
+                problems.push(format!(
+                    "secret property rows with no field in the exported schema: \
+                     {secret_rows_not_reached:#?}"
+                ));
+            }
             assert!(problems.is_empty(), "{}", problems.join("\n\n"));
         }
     }

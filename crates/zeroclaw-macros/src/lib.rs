@@ -71,7 +71,11 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
 /// # Attributes
 ///
 /// - `#[secret]` on a `String`, `Option<String>`, `PathBuf`, or
-///   `Option<PathBuf>` field marks it as a secret.
+///   `Option<PathBuf>` field marks it as a secret. The exported JSON Schema
+///   is derived separately by schemars, so the field also needs
+///   `#[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]`;
+///   the `zeroclaw-config` test
+///   `secret_config_fields_are_x_secret_in_the_exported_schema` fails without it.
 /// - `#[nested]` on a nested struct or `Option<StructWithSecrets>` field
 ///   delegates secret discovery and setting to the child.
 /// - `#[prefix = "channels.matrix"]` on the struct sets the dotted path prefix.
@@ -107,13 +111,16 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
 /// use zeroclaw_macros::Configurable;
 ///
 /// #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+/// #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 /// #[prefix = "channels.your-channel"]
 /// pub struct YourChannelConfig {
 ///     #[serde(default)]
 ///     pub enabled: bool,
 ///     #[secret]
+///     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
 ///     pub bot_token: String,
 ///     #[secret]
+///     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
 ///     pub webhook_secret: Option<String>,
 ///     pub room_id: String,
 /// }
