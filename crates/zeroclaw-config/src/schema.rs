@@ -14318,7 +14318,9 @@ pub struct ObservabilityConfig {
     #[serde(default = "default_log_persistence_path", alias = "runtime_trace_path")]
     pub log_persistence_path: String,
 
-    /// Maximum entries retained when `log_persistence = "rolling"`.
+    /// Entries kept when `log_persistence = "rolling"`. The writer keeps the
+    /// newest this many on disk and cuts the file back to this size once it
+    /// holds more than a quarter over it.
     #[serde(
         default = "default_log_persistence_max_entries",
         alias = "runtime_trace_max_entries"
