@@ -1,4 +1,3 @@
-use filetime::{FileTime, set_file_mtime};
 use std::{
     fs,
     path::Path,
@@ -10,7 +9,7 @@ use zeroclaw_memory::hygiene::run_if_due;
 fn write_dated(path: &Path, text: &str, age_days: u64) {
     fs::write(path, text).unwrap();
     let time = SystemTime::now() - Duration::from_secs(age_days * 86_400);
-    set_file_mtime(path, FileTime::from_system_time(time)).unwrap();
+    fs::set_times(path, fs::FileTimes::new().set_modified(time)).unwrap();
 }
 
 #[test]
