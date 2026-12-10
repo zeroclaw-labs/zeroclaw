@@ -54071,6 +54071,516 @@ allowed_users = []
         })
     }
 
+    /// Credential gate: every field `Config` can hold whose name looks like a
+    /// credential is either `#[secret]`, so the generated walkers encrypt it
+    /// at rest, mask it in the config API, the RPC and `config list`, and keep
+    /// it out of exports, or is recorded as not a credential. The fields come
+    /// from the config schema, so a field added to a section that a default
+    /// config leaves empty is checked like any other.
+    #[cfg(feature = "schema-export")]
+    mod credential_gate {
+        use super::*;
+        use crate::config::CredentialSurfaceClass;
+        use std::collections::BTreeSet;
+        use tokio::test;
+
+        /// Config fields whose names look like credentials and that are not
+        /// credentials, with the reason. A field that does hold a credential
+        /// is marked `#[secret]` instead, and a field whose handling is
+        /// recorded by a non-secret `#[credential_class]` needs no entry.
+        /// An entry without a dot is a field name and matches that field in
+        /// every section; an entry with dots is a full path in which `*`
+        /// matches one map key or list element.
+        const CREDENTIAL_SHAPED_NOT_SECRET: &[(&str, &str)] = &[
+            ("max_tokens", "a token count"),
+            ("max_context_tokens", "a token count"),
+            ("chunk_max_tokens", "a token count"),
+            ("budget_tokens", "a token count"),
+            (
+                "idempotency_max_keys",
+                "how many idempotency keys the gateway remembers",
+            ),
+            (
+                "rate_limit_max_keys",
+                "how many client keys the rate limiter tracks",
+            ),
+            ("max_auth_lifetime_secs", "a duration"),
+            ("token_ttl_secs", "a duration"),
+            (
+                "token_cache_encrypted",
+                "a switch for encrypting the token cache",
+            ),
+            (
+                "high_entropy_tokens",
+                "a switch for scanning output for high-entropy tokens",
+            ),
+            (
+                "auth_mode",
+                "selects how to authenticate and holds no credential",
+            ),
+            (
+                "auth_method",
+                "selects how to authenticate and holds no credential",
+            ),
+            (
+                "auth_flow",
+                "selects how to authenticate and holds no credential",
+            ),
+            (
+                "token_id_claim",
+                "names the token claim that identifies the caller",
+            ),
+            (
+                "routing_keys",
+                "AMQP routing keys select messages and grant no access",
+            ),
+            (
+                "allow_private_hosts",
+                "egress policy for private network addresses",
+            ),
+            (
+                "allowed_private_hosts",
+                "egress policy for private network addresses",
+            ),
+            (
+                "egress_allow_private",
+                "egress policy for private network addresses",
+            ),
+            (
+                "trusted_publisher_keys",
+                "Ed25519 public keys that verify plugin signatures",
+            ),
+            ("key_path", "a file path; the key stays in the file"),
+            ("private_key_path", "a file path; the key stays in the file"),
+            (
+                "credentials_path",
+                "a file path; the credentials stay in the file",
+            ),
+            (
+                "relay.outer_client_key",
+                "a file path to the PEM key for the relay's outer TLS layer",
+            ),
+            (
+                "channels.email.*.oauth2.token_url",
+                "the OAuth token endpoint",
+            ),
+            (
+                "channels.voice_call.*.webhook_base_url",
+                "the public base URL the telephony provider calls back on",
+            ),
+            (
+                "channels.mqtt.*.broker_url",
+                "the broker address; the credentials are `username` and `password`",
+            ),
+            (
+                "plugins.entries.*.tls_profiles.*.custom_ca_secret",
+                "names a secret property of the plugin instance, not the PEM",
+            ),
+            (
+                "plugins.entries.*.tls_profiles.*.client_certificate_secret",
+                "names a secret property of the plugin instance, not the PEM",
+            ),
+            (
+                "plugins.entries.*.tls_profiles.*.client_private_key_secret",
+                "names a secret property of the plugin instance, not the PEM",
+            ),
+        ];
+
+        /// Config fields that can hold a credential and are not `#[secret]`
+        /// yet. Temporary: each entry is a follow-up to mark the field, or to
+        /// record why it is not a credential, and then to delete the entry.
+        /// Entries are full paths so that a new field of the same name still
+        /// fails the gate. Nothing new may be added here.
+        const KNOWN_UNMARKED_CREDENTIALS: &[(&str, &str)] = &[
+            ("proxy.http_proxy", PROXY_URL_REASON),
+            ("proxy.https_proxy", PROXY_URL_REASON),
+            ("proxy.all_proxy", PROXY_URL_REASON),
+            ("channels.dingtalk.*.proxy_url", PROXY_URL_REASON),
+            ("channels.discord.*.proxy_url", PROXY_URL_REASON),
+            ("channels.git.*.proxy_url", PROXY_URL_REASON),
+            ("channels.lark.*.proxy_url", PROXY_URL_REASON),
+            ("channels.line.*.proxy_url", PROXY_URL_REASON),
+            ("channels.mattermost.*.proxy_url", PROXY_URL_REASON),
+            ("channels.nextcloud_talk.*.proxy_url", PROXY_URL_REASON),
+            ("channels.qq.*.proxy_url", PROXY_URL_REASON),
+            ("channels.signal.*.proxy_url", PROXY_URL_REASON),
+            ("channels.slack.*.proxy_url", PROXY_URL_REASON),
+            ("channels.telegram.*.proxy_url", PROXY_URL_REASON),
+            ("channels.wecom_ws.*.proxy_url", PROXY_URL_REASON),
+            ("channels.whatsapp.*.proxy_url", PROXY_URL_REASON),
+            (
+                "channels.gmail_push.*.webhook_url",
+                "the documented push endpoint carries `?token=<webhook_secret>`",
+            ),
+        ];
+
+        const PROXY_URL_REASON: &str =
+            "a proxy URL can carry a username and password in its userinfo";
+
+        /// The alias given to the one entry created in every map- and
+        /// list-keyed section.
+        const ALIAS: &str = "gate";
+
+        /// Whether a field's own name says it may hold a credential.
+        ///
+        /// Starts from [`credential_shaped_prop_path`], applied to the one
+        /// name, and adds: the bare terms key(s), token(s), secrets,
+        /// password(s), passwd, passphrase, credentials, creds, private, auth,
+        /// authorization, bearer, cookie(s) and dsn; connection strings; and
+        /// the URL shapes that can carry a credential in their userinfo or
+        /// path: database, broker, queue, webhook and proxy URLs.
+        fn credential_shaped_field_name(name: &str) -> bool {
+            if credential_shaped_prop_path(name) {
+                return true;
+            }
+            let normalized = name.to_ascii_lowercase().replace('_', "-");
+            let terms: Vec<&str> = normalized.split('-').collect();
+            let has_any = |candidates: &[&str]| terms.iter().any(|term| candidates.contains(term));
+            has_any(&[
+                "key",
+                "keys",
+                "apikey",
+                "token",
+                "tokens",
+                "secrets",
+                "password",
+                "passwords",
+                "passwd",
+                "passphrase",
+                "credentials",
+                "creds",
+                "private",
+                "auth",
+                "authorization",
+                "bearer",
+                "cookie",
+                "cookies",
+                "dsn",
+            ]) || normalized.contains("connection-string")
+                || normalized.contains("conn-str")
+                || (has_any(&["url", "urls", "uri", "uris"])
+                    && has_any(&[
+                        "database",
+                        "db",
+                        "postgres",
+                        "postgresql",
+                        "mysql",
+                        "redis",
+                        "mongo",
+                        "mongodb",
+                        "amqp",
+                        "mqtt",
+                        "broker",
+                        "nats",
+                        "kafka",
+                        "webhook",
+                        "connection",
+                        "proxy",
+                    ]))
+                || (has_any(&["proxy"]) && has_any(&["http", "https", "all", "socks", "socks5"]))
+        }
+
+        /// A `Config` in which every section is present, so `prop_fields()`
+        /// lists the fields of sections a default config leaves out: every
+        /// optional section named by `field_paths` (including those with a
+        /// required field, which `init_defaults(None)` skips), and one entry
+        /// in every map- and list-keyed section from
+        /// `Config::map_key_sections()` (per-alias channel and provider
+        /// tables, MCP servers, plugin entries). Both lists are derived, so a
+        /// section added later is covered without editing this helper.
+        fn config_with_every_section_present(field_paths: &BTreeSet<String>) -> Config {
+            let mut config = Config::default();
+            config.init_defaults(None);
+            let section_paths: BTreeSet<String> = field_paths
+                .iter()
+                .flat_map(|path| {
+                    let segments: Vec<&str> = path.split('.').collect();
+                    (1..segments.len())
+                        .take_while(|&end| !segments[..end].contains(&"*"))
+                        .map(|end| segments[..end].join("."))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            for section in &section_paths {
+                config.init_defaults(Some(section));
+            }
+            for section in Config::map_key_sections() {
+                if let Err(error) = config.create_map_key(section.path, ALIAS) {
+                    panic!(
+                        "the credential gate cannot create an entry in `{}`: {error}",
+                        section.path
+                    );
+                }
+            }
+            config
+        }
+
+        /// Every field `Config` can deserialize, as a dotted path read from
+        /// the schema-export JSON Schema, with `*` standing for a map key or
+        /// a list element. The schema reaches what `prop_fields()` cannot:
+        /// optional sections a default config leaves unset, sections inside
+        /// map or list entries, and map-valued fields the property surface
+        /// does not list. Only leaves are returned: a path with named
+        /// sub-fields is a section, and its sub-fields are returned instead.
+        fn config_schema_field_paths() -> BTreeSet<String> {
+            let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
+            let defs = schema
+                .get("$defs")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut paths = BTreeSet::new();
+            walk_schema_fields(&schema, &defs, "", &mut Vec::new(), &mut paths);
+            let sections: BTreeSet<String> = paths
+                .iter()
+                .flat_map(|path| {
+                    let segments: Vec<&str> = path.split('.').collect();
+                    (1..segments.len())
+                        .map(|end| segments[..end].join("."))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            paths
+                .into_iter()
+                .filter(|path| !sections.contains(path))
+                .collect()
+        }
+
+        fn walk_schema_fields(
+            node: &serde_json::Value,
+            defs: &serde_json::Map<String, serde_json::Value>,
+            path: &str,
+            refs_in_progress: &mut Vec<String>,
+            paths: &mut BTreeSet<String>,
+        ) {
+            // Keywords that lead to sub-fields (walked below) or only annotate
+            // or constrain a value. Any other keyword could hide fields from
+            // the walk, so it stops the gate instead of passing on a partial
+            // view.
+            const KNOWN_KEYWORDS: &[&str] = &[
+                "$ref",
+                "$schema",
+                "$defs",
+                "anyOf",
+                "oneOf",
+                "allOf",
+                "properties",
+                "additionalProperties",
+                "items",
+                "required",
+                "type",
+                "enum",
+                "const",
+                "format",
+                "pattern",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "minLength",
+                "maxLength",
+                "minItems",
+                "maxItems",
+                "uniqueItems",
+                "title",
+                "description",
+                "default",
+                "examples",
+                "deprecated",
+                "readOnly",
+                "writeOnly",
+            ];
+            let Some(node) = node.as_object() else {
+                return;
+            };
+            for keyword in node.keys() {
+                assert!(
+                    keyword.starts_with("x-") || KNOWN_KEYWORDS.contains(&keyword.as_str()),
+                    "the credential gate's schema walk does not handle `{keyword}` at `{path}`"
+                );
+            }
+            if let Some(reference) = node.get("$ref").and_then(serde_json::Value::as_str) {
+                let name = reference.strip_prefix("#/$defs/").unwrap_or_else(|| {
+                    panic!("unexpected schema reference `{reference}` at `{path}`")
+                });
+                // A type that contains itself had its fields listed at the
+                // outer occurrence.
+                if !refs_in_progress.iter().any(|open| open == name) {
+                    let definition = defs.get(name).unwrap_or_else(|| {
+                        panic!("schema reference `{reference}` has no definition")
+                    });
+                    refs_in_progress.push(name.to_string());
+                    walk_schema_fields(definition, defs, path, refs_in_progress, paths);
+                    refs_in_progress.pop();
+                }
+            }
+            for keyword in ["anyOf", "oneOf", "allOf"] {
+                for branch in node
+                    .get(keyword)
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    walk_schema_fields(branch, defs, path, refs_in_progress, paths);
+                }
+            }
+            if let Some(properties) = node
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (name, property) in properties {
+                    let field_path = if path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{path}.{name}")
+                    };
+                    paths.insert(field_path.clone());
+                    walk_schema_fields(property, defs, &field_path, refs_in_progress, paths);
+                }
+            }
+            for keyword in ["additionalProperties", "items"] {
+                if let Some(element) = node.get(keyword) {
+                    let element_path = format!("{path}.*");
+                    walk_schema_fields(element, defs, &element_path, refs_in_progress, paths);
+                }
+            }
+        }
+
+        fn entry_matches(entry: &str, path: &str) -> bool {
+            if !entry.contains('.') {
+                return path.rsplit('.').next() == Some(entry);
+            }
+            let entry_segments: Vec<&str> = entry.split('.').collect();
+            let path_segments: Vec<&str> = path.split('.').collect();
+            entry_segments.len() == path_segments.len()
+                && entry_segments
+                    .iter()
+                    .zip(&path_segments)
+                    .all(|(expected, actual)| *expected == "*" || expected == actual)
+        }
+
+        #[test]
+        async fn credential_shaped_config_fields_are_secret_or_recorded_as_not_secret() {
+            let field_paths = config_schema_field_paths();
+            let config = config_with_every_section_present(&field_paths);
+            let prop_fields = config.prop_fields();
+            let rows: HashMap<&str, &crate::config::PropFieldInfo> = prop_fields
+                .iter()
+                .map(|field| (field.name.as_str(), field))
+                .collect();
+
+            // The walk reaches what the fixture of
+            // `credential_shaped_prop_fields_have_explicit_classification`
+            // does not: per-alias tables with no entry in a default config,
+            // optional sections a default config leaves unset, and lists
+            // inside list entries.
+            for reached in [
+                "channels.voice_call.*.auth_token",
+                "channels.gmail_push.*.webhook_secret",
+                "channels.telegram.*.bot_token",
+                "transcription.local_whisper.bearer_token",
+                "plugins.entries.*.tls_profiles.*.client_private_key_secret",
+            ] {
+                assert!(
+                    field_paths.contains(reached),
+                    "the credential gate no longer reaches `{reached}`"
+                );
+            }
+
+            let entries: Vec<&(&str, &str)> = CREDENTIAL_SHAPED_NOT_SECRET
+                .iter()
+                .chain(KNOWN_UNMARKED_CREDENTIALS)
+                .collect();
+            let mut problems: Vec<String> = entries
+                .iter()
+                .filter(|(_, reason)| reason.trim().is_empty())
+                .map(|(entry, _)| format!("`{entry}` needs a reason"))
+                .collect();
+
+            let mut undecided = Vec::new();
+            let mut entry_used = vec![false; entries.len()];
+            for path in &field_paths {
+                let name = path.rsplit('.').next().unwrap_or(path.as_str());
+                if !credential_shaped_field_name(name) {
+                    continue;
+                }
+                let concrete = path
+                    .split('.')
+                    .map(|segment| if segment == "*" { ALIAS } else { segment })
+                    .collect::<Vec<_>>()
+                    .join(".");
+                // A field with a property row is judged by that row, which is
+                // what the config API and `config list` show; a field the
+                // property surface does not list is judged by the static
+                // secret lookup the generated walkers share.
+                let row = rows.get(concrete.as_str());
+                let is_secret = match row {
+                    Some(row) => row.is_secret,
+                    None => Config::prop_is_secret(&concrete),
+                };
+                if is_secret {
+                    continue;
+                }
+                let recorded_not_secret =
+                    row.and_then(|row| row.credential_class)
+                        .is_some_and(|class| {
+                            matches!(
+                                class,
+                                CredentialSurfaceClass::PublicValue
+                                    | CredentialSurfaceClass::PathOnlyReference
+                                    | CredentialSurfaceClass::ExternalAuthStore
+                                    | CredentialSurfaceClass::LegacyEnvPath
+                            )
+                        });
+                if recorded_not_secret {
+                    continue;
+                }
+                let mut decided = false;
+                for (index, (entry, _)) in entries.iter().enumerate() {
+                    if entry_matches(entry, path) {
+                        entry_used[index] = true;
+                        decided = true;
+                    }
+                }
+                if !decided {
+                    undecided.push(path.clone());
+                }
+            }
+            if !undecided.is_empty() {
+                problems.push(format!(
+                    "credential-shaped config fields with no decision: mark each \
+                     one #[secret] if it can hold a credential; otherwise give it \
+                     a non-secret #[credential_class] or add it to \
+                     CREDENTIAL_SHAPED_NOT_SECRET with the reason: {undecided:#?}"
+                ));
+            }
+            for ((entry, _), used) in entries.iter().zip(&entry_used) {
+                if !used {
+                    problems.push(format!(
+                        "`{entry}` matches no undecided credential-shaped field; delete it"
+                    ));
+                }
+            }
+
+            let encrypted_but_unmarked: Vec<_> = prop_fields
+                .iter()
+                .filter(|field| {
+                    field.credential_class == Some(CredentialSurfaceClass::EncryptedSecret)
+                })
+                .filter(|field| !field.is_secret && !Config::prop_is_secret(&field.name))
+                .map(|field| field.name.clone())
+                .collect();
+            if !encrypted_but_unmarked.is_empty() {
+                problems.push(format!(
+                    "EncryptedSecret classifications must route through #[secret]: \
+                     {encrypted_but_unmarked:?}"
+                ));
+            }
+
+            assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+        }
+    }
+
     #[test]
     async fn object_array_prop_display_redacts_nested_secret_fields() {
         let fixture = ObjectArraySecretFixture {
