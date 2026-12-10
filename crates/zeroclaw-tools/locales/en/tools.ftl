@@ -305,9 +305,14 @@ tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
 tool-ssh-task-readiness-invalid = Invalid task SSH readiness
 tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
 tool-ssh-task-state-directory = Task SSH owner omitted state directory
-tool-ssh-task-cleanup-timeout = Task SSH cleanup timed out
-tool-ssh-task-cleanup-failed = Task SSH cleanup failed
-tool-ssh-task-cleanup-status = Task SSH cleanup helper failed
+tool-native-ssh-arguments = Use a configured SSH destination and an explicit noninteractive command.
+tool-native-ssh-denied = Task SSH could not authorize or open the requested transport.
+tool-ssh-task-unsupported = The task SSH broker requires Linux.
+tool-native-ssh-credential = The SSH credential or destination grant is unavailable.
+tool-native-ssh-connection = The managed SSH connection could not be established.
+tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
+tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
+tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
 # Scoped HTTP credentials
 tool-http-credential-reference = Invalid external credential reference
 tool-http-credential-lookup = External credential lookup failed
@@ -329,13 +334,8 @@ tool-http-request-authenticated-response-truncated = [Truncated authenticated re
 
 
 # Native task SSH broker
-tool-native-ssh-arguments = Use a configured SSH destination and an explicit noninteractive command.
-tool-native-ssh-denied = Task SSH could not authorize or open the requested transport.
-tool-ssh-task-unsupported = The task SSH broker requires Linux.
 
-tool-native-ssh-credential = The SSH credential or destination grant is unavailable.
 
-tool-native-ssh-connection = The managed SSH connection could not be established.
 
 
 tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
@@ -378,8 +378,3 @@ tool-send-via-param-background-target =
 
 tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
-
-# Native task SSH diagnostic categories; raw OpenSSH text never leaves memory.
-tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
-tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
-tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
