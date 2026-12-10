@@ -1532,7 +1532,11 @@ fn create_model_provider_inner(
             && !has_custom_url
             && let Some(likely_model_provider) = check_api_key_prefix(provider_kind, key_value)
         {
-            let visible = &key_value[..key_value.len().min(8)];
+            // A key is operator text and may hold multi-byte characters, so
+            // the eight-byte preview stops before one it would split.
+            let visible = key_value
+                .get(..key_value.floor_char_boundary(8))
+                .unwrap_or_default();
             anyhow::bail!(
                 "API key prefix mismatch: key \"{visible}...\" looks like a \
                      {likely_model_provider} key, but model_provider \"{provider_kind}\" is selected. \
@@ -5075,6 +5079,19 @@ model = "{MODEL}"
     fn provider_runtime_options_default_has_empty_extra_headers() {
         let options = ModelProviderRuntimeOptions::default();
         assert!(options.extra_headers.is_empty());
+    }
+
+    #[test]
+    fn api_key_prefix_mismatch_error_does_not_split_a_multibyte_key() {
+        // `sk-ant-` is seven bytes, so an eight-byte cut lands inside the `é`.
+        let Err(error) = create_model_provider("openai", Some("sk-ant-é-not-a-real-key")) else {
+            panic!("an Anthropic-shaped key for OpenAI must be refused");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("API key prefix mismatch: key \"sk-ant-...\""),
+            "{message}"
+        );
     }
 
     #[test]
