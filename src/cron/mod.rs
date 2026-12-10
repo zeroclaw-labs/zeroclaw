@@ -474,7 +474,9 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
             let delivery = build_delivery(&delivery);
             if prompt {
                 let duration = parse_delay(&delay)?;
-                let at = chrono::Utc::now() + duration;
+                let Some(at) = chrono::Utc::now().checked_add_signed(duration) else {
+                    bail!("delay '{}' is too large", delay.trim());
+                };
                 let schedule = Schedule::At { at };
                 let job = add_agent_job(
                     config,
@@ -849,6 +851,33 @@ mod tests {
         );
         assert!(message.contains("2026-05-18T09:00:00Z"));
         assert!(message.contains("2026-05-18T09:00:00-04:00"));
+    }
+
+    #[test]
+    fn cli_once_prompt_with_a_delay_past_the_calendar_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        // 100,000,000 days parses, but now + 273,785 years is past chrono's
+        // last representable date.
+        let error = handle_command(
+            crate::CronCommands::Once {
+                delay: "100000000d".into(),
+                agent_alias: "test-agent".into(),
+                prompt: true,
+                allowed_tools: vec![],
+                uses_memory: None,
+                delivery: crate::CronDeliveryArgs::default(),
+                command: "say hi".into(),
+            },
+            &config,
+        )
+        .expect_err("a fire time past the calendar must be rejected");
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error {error}"
+        );
+        assert!(list_jobs(&config).unwrap().is_empty());
     }
 
     #[test]
