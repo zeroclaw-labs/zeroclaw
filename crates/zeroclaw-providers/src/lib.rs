@@ -1463,14 +1463,18 @@ fn is_legacy_kimi_code_alias(name: &str) -> bool {
 
 /// Apply the optional config `vision` capability override to a freshly
 /// constructed provider. Called at every exit of `create_model_provider_inner`,
-/// before Reliable/Router composition.
-fn apply_factory_leaf_metadata(
+/// before Reliable/Router composition. Without an override the provider is
+/// returned as built.
+fn apply_vision_override(
     provider: Box<dyn ModelProvider>,
     vision: Option<bool>,
 ) -> Box<dyn ModelProvider> {
-    Box::new(vision_override::VisionOverrideProvider::factory_leaf(
-        provider, vision,
-    ))
+    match vision {
+        Some(vision) => Box::new(vision_override::VisionOverrideProvider::new(
+            provider, vision,
+        )),
+        None => provider,
+    }
 }
 
 /// Factory: create model_provider with optional base URL and runtime options.
@@ -1511,7 +1515,7 @@ fn create_model_provider_inner(
     // factory callers that pass the legacy spelling expect a working
     // construction here.
     if matches!(provider_kind, "openai-codex" | "openai_codex" | "codex") {
-        return Ok(apply_factory_leaf_metadata(
+        return Ok(apply_vision_override(
             Box::new(openai_codex::OpenAiCodexModelProvider::new(
                 alias, options, api_key,
             )?),
@@ -1561,7 +1565,7 @@ fn create_model_provider_inner(
             Some(url) => url,
             None => moonshot_code_base_url(),
         };
-        return Ok(apply_factory_leaf_metadata(
+        return Ok(apply_vision_override(
             factory::apply_compat_options(
                 factory::build_kimi_code_compat(alias, key, base_url),
                 options,
@@ -1571,7 +1575,7 @@ fn create_model_provider_inner(
     }
 
     factory::dispatch_family_factory(config, provider_kind, alias, key, resolved_url, options)
-        .map(|provider| apply_factory_leaf_metadata(provider, options.vision))
+        .map(|provider| apply_vision_override(provider, options.vision))
 }
 
 pub fn create_resilient_model_provider_with_options(
@@ -3033,6 +3037,305 @@ mod tests {
                 "{name}: no override should keep the family default"
             );
         }
+    }
+
+    /// The vision override wrapper dispatches its inner provider through
+    /// `ProviderDispatch`, so a direct call on a wrapped provider opens one
+    /// accounted attempt, and a direct call on the provider itself opens none.
+    /// That makes the attempt count a probe for whether the factory wrapped.
+    #[tokio::test]
+    async fn factory_wraps_a_provider_only_when_vision_is_set() {
+        use futures_util::StreamExt as _;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+        };
+        for (vision, wrapped) in [(None, false), (Some(false), true), (Some(true), true)] {
+            let options = ModelProviderRuntimeOptions {
+                vision,
+                ..Default::default()
+            };
+            let provider = create_model_provider_inner(
+                None,
+                "custom:http://127.0.0.1:1/v1",
+                "leaf",
+                None,
+                None,
+                &options,
+            )
+            .unwrap();
+            // A disabled stream ends at once without sending a request.
+            let stream =
+                provider.stream_chat(request, "model", None, traits::StreamOptions::new(false));
+            let scope = dispatch::AccountedChatScope::new();
+            let events: Vec<_> = scope.scope(stream.collect()).await;
+            assert!(events.iter().all(Result::is_ok), "vision = {vision:?}");
+            assert_eq!(
+                scope.take().attempts().len(),
+                usize::from(wrapped),
+                "vision = {vision:?}: the factory must wrap only when vision is set"
+            );
+        }
+    }
+
+    #[test]
+    fn factory_leaf_exact_replay_does_not_depend_on_the_vision_override() {
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+        };
+        let with_tools = ChatRequest {
+            tools: Some(&[]),
+            ..request
+        };
+        for vision in [None, Some(false), Some(true)] {
+            let options = ModelProviderRuntimeOptions {
+                vision,
+                ..Default::default()
+            };
+            let provider = create_model_provider_inner(
+                None,
+                "custom:http://127.0.0.1:1/v1",
+                "leaf",
+                None,
+                None,
+                &options,
+            )
+            .unwrap();
+            assert!(
+                provider.supports_exact_request_replay(request, "model"),
+                "vision = {vision:?}: a tool-free request on a static credential is replayable"
+            );
+            assert!(
+                !provider.supports_exact_request_replay(with_tools, "model"),
+                "vision = {vision:?}: a request with tools is not replayable"
+            );
+        }
+    }
+
+    /// One provider leaf as dispatch accounting reports it:
+    /// `(provider_ref, model, usage outcome)`.
+    type AttemptRow = (String, String, String);
+    /// Leaves plus the accepted `(provider_ref, model, fallback notice)` route.
+    type CallAttribution = (Vec<AttemptRow>, Option<(String, String, Option<String>)>);
+
+    fn call_attribution(report: &dispatch::AccountedCallReport) -> CallAttribution {
+        let attempts = report
+            .attempts()
+            .iter()
+            .map(|attempt| {
+                let outcome = match attempt.outcome() {
+                    dispatch::AttemptUsageOutcome::Complete(usage) => {
+                        format!(
+                            "complete {:?}/{:?}",
+                            usage.input_tokens, usage.output_tokens
+                        )
+                    }
+                    other => format!("{other:?}"),
+                };
+                (
+                    attempt.provider_ref().to_string(),
+                    attempt.model().to_string(),
+                    outcome,
+                )
+            })
+            .collect();
+        let accepted = report.accepted_route().map(|route| {
+            (
+                route.provider_ref().to_string(),
+                route.model().to_string(),
+                route.fallback().map(|fallback| {
+                    format!(
+                        "{}/{} -> {}/{}",
+                        fallback.requested_provider,
+                        fallback.requested_model,
+                        fallback.actual_provider,
+                        fallback.actual_model
+                    )
+                }),
+            )
+        });
+        (attempts, accepted)
+    }
+
+    /// Dispatch a structured chat, a history chat and a structured stream
+    /// through `provider`, each in its own accounting scope, the way runtime
+    /// turns do.
+    async fn dispatch_attribution(provider: &dyn ModelProvider) -> Vec<CallAttribution> {
+        use futures_util::StreamExt as _;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let request = ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+        };
+        let dispatch = ProviderDispatch::from_ref(provider);
+        let mut calls = Vec::new();
+
+        let scope = dispatch::AccountedChatScope::new();
+        let response = scope
+            .scope(dispatch.chat(request, "served-model", None))
+            .await
+            .expect("structured chat");
+        assert_eq!(response.text.as_deref(), Some("ok"));
+        scope.mark_logical_success();
+        calls.push(call_attribution(&scope.take()));
+
+        let scope = dispatch::AccountedChatScope::new();
+        let text = scope
+            .scope(dispatch.chat_with_history(&messages, "served-model", None))
+            .await
+            .expect("history chat");
+        assert_eq!(text, "ok");
+        scope.mark_logical_success();
+        calls.push(call_attribution(&scope.take()));
+
+        // No explicit logical success here: a stream's own terminal event
+        // accepts its route.
+        let scope = dispatch::AccountedChatScope::new();
+        let stream = dispatch.stream_chat(
+            request,
+            "served-model",
+            None,
+            traits::StreamOptions::new(true),
+        );
+        let events: Vec<_> = scope.scope(stream.collect()).await;
+        assert!(
+            events.iter().all(Result::is_ok),
+            "stream must succeed: {events:?}"
+        );
+        calls.push(call_attribution(&scope.take()));
+
+        calls
+    }
+
+    /// OpenAI-compatible endpoint that answers every chat with "ok" and
+    /// 11 input / 7 output tokens, as JSON or as an SSE stream.
+    async fn spawn_usage_reporting_endpoint() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                if body.get("stream").and_then(serde_json::Value::as_bool) == Some(true) {
+                    return (
+                        [("content-type", "text/event-stream")],
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n",
+                            "data: [DONE]\n\n",
+                        ),
+                    )
+                        .into_response();
+                }
+                Json(serde_json::json!({
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 7}
+                }))
+                .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        (format!("http://{addr}/v1"), server)
+    }
+
+    #[tokio::test]
+    async fn factory_leaf_attribution_does_not_depend_on_the_vision_override() {
+        use zeroclaw_config::schema::{Config, CustomModelProviderConfig, ModelProviderConfig};
+
+        let (base_url, server) = spawn_usage_reporting_endpoint().await;
+        let expected = |provider_ref: &str, model: &str, fallback: Option<&str>| {
+            let leaf = |outcome: &str| {
+                vec![(
+                    provider_ref.to_string(),
+                    model.to_string(),
+                    outcome.to_string(),
+                )]
+            };
+            let accepted = Some((
+                provider_ref.to_string(),
+                model.to_string(),
+                fallback.map(str::to_string),
+            ));
+            vec![
+                (leaf("complete Some(11)/Some(7)"), accepted.clone()),
+                (leaf("Missing"), accepted.clone()),
+                (leaf("complete Some(11)/Some(7)"), accepted),
+            ]
+        };
+
+        for vision in [None, Some(false), Some(true)] {
+            // A bare leaf, as `create_model_provider*` returns it.
+            let options = ModelProviderRuntimeOptions {
+                vision,
+                ..Default::default()
+            };
+            let leaf = create_model_provider_inner(
+                None,
+                &format!("custom:{base_url}"),
+                "leaf",
+                None,
+                None,
+                &options,
+            )
+            .expect("custom leaf builds");
+            assert_eq!(
+                dispatch_attribution(&*leaf).await,
+                expected("leaf", "served-model", None),
+                "bare leaf, vision = {vision:?}"
+            );
+
+            // A configured alias that sets `vision` and pins a model, composed
+            // with Reliable as runtime and gateway callers build it. Serving
+            // the pinned model instead of the requested one is reported as a
+            // fallback.
+            let mut config = Config::default();
+            config.providers.models.custom.insert(
+                "leaf".to_string(),
+                CustomModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: Some(base_url.clone()),
+                        model: Some("pinned-model".to_string()),
+                        vision,
+                        ..Default::default()
+                    },
+                },
+            );
+            let options = provider_runtime_options_for_alias(&config, "custom", "leaf");
+            assert_eq!(options.vision, vision);
+            let composed = create_resilient_model_provider_for_alias(
+                &config,
+                "custom",
+                "leaf",
+                None,
+                Some(base_url.as_str()),
+                &config.reliability,
+                &options,
+            )
+            .expect("configured alias builds");
+            assert_eq!(
+                dispatch_attribution(&*composed).await,
+                expected(
+                    "custom.leaf",
+                    "pinned-model",
+                    Some("custom/served-model -> custom/pinned-model"),
+                ),
+                "configured alias, vision = {vision:?}"
+            );
+        }
+        server.abort();
     }
 
     #[test]
