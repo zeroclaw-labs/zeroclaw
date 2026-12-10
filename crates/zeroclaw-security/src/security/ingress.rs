@@ -2,26 +2,26 @@
 
 use zeroclaw_api::ingress::{IngressContext, IngressDecision};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TestPolicyObservation {
-    pub(crate) text: String,
-    pub(crate) ingress: Option<IngressContext>,
+pub struct TestPolicyObservation {
+    pub text: String,
+    pub ingress: Option<IngressContext>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 struct TestPolicyProbe {
     observations: std::sync::Arc<parking_lot::Mutex<Vec<TestPolicyObservation>>>,
     drop_text: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 tokio::task_local! {
     static TEST_POLICY_PROBE: std::cell::RefCell<TestPolicyProbe>;
 }
 
-#[cfg(test)]
-pub(crate) async fn with_test_policy_probe<F, T>(
+#[cfg(any(test, feature = "test-util"))]
+pub async fn with_test_policy_probe<F, T>(
     observations: std::sync::Arc<parking_lot::Mutex<Vec<TestPolicyObservation>>>,
     drop_text: Option<String>,
     future: F,
@@ -55,7 +55,7 @@ pub fn ingress_policy(text: &str, ctx: &IngressContext, policy: &IngressPolicy) 
 /// Evaluate a steering injection without fabricating transport, sender, or
 /// message-id facts for legacy string callers.
 #[must_use]
-pub(crate) fn steering_policy(
+pub fn steering_policy(
     text: &str,
     ingress: Option<&IngressContext>,
     policy: &IngressPolicy,
@@ -68,7 +68,7 @@ fn evaluate_ingress(
     ingress: Option<&IngressContext>,
     policy: &IngressPolicy,
 ) -> IngressDecision {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if let Some(decision) = TEST_POLICY_PROBE
         .try_with(|probe| {
             let probe = probe.borrow();
