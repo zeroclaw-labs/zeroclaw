@@ -1066,6 +1066,25 @@ mod tests {
             });
     }
 
+    #[tokio::test]
+    async fn supervisor_stderr_is_drained_and_only_a_fixed_category_is_exposed() {
+        let mut master = OwnedMaster::spawn(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg("printf 'SYNTHETIC_SECRET Permission denied\n' >&2; sleep 60"),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while master.diagnostic_key() != "tool-native-ssh-authentication" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("supervisor must forward stderr into the bounded reader");
+        assert!(!master.diagnostic_key().contains("SYNTHETIC_SECRET"));
+        master.kill().await.unwrap();
+    }
+
     #[test]
     fn diagnostic_tail_is_bounded_and_never_returns_raw_text() {
         let mut tail = super::DiagnosticTail::default();
