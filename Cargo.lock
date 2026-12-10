@@ -6508,6 +6508,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-format"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a652d9771a63711fd3c3deb670acfbe5c30a4072e664d7a3bf5a9e1056ac72c3"
+dependencies = [
+ "arrayvec",
+ "itoa",
+]
+
+[[package]]
 name = "num-integer"
 version = "0.1.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14060,6 +14070,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest 0.12.28",
+ "ruma-html",
  "rumqttc-v4-next",
  "rusqlite",
  "rustls",
@@ -14090,7 +14101,9 @@ dependencies = [
  "whatsapp-rust-ureq-http-client",
  "wiremock",
  "zeroclaw-api",
+ "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
@@ -14109,6 +14122,7 @@ name = "zeroclaw-commands"
 version = "0.9.0"
 dependencies = [
  "serde",
+ "zeroclaw-api",
 ]
 
 [[package]]
@@ -14275,6 +14289,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-goal"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+ "zeroclaw-api",
+ "zeroclaw-commands",
+ "zeroclaw-config",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+]
+
+[[package]]
 name = "zeroclaw-hardware"
 version = "0.9.0"
 dependencies = [
@@ -14304,6 +14338,7 @@ version = "0.9.0"
 dependencies = [
  "directories",
  "fluent",
+ "num-format",
  "serde_json",
  "sys-locale",
  "tempfile",
@@ -14325,6 +14360,7 @@ dependencies = [
  "portable-atomic",
  "regex",
  "rusqlite",
+ "rustix 1.1.6",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -14639,6 +14675,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
@@ -14915,6 +14952,7 @@ dependencies = [
  "inkjet",
  "libc",
  "mime_guess",
+ "num-format",
  "pulldown-cmark",
  "ratatui",
  "rcgen",
