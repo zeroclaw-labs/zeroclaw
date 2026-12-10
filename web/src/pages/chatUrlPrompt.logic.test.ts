@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { splitUrlPrompt } from './chatUrlPrompt.logic.ts';
+import {
+  awaitsExplicitSend,
+  holdForExplicitSend,
+  releaseExplicitSend,
+  splitUrlPrompt,
+} from './chatUrlPrompt.logic.ts';
 
 test('a q parameter is the prompt, decoded as a browser search entry encodes it', () => {
   // Browsers fill a search entry's %s with `+` for spaces; a hand-written link
@@ -37,4 +42,45 @@ test('a blank q is no prompt, and is still dropped from the URL', () => {
 
 test('a repeated q takes the first value and drops them all', () => {
   assert.deepEqual(splitUrlPrompt('?q=first&q=second'), { prompt: 'first', search: '' });
+});
+
+test("a link's prompt is held while its conversation's box contains it", () => {
+  holdForExplicitSend('agent-chat.main.a', 'from the link');
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'from the link'), true);
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'from the link and my words'), true);
+  assert.equal(awaitsExplicitSend('agent-chat.main.b', 'from the link'), false, 'another conversation is not held');
+
+  // Deleted or rewritten, the text is the operator's own; back in the box
+  // (undo, a late draft write), it is held again.
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', ''), false);
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'my own question'), false);
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'from the link [IMAGE:photo.png]'), true);
+
+  // A send in another conversation leaves this hold alone.
+  releaseExplicitSend('agent-chat.main.b', 'from the link');
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'from the link'), true);
+
+  // Only a send that carries a prompt releases it: a message without it,
+  // such as dictation sent after the box was cleared, leaves it held.
+  holdForExplicitSend('agent-chat.main.a', 'second link');
+  releaseExplicitSend('agent-chat.main.a', 'fresh words');
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'from the link'), true);
+  releaseExplicitSend('agent-chat.main.a', 'from the link, edited');
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'from the link'), false);
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'second link'), true);
+  releaseExplicitSend('agent-chat.main.a', 'second link');
+  assert.equal(awaitsExplicitSend('agent-chat.main.a', 'second link'), false);
+});
+
+test('line breaks in the prompt are the ones a textarea reports', () => {
+  // A browser's textarea gives LF line breaks once edited, so a CRLF or CR
+  // prompt would stop matching the box it was put in.
+  assert.equal(splitUrlPrompt('?q=line+one%0D%0Aline+two%0Dline+three').prompt, 'line one\nline two\nline three');
+});
+
+test('a prompt is held without its outer whitespace', () => {
+  holdForExplicitSend('agent-chat.main.c', ' meeting notes ');
+  assert.equal(awaitsExplicitSend('agent-chat.main.c', 'meeting notes for Monday'), true);
+  releaseExplicitSend('agent-chat.main.c', 'meeting notes for Monday');
+  assert.equal(awaitsExplicitSend('agent-chat.main.c', 'meeting notes'), false);
 });
