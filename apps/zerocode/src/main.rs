@@ -2,6 +2,9 @@
     clippy::disallowed_methods,
     reason = "standalone TUI client; its tasks have no daemon attribution span for spawn! to carry"
 )]
+// Release builds abort on panic, so a `&text[a..b]` that misses a character
+// boundary ends the TUI. Slice with `get`, `split_at_checked` and friends.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 use std::path::PathBuf;
 use std::process::{ExitCode, ExitStatus};
@@ -1643,7 +1646,9 @@ fn sanitize_daemon_stderr(bytes: &[u8]) -> String {
     while !rendered.is_char_boundary(start) {
         start += 1;
     }
-    rendered[start..].to_owned()
+    rendered
+        .split_at_checked(start)
+        .map_or_else(String::new, |(_, tail)| tail.to_owned())
 }
 
 fn reconcile_spawned_daemon_identity(
@@ -1930,6 +1935,18 @@ mod connection_tests {
         assert_eq!(
             sanitize_daemon_stderr(b"first\r\nsecond\roverwrite"),
             "first\nsecond\u{fffd}overwrite"
+        );
+    }
+
+    #[test]
+    fn spawned_daemon_stderr_tail_starts_on_a_char_boundary() {
+        // The byte limit lands inside the leading three-byte character, so
+        // the kept tail starts at the next character instead.
+        let mut stderr = "日".to_string();
+        stderr.push_str(&"x".repeat(DAEMON_STDERR_LIMIT - 1));
+        assert_eq!(
+            sanitize_daemon_stderr(stderr.as_bytes()),
+            "x".repeat(DAEMON_STDERR_LIMIT - 1)
         );
     }
 

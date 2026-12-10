@@ -361,7 +361,7 @@ fn push_hard_wrapped(
 
     // Advance by grapheme so presentation sequences (e.g. ⚠️) stay one unit.
     for (offset, grapheme, g_width_usize) in
-        crate::display_width::grapheme_widths(&text[start..end])
+        crate::display_width::grapheme_widths(text.get(start..end).unwrap_or_default())
     {
         let byte_idx = start + offset;
         let g_width = u16::try_from(g_width_usize).unwrap_or(u16::MAX);
@@ -416,8 +416,11 @@ fn push_wrapped_physical_line(
     let mut idx = start;
 
     while idx < end {
-        let Some((_, first_grapheme, _)) =
-            crate::display_width::grapheme_widths(&text[idx..end]).next()
+        // `idx` and `end` sit on grapheme boundaries this loop produced.
+        let Some(rest) = text.get(idx..end) else {
+            break;
+        };
+        let Some((_, first_grapheme, _)) = crate::display_width::grapheme_widths(rest).next()
         else {
             break;
         };
@@ -426,7 +429,7 @@ fn push_wrapped_physical_line(
             let ws_start = idx;
             let mut ws_end = idx;
             let mut ws_width = 0u16;
-            for (off, g, w) in crate::display_width::grapheme_widths(&text[idx..end]) {
+            for (off, g, w) in crate::display_width::grapheme_widths(rest) {
                 if !grapheme_is_whitespace(g) {
                     break;
                 }
@@ -443,7 +446,7 @@ fn push_wrapped_physical_line(
         let word_start = idx;
         let mut word_end = idx;
         let mut word_width = 0u16;
-        for (off, g, w) in crate::display_width::grapheme_widths(&text[idx..end]) {
+        for (off, g, w) in crate::display_width::grapheme_widths(rest) {
             if grapheme_is_whitespace(g) {
                 break;
             }
@@ -591,7 +594,7 @@ fn cursor_to_visual(text: &str, cursor: usize, width: u16) -> (u16, u16) {
             let col = if cursor == line.end {
                 line.width
             } else {
-                str_cell_width(&text[line.start..cursor])
+                text.get(line.start..cursor).map_or(0, str_cell_width)
             };
             return (row.try_into().unwrap_or(u16::MAX), col.min(width));
         }
@@ -617,7 +620,7 @@ fn visual_to_cursor(text: &str, target_row: u16, target_col: u16, width: u16) ->
 
     let mut col = 0u16;
     for (offset, _grapheme, g_width_usize) in
-        crate::display_width::grapheme_widths(&text[line.start..line.end])
+        crate::display_width::grapheme_widths(text.get(line.start..line.end).unwrap_or_default())
     {
         if col >= target_col {
             return line.start + offset;
@@ -925,7 +928,7 @@ impl InputBarState {
     /// Purely local clipboard output; safe without a daemon connection.
     pub(crate) fn copy_selection(&self) -> Option<std::io::Result<clipboard::CopyOutcome>> {
         let (start, end) = self.selection.filter(|(start, end)| start < end)?;
-        Some(clipboard::copy_text(&self.input[start..end]))
+        Some(clipboard::copy_text(self.input.get(start..end)?))
     }
 
     /// Resolve ownership through the same configured action table as dispatch.
@@ -992,8 +995,9 @@ impl InputBarState {
     /// Delete the selected range and return the deleted text.
     /// Moves cursor to the start of the selection.
     fn delete_selection(&mut self) -> Option<String> {
-        if let Some((start, end)) = self.selection.take() {
-            let deleted = self.input[start..end].to_string();
+        if let Some((start, end)) = self.selection.take()
+            && let Some(deleted) = self.input.get(start..end).map(str::to_string)
+        {
             self.input.replace_range(start..end, "");
             self.cursor = start;
             self.selection_anchor = None;
@@ -2244,6 +2248,11 @@ impl InputBarState {
 
         let mut lines: Vec<Line<'_>> = Vec::with_capacity(visual.len());
 
+        // Row bounds come from the wrapper and the selection from cursor moves;
+        // both sit on grapheme boundaries of the current input.
+        let input = self.input.as_str();
+        let segment = move |start: usize, end: usize| input.get(start..end).unwrap_or_default();
+
         for vl in &visual {
             let seg_start = vl.start;
             let seg_end = vl.end;
@@ -2256,23 +2265,17 @@ impl InputBarState {
 
                 if overlap_start < overlap_end {
                     if overlap_start > seg_start {
-                        spans.push(Span::styled(
-                            &self.input[seg_start..overlap_start],
-                            input_style,
-                        ));
+                        spans.push(Span::styled(segment(seg_start, overlap_start), input_style));
                     }
-                    spans.push(Span::styled(
-                        &self.input[overlap_start..overlap_end],
-                        sel_style,
-                    ));
+                    spans.push(Span::styled(segment(overlap_start, overlap_end), sel_style));
                     if overlap_end < seg_end {
-                        spans.push(Span::styled(&self.input[overlap_end..seg_end], input_style));
+                        spans.push(Span::styled(segment(overlap_end, seg_end), input_style));
                     }
                 } else {
-                    spans.push(Span::styled(&self.input[seg_start..seg_end], input_style));
+                    spans.push(Span::styled(segment(seg_start, seg_end), input_style));
                 }
             } else {
-                spans.push(Span::styled(&self.input[seg_start..seg_end], input_style));
+                spans.push(Span::styled(segment(seg_start, seg_end), input_style));
             }
 
             lines.push(Line::from(spans));

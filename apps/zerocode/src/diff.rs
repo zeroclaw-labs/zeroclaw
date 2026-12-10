@@ -146,7 +146,11 @@ fn highlight_all(
             HighlightEvent::Source { start, end } => {
                 let fg = style_stack.last().copied().unwrap_or(plain_fg);
                 let style = Style::default().fg(fg).bg(bg);
-                let slice = &text[start..end];
+                // tree-sitter reports code point boundaries; anything else
+                // takes the same plain fallback as a failed highlight.
+                let Some(slice) = text.get(start..end) else {
+                    return plain_line_spans(text, bg, plain_fg);
+                };
 
                 // Split on newlines so each output line is independent.
                 for (i, segment) in slice.split('\n').enumerate() {
@@ -222,7 +226,9 @@ fn highlight_all_no_bg(text: &str, lang: Language, plain_fg: Color) -> Vec<Vec<S
             HighlightEvent::Source { start, end } => {
                 let fg = style_stack.last().copied().unwrap_or(plain_fg);
                 let style = Style::default().fg(fg);
-                let slice = &text[start..end];
+                let Some(slice) = text.get(start..end) else {
+                    return plain_line_spans_no_bg(text, plain_fg);
+                };
                 for (i, segment) in slice.split('\n').enumerate() {
                     if i > 0 {
                         result.push(std::mem::take(&mut current_line));
@@ -443,6 +449,31 @@ mod tests {
 
     fn write_lines(content: &str, lang: Option<&str>) -> Vec<Line<'static>> {
         write_lines_limited(content, lang, None).lines
+    }
+
+    #[test]
+    fn highlighting_keeps_non_ascii_source_text_intact() {
+        let code = "// 日本語 🙂\nlet s = \"é語\"; // ñ\n";
+        let joined = |lines: Vec<Vec<Span<'static>>>| {
+            lines
+                .iter()
+                .map(|line| line.iter().map(|s| s.content.as_ref()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let expected = vec!["// 日本語 🙂", "let s = \"é語\"; // ñ"];
+        assert_eq!(
+            joined(highlight_all(
+                code,
+                Language::Rust,
+                Color::Reset,
+                Color::Reset
+            )),
+            expected
+        );
+        assert_eq!(
+            joined(highlight_all_no_bg(code, Language::Rust, Color::Reset)),
+            expected
+        );
     }
 
     #[test]
