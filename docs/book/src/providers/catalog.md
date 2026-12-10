@@ -670,6 +670,26 @@ model = "z-ai/glm-5.3"
 api_key = "..."
 ```
 
+**AI/ML API**: slot `aimlapi`. An OpenAI-compatible gateway to chat models
+from OpenAI, Anthropic, Google, DeepSeek, Qwen and other labs under one key.
+The endpoint is `https://api.aimlapi.com/v1` with bearer-token auth.
+`GET https://api.aimlapi.com/v1/models` is public; the model picker lists the
+entries whose `type` is `openai/chat-completions`. Current models and prices
+are on [aimlapi.com/models](https://aimlapi.com/models). Create a key at
+[aimlapi.com/app/keys](https://aimlapi.com/app/keys). Set `vision = true` on
+aliases using multimodal models such as `openai/gpt-6-luna`.
+
+```toml
+[providers.models.aimlapi.default]
+model = "openai/gpt-6-luna"
+api_key = "..."
+vision = true
+```
+
+To bridge an existing `AIMLAPI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__aimlapi__default__api_key="$AIMLAPI_API_KEY"`.
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 

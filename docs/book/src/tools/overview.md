@@ -141,7 +141,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), or Firecrawl |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, or AI/ML API |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -197,6 +197,26 @@ fallback is configured separately under `[web_fetch.firecrawl]` and uses its own
 key. Selecting this provider
 sends search queries to a third-party service. It does not change the default
 provider and is not used as an automatic fallback.
+
+### AI/ML API provider
+
+The [AI/ML API Toolbox](https://docs.aimlapi.com/quickstart/mcp) is an explicit,
+opt-in backend for `web_search_tool`. It uses the same key as the `aimlapi`
+model provider:
+
+```toml
+[web_search]
+search_provider = "aimlapi"
+aimlapi_api_key = "..."
+```
+
+Search queries and the configured result limit are sent to
+`https://tools.aimlapi.com/v1/tools/run`, which runs the Toolbox web search
+tool and returns a title, URL and snippet per result. ZeroClaw sends the key
+only as a Bearer authorization header to that host and does not follow
+redirects. Each search is billed per run to the AI/ML API account that owns the
+key. Selecting this provider sends search queries to a third-party service. It
+does not change the default provider and is not used as an automatic fallback.
 
 Additional first-party built-ins, included in full but not in minimal:
 

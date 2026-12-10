@@ -1,3 +1,4 @@
+mod aimlapi;
 mod parallel;
 
 use super::web_search_provider_routing::{
@@ -197,8 +198,8 @@ impl SerplyConfigParseFailure {
 /// Jina AI (requires API key), Bocha AI (requires API key, Chinese-friendly),
 /// AnySearch (optional API key; anonymous access has a lower quota),
 /// Serply (Google web results, requires API key), Parallel (keyless), Keenable
-/// (keyless public endpoint; an optional API key lifts rate limits), and
-/// Firecrawl (requires API key).
+/// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
+/// (requires API key), and the AI/ML API Toolbox (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
@@ -210,7 +211,8 @@ impl SerplyConfigParseFailure {
 /// takes effect without a restart. The exception is a schema-mirror env
 /// override (`ZEROCLAW_web_search__anysearch_api_key`,
 /// `ZEROCLAW_web_search__serply_api_key`, `ZEROCLAW_web_search__keenable_api_key`,
-/// `ZEROCLAW_web_search__firecrawl_api_key`):
+/// `ZEROCLAW_web_search__firecrawl_api_key`,
+/// `ZEROCLAW_web_search__aimlapi_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the runtime hands the effective value to the
 /// tool and the resolver uses it instead of the on-disk field for the lifetime
@@ -256,6 +258,10 @@ pub struct WebSearchTool {
     /// `Some(None)` for a blank override, `None` when no override is active
     /// and the key is resolved from `config.toml` at use time.
     firecrawl_api_key_override: Option<Option<String>>,
+    /// Effective AI/ML API credential when `ZEROCLAW_web_search__aimlapi_api_key`
+    /// is applied by the config loader. Same shape and contract as
+    /// `firecrawl_api_key_override`.
+    aimlapi_api_key_override: Option<Option<String>>,
 }
 
 impl WebSearchTool {
@@ -281,6 +287,7 @@ impl WebSearchTool {
             secrets_encrypt: false,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            aimlapi_api_key_override: None,
         }
     }
 
@@ -359,6 +366,7 @@ impl WebSearchTool {
             secrets_encrypt,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            aimlapi_api_key_override: None,
         }
     }
 
@@ -2819,6 +2827,7 @@ impl Tool for WebSearchTool {
             WebSearchProviderRoute::Parallel => self.search_parallel(parallel::URL, query).await?,
             WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
+            WebSearchProviderRoute::AimlApi => self.search_aimlapi(query).await?,
         };
 
         Ok(ToolResult {
@@ -3709,6 +3718,7 @@ mod tests {
             secrets_encrypt: false,
             keenable_api_key_override: None,
             firecrawl_api_key_override: None,
+            aimlapi_api_key_override: None,
         };
         let url = tool.resolve_searxng_instance_url().unwrap();
         assert_eq!(url, "https://searx.example.com");
