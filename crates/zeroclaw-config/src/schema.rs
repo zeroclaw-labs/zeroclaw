@@ -798,7 +798,6 @@ pub struct Config {
 ///
 /// When enabled, each client engagement gets an isolated workspace with
 /// separate memory, audit, secrets, and tool restrictions.
-#[allow(clippy::struct_excessive_bools)]
 /// Opaque state the Quickstart flow writes so it can tell, on a
 /// re-run, which sections the user has already walked through at least
 /// once — which lets it offer "Reconfigure? [y/N]" skip gates instead of
@@ -7826,7 +7825,6 @@ impl Default for MultimodalConfig {
 /// When enabled, inbound channel messages with media attachments are
 /// pre-processed before reaching the agent: audio is transcribed, images are
 /// annotated, and videos are summarised.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "media_pipeline"]
@@ -8319,7 +8317,6 @@ pub const GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS: u64 = 86_400;
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "gateway"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct GatewayConfig {
     /// Gateway port (default: 42617)
     #[serde(default = "default_gateway_port")]
@@ -10262,7 +10259,6 @@ impl Default for GoogleWorkspaceConfig {
 // ── Knowledge ───────────────────────────────────────────────────
 
 /// Knowledge graph configuration for capturing and reusing expertise.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "knowledge"]
@@ -13445,7 +13441,6 @@ pub enum SearchMode {
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "memory"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct MemoryConfig {
     /// Dotted reference to the active storage instance: `<backend>.<alias>`
     /// (e.g. `"sqlite.default"`, `"postgres.work"`). Resolves through
@@ -14323,7 +14318,9 @@ pub struct ObservabilityConfig {
     #[serde(default = "default_log_persistence_path", alias = "runtime_trace_path")]
     pub log_persistence_path: String,
 
-    /// Maximum entries retained when `log_persistence = "rolling"`.
+    /// Entries kept when `log_persistence = "rolling"`. The writer keeps the
+    /// newest this many on disk and cuts the file back to this size once it
+    /// holds more than a quarter over it.
     #[serde(
         default = "default_log_persistence_max_entries",
         alias = "runtime_trace_max_entries"
@@ -16596,7 +16593,6 @@ pub struct ClassificationRule {
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "heartbeat"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct HeartbeatConfig {
     /// Enable periodic heartbeat pings. Default: `false`. When enabled,
     /// `agent` must name a configured agent — there is no default agent
@@ -17138,7 +17134,6 @@ pub enum ProviderFallbackFooter {
 /// each channel type is a keyed table of named instances (aliases).
 /// `[channels.telegram.default]` is the conventional single-instance key.
 /// Access via `config.channels.telegram.get("default")`.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels"]
@@ -18357,7 +18352,6 @@ pub enum DiscordReactionScope {
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.discord"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct DiscordConfig {
     /// Whether this channel is active. The runtime only loads channels whose
     /// `enabled = true`. Default: `false` so an operator who pastes a partial
@@ -18544,7 +18538,6 @@ pub const MAX_SLACK_THREAD_CONTEXT_MAX_MESSAGES: usize = 50;
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.slack"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct SlackConfig {
     /// Whether this channel is active. The runtime only loads channels whose
     /// `enabled = true`. Default: `false` so an operator who pastes a partial
@@ -24394,12 +24387,8 @@ impl Config {
         // and markdown (MEMORY.md, IDENTITY.md, SOUL.md) lives at
         // `Config::agent_workspace_dir(alias)` instead.
         let data_dir = install_data_dir(&zeroclaw_dir);
-        create_owner_only_dir(&data_dir).with_context(|| {
-            format!(
-                "Failed to create data directory: {}",
-                data_dir.display().to_string()
-            )
-        })?;
+        create_owner_only_dir(&data_dir)
+            .with_context(|| format!("Failed to create data directory: {}", data_dir.display()))?;
         // Legacy alias retained for clarity in the struct initializer
         // and existing field assignments below.
         let workspace_dir = data_dir;
@@ -24494,7 +24483,7 @@ impl Config {
                      V0.8.0 also replaced the env-var override grammar; see \
                      https://github.com/zeroclaw-labs/zeroclaw/blob/master/docs/book/src/reference/env-vars.md \
                      for the migration recipes.",
-                        config_path.display().to_string(),
+                        config_path.display(),
                         crate::migration::CURRENT_SCHEMA_VERSION
                     )
                 );
@@ -24603,7 +24592,7 @@ impl Config {
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                         &format!(
                             "skill-bundle '{alias}' directory creation failed at {}: {e}",
-                            dir.display().to_string()
+                            dir.display()
                         )
                     );
                 }
@@ -24976,12 +24965,11 @@ impl Config {
         if !web_search.compiled() && web_search.enabled_in(self) {
             warnings.push(crate::validation_warnings::ValidationWarning::new(
                 crate::validation_warnings::TOOL_COMPILED_OUT,
-                format!(
-                    "[web_search] is enabled, but this build was compiled without the \
-                     `tools-external` feature, so the tool is unavailable and its settings \
-                     are not checked. Use a build that includes `tools-external` (the \
-                     `tools-compat` bundle), or disable the section."
-                ),
+                "[web_search] is enabled, but this build was compiled without the \
+                 `tools-external` feature, so the tool is unavailable and its settings \
+                 are not checked. Use a build that includes `tools-external` (the \
+                 `tools-compat` bundle), or disable the section."
+                    .to_string(),
                 "web_search.enabled".to_string(),
             ));
         }
@@ -26486,7 +26474,7 @@ impl Config {
                             .with_attrs(::serde_json::json!({
                                 "profile": profile_name,
                                 "temperature": temp,
-                                "error": format!("{}", e),
+                                "error": e,
                             })),
                         "providers.models.<alias>.temperature rejected"
                     );
@@ -26542,7 +26530,7 @@ impl Config {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                     .with_attrs(::serde_json::json!({"path": w.path, "code": w.code})),
-                &format!("{}", w.message)
+                &w.message
             );
         }
 
@@ -28558,7 +28546,7 @@ async fn write_config_atomically_with_sync(
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                 &format!(
                     "Failed to harden config permissions to 0600 at {}: {}",
-                    config_path.display().to_string(),
+                    config_path.display(),
                     err
                 )
             );
@@ -29564,22 +29552,15 @@ fn set_path_in_doc(root: &mut toml_edit::Table, segs: &[&str], value: &toml::Val
     }
 }
 
-#[allow(clippy::unused_async)] // async needed on unix for tokio File I/O; no-op on other platforms
 async fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let dir = File::open(path).await.with_context(|| {
-            format!(
-                "Failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
-        dir.sync_all().await.with_context(|| {
-            format!(
-                "Failed to fsync directory metadata: {}",
-                path.display().to_string()
-            )
-        })?;
+        let dir = File::open(path)
+            .await
+            .with_context(|| format!("Failed to open directory for fsync: {}", path.display()))?;
+        dir.sync_all()
+            .await
+            .with_context(|| format!("Failed to fsync directory metadata: {}", path.display()))?;
         Ok(())
     }
 
@@ -29591,12 +29572,7 @@ async fn sync_directory(path: &Path) -> Result<()> {
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .with_context(|| {
-                format!(
-                    "Failed to open directory for fsync: {}",
-                    path.display().to_string()
-                )
-            })?;
+            .with_context(|| format!("Failed to open directory for fsync: {}", path.display()))?;
         // FlushFileBuffers on directory handles returns ERROR_ACCESS_DENIED on
         // Windows (OS Error 5). This is expected — NTFS does not support
         // flushing directory metadata the same way Unix does. The individual
@@ -29608,15 +29584,12 @@ async fn sync_directory(path: &Path) -> Result<()> {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     &format!(
                         "Ignoring expected ACCESS_DENIED when fsyncing directory on Windows: {}",
-                        path.display().to_string()
+                        path.display()
                     )
                 );
             } else {
                 return Err(e).with_context(|| {
-                    format!(
-                        "Failed to fsync directory metadata: {}",
-                        path.display().to_string()
-                    )
+                    format!("Failed to fsync directory metadata: {}", path.display())
                 });
             }
         }
@@ -41239,7 +41212,6 @@ wire_api = "ws"
     /// `config.data_dir` differs. Every layout must agree, and the loaded
     /// data directory must stay where that layout keeps its databases.
     #[test]
-    #[allow(clippy::large_futures)]
     async fn runtime_dirs_match_the_loaded_data_dir_in_every_layout() {
         let _env_guard = env_override_lock().await;
         let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
@@ -41351,7 +41323,6 @@ wire_api = "ws"
     /// database ends up readable in the loaded `data_dir`, and the legacy
     /// copy is moved out and kept in the migration backup.
     #[test]
-    #[allow(clippy::large_futures)]
     async fn an_interrupted_v2_migration_resumes_despite_the_pre_load_lock() {
         let _env_guard = env_override_lock().await;
         let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
@@ -41856,7 +41827,6 @@ default_model = "legacy-model"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_logs_existing_config_as_initialized() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -41918,7 +41888,6 @@ default_model = "persisted-profile"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_reports_retired_wati_config_without_leaking_its_token() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -41994,7 +41963,6 @@ api_token = "legacy-placeholder-token"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_reports_retired_node_transport_without_logging_secret() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -42047,7 +42015,6 @@ shared_secret = "retired-node-transport-sentinel"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_assigns_degraded_security_for_malformed_section() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -42097,7 +42064,6 @@ audit = "should-be-a-table-not-a-string"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_assigns_degraded_sections_for_malformed_channel_alias() {
         // Regression: `doctor` was blind to degraded_sections even though
         // load_or_init already populates it correctly. A [channels.telegram]
@@ -42239,7 +42205,6 @@ name = "weather-tool"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_marks_whole_config_degraded_for_unparseable_file() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -42282,7 +42247,6 @@ name = "weather-tool"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_keeps_agents_with_object_form_delegates() {
         // Regression for the observed regression: a current
         // schema config containing an object-form delegate must not degrade and
@@ -42367,7 +42331,6 @@ runtime_profile = "default"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_migrates_agents_with_object_form_delegates() {
         // Same shape as above, but without schema_version so the migration path
         // proves it accepts mixed string/object delegates before validation.
@@ -51513,7 +51476,7 @@ api_key = "op://zeroclaw/provider/openai-api-key"
     }
 
     #[cfg(unix)]
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "test asserts Tokio worker responsiveness"
     )]

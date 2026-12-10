@@ -114,3 +114,7 @@ tokio-test = "0.4"
 serial_test = "3"
 # flate2 / brotli are regular dependencies (see `http_decode`); the tests reuse
 # them to produce deterministic gzip/deflate/brotli fixtures.
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
