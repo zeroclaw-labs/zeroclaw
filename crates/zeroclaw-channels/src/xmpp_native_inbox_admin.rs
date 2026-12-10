@@ -610,7 +610,8 @@ mod tests {
             "unowned_route",
         )?;
         let ratchet_key =
-            format!("omemo//eu.siacs.conversations.axolotl/alice@example.test/1010/double_ratchet");
+            "omemo//eu.siacs.conversations.axolotl/alice@example.test/1010/double_ratchet"
+                .to_string();
         let outbound = store::Outbound {
             account: "bob@example.test",
             peer: "alice@example.test",
