@@ -950,7 +950,9 @@ mod auth;
 #[cfg(feature = "agent-runtime")]
 mod channels;
 #[cfg(feature = "agent-runtime")]
-mod cli_input;
+mod cli_input {
+    pub use zeroclaw::cli_input::*;
+}
 mod commands;
 #[cfg(feature = "agent-runtime")]
 mod rag {
@@ -1010,8 +1012,6 @@ mod skills;
 mod sop;
 #[cfg(feature = "agent-runtime")]
 mod tools;
-#[cfg(feature = "agent-runtime")]
-mod trust;
 #[cfg(feature = "agent-runtime")]
 mod tunnel;
 #[cfg(feature = "agent-runtime")]
@@ -11061,6 +11061,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     }
                     (Some(engine), Some(audit))
                 } else {
+                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
+                        &current_config.sop,
+                        &current_config.install_root_dir(),
+                    );
                     let unsettled = std::mem::take(&mut carried_unsettled_sop_runs);
                     if !unsettled.is_empty() {
                         ::zeroclaw_log::record!(
@@ -12606,6 +12610,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                     );
                     (Some(engine), Some(audit))
                 } else {
+                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
+                        &config.sop,
+                        &config.install_root_dir(),
+                    );
                     (None, None)
                 };
                 // SOP maintenance + cron: same tick as the full daemon path.

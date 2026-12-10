@@ -28,7 +28,7 @@ sha2 = "0.10"
 tokio = { version = "1.50", default-features = false, features = ["sync", "time"] }
 url = "2.5"
 
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
@@ -39,6 +39,7 @@ session-messages = []
 schema-export = ["dep:schemars"]
 
 [dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 
