@@ -9385,6 +9385,8 @@ fn flush_log_before_exit() {
 }
 
 /// `std::process::exit` for code that runs after the log writer is installed.
+/// Every such call sits in a command that needs the agent runtime.
+#[cfg(feature = "agent-runtime")]
 fn exit_after_log_flush(code: i32) -> ! {
     flush_log_before_exit();
     std::process::exit(code)
