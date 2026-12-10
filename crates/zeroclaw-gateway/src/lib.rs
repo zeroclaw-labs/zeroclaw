@@ -29,6 +29,23 @@ pub mod api_webhook;
 pub mod auth_rate_limit;
 pub mod canvas;
 mod chat_core;
+#[cfg(feature = "vault-writers")]
+mod cloud_vault_write;
+#[cfg(not(feature = "vault-writers"))]
+mod cloud_vault_write {
+    pub(crate) fn prefixes() -> serde_json::Value {
+        serde_json::json!({})
+    }
+    pub(crate) async fn apply(
+        _: zeroclaw_config::schema::ScopedCredentialSource,
+        _: crate::openbao_write::SecretWrite,
+        _: &str,
+        _: bool,
+    ) -> Result<Option<String>, axum::http::StatusCode> {
+        Err(axum::http::StatusCode::NOT_IMPLEMENTED)
+    }
+}
+
 pub mod core_rpc;
 pub mod dashboard_core;
 pub mod dashboard_session;
@@ -37,6 +54,43 @@ pub mod nodes;
 #[cfg(test)]
 mod oidc_refresh_handoff;
 pub mod openapi;
+#[cfg(feature = "vault-writers")]
+mod openbao_write;
+#[cfg(not(feature = "vault-writers"))]
+mod openbao_write {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SecretWrite {}
+    impl SecretWrite {
+        pub(crate) fn reference(auth: &zeroclaw_config::schema::ScopedHttpAuth) -> &str {
+            use zeroclaw_config::schema::ScopedHttpAuth;
+            match auth {
+                ScopedHttpAuth::Totp { seed } => seed,
+                ScopedHttpAuth::SshKey { private_key, .. } => private_key,
+                ScopedHttpAuth::UserPassword { password, .. } => password,
+                ScopedHttpAuth::ApiKey { value, .. } => value,
+            }
+        }
+        pub(crate) fn valid_for(
+            &self,
+            _: &zeroclaw_config::schema::ScopedHttpAuth,
+            _: bool,
+            _: bool,
+        ) -> bool {
+            false
+        }
+        pub(crate) async fn apply(self, _: &str, _: bool) -> Result<(), axum::http::StatusCode> {
+            Err(axum::http::StatusCode::NOT_IMPLEMENTED)
+        }
+    }
+    pub(crate) fn configured_prefix() -> Option<String> {
+        None
+    }
+    pub(crate) fn managed_writer() -> bool {
+        false
+    }
+}
+
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
 pub mod principal_gate;
@@ -954,6 +1008,12 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
             "/api/config/plugin-tls-credentials",
             get(api_config::list_plugin_tls_credentials)
                 .post(api_config::mutate_plugin_tls_credential)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/config/http-credentials",
+            get(api_config::list_http_credentials)
+                .post(api_config::mutate_http_credential)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/config/list", get(api_config::handle_list))

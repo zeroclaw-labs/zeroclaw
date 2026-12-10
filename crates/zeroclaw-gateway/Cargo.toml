@@ -85,6 +85,7 @@ rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
 # Misc
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 parking_lot = "0.12"
+time = { version = "0.3", default-features = false, features = ["std", "formatting", "macros"] }
 toml = "1.0"
 toml_edit = "0.25"
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
@@ -114,6 +115,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 wiremock = "0.6"
 
 [features]
+vault-writers = []
 default = ["schema-export", "a2a"]
 # A2A (Agent2Agent) discovery surface: well-known catalog card + per-alias
 # agent cards. Default-on; the runtime surface stays default-closed via
