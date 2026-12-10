@@ -735,15 +735,7 @@ pub fn build_mcp_capability_tools(
     out
 }
 
-pub const BUILTIN_TOOL_INTEGRATIONS: &[(&str, &str)] = &[
-    ("Shell", "Terminal command execution"),
-    ("File System", "Read/write files"),
-    ("Weather", "Forecasts & conditions (wttr.in)"),
-    (
-        "Spawn SubAgent",
-        "Spawn an ephemeral SubAgent that inherits this agent's identity",
-    ),
-];
+pub use zeroclaw_providers::integrations::registry::BUILTIN_TOOL_INTEGRATIONS;
 
 pub use shell_env::ForwardedEnvironment;
 

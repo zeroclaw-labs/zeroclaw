@@ -20,6 +20,7 @@ zeroclaw-infra.workspace = true
 zeroclaw-i18n.workspace = true
 zeroclaw-observability.workspace = true
 zeroclaw-security.workspace = true
+zeroclaw-tunnel.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true

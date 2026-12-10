@@ -17,6 +17,7 @@ zeroclaw-macros.workspace = true
 # give a security-relevant rule two definitions that can drift apart.
 zeroclaw-infra.workspace = true
 anyhow = "1.0"
+cap-std = "4"
 clap = { version = "4.5", optional = true, default-features = false, features = ["std", "derive"] }
 # OnboardUi needs dyn-compat; native AFIT isn't dyn-safe. Already built for api/channels/runtime.
 async-trait = "0.1"
