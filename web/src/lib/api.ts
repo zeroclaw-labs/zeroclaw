@@ -1358,7 +1358,7 @@ export type SshProfileAuth =
   | { mode: "password"; password_alias: string }
   | { mode: "pam"; password_alias?: string; totp_alias?: string; challenges: PamChallenge[] };
 export type SshAuthProfile = { destination: SshDestination; authentication: SshProfileAuth };
-export type HttpCredentialRow = { name: string; revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; ssh_profiles?: SshAuthProfile[]; ssh_factor_uses?: { credential: string; destination: SshDestination }[]; ssh_username?: string | null; http_allowed?: boolean | null; http_origins?: string[]; browser_origin?: string | null; browser_origins?: string[]; header?: "bearer" | "x_api_key" | "token" | null };
+export type HttpCredentialRow = { name: string; revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; ssh_profiles?: SshAuthProfile[]; ssh_factor_uses?: { credential: string; destination: SshDestination }[]; ssh_username?: string | null; http_use_allowed?: boolean | null; http_origins?: string[]; browser_origin?: string | null; browser_origins?: string[]; header?: "bearer" | "x_api_key" | "token" | null };
 type HttpCredentialAuth =
   | { kind: "totp"; seed: string }
   | { kind: "user_password"; username: string; password: string }
@@ -1375,7 +1375,7 @@ export function listHttpCredentials() {
 
 export function changeHttpCredential(mutation:
   | { name: string; operation: "create" | "replace"; credential: { origin: string; source: HttpCredentialSource; auth: HttpCredentialAuth } }
-  | { name: string; operation: "replace"; permissions: { expected_revision: string } & ({ http_allowed: boolean } | { http_origins: string[] } | { destinations: SshDestination[] } | { ssh_profiles: SshAuthProfile[] } | { browser: { origins: string[] } }) }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string } & ({ http_use_allowed: boolean } | { http_origins: string[] } | { destinations: SshDestination[] } | { ssh_profiles: SshAuthProfile[] } | { browser: { origins: string[] } }) }
   | { name: string; operation: "delete" }
 ) {
   return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });

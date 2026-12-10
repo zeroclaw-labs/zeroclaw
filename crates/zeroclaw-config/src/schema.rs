@@ -9524,7 +9524,8 @@ pub struct HttpRequestConfig {
 pub struct ScopedHttpCredential {
     pub origin: String,
     #[serde(default)]
-    pub http_allowed: bool,
+    #[serde(alias = "http_allowed")]
+    pub http_use_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_origins: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9816,7 +9817,7 @@ impl ScopedHttpCredential {
     pub fn http_grants(&self) -> &[String] {
         match &self.http_origins {
             Some(grants) => grants,
-            None if self.http_allowed && Self::is_https_grant_origin(&self.origin) => {
+            None if self.http_use_allowed && Self::is_https_grant_origin(&self.origin) => {
                 std::slice::from_ref(&self.origin)
             }
             None => &[],
@@ -9910,7 +9911,7 @@ impl ScopedHttpCredential {
 fn scoped_browser_credentials_require_eligible_kind_and_https_origin() {
     let mut record: ScopedHttpCredential = serde_json::from_value(serde_json::json!({
         "origin": "https://login.example.test",
-        "http_allowed": true,
+        "http_use_allowed": true,
         "auth": { "kind": "user_password", "username": "fixture", "password": "fixture" }
     }))
     .expect("existing credential record");

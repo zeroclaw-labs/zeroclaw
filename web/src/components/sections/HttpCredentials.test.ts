@@ -19,7 +19,7 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
       return new Response(null, { status: 204 });
     }
     return Response.json({ encryption_enabled: true, credentials: [
-      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_allowed: false },
+      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_use_allowed: false },
     ], unavailable_credentials: unavailable });
   };
   const { createRoot } = await import('react-dom/client');

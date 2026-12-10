@@ -277,7 +277,7 @@ pub fn build_spec() -> serde_json::Value {
                                 "revision": {"type": "string", "description": "Accepted configuration revision, including its epoch. Treat this value as opaque."},
                                 "ssh_username": {"type": ["string", "null"], "description": "SSH login from a username/password alias."},
                                 "ssh_profiles": {"type": "array", "description": "SSH authorization metadata, including earlier profile formats when present.", "items": {"type": "object"}},
-                                "http_allowed": {"type": ["boolean", "null"]},
+                                "http_use_allowed": {"type": ["boolean", "null"]},
                                 "http_origins": {"type": "array", "items": {"type": "string"}},
                                 "browser_origin": {"type": ["string", "null"]},
                                 "browser_origins": {"type": "array", "items": {"type": "string"}},
@@ -330,8 +330,8 @@ pub fn build_spec() -> serde_json::Value {
                         "type": "object",
                         "required": ["expected_revision"],
                         "properties": {
-                            "expected_revision": {"type": "string", "description": "Use the revision from GET. Required for every permission mutation, including legacy http_allowed and browser.origin forms. A missing or stale revision returns 409."},
-                            "http_allowed": {"type": "boolean"},
+                            "expected_revision": {"type": "string", "description": "Use the revision from GET. Required for every permission mutation, including legacy http_use_allowed and browser.origin forms. A missing or stale revision returns 409."},
+                            "http_use_allowed": {"type": "boolean"},
                             "http_origins": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
                             "browser": {
                                 "type": "object",
