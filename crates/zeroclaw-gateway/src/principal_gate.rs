@@ -1492,7 +1492,7 @@ mod tests {
             "operation": "create",
             "credential": {
                 "origin": "https://example.com",
-                "http_allowed": true,
+                "http_use_allowed": true,
                 "auth": { "kind": "api_key", "value": "synthetic-credential", "header": "bearer" }
             }
         });
@@ -1522,7 +1522,7 @@ mod tests {
         );
         let (status, body) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["credentials"][0]["http_allowed"], false);
+        assert_eq!(body["credentials"][0]["http_use_allowed"], false);
         assert!(!body.to_string().contains("synthetic-credential"));
         let disk = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
         assert!(disk.contains("enc2:"));
@@ -1534,7 +1534,7 @@ mod tests {
             let update = serde_json::json!({
                 "name": "TEST_HTTP",
                 "operation": "replace",
-                "permissions": { "expected_revision": revision, "http_allowed": allowed }
+                "permissions": { "expected_revision": revision, "http_use_allowed": allowed }
             });
             assert_eq!(
                 send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(update))
@@ -1544,10 +1544,10 @@ mod tests {
             );
             let (status, body) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(body["credentials"][0]["http_allowed"], allowed);
+            assert_eq!(body["credentials"][0]["http_use_allowed"], allowed);
             revision = body["credentials"][0]["revision"].clone();
             if allowed {
-                let stale = serde_json::json!({"name": "TEST_HTTP", "operation": "replace", "permissions": {"expected_revision": stale_revision, "http_allowed": false}});
+                let stale = serde_json::json!({"name": "TEST_HTTP", "operation": "replace", "permissions": {"expected_revision": stale_revision, "http_use_allowed": false}});
                 assert_eq!(
                     send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(stale))
                         .await
@@ -1787,7 +1787,7 @@ type = "string"
         config.secrets.encrypt = true;
         let store = SecretStore::new(tmp.path(), true);
         let record = serde_json::json!({
-            "origin": "https://example.com", "http_allowed": false,
+            "origin": "https://example.com", "http_use_allowed": false,
             "auth": {"kind": "api_key", "value": "synthetic-hidden-value"}
         });
         config
@@ -1822,7 +1822,7 @@ type = "string"
         // An unreadable record cannot gain a grant, but can still be removed.
         for name in ["BAD_CIPHER", "BAD_RECORD"] {
             for mutation in [
-                serde_json::json!({"name": name, "operation": "replace", "permissions": {"http_allowed": true}}),
+                serde_json::json!({"name": name, "operation": "replace", "permissions": {"http_use_allowed": true}}),
                 serde_json::json!({"name": name, "operation": "replace", "credential": record.clone()}),
             ] {
                 let (status, body) = send(
@@ -1853,7 +1853,7 @@ type = "string"
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["unavailable_credentials"], serde_json::json!([]));
         assert_eq!(body["credentials"][0]["name"], "VALID");
-        let missing_grant = serde_json::json!({"name": "ABSENT", "operation": "replace", "permissions": {"http_allowed": true}});
+        let missing_grant = serde_json::json!({"name": "ABSENT", "operation": "replace", "permissions": {"http_use_allowed": true}});
         assert_eq!(
             send(
                 &router,
@@ -1890,17 +1890,17 @@ type = "string"
         ] {
             let (status, body) = send(&router, "POST", path, Some("zc_paired"), None, Some(
                 serde_json::json!({"operation": operation, "name": "example", "credential": {
-                    "origin": origin, "http_allowed": true, "auth": {"kind": "api_key", "value": value}
+                    "origin": origin, "http_use_allowed": true, "auth": {"kind": "api_key", "value": value}
                 }}),
             )).await;
             assert!(status.is_success(), "{status}: {body}");
             let (status, body) = send(&router, "GET", path, Some("zc_paired"), None, None).await;
             assert_eq!(status, StatusCode::OK);
-            expected.push((body["credentials"][0]["http_allowed"].clone(), allowed));
+            expected.push((body["credentials"][0]["http_use_allowed"].clone(), allowed));
             assert!(body["credentials"][0].get("auth").is_none());
             if operation == "create" {
                 let (status, body) = send(&router, "POST", path, Some("zc_paired"), None, Some(
-                    serde_json::json!({"operation": "replace", "name": "example", "permissions": {"expected_revision": body["credentials"][0]["revision"], "http_allowed": true}}),
+                    serde_json::json!({"operation": "replace", "name": "example", "permissions": {"expected_revision": body["credentials"][0]["revision"], "http_use_allowed": true}}),
                 )).await;
                 assert!(status.is_success(), "{status}: {body}");
             }
@@ -1923,7 +1923,7 @@ type = "string"
         );
         config.secrets.encrypt = true;
         let fixture = SecretStore::new(tmp.path(), true).encrypt(
-            r#"{"origin":"https://one.example","http_allowed":false,"auth":{"kind":"api_key","value":"fixture"}}"#,
+            r#"{"origin":"https://one.example","http_use_allowed":false,"auth":{"kind":"api_key","value":"fixture"}}"#,
         ).unwrap();
         config
             .http_request

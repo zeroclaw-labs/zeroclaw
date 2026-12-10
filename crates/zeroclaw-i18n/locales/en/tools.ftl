@@ -294,16 +294,6 @@ tool-a2a-cancel-desc-agent = Optional agent alias or tenant that created the tas
 
 
 # Task-owned SSH transport lifecycle
-tool-ssh-task-start-failed = Cannot start the task SSH owner
-tool-ssh-task-stderr-pipe = Task SSH owner has no diagnostic pipe
-tool-ssh-task-readiness-pipe = Task SSH owner has no readiness pipe
-tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
-tool-ssh-task-readiness-invalid = Invalid task SSH readiness
-tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
-tool-ssh-task-state-directory = Task SSH owner omitted state directory
-tool-ssh-task-cleanup-timeout = Task SSH cleanup timed out
-tool-ssh-task-cleanup-failed = Task SSH cleanup failed
-tool-ssh-task-cleanup-status = Task SSH cleanup helper failed
 # Scoped HTTP credentials
 tool-http-credential-reference = Invalid external credential reference
 tool-http-credential-lookup = External credential lookup failed
@@ -325,13 +315,8 @@ tool-http-request-authenticated-response-truncated = [Truncated authenticated re
 
 
 # Native task SSH broker
-tool-native-ssh-arguments = Use a configured SSH destination and an explicit noninteractive command.
-tool-native-ssh-denied = Task SSH could not authorize or open the requested transport.
-tool-ssh-task-unsupported = The task SSH broker requires Linux.
 
-tool-native-ssh-credential = The SSH credential or destination grant is unavailable.
 
-tool-native-ssh-connection = The managed SSH connection could not be established.
 
 
 tool-http-credential-not-granted = HTTP Request is not authorized to use this credential

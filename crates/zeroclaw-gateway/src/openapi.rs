@@ -256,7 +256,7 @@ pub fn build_spec() -> serde_json::Value {
                                     "origin": {"type": "string"},
                                     "kind": {"type": "string"},
                                     "source": {"type": "string"},
-                                    "http_allowed": {"type": ["boolean", "null"]},
+                                    "http_use_allowed": {"type": ["boolean", "null"]},
                                     "header": {"type": ["string", "null"]},
                                     "destinations": {"type": ["array", "null"], "items": {
                                         "type": "object",
@@ -312,7 +312,7 @@ pub fn build_spec() -> serde_json::Value {
                         "permissions": {
                             "type": "object",
                             "properties": {
-                                "http_allowed": {"type": "boolean"},
+                                "http_use_allowed": {"type": "boolean"},
                                 "destinations": {"type": "array", "items": ssh_destination}
                             }
                         }

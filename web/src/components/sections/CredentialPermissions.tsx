@@ -17,7 +17,7 @@ export default function CredentialPermissions() {
     return () => { active = false; };
   }, []);
 
-  async function save(name: string, permissions: { http_allowed: boolean } | { destinations: ReturnType<typeof parseSshDestinations> }) {
+  async function save(name: string, permissions: { http_use_allowed: boolean } | { destinations: ReturnType<typeof parseSshDestinations> }) {
     setBusy(true);
     setMessage("");
     try {
@@ -44,7 +44,7 @@ export default function CredentialPermissions() {
           if (row.kind === "ssh_key") {
             void save(row.name, { destinations: parseSshDestinations(String(data.get("destinations") ?? "")) });
           } else {
-            void save(row.name, { http_allowed: data.has("http") });
+            void save(row.name, { http_use_allowed: data.has("http") });
           }
         }}>
           <p className="font-medium">{row.name}</p>
@@ -54,13 +54,13 @@ export default function CredentialPermissions() {
               <textarea name="destinations" className="block w-full rounded-md border bg-background p-2"
                 defaultValue={row.destinations?.map(d => `${d.username}@${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`).join("\n")} />
             </label>
-          ) : row.http_allowed != null ? (
+          ) : row.http_use_allowed != null ? (
             <label className="flex items-center gap-2">
-              <input type="checkbox" name="http" defaultChecked={row.http_allowed} />
+              <input type="checkbox" name="http" defaultChecked={row.http_use_allowed} />
               <span>HTTP Request · {row.origin}</span>
             </label>
           ) : <p>{t("http_credentials.no_consumer")}</p>}
-          {(row.kind === "ssh_key" || row.http_allowed != null) && (
+          {(row.kind === "ssh_key" || row.http_use_allowed != null) && (
             <Button type="submit" disabled={busy}>{t("http_credentials.save_permissions")}</Button>
           )}
         </form>
