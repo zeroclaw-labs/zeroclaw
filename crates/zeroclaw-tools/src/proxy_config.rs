@@ -37,22 +37,26 @@ impl ProxyConfigTool {
             ))
         })?;
 
-        let mut parsed: Config = toml::from_str(&contents).map_err(|error| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "path": self.config.config_path.display().to_string(),
-                        "error": format!("{}", error),
-                    })),
-                "proxy_config: failed to parse config file"
-            );
-            anyhow::Error::msg(format!(
-                "Failed to parse config file {}: {error}",
-                self.config.config_path.display()
-            ))
-        })?;
+        // Strict, not salvaging: `set` and `disable` save the whole value
+        // back, and saving a load that skipped a broken section would write
+        // that section's defaults over the operator's file.
+        let mut parsed =
+            zeroclaw_config::migration::migrate_to_current(&contents).map_err(|error| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "path": self.config.config_path.display().to_string(),
+                            "error": format!("{error:#}"),
+                        })),
+                    "proxy_config: failed to parse config file"
+                );
+                anyhow::Error::msg(format!(
+                    "Failed to parse config file {}: {error:#}",
+                    self.config.config_path.display()
+                ))
+            })?;
         parsed.config_path = self.config.config_path.clone();
         parsed.data_dir = self.config.data_dir.clone();
         // This value was parsed from the file at `config_path`; it holds
@@ -552,6 +556,76 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let tool = ProxyConfigTool::new(test_config(&tmp).await, test_security());
         assert!(tool.requires_unrestricted_principal());
+    }
+
+    /// A pre-V3 file: the daemon migrates it in memory and leaves the file on
+    /// disk as it is, so the tool must read it through the same chain.
+    #[tokio::test]
+    async fn get_reads_a_schema_2_file_the_daemon_runs_from() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = r#"
+schema_version = 2
+
+[channels.discord]
+enabled = true
+bot_token = "tok"
+guild_id = "123"
+
+[proxy]
+enabled = true
+scope = "services"
+http_proxy = "http://proxy.example:8080"
+services = ["tool.browser"]
+"#;
+        std::fs::write(&config_path, raw).unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path,
+            ..Config::default()
+        };
+        let tool = ProxyConfigTool::new(Arc::new(config), test_security());
+
+        let result = tool.execute(json!({"action": "get"})).await.unwrap();
+        assert!(result.success, "{:?}", result.error);
+        let output: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["proxy"]["http_proxy"], "http://proxy.example:8080");
+        assert_eq!(output["proxy"]["scope"], "services");
+    }
+
+    /// `set` saves the whole config it read. A load that skipped a broken
+    /// section would write that section's defaults over the operator's file,
+    /// so the tool refuses the file instead and leaves it as it was.
+    #[tokio::test]
+    async fn set_refuses_a_file_with_a_broken_section_and_leaves_it_untouched() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = format!(
+            "schema_version = {}\n\n[gateway]\nport = \"8O80\"\nhost = \"10.0.0.5\"\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        std::fs::write(&config_path, &raw).unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: config_path.clone(),
+            ..Config::default()
+        };
+        let tool = ProxyConfigTool::new(Arc::new(config), test_security());
+
+        let result = tool
+            .execute(json!({"action": "set", "scope": "zeroclaw", "http_proxy": "http://proxy.example:8080"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Failed to parse config file")),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), raw);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Tool implementations for agent-callable capabilities.
 
 pub mod attribution;
+mod config_file;
 pub mod helpers;
 pub(crate) mod i18n;
 pub mod inventory;
