@@ -65,6 +65,18 @@ Recovery calls the pinned `Swatinem/rust-cache` action directly with `shared-key
 
 Runs Semgrep on pull requests to `master` and pushes to `master`, then uploads SARIF. The job configures Docker to check Google's public `mirror.gcr.io` cache first, preserving existing daemon settings and other mirrors. The Semgrep image keeps its canonical Docker Hub name and pinned digest; Docker falls back to Docker Hub on a cache miss. No registry credentials or Google account are required, including for fork PRs. A cache miss can still encounter Docker Hub's pull limits.
 
+### Mutation Report (`ci-mutants.yml`)
+
+Add the `ci:mutants` label to a pull request targeting `master` to opt in. Adding the label starts the workflow for the current revision, and pushes run it again while the label remains, the same way `ci:windows` works. The label is a compute-cost switch, not a security approval.
+
+`scripts/ci/mutants_report.py` asks [cargo-mutants](https://mutants.rs/) for the mutants inside the pull request's own diff, applies them one at a time, and reruns the tests of the crate each one is in. The job summary lists every mutant that all tests still pass with: an edit to the changed code that no test pins down.
+
+It is a report. It uses the read-only `pull_request` event, does not feed `CI Required Gate`, and passes whatever the tests catch; it fails only when cargo-mutants itself cannot run. A change with more than 40 mutants is sampled with one shard, and the run stops after 40 minutes; the summary says how many mutants were tried. `mutants.out` is uploaded as an artifact for 14 days.
+
+Configuration lives in `.cargo/mutants.toml`, which local runs share. To reproduce a report, install `cargo-mutants` and `cargo-nextest`, then run `python3 scripts/ci/mutants_report.py --base <base commit>` from the repository root.
+
+Known limit: a mutant in code behind a feature that the crate's default test build leaves out is never compiled, so it is listed as not caught.
+
 ### Label-gated Advisory Windows Tests (`windows-tests.yml`)
 
 Use `ci:windows` when executing tests on Windows can close a material gap left by compilation. Typical cases include process or service lifecycle changes, PowerShell execution, filesystem and path handling, encoding, native dependencies, and changes to Windows CI selection or execution. It is not a default label for every Rust PR, a docs-only change, or an unrelated Linux test failure.
