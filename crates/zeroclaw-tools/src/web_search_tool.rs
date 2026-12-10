@@ -333,7 +333,6 @@ impl WebSearchTool {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_config(
         model_provider: String,
         brave_api_key: Option<String>,
@@ -363,7 +362,6 @@ impl WebSearchTool {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_config_and_anysearch_override(
         model_provider: String,
         brave_api_key: Option<String>,
@@ -5579,7 +5577,6 @@ mod tests {
 
     /// The search record names the provider and the query length, never the
     /// query text.
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn search_record_carries_query_length_not_text() {
         const QUERY: &str = "private DISTINCTIVE query 多字节";
@@ -5623,7 +5620,6 @@ mod tests {
     /// A malformed `keenable_api_key` line must not surface the line itself:
     /// not in the resolver error, not in the structured log record, and not
     /// in what the tool executor hands back to the model.
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_keenable_config_parse_failure_withholds_the_offending_line() {
         const SECRET: &str = "kn-live-7f3a9c2e-DISTINCTIVE-5b8d1e0f";

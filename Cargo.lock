@@ -13911,6 +13911,7 @@ dependencies = [
  "directories",
  "flate2",
  "futures-util",
+ "glob",
  "hex",
  "hmac 0.12.1",
  "libc",
@@ -14097,6 +14098,7 @@ dependencies = [
  "zeroclaw-observability",
  "zeroclaw-providers",
  "zeroclaw-runtime",
+ "zeroclaw-security",
  "zeroclaw-spawn",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
@@ -14115,6 +14117,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "cap-std",
  "chacha20poly1305 0.11.0",
  "chrono",
  "clap",
@@ -14265,9 +14268,11 @@ dependencies = [
  "zeroclaw-rpc-client",
  "zeroclaw-rpc-proto",
  "zeroclaw-runtime",
+ "zeroclaw-security",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tools",
+ "zeroclaw-tunnel",
  "zeroize",
 ]
 
@@ -14584,7 +14589,6 @@ dependencies = [
  "chrono-tz",
  "console",
  "cron",
- "crossterm",
  "dialoguer",
  "directories",
  "encoding_rs",
@@ -14594,7 +14598,6 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "hostname",
- "landlock",
  "libc",
  "lru 0.18.4",
  "mime_guess",
@@ -14648,13 +14651,76 @@ dependencies = [
  "zeroclaw-providers",
  "zeroclaw-relay-proto",
  "zeroclaw-rpc-proto",
+ "zeroclaw-security",
+ "zeroclaw-service",
  "zeroclaw-sop-graph",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
+ "zeroclaw-tunnel",
  "zeroize",
  "zerorelay",
+]
+
+[[package]]
+name = "zeroclaw-security"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "hex",
+ "hmac 0.12.1",
+ "landlock",
+ "libc",
+ "parking_lot",
+ "rand 0.10.4",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "scopeguard",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shellexpand",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "which",
+ "wiremock",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+ "zeroclaw-tls",
+ "zeroize",
+]
+
+[[package]]
+name = "zeroclaw-service"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "cap-std",
+ "directories",
+ "libc",
+ "process-wrap",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "which",
+ "windows 0.61.3",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-spawn",
 ]
 
 [[package]]
@@ -14800,6 +14866,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
@@ -14808,6 +14875,8 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha2 0.10.9",
+ "strum",
+ "strum_macros",
  "sys-locale",
  "tempfile",
  "thiserror 2.0.21",
@@ -14830,6 +14899,21 @@ dependencies = [
  "zeroclaw-log",
  "zeroclaw-memory",
  "zeroclaw-providers",
+ "zeroclaw-spawn",
+]
+
+[[package]]
+name = "zeroclaw-tunnel"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "serde_json",
+ "tokio",
+ "windows 0.61.3",
+ "zeroclaw-config",
+ "zeroclaw-log",
  "zeroclaw-spawn",
 ]
 
