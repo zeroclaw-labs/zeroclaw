@@ -11,6 +11,8 @@ use crate::live_config_authority::{
     AgentExecutionAdmission, AgentExecutionCapability, AgentExecutionSelection,
 };
 use crate::security::SecurityPolicy;
+use crate::security::traits::Sandbox;
+use crate::tools::shell::{GuardedShell, GuardedShellError};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
@@ -894,6 +896,14 @@ async fn execute_job_with_retry(
         None
     };
     let runtime = runtime.or(owned_runtime.as_deref());
+    let shell_sandbox = if matches!(job.job_type, JobType::Shell) {
+        match shell_job_sandbox(config, security, agent_alias) {
+            Ok(sandbox) => Some(sandbox),
+            Err(error) => return (false, error),
+        }
+    } else {
+        None
+    };
 
     let mut last_output = String::new();
     let retries = config.reliability.scheduler_retries;
@@ -913,7 +923,13 @@ async fn execute_job_with_retry(
                         "shell setup error: runtime missing for shell cron job".to_string(),
                     );
                 };
-                run_job_command_with_runtime(config, runtime, security, job, approved).await
+                let Some(sandbox) = shell_sandbox.as_deref() else {
+                    return (
+                        false,
+                        "shell setup error: sandbox missing for shell cron job".to_string(),
+                    );
+                };
+                run_job_command_with_runtime(runtime, sandbox, security, job, approved).await
             }
             JobType::Agent => {
                 agent_job_turn(
@@ -1633,16 +1649,36 @@ pub async fn deliver_announcement(
     }
 }
 
-async fn run_job_command_with_runtime(
+/// The sandbox a scheduled shell job runs in: the one the owning agent's
+/// shell tool runs in, chosen by the same risk profile `security` was built
+/// from.
+fn shell_job_sandbox(
     config: &Config,
+    security: &SecurityPolicy,
+    agent_alias: &str,
+) -> Result<Arc<dyn Sandbox>, String> {
+    let risk_profile = config.risk_profile_for_agent(agent_alias).ok_or_else(|| {
+        format!(
+            "blocked by security policy: agent {agent_alias} has no resolvable risk profile to choose the job's sandbox"
+        )
+    })?;
+    Ok(crate::tools::shell::agent_shell_sandbox(
+        security,
+        risk_profile,
+        config.runtime.kind,
+    ))
+}
+
+async fn run_job_command_with_runtime(
     runtime: &dyn RuntimeAdapter,
+    sandbox: &dyn Sandbox,
     security: &SecurityPolicy,
     job: &CronJob,
     approved: bool,
 ) -> (bool, String) {
     run_job_command_with_runtime_and_timeout(
-        config,
         runtime,
+        sandbox,
         security,
         job,
         approved,
@@ -1652,8 +1688,8 @@ async fn run_job_command_with_runtime(
 }
 
 async fn run_job_command_with_runtime_and_timeout(
-    config: &Config,
     runtime: &dyn RuntimeAdapter,
+    sandbox: &dyn Sandbox,
     security: &SecurityPolicy,
     job: &CronJob,
     approved: bool,
@@ -1687,12 +1723,25 @@ async fn run_job_command_with_runtime_and_timeout(
         Err(error) => return (false, error.to_string()),
     };
 
-    if let Some(path) = security.forbidden_path_argument_in(&job.command, shell) {
-        return (
-            false,
-            format!("blocked by security policy: forbidden path argument: {path}"),
-        );
-    }
+    // A scheduled shell job is spawned as the shell tool spawns a command: in
+    // the agent's workspace, where its path arguments are checked, inside the
+    // agent's sandbox, with the shell tool's environment instead of the
+    // daemon's. It has no client session, so nothing is forwarded.
+    let guarded = GuardedShell {
+        security,
+        runtime,
+        sandbox,
+        forwarded_env: None,
+    };
+    let checked = match guarded.check_paths(&job.command, shell) {
+        Ok(checked) => checked,
+        Err(path) => {
+            return (
+                false,
+                format!("blocked by security policy: forbidden path argument: {path}"),
+            );
+        }
+    };
 
     if !security.record_action() {
         return (
@@ -1710,13 +1759,21 @@ async fn run_job_command_with_runtime_and_timeout(
     // override an imperative job's stored format.
     let output_format = &job.shell_output_format;
 
-    let mut command = match runtime.build_shell_command(&job.command, &config.data_dir) {
+    let mut command = match guarded.build(checked) {
         Ok(command) => command,
-        Err(error) => return (false, format!("shell setup error: {error}")),
+        Err(GuardedShellError::Build(error)) => {
+            return (false, format!("shell setup error: {error}"));
+        }
+        Err(GuardedShellError::WrongShell(reason)) => {
+            return (false, format!("blocked by security policy: {reason}"));
+        }
+        Err(GuardedShellError::Sandbox(error)) => {
+            return (
+                false,
+                format!("blocked by security policy: sandbox error: {error}"),
+            );
+        }
     };
-    if let Err(reason) = security.confirm_built_shell(shell, command.as_std().get_program()) {
-        return (false, format!("blocked by security policy: {reason}"));
-    }
 
     command
         .stdin(Stdio::null())
@@ -1767,7 +1824,11 @@ async fn run_job_command(
         Ok(runtime) => runtime,
         Err(error) => return (false, format!("shell setup error: {error}")),
     };
-    run_job_command_with_runtime(config, runtime.as_ref(), security, job, false).await
+    let sandbox = match shell_job_sandbox(config, security, &job.agent_alias) {
+        Ok(sandbox) => sandbox,
+        Err(error) => return (false, error),
+    };
+    run_job_command_with_runtime(runtime.as_ref(), sandbox.as_ref(), security, job, false).await
 }
 
 #[cfg(all(test, not(target_os = "windows")))]
@@ -1781,9 +1842,13 @@ async fn run_job_command_with_timeout(
         Ok(runtime) => runtime,
         Err(error) => return (false, format!("shell setup error: {error}")),
     };
+    let sandbox = match shell_job_sandbox(config, security, &job.agent_alias) {
+        Ok(sandbox) => sandbox,
+        Err(error) => return (false, error),
+    };
     run_job_command_with_runtime_and_timeout(
-        config,
         runtime.as_ref(),
+        sandbox.as_ref(),
         security,
         job,
         false,
@@ -1796,7 +1861,7 @@ async fn run_job_command_with_timeout(
 mod tests {
     use super::*;
     use crate::cron::{self, DeliveryConfig};
-    use crate::security::SecurityPolicy;
+    use crate::security::{NoopSandbox, SecurityPolicy};
     use chrono::{Duration as ChronoDuration, Utc};
     use tempfile::TempDir;
     use zeroclaw_config::schema::{Config, RuntimeKind};
@@ -2021,7 +2086,7 @@ mod tests {
 
         let safe_job = test_job("Write-Output \"quoted safe value\" | Select-Object -First 1");
         let (success, output) =
-            run_job_command_with_runtime(&config, &runtime, &security, &safe_job, false).await;
+            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &safe_job, false).await;
         assert!(success, "{output}");
         assert!(output.contains("same-runtime"), "{output}");
         assert_eq!(
@@ -2033,7 +2098,8 @@ mod tests {
 
         let dangerous_job = test_job("ac blocked.txt value");
         let (success, output) =
-            run_job_command_with_runtime(&config, &runtime, &security, &dangerous_job, true).await;
+            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &dangerous_job, true)
+                .await;
         assert!(!success);
         assert!(output.contains("high-risk"), "{output}");
         assert_eq!(
@@ -2066,14 +2132,14 @@ mod tests {
 
         let runtime = MispredictingRuntime::new(bash.clone(), bash.clone());
         let (success, output) =
-            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
         assert!(success, "{output}");
         assert!(output.contains("heredoc body"), "{output}");
         assert!(!output.contains(RAN_OUTSIDE_BASH), "{output}");
 
         let runtime = MispredictingRuntime::new(bash, other);
         let (success, output) =
-            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
         assert!(!success, "{output}");
         assert!(output.contains("checked as a bash command"), "{output}");
         assert!(!output.contains(RAN_OUTSIDE_BASH), "{output}");
@@ -2573,7 +2639,7 @@ mod tests {
         let runtime = crate::platform::NativeRuntime::with_shell("pwsh".into());
 
         let (success, output) =
-            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
 
         assert!(!success);
         assert!(output.contains("blocked by security policy"));
@@ -2599,7 +2665,7 @@ mod tests {
         let runtime = crate::platform::NativeRuntime::with_shell("pwsh".into());
 
         let (success, output) =
-            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
 
         assert!(!success);
         assert!(
@@ -2626,7 +2692,7 @@ mod tests {
         let runtime = crate::platform::NativeRuntime::with_shell("pwsh".into());
 
         let (success, output) =
-            run_job_command_with_runtime(&config, &runtime, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
 
         assert!(!success);
         assert!(
@@ -2760,6 +2826,206 @@ mod tests {
         "/etc/passwd"
     }
 
+    /// A scheduled shell job gets the shell tool's environment: the safe
+    /// passthrough list, not every variable the daemon holds.
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn scheduled_shell_job_does_not_inherit_the_daemon_environment() {
+        // SAFETY: test-only mutation of this process's environment under a
+        // name no other test reads, as the shell tool's own tests do.
+        unsafe { std::env::set_var("ZC_CRON_DAEMON_ONLY_SECRET", "sk-cron-daemon-only") };
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        // `env` with no arguments is low risk, so it runs unapproved.
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .allowed_commands = vec!["env".into()];
+        let job = test_job("env");
+        let security = test_security(&config);
+
+        let (success, output) = run_job_command(&config, &security, &job).await;
+        unsafe { std::env::remove_var("ZC_CRON_DAEMON_ONLY_SECRET") };
+
+        assert!(success, "job should run: {output}");
+        assert!(
+            output.lines().any(|line| line.starts_with("PATH=")),
+            "the safe passthrough list must still reach the job: {output}"
+        );
+        assert!(
+            !output.contains("ZC_CRON_DAEMON_ONLY_SECRET"),
+            "a daemon-only variable reached the scheduled job: {output}"
+        );
+    }
+
+    /// The same under the default allowlist, where `python3 <file>` is low
+    /// risk and runs at fire time without an approval.
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn scheduled_shell_job_default_allowlist_python_cannot_read_the_daemon_environment() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("python3 not installed; skipping");
+            return;
+        }
+        unsafe { std::env::set_var("ZC_CRON_DAEMON_ONLY_SECRET_PY", "sk-cron-daemon-only-py") };
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = test_security(&config);
+        tokio::fs::write(
+            security.workspace_dir.join("probe_env.py"),
+            "import os\nprint('SEEN=' + os.environ.get('ZC_CRON_DAEMON_ONLY_SECRET_PY', 'absent'))\n",
+        )
+        .await
+        .unwrap();
+        let job = test_job("python3 probe_env.py");
+
+        let (success, output) = run_job_command(&config, &security, &job).await;
+        unsafe { std::env::remove_var("ZC_CRON_DAEMON_ONLY_SECRET_PY") };
+
+        assert!(
+            success,
+            "job should run under the default allowlist: {output}"
+        );
+        assert!(output.contains("SEEN=absent"), "{output}");
+        assert!(!output.contains("sk-cron-daemon-only-py"), "{output}");
+    }
+
+    /// A relative path in a scheduled job resolves in the owning agent's
+    /// workspace, where the path policy checked it, not in the data dir.
+    #[tokio::test]
+    #[cfg(not(target_os = "windows"))]
+    async fn scheduled_shell_job_runs_in_the_agent_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = test_security(&config);
+        for (root, contents) in [
+            (&config.data_dir, "DATA-DIR-ONLY-KEY"),
+            (&security.workspace_dir, "WORKSPACE-KEY"),
+        ] {
+            tokio::fs::create_dir_all(root.join("tls")).await.unwrap();
+            tokio::fs::write(root.join("tls").join("ca.key"), contents)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !config.data_dir.starts_with(&security.workspace_dir),
+            "test premise: data_dir {:?} is outside workspace {:?}",
+            config.data_dir,
+            security.workspace_dir
+        );
+        // `cat` is in the default allowlist and is low risk.
+        let job = test_job("cat tls/ca.key");
+
+        let (success, output) = run_job_command(&config, &security, &job).await;
+
+        assert!(success, "job should run: {output}");
+        assert!(output.contains("WORKSPACE-KEY"), "{output}");
+        assert!(!output.contains("DATA-DIR-ONLY-KEY"), "{output}");
+    }
+
+    /// The path scan resolves a job's relative arguments in the directory the
+    /// job runs in, so a workspace symlink that leads out is refused.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn scheduled_shell_job_checks_path_arguments_against_its_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = test_security(&config);
+        tokio::fs::create_dir_all(config.data_dir.join("tls"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            config.data_dir.join("tls").join("ca.key"),
+            "DATA-DIR-ONLY-KEY",
+        )
+        .await
+        .unwrap();
+        std::os::unix::fs::symlink(&config.data_dir, security.workspace_dir.join("escape"))
+            .unwrap();
+        let job = test_job("cat escape/tls/ca.key");
+
+        let (success, output) = run_job_command(&config, &security, &job).await;
+
+        assert!(!success, "{output}");
+        assert!(output.contains("blocked by security policy"), "{output}");
+        assert!(output.contains("forbidden path argument"), "{output}");
+        assert!(!output.contains("DATA-DIR-ONLY-KEY"), "{output}");
+    }
+
+    /// A scheduled job's child is wrapped by the sandbox it is given, as the
+    /// shell tool's child is.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn scheduled_shell_job_runs_inside_the_given_sandbox() {
+        use crate::tools::shell::guarded_spawn_test_support::{
+            RecordingLauncherSandbox, SANDBOX_LAUNCHER_RAN,
+        };
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let security = test_security(&config);
+        let sandbox = RecordingLauncherSandbox::new(tmp.path());
+        let runtime = crate::platform::create_runtime(&config.runtime).unwrap();
+        let mut job = test_job("echo inside-the-sandbox");
+        job.shell_output_format = CronShellOutputFormat::Raw;
+
+        let (success, output) =
+            run_job_command_with_runtime(runtime.as_ref(), &sandbox, &security, &job, false).await;
+
+        assert!(success, "{output}");
+        assert_eq!(
+            output.lines().collect::<Vec<_>>(),
+            [SANDBOX_LAUNCHER_RAN, "inside-the-sandbox"],
+            "the job must run through its sandbox's launcher"
+        );
+    }
+
+    /// A scheduled job runs in the sandbox the owning agent's risk profile
+    /// selects for its shell tool. A Seatbelt sandbox that failed to start
+    /// refuses every command, so the job never spawns.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn scheduled_shell_job_uses_the_owning_agents_sandbox() {
+        if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+            eprintln!("sandbox-exec not available; skipping");
+            return;
+        }
+        for (enabled, expect_run) in [(true, false), (false, true)] {
+            let tmp = TempDir::new().unwrap();
+            let mut config = test_config(&tmp).await;
+            let cycle = tmp.path().join("cycle");
+            std::os::unix::fs::symlink("cycle", &cycle).unwrap();
+            let profile = config.risk_profiles.entry(TEST_AGENT.into()).or_default();
+            profile.sandbox_enabled = Some(enabled);
+            profile.sandbox_backend = Some("sandbox-exec".into());
+            profile.allowed_roots = vec![cycle.to_string_lossy().into_owned()];
+            let security = test_security(&config);
+            let job = test_job("echo scheduled-sandbox-probe");
+
+            let (success, output) = Box::pin(execute_job_with_retry(
+                &config, &security, TEST_AGENT, &job, None, false, None, None,
+            ))
+            .await;
+
+            assert_eq!(success, expect_run, "sandbox enabled={enabled}: {output}");
+            assert_eq!(
+                output.contains("scheduled-sandbox-probe"),
+                expect_run,
+                "sandbox enabled={enabled}: {output}"
+            );
+            if !expect_run {
+                assert!(
+                    output.contains("Seatbelt initialization failed"),
+                    "sandbox enabled={enabled}: {output}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     #[cfg(not(target_os = "windows"))]
     async fn execute_job_with_retry_recovers_after_first_failure() {
@@ -2774,8 +3040,9 @@ mod tests {
             .allowed_commands = vec!["sh".into()];
         let security = test_security(&config);
 
+        // The job runs in the owning agent's workspace.
         tokio::fs::write(
-            config.data_dir.join("retry-once.sh"),
+            security.workspace_dir.join("retry-once.sh"),
             "#!/bin/sh\nif [ -f retry-ok.flag ]; then\n  echo recovered\n  exit 0\nfi\ntouch retry-ok.flag\nexit 1\n",
         )
         .await
