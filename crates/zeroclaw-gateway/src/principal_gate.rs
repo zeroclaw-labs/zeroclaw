@@ -1471,6 +1471,255 @@ mod tests {
     const SCOPED: (Option<&str>, Option<&str>) = (Some("opaque-token"), Some("oidc.test"));
     const OPERATOR: (Option<&str>, Option<&str>) = (Some("zc_paired"), None);
 
+    #[tokio::test]
+    async fn http_credential_api_is_operator_only_and_defaults_to_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let idp = introspection_idp(&["ops"]).await;
+        let mut config = editor_config(
+            &tmp,
+            &idp.uri(),
+            &[Verb::Read, Verb::Create, Verb::Update, Verb::Delete],
+            &["*"],
+        );
+        config.secrets.encrypt = true;
+        zeroclaw_config::secrets::SecretStore::new(tmp.path(), true)
+            .encrypt("initialize-fixture-key")
+            .unwrap();
+        let router = router_for(config);
+        let url = "/api/config/http-credentials";
+        let create = serde_json::json!({
+            "name": "TEST_HTTP",
+            "operation": "create",
+            "credential": {
+                "origin": "https://example.com",
+                "http_use_allowed": true,
+                "auth": { "kind": "api_key", "value": "synthetic-credential", "header": "bearer" }
+            }
+        });
+
+        assert_eq!(
+            send(&router, "GET", url, SCOPED.0, SCOPED.1, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                url,
+                SCOPED.0,
+                SCOPED.1,
+                Some(create.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(create))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, body) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["credentials"][0]["http_use_allowed"], false);
+        assert!(!body.to_string().contains("synthetic-credential"));
+        let disk = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+        assert!(disk.contains("enc2:"));
+        assert!(!disk.contains("synthetic-credential"));
+
+        let stale_revision = body["credentials"][0]["revision"].clone();
+        for allowed in [true, false] {
+            let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+            let revision = catalog["credentials"][0]["revision"].clone();
+            let update = serde_json::json!({
+                "name": "TEST_HTTP",
+                "operation": "replace",
+                "permissions": { "http_use_allowed": allowed, "expected_revision": revision }
+            });
+            assert_eq!(
+                send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(update))
+                    .await
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            let (status, body) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["credentials"][0]["http_use_allowed"], allowed);
+            if allowed {
+                let stale = serde_json::json!({"name": "TEST_HTTP", "operation": "replace", "permissions": {"expected_revision": stale_revision, "http_use_allowed": false}});
+                assert_eq!(
+                    send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(stale))
+                        .await
+                        .0,
+                    StatusCode::CONFLICT
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn password_service_replacement_clears_grants_and_http_rejects_colon_usernames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let idp = introspection_idp(&["ops"]).await;
+        let mut config = editor_config(
+            &tmp,
+            &idp.uri(),
+            &[Verb::Read, Verb::Create, Verb::Update, Verb::Delete],
+            &["*"],
+        );
+        config.secrets.encrypt = true;
+        zeroclaw_config::secrets::SecretStore::new(tmp.path(), true)
+            .encrypt("initialize-fixture-key")
+            .unwrap();
+        let router = router_for(config);
+        let url = "/api/config/http-credentials";
+        let create = serde_json::json!({"name":"LOGIN", "operation":"create", "credential":{
+            "origin":"https://a.example.test", "auth":{"kind":"user_password", "username":"fixture", "password":"synthetic"}
+        }});
+        assert_eq!(
+            send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(create))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        for permissions in [
+            serde_json::json!({"http_origins":["https://a.example.test"]}),
+            serde_json::json!({"browser":{"origins":["https://a.example.test"]}}),
+        ] {
+            let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+            let mut permissions = permissions;
+            permissions["expected_revision"] = catalog["credentials"][0]["revision"].clone();
+            assert_eq!(send(&router,"POST",url,OPERATOR.0,OPERATOR.1,Some(serde_json::json!({"name":"LOGIN","operation":"replace","permissions":permissions}))).await.0,StatusCode::NO_CONTENT);
+        }
+        for origin in ["https://a.example.test", "https://b.example.test"] {
+            let replace = serde_json::json!({"name":"LOGIN","operation":"replace","credential":{"origin":origin,
+                "auth":{"kind":"user_password","username":"fixture","password":"synthetic-rotation"}}});
+            assert_eq!(
+                send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(replace))
+                    .await
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+            let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+            let row = &catalog["credentials"][0];
+            let expected = if origin == "https://a.example.test" {
+                serde_json::json!(["https://a.example.test"])
+            } else {
+                serde_json::json!([])
+            };
+            assert_eq!(row["http_origins"], expected);
+            assert_eq!(row["browser_origins"], expected);
+        }
+        let create = serde_json::json!({"name":"LDAP", "operation":"create", "credential":{
+            "origin":"ldaps://directory.example.test", "auth":{"kind":"user_password","username":"team:alice","password":"synthetic"}}});
+        assert_eq!(
+            send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(create))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+        let row = catalog["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "LDAP")
+            .unwrap();
+        let grant = serde_json::json!({"name":"LDAP","operation":"replace","permissions":{
+            "expected_revision":row["revision"],"http_origins":["https://a.example.test"]}});
+        assert_eq!(
+            send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(grant))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_operator_tab_cannot_restore_a_revoked_http_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let idp = introspection_idp(&["ops"]).await;
+        let mut config = editor_config(
+            &tmp,
+            &idp.uri(),
+            &[Verb::Read, Verb::Create, Verb::Update, Verb::Delete],
+            &["*"],
+        );
+        config.secrets.encrypt = true;
+        zeroclaw_config::secrets::SecretStore::new(tmp.path(), true)
+            .encrypt("initialize-fixture-key")
+            .unwrap();
+        let router = router_for(config);
+        let url = "/api/config/http-credentials";
+        let create = serde_json::json!({
+            "name": "TEST_HTTP", "operation": "create",
+            "credential": {"origin": "https://example.com",
+                "auth": {"kind": "api_key", "value": "synthetic", "header": "bearer"}}
+        });
+        assert_eq!(
+            send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(create))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+        let revision = catalog["credentials"][0]["revision"].clone();
+        let grant = serde_json::json!({"name": "TEST_HTTP", "operation": "replace",
+            "permissions": {"expected_revision": revision,
+                "http_origins": ["https://example.com", "https://example.org"]}});
+        assert_eq!(
+            send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(grant))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        for permissions in [
+            serde_json::json!({"http_origins": ["https://example.org"]}),
+            serde_json::json!({"http_use_allowed": true}),
+            serde_json::json!({"browser": {"origin": "https://example.org"}}),
+        ] {
+            let missing = serde_json::json!({"name":"TEST_HTTP", "operation":"replace", "permissions":permissions});
+            assert_eq!(
+                send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(missing))
+                    .await
+                    .0,
+                StatusCode::CONFLICT
+            );
+        }
+        // Both operator tabs loaded this revision before either edited it.
+        let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+        let revision = catalog["credentials"][0]["revision"].clone();
+        let revoke = serde_json::json!({"name": "TEST_HTTP", "operation": "replace",
+            "permissions": {"expected_revision": revision,
+                "http_origins": ["https://example.org"]}});
+        assert_eq!(
+            send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(revoke))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let before = std::fs::read(tmp.path().join("config.toml")).unwrap();
+        let stale = serde_json::json!({"name": "TEST_HTTP", "operation": "replace",
+            "permissions": {"expected_revision": revision,
+                "http_origins": ["https://example.com", "https://example.net"]}});
+        assert_eq!(
+            send(&router, "POST", url, OPERATOR.0, OPERATOR.1, Some(stale))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("config.toml")).unwrap(),
+            before
+        );
+        let (_, catalog) = send(&router, "GET", url, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(
+            catalog["credentials"][0]["http_origins"],
+            serde_json::json!(["https://example.org"])
+        );
+    }
+
     #[cfg(feature = "plugins-wasm")]
     #[tokio::test]
     async fn plugin_tls_credential_api_is_operator_only_and_write_only() {
@@ -1688,6 +1937,207 @@ type = "string"
         config.config_path = tmp.path().join("config.toml");
         config.data_dir = tmp.path().join("data");
         config
+    }
+
+    #[tokio::test]
+    async fn scoped_http_catalog_isolates_unreadable_records() {
+        use zeroclaw_config::secrets::SecretStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = paired_config();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        let store = SecretStore::new(tmp.path(), true);
+        let record = serde_json::json!({
+            "origin": "https://example.com", "http_use_allowed": false,
+            "auth": {"kind": "api_key", "value": "synthetic-hidden-value"}
+        });
+        config
+            .http_request
+            .scoped_credentials
+            .insert("VALID".into(), store.encrypt(&record.to_string()).unwrap());
+        config
+            .http_request
+            .scoped_credentials
+            .insert("BAD_CIPHER".into(), "enc2:not-valid-ciphertext".into());
+        config.http_request.scoped_credentials.insert(
+            "BAD_RECORD".into(),
+            store.encrypt("synthetic-invalid-record").unwrap(),
+        );
+        let router = router_for(config);
+        let path = "/api/config/http-credentials";
+        let (status, body) = send(&router, "GET", path, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["credentials"].as_array().unwrap().len(), 1);
+        assert_eq!(body["credentials"][0]["name"], "VALID");
+        assert_eq!(
+            body["unavailable_credentials"],
+            serde_json::json!(["BAD_CIPHER", "BAD_RECORD"])
+        );
+        for hidden in [
+            "synthetic-hidden-value",
+            "synthetic-invalid-record",
+            "enc2:",
+        ] {
+            assert!(!body.to_string().contains(hidden));
+        }
+        // An unreadable record cannot gain a grant, but can still be removed.
+        for name in ["BAD_CIPHER", "BAD_RECORD"] {
+            for mutation in [
+                serde_json::json!({"name": name, "operation": "replace", "permissions": {"http_use_allowed": true}}),
+                serde_json::json!({"name": name, "operation": "replace", "credential": record.clone()}),
+            ] {
+                let (status, body) = send(
+                    &router,
+                    "POST",
+                    path,
+                    OPERATOR.0,
+                    OPERATOR.1,
+                    Some(mutation),
+                )
+                .await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(!body.to_string().contains("synthetic-hidden-value"));
+                assert!(!body.to_string().contains("synthetic-invalid-record"));
+                assert!(!body.to_string().contains("enc2:"));
+            }
+        }
+        for name in ["BAD_CIPHER", "BAD_RECORD"] {
+            let delete = serde_json::json!({"name": name, "operation": "delete"});
+            assert_eq!(
+                send(&router, "POST", path, OPERATOR.0, OPERATOR.1, Some(delete))
+                    .await
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        let (status, body) = send(&router, "GET", path, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["unavailable_credentials"], serde_json::json!([]));
+        assert_eq!(body["credentials"][0]["name"], "VALID");
+        let missing_grant = serde_json::json!({"name": "ABSENT", "operation": "replace", "permissions": {"http_use_allowed": true}});
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                path,
+                OPERATOR.0,
+                OPERATOR.1,
+                Some(missing_grant)
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_http_rotation_preserves_only_same_origin_grants() {
+        use zeroclaw_config::secrets::SecretStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = paired_config();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        SecretStore::new(tmp.path(), true)
+            .encrypt("fixture")
+            .unwrap();
+        let router = router_for(config);
+        let path = "/api/config/http-credentials";
+        let mut expected = Vec::new();
+        for (operation, origin, value, allowed) in [
+            ("create", "https://one.example", "initial", false),
+            ("replace", "https://one.example:443", "rotated", true),
+            ("replace", "https://two.example", "different", false),
+        ] {
+            let (status, body) = send(&router, "POST", path, Some("zc_paired"), None, Some(
+                serde_json::json!({"operation": operation, "name": "example", "credential": {
+                    "origin": origin, "http_use_allowed": true, "auth": {"kind": "api_key", "value": value}
+                }}),
+            )).await;
+            assert!(status.is_success(), "{status}: {body}");
+            let (status, body) = send(&router, "GET", path, Some("zc_paired"), None, None).await;
+            assert_eq!(status, StatusCode::OK);
+            expected.push((body["credentials"][0]["http_use_allowed"].clone(), allowed));
+            assert!(body["credentials"][0].get("auth").is_none());
+            if operation == "create" {
+                let (status, body) = send(&router, "POST", path, Some("zc_paired"), None, Some(
+                    serde_json::json!({"operation": "replace", "name": "example", "permissions": {"expected_revision": body["credentials"][0]["revision"], "http_use_allowed": true}}),
+                )).await;
+                assert!(status.is_success(), "{status}: {body}");
+            }
+        }
+        for (actual, allowed) in expected {
+            assert_eq!(actual, serde_json::json!(allowed));
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_http_catalog_refuses_generic_gateway_writes() {
+        use zeroclaw_config::secrets::SecretStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let idp = introspection_idp(&["ops"]).await;
+        let mut config = editor_config(
+            &tmp,
+            &idp.uri(),
+            &[Verb::Read, Verb::Create, Verb::Update, Verb::Delete],
+            &["http_request.*"],
+        );
+        config.secrets.encrypt = true;
+        let fixture = SecretStore::new(tmp.path(), true).encrypt(
+            r#"{"origin":"https://one.example","http_use_allowed":false,"auth":{"kind":"api_key","value":"fixture"}}"#,
+        ).unwrap();
+        config
+            .http_request
+            .scoped_credentials
+            .insert("example".into(), fixture);
+        config.save().await.unwrap();
+        let file = config.config_path.clone();
+        let original = std::fs::read(&file).unwrap();
+        let router = router_for(config);
+        for (method, path, body) in [
+            (
+                "PUT",
+                "/api/config/prop",
+                Some(serde_json::json!({
+                    "path":"http_request.scoped_credentials.example","value":"replacement"
+                })),
+            ),
+            (
+                "DELETE",
+                "/api/config/prop?path=http_request.scoped_credentials.example",
+                None,
+            ),
+            (
+                "PATCH",
+                "/api/config",
+                Some(serde_json::json!([
+                    {"op":"remove","path":"/http_request/scoped_credentials/example"}
+                ])),
+            ),
+            (
+                "POST",
+                "/api/config/map-key?path=http_request.scoped_credentials&key=another",
+                None,
+            ),
+            (
+                "DELETE",
+                "/api/config/map-key?path=http_request.scoped_credentials&key=example",
+                None,
+            ),
+        ] {
+            let (status, body) = send(
+                &router,
+                method,
+                path,
+                Some("opaque-token"),
+                Some("oidc.test"),
+                body,
+            )
+            .await;
+            assert!(!status.is_success(), "{method} {path}: {status} {body}");
+            assert_eq!(std::fs::read(&file).unwrap(), original, "{method} {path}");
+        }
     }
 
     async fn create_agent(router: &Router, alias: &str) {

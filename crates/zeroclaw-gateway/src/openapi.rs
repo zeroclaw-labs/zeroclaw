@@ -226,6 +226,141 @@ pub fn build_spec() -> serde_json::Value {
         "404": error_responses["404"].clone(),
     });
 
+    let ssh_destination = serde_json::json!({
+        "type": "object",
+        "required": ["host", "port", "username"],
+        "properties": {
+            "host": {"type": "string"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "username": {"type": "string"}
+        }
+    });
+
+    let portable_ssh_profile = serde_json::json!({
+        "type": "object",
+        "required": ["destination", "authentication"],
+        "properties": {
+            "destination": ssh_destination,
+            "authentication": {
+                "type": "object",
+                "required": ["mode", "sequence", "primary_alias"],
+                "properties": {
+                    "mode": {"const": "portable"},
+                    "sequence": {"enum": ["key", "key_then_totp", "password", "password_then_totp", "totp_then_password", "password_and_totp"]},
+                    "primary_alias": {"type": "string"},
+                    "totp_alias": {"type": ["string", "null"], "description": "Required only by modes that use TOTP."}
+                }
+            }
+        }
+    });
+    let legacy_ssh_destinations =
+        serde_json::json!({"type": ["array", "null"], "items": ssh_destination});
+    let http_credentials_get = serde_json::json!({
+        "tags": ["config"],
+        "summary": "List scoped credential metadata",
+        "responses": {
+            "200": {
+                "description": "Credential metadata. Secret values and references are omitted.",
+                "content": {"application/json": {"schema": {
+                    "type": "object",
+                    "required": ["encryption_enabled", "credentials"],
+                    "properties": {
+                        "encryption_enabled": {"type": "boolean"},
+                        "credentials": {"type": "array", "items": {
+                            "type": "object",
+                            "required": ["name", "origin", "kind", "source", "revision"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "origin": {"type": "string"},
+                                "kind": {"type": "string"},
+                                "source": {"type": "string"},
+                                "revision": {"type": "string", "description": "Accepted configuration revision, including its epoch. Treat this value as opaque."},
+                                "ssh_username": {"type": ["string", "null"], "description": "SSH login from a username/password alias."},
+                                "ssh_profiles": {"type": "array", "description": "SSH authorization metadata, including earlier profile formats when present.", "items": {"type": "object"}},
+                                "http_use_allowed": {"type": ["boolean", "null"]},
+                                "http_origins": {"type": "array", "items": {"type": "string"}},
+                                "browser_origin": {"type": ["string", "null"]},
+                                "browser_origins": {"type": "array", "items": {"type": "string"}},
+                                "header": {"type": ["string", "null"]},
+                                "destinations": legacy_ssh_destinations
+                            }
+                        }}
+                    }
+                }}}
+            },
+            "403": {"description": "Authenticated operator required"},
+            "503": {"description": "Credential catalog unavailable"}
+        }
+    });
+    let http_credentials_post = serde_json::json!({
+        "tags": ["config"],
+        "summary": "Create, replace or remove a scoped credential or update its grant",
+        "description": "New aliases have no HTTP grant. Grant changes use a separate replace request with permissions.",
+        "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["name", "operation"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "operation": {"type": "string", "enum": ["create", "replace", "delete"]},
+                    "credential": {
+                        "type": "object",
+                        "required": ["origin", "auth"],
+                        "properties": {
+                            "origin": {"type": "string"},
+                            "source": {"type": "string"},
+                            "auth": {
+                                "type": "object",
+                                "required": ["kind"],
+                                "properties": {
+                                    "kind": {"type": "string", "enum": ["api_key", "user_password", "totp", "ssh_key"]},
+                                    "header": {"type": "string"},
+                                    "username": {"type": "string", "writeOnly": true},
+                                    "value": {"type": "string", "writeOnly": true},
+                                    "password": {"type": "string", "writeOnly": true},
+                                    "seed": {"type": "string", "writeOnly": true},
+                                    "private_key": {"type": "string", "writeOnly": true},
+                                    "destinations": {"type": "array", "items": ssh_destination}
+                                }
+                            }
+                        }
+                    },
+                    "permissions": {
+                        "type": "object",
+                        "required": ["expected_revision"],
+                        "properties": {
+                            "expected_revision": {"type": "string", "description": "Use the revision from GET. Required for every permission mutation, including legacy http_use_allowed and browser.origin forms. A missing or stale revision returns 409."},
+                            "http_use_allowed": {"type": "boolean"},
+                            "http_origins": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
+                            "browser": {
+                                "type": "object",
+                                "properties": {
+                                    "origin": {"type": ["string", "null"]},
+                                    "origins": {"type": "array", "maxItems": 32, "items": {"type": "string"}}
+                                }
+                            },
+                            "destinations": {"type": "array", "items": ssh_destination},
+                            "ssh_profiles": {"type": "array", "maxItems": 32, "items": portable_ssh_profile,
+                                "description": "Replaces the scoped SSH authorization list. Use an empty list to revoke all SSH profiles for the alias."}
+                        }
+                    }
+                }
+            }}}
+        },
+        "responses": {
+            "204": {"description": "Mutation saved"},
+            "400": {"description": "Invalid credential or grant"},
+            "403": {"description": "Authenticated operator required"},
+            "404": {"description": "Credential not found for grant update"},
+            "409": {"description": "Credential state conflicts with the operation"},
+            "412": {"description": "Initialized encryption required"}
+        }
+    });
+    let http_credentials = serde_json::json!({
+        "get": http_credentials_get,
+        "post": http_credentials_post
+    });
     let paths = serde_json::json!({
         "/api/status": {
             "get": {
@@ -285,6 +420,7 @@ pub fn build_spec() -> serde_json::Value {
                 "responses": prop_get_responses,
             },
         },
+        "/api/config/http-credentials": http_credentials,
         "/api/config/plugin-tls-credentials": {
             "get": {
                 "tags": ["config"],
@@ -1109,6 +1245,42 @@ mod tests {
             csp.contains("https://cdn.jsdelivr.net"),
             "default layer must not clobber the handler-owned docs CSP: {csp}"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "schema-export")]
+    fn scoped_credential_openapi_marks_secret_inputs_write_only() {
+        let spec = build_spec();
+        let path = &spec["paths"]["/api/config/http-credentials"];
+        assert!(path["get"]["responses"]["200"].is_object());
+        assert!(path["post"]["responses"]["204"].is_object());
+        assert!(path["post"]["responses"]["409"].is_object());
+        let row = &path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+            ["credentials"]["items"];
+        assert_eq!(row["properties"]["revision"]["type"], "string");
+        let required = row["required"].as_array().unwrap();
+        assert!(required.iter().any(|field| field == "revision"));
+        let update = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["permissions"]["properties"];
+        assert_eq!(update["expected_revision"]["type"], "string");
+        let auth = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["credential"]["properties"]["auth"]["properties"];
+        let request =
+            &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        let destination = &auth["destinations"]["items"];
+        assert_eq!(
+            destination["required"],
+            serde_json::json!(["host", "port", "username"])
+        );
+        assert_eq!(destination["properties"]["port"]["minimum"], 1);
+        assert_eq!(destination["properties"]["port"]["maximum"], 65535);
+        assert_eq!(
+            destination,
+            &request["permissions"]["properties"]["destinations"]["items"]
+        );
+        for name in ["value", "password", "seed", "private_key"] {
+            assert_eq!(auth[name]["writeOnly"], true);
+        }
     }
 
     #[cfg(all(feature = "schema-export", feature = "a2a"))]
