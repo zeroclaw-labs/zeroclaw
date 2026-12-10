@@ -314,6 +314,25 @@ li.chapter-item.expanded > .chapter-link-wrapper > .chapter-fold-toggle {
   border-bottom-color: var(--pc-accent-dim);
 }
 
+/* Footer on every page: a plain link back to the main site. */
+.pc-site-footer {
+  max-width: var(--content-max-width);
+  margin: 2.5rem auto 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--pc-border);
+  text-align: center;
+  font-size: 0.85em;
+}
+
+.content .pc-site-footer a,
+.content .pc-site-footer a:visited {
+  color: var(--pc-text-muted);
+}
+
+.content .pc-site-footer a:hover {
+  color: var(--pc-accent-light);
+}
+
 /* ---------------------------------------------------------------------------
    7. Inline code + code blocks
    --------------------------------------------------------------------------- */
