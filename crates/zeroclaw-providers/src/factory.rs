@@ -1517,18 +1517,19 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
             )
         });
         let auth_service = crate::auth::AuthService::new(&state_dir, opts.secrets_encrypt);
-        Ok(Box::new(
-            crate::gemini::GeminiModelProvider::builder(alias)
-                .api_key(key)
-                .max_tokens(opts.provider_max_tokens)
-                .managed_auth(auth_service, opts.auth_profile_override.clone())
-                .oauth_project_seed(self.oauth_project.clone())
-                .oauth_client(
-                    self.oauth_client_id.clone(),
-                    self.oauth_client_secret.clone(),
-                )
-                .build(),
-        ))
+        let mut b = crate::gemini::GeminiModelProvider::builder(alias)
+            .api_key(key)
+            .max_tokens(opts.provider_max_tokens)
+            .managed_auth(auth_service, opts.auth_profile_override.clone())
+            .oauth_project_seed(self.oauth_project.clone())
+            .oauth_client(
+                self.oauth_client_id.clone(),
+                self.oauth_client_secret.clone(),
+            );
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 
     fn fallback_auth_ready(&self, key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
@@ -3338,6 +3339,38 @@ mod tests {
         assert_eq!(capped.body_json::<Value>()?["max_tokens"], 256);
         assert!(uncapped.body_json::<Value>()?.get("max_tokens").is_none());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn gemini_factory_forwards_timeout_secs() {
+        use crate::gemini::tests::{TEST_BASE_URL, delayed_generate_content_server};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = delayed_generate_content_server(2).await;
+        let chat = |secs| async move {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(secs),
+                ..Default::default()
+            };
+            let provider = GeminiModelProviderConfig::default()
+                .create_provider("test", Some("test-key"), None, &opts)
+                .expect("Gemini provider should build");
+            provider
+                .chat_with_system(None, "hello", "test-model", None)
+                .await
+        };
+        let (configured, zero) = TEST_BASE_URL
+            .scope(server.uri(), async { tokio::join!(chat(1), chat(0)) })
+            .await;
+
+        let error = configured.expect_err("configured 1s timeout should reject a slow response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
+        assert_eq!(zero.expect("zero should keep the default timeout"), "ok");
     }
 
     #[tokio::test]
