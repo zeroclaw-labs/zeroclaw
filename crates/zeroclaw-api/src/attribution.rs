@@ -115,6 +115,7 @@ pub enum ChannelKind {
     Qq,
     Reddit,
     Signal,
+    Simplex,
     Slack,
     Telegram,
     /// Retained after the built-in Twitch channel moved to the `twitch`
