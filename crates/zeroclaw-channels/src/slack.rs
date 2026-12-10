@@ -420,10 +420,12 @@ fn extract_slack_ts(message_id: &str) -> &str {
     message_id
         .strip_prefix("slack_")
         .and_then(|rest| {
-            rest.find('.').map(|dot_pos| {
-                let underscore = rest[..dot_pos].rfind('_').unwrap_or(0);
-                &rest[underscore + 1..]
-            })
+            let (before_dot, _) = rest.split_once('.')?;
+            // With no `_` before the dot one byte is skipped. The reaction
+            // tool passes model-written ids, so that byte can be part of a
+            // character; such an id is passed through unparsed.
+            let skip = before_dot.rfind('_').map_or(1, |underscore| underscore + 1);
+            rest.get(skip..)
         })
         .unwrap_or(message_id)
 }
@@ -8398,6 +8400,15 @@ mod tests {
     #[test]
     fn extract_slack_ts_from_unprefixed_id() {
         assert_eq!(extract_slack_ts("unknown_format"), "unknown_format");
+    }
+
+    #[test]
+    fn extract_slack_ts_passes_through_an_id_with_a_multibyte_first_char() {
+        // The reaction tool forwards model-written ids. With no `_` before the
+        // dot the parser skips one byte, which here would split a character.
+        assert_eq!(extract_slack_ts("slack_é.1"), "slack_é.1");
+        assert_eq!(extract_slack_ts("slack_日本.123"), "slack_日本.123");
+        assert_eq!(extract_slack_ts("slack_C1_é.1"), "é.1");
     }
 
     #[test]
