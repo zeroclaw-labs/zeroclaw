@@ -1460,7 +1460,7 @@ mod tests {
                 browser_origins: Vec::new(),
                 source: zeroclaw_config::schema::ScopedCredentialSource::Local,
                 origin: "https://example.com".into(),
-                http_allowed: true,
+                http_use_allowed: true,
                 auth: ScopedHttpAuth::ApiKey {
                     value: "fixture-token".into(),
                     header: ScopedApiKeyHeader::Token,
@@ -1513,7 +1513,7 @@ mod tests {
                     browser_origins: Vec::new(),
                     source: zeroclaw_config::schema::ScopedCredentialSource::Local,
                     origin: "https://example.com".into(),
-                    http_allowed: allowed,
+                    http_use_allowed: allowed,
                     auth: ScopedHttpAuth::UserPassword {
                         username: "fixture".into(),
                         password: "fixture-password".into(),
@@ -1573,7 +1573,7 @@ mod tests {
                 browser_origin: None,
                 browser_origins: Vec::new(),
                 source: zeroclaw_config::schema::ScopedCredentialSource::Local,
-                http_allowed: true,
+                http_use_allowed: true,
                 origin: "https://example.com".into(),
                 auth: ScopedHttpAuth::ApiKey {
                     value: "fixture-key".into(),
@@ -1697,7 +1697,7 @@ mod tests {
             )
             .unwrap();
             let mut credential: ScopedHttpCredential = serde_json::from_value(serde_json::json!({
-                "origin": "https://example.com", "http_allowed": true,
+                "origin": "https://example.com", "http_use_allowed": true,
                 "auth": {"kind": "api_key", "value": "kv/fixture/token", "header": "bearer"}
             }))
             .unwrap();
@@ -1734,7 +1734,7 @@ mod tests {
                     let stored = &config.http_request.scoped_credentials["TEST"];
                     let mut record: ScopedHttpCredential =
                         serde_json::from_str(&store.decrypt(stored).unwrap()).unwrap();
-                    record.http_allowed = false;
+                    record.http_use_allowed = false;
                     record.http_origins = Some(Vec::new());
                     let replacement = store
                         .encrypt(&serde_json::to_string(&record).unwrap())
@@ -1779,7 +1779,7 @@ mod tests {
             dir.path(),
             ScopedHttpCredential {
                 origin: "https://example.com".into(),
-                http_allowed: true,
+                http_use_allowed: true,
                 http_origins: None,
                 browser_origin: None,
                 browser_origins: Vec::new(),
@@ -1826,7 +1826,7 @@ mod tests {
             dir.path(),
             ScopedHttpCredential {
                 origin: "https://example.com".into(),
-                http_allowed: false,
+                http_use_allowed: false,
                 http_origins: None,
                 browser_origin: None,
                 browser_origins: Vec::new(),

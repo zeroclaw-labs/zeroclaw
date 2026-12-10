@@ -47634,7 +47634,7 @@ mod tests {
             let ctx = enforcement_ctx(config_write_roster_config(&tmp, 4242, &["http_request.*"]));
             let (writer, _rx) = roster_peer(&ctx, 4242).await;
             let before = std::fs::read(&config_path).unwrap_or_default();
-            let record = json!({"origin":"https://api.example.test","http_allowed":true,
+            let record = json!({"origin":"https://api.example.test","http_use_allowed":true,
                 "auth":{"kind":"api_key","value":"synthetic-api-secret","header":"bearer"}})
             .to_string();
             let entry = json!({"prop":"http_request.scoped_credentials.TEST","value":record});

@@ -19,7 +19,7 @@ function consumers(row?: HttpCredentialRow): Consumer[] {
 function grantsFor(row: HttpCredentialRow): Grant[] {
   const entry = (consumer: Consumer, destination: string): Grant => ({ alias: row.name, consumer, destination });
   return [
-    ...(row.http_origins ?? (row.http_allowed ? [row.origin] : [])).map(origin => entry("http", origin)),
+    ...(row.http_origins ?? (row.http_use_allowed ? [row.origin] : [])).map(origin => entry("http", origin)),
     ...(row.browser_origins ?? (row.browser_origin ? [row.browser_origin] : [])).map(origin => entry("browser", origin)),
     ...(row.destinations ?? []).map(d => entry("ssh", `${d.username}@${d.host.includes(":") ? `[${d.host}]` : d.host}:${d.port}`)),
   ];
