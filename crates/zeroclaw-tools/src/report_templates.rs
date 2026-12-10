@@ -471,7 +471,6 @@ pub fn milestone_report_template(lang: &str) -> ReportTemplate {
 /// High-level template rendering function.
 /// Returns the rendered template as a string or an error if the template
 /// or language is not supported.
-#[allow(clippy::implicit_hasher)]
 pub fn render_template(
     template_name: &str,
     language: &str,

@@ -157,7 +157,6 @@ impl JiraTool {
         })
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     async fn search_tickets(
         &self,
         jql: &str,
@@ -182,7 +181,6 @@ impl JiraTool {
     }
 
     /// Cloud (v3): `POST /rest/api/3/search/jql` with `nextPageToken` pagination.
-    #[allow(clippy::cast_possible_truncation)]
     async fn search_tickets_v3(&self, jql: &str, max_results: u32) -> anyhow::Result<Vec<Value>> {
         let url = format!("{}/rest/api/3/search/jql", self.base_url);
         let mut issues: Vec<Value> = Vec::new();
@@ -257,7 +255,6 @@ impl JiraTool {
     }
 
     /// Server/DC (v2): `POST /rest/api/2/search` with `startAt` offset pagination.
-    #[allow(clippy::cast_possible_truncation)]
     async fn search_tickets_v2(&self, jql: &str, max_results: u32) -> anyhow::Result<Vec<Value>> {
         let url = format!("{}/rest/api/2/search", self.base_url);
         let mut issues: Vec<Value> = Vec::new();
@@ -832,7 +829,6 @@ impl JiraTool {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_ticket(
         &self,
         project_key: &str,

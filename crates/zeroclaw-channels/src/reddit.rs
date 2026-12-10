@@ -51,7 +51,10 @@ struct RedditChild {
     data: RedditItemData,
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "subject, link_id, new and context are deserialized from Reddit but never read"
+)]
 #[derive(Deserialize)]
 struct RedditItemData {
     name: Option<String>,
@@ -275,7 +278,6 @@ impl RedditChannel {
                 author.to_string()
             };
 
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let timestamp = item.created_utc.unwrap_or(0.0) as u64;
 
         Some(ChannelMessage {

@@ -1293,7 +1293,6 @@ impl ImageGenerator {
         let lines = word_wrap(&display_title, 35, 3);
         let line_height: i32 = 48;
         // lines.len() is capped at max_lines=3, so this cast is safe
-        #[allow(clippy::cast_possible_truncation)]
         let line_count: i32 = lines.len() as i32;
         let total_text_height = line_count * line_height;
         let start_y = (1024 - total_text_height) / 2 + 24;
@@ -1303,7 +1302,6 @@ impl ImageGenerator {
             .iter()
             .enumerate()
             .map(|(i, line)| {
-                #[allow(clippy::cast_possible_truncation)]
                 let y = start_y + (i as i32 * line_height); // i is max 2, safe
                 format!(
                     "    <text x=\"512\" y=\"{y}\" text-anchor=\"middle\" fill=\"white\" \
