@@ -101,6 +101,16 @@ const SCHEMA_NON_VALIDATING_KEYS: &[&str] = &[
     "writeOnly",
 ];
 
+/// Upper bound on the schema nodes `$ref` inlining may copy into one cleaned
+/// schema.
+///
+/// Tool schemas come from MCP servers and other outside sources. Without a
+/// bound, definitions that each reference the next one twice inline to `2^n`
+/// copies, so a few kilobytes of `$defs` can exhaust memory. One clean
+/// therefore copies at most this many nodes out of the definitions; a `$ref`
+/// that would exceed the budget is treated like an unresolvable one.
+const MAX_REF_INLINE_NODES: usize = 50_000;
+
 /// Schema cleaning strategies for different LLM model_providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CleaningStrategy {
@@ -202,7 +212,7 @@ impl SchemaCleanr {
             HashMap::new()
         };
 
-        Self::clean_with_defs(schema, &defs, strategy, &mut HashSet::new())
+        Self::clean_with_defs(schema, &defs, strategy, &mut RefStack::new())
     }
 
     /// Validate that a schema is suitable for LLM tool calling.
@@ -259,7 +269,7 @@ impl SchemaCleanr {
         schema: Value,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         match schema {
             Value::Object(obj) => Self::clean_object(obj, defs, strategy, ref_stack),
@@ -277,7 +287,7 @@ impl SchemaCleanr {
         obj: Map<String, Value>,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         // Handle $ref resolution
         if let Some(Value::String(ref_value)) = obj.get("$ref") {
@@ -347,10 +357,10 @@ impl SchemaCleanr {
         obj: &Map<String, Value>,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         // Prevent circular references
-        if ref_stack.contains(ref_value) {
+        if ref_stack.active.contains(ref_value) {
             eprintln!("warn: Circular $ref detected: {}", ref_value);
             return Self::preserve_meta(obj, Value::Object(Map::new()));
         }
@@ -359,9 +369,24 @@ impl SchemaCleanr {
         if let Some(def_name) = Self::parse_local_ref(ref_value)
             && let Some(definition) = defs.get(def_name.as_str())
         {
-            ref_stack.insert(ref_value.to_string());
+            let nodes = *ref_stack
+                .definition_nodes
+                .entry(def_name)
+                .or_insert_with(|| json_node_count(definition));
+            if nodes > ref_stack.remaining_nodes {
+                if !ref_stack.budget_warned {
+                    ref_stack.budget_warned = true;
+                    eprintln!(
+                        "warn: $ref inlining budget of {MAX_REF_INLINE_NODES} schema nodes exhausted; \
+                         leaving {ref_value} unresolved"
+                    );
+                }
+                return Self::preserve_meta(obj, Value::Object(Map::new()));
+            }
+            ref_stack.remaining_nodes -= nodes;
+            ref_stack.active.insert(ref_value.to_string());
             let cleaned = Self::clean_with_defs(definition.clone(), defs, strategy, ref_stack);
-            ref_stack.remove(ref_value);
+            ref_stack.active.remove(ref_value);
             return Self::preserve_meta(obj, cleaned);
         }
 
@@ -413,7 +438,7 @@ impl SchemaCleanr {
         obj: &Map<String, Value>,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Option<Value> {
         let union_key = if obj.contains_key("anyOf") {
             "anyOf"
@@ -561,7 +586,7 @@ impl SchemaCleanr {
         value: Value,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         if let Value::Object(props) = value {
             let cleaned: Map<String, Value> = props
@@ -579,7 +604,7 @@ impl SchemaCleanr {
         value: Value,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         if let Value::Array(variants) = value {
             let cleaned: Vec<Value> = variants
@@ -602,6 +627,42 @@ impl SchemaCleanr {
             }
         }
         target
+    }
+}
+
+/// `$ref` inlining state for one [`SchemaCleanr::clean`] call.
+struct RefStack {
+    /// References being inlined on the current path; a repeat is a cycle.
+    active: HashSet<String>,
+    /// Nodes that may still be inlined (see [`MAX_REF_INLINE_NODES`]).
+    remaining_nodes: usize,
+    /// Node count of each definition, computed on first use.
+    definition_nodes: HashMap<String, usize>,
+    /// Whether the exhausted-budget warning was already printed.
+    budget_warned: bool,
+}
+
+impl RefStack {
+    fn new() -> Self {
+        Self {
+            active: HashSet::new(),
+            remaining_nodes: MAX_REF_INLINE_NODES,
+            definition_nodes: HashMap::new(),
+            budget_warned: false,
+        }
+    }
+}
+
+/// Number of JSON values in `value`, itself included.
+fn json_node_count(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => items.iter().fold(1usize, |total, child| {
+            total.saturating_add(json_node_count(child))
+        }),
+        Value::Object(entries) => entries.values().fold(1usize, |total, child| {
+            total.saturating_add(json_node_count(child))
+        }),
+        _ => 1,
     }
 }
 
@@ -1457,6 +1518,83 @@ mod tests {
 
         assert_eq!(cleaned["properties"]["parent"]["type"], "object");
         // Circular reference should be broken
+    }
+
+    /// `n` chained definitions where each one references the next twice, so
+    /// unbounded inlining copies the last definition `2^n` times.
+    fn doubling_ref_chain(n: usize) -> Value {
+        let mut defs = Map::new();
+        for i in 0..n {
+            let next = format!("#/$defs/D{}", i + 1);
+            defs.insert(
+                format!("D{i}"),
+                json!({"type": "object", "properties": {"a": {"$ref": next}, "b": {"$ref": next}}}),
+            );
+        }
+        defs.insert(format!("D{n}"), json!({"type": "string"}));
+        json!({
+            "type": "object",
+            "properties": {"root": {"$ref": "#/$defs/D0"}},
+            "$defs": defs,
+        })
+    }
+
+    fn json_nodes(value: &Value) -> usize {
+        match value {
+            Value::Array(items) => 1 + items.iter().map(json_nodes).sum::<usize>(),
+            Value::Object(entries) => 1 + entries.values().map(json_nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    #[test]
+    fn ref_inlining_is_bounded_by_the_node_budget() {
+        // Unbounded, 16 links (about 1.5 kB) inline to roughly 900k nodes;
+        // 34 links never finish.
+        let schema = doubling_ref_chain(16);
+        let input_nodes = json_nodes(&schema);
+        for strategy in ALL_STRATEGIES {
+            let output_nodes = json_nodes(&SchemaCleanr::clean(schema.clone(), strategy));
+            assert!(
+                output_nodes <= input_nodes + MAX_REF_INLINE_NODES,
+                "{strategy:?}: {input_nodes} input nodes cleaned to {output_nodes} nodes"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_refs_within_the_node_budget_are_fully_inlined() {
+        let cleaned = SchemaCleanr::clean(doubling_ref_chain(8), CleaningStrategy::Conservative);
+        let mut level = vec![&cleaned["properties"]["root"]];
+        for _ in 0..8 {
+            level = level
+                .into_iter()
+                .flat_map(|node| [&node["properties"]["a"], &node["properties"]["b"]])
+                .collect();
+        }
+        assert_eq!(level.len(), 256);
+        assert!(level.iter().all(|leaf| **leaf == json!({"type": "string"})));
+    }
+
+    #[test]
+    fn ref_past_the_node_budget_becomes_the_unresolved_ref_schema() {
+        let properties: Map<String, Value> = (0..MAX_REF_INLINE_NODES)
+            .map(|i| (format!("p{i}"), json!({"type": "string"})))
+            .collect();
+        let schema = json!({
+            "type": "object",
+            "properties": {"big": {"$ref": "#/$defs/Big", "description": "kept"}},
+            "$defs": {"Big": {"type": "object", "properties": properties}},
+        });
+
+        let cleaned = SchemaCleanr::clean(schema, CleaningStrategy::Conservative);
+
+        let big = &cleaned["properties"]["big"];
+        assert!(
+            *big == json!({"description": "kept"}),
+            "over-budget $ref was inlined ({} nodes)",
+            json_nodes(big)
+        );
     }
 
     #[test]
