@@ -112,3 +112,8 @@ native runtime, never to Docker or another container runtime.
 
 Tool-registry initialization logs a localized warning when this helper is
 configured alongside an OS sandbox, before the first refused tool launch.
+
+The supervisor normally kills its own process group before exit. An external
+SIGKILL of that supervisor can strand a proxy; once the supervisor is reaped,
+the broker deliberately avoids signalling a potentially reused process-group ID.
+Use service-level process containment for this failure mode.
