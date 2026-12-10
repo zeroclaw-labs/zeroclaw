@@ -689,9 +689,8 @@ fn persist(state_path: &Path, state: &EstopState) -> Result<()> {
 fn persist_replacing(state_path: &Path, state: &EstopState) -> Result<Option<String>> {
     let parent = state_path.parent();
     if let Some(parent) = parent {
-        fs::create_dir_all(parent).with_context(|| {
-            format!("Failed to create estop state dir {}", parent.display())
-        })?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create estop state dir {}", parent.display()))?;
     }
 
     let body = serde_json::to_string_pretty(state).context("Failed to serialize estop state")?;
