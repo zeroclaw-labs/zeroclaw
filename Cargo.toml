@@ -27,6 +27,7 @@ members = [
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-runtime",
+  "crates/zeroclaw-goal",
   "crates/zeroclaw-eval",
   "apps/zerocode",
   "crates/zeroclaw-plugins",
@@ -91,6 +92,7 @@ zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.0", defaul
 zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.0" }
 zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.0" }
 zeroclaw-gateway = { path = "crates/zeroclaw-gateway", version = "0.9.0" }
+zeroclaw-goal = { path = "crates/zeroclaw-goal", version = "0.9.0" }
 zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.9.0" }
 zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.9.0" }
 zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.9.0" }
@@ -99,6 +101,7 @@ directories = "6.0"
 sys-locale = "0.3"
 hmac = "0.12"
 zeroize = "1.8"
+num-format = "0.4.4"
 
 [package]
 name = "zeroclaw"
