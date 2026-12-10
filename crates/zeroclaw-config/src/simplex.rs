@@ -13,8 +13,6 @@ pub struct SimplexConfig {
     /// Local official SimpleX CLI endpoint. Only plaintext WebSockets bound to
     /// an exact loopback host are accepted because the CLI API is unauthenticated.
     pub websocket_url: String,
-    /// External bridge executable followed by its arguments. No shell is invoked.
-    pub bridge_command: Vec<String>,
     /// Accept encrypted audio calls from explicitly authorized contacts. Default: false.
     pub calls_enabled: bool,
     /// Supersede an earlier turn when this contact sends a new message.
@@ -36,17 +34,6 @@ impl SimplexConfig {
                 ValidationFailed,
                 format!("channels.simplex.{alias}.websocket_url"),
                 "Set a plain WebSocket URL on localhost, 127.0.0.1 or [::1] without credentials"
-            );
-        }
-        if self
-            .bridge_command
-            .first()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            crate::validation_bail!(
-                ValidationFailed,
-                format!("channels.simplex.{alias}.bridge_command"),
-                "Set the SimpleX bridge executable and its arguments"
             );
         }
         Ok(())
@@ -82,7 +69,6 @@ mod tests {
         assert!(!config.enabled);
         assert!(!config.calls_enabled);
         config.enabled = true;
-        config.bridge_command = vec!["bridge".into()];
         for url in [
             // Deliberately non-loopback inputs prove validation runs before connecting.
             "ws://example.org:5225", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket

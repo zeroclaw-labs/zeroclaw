@@ -202,7 +202,6 @@ mod tests {
         let settings = zeroclaw_config::simplex::SimplexConfig {
             enabled: true,
             websocket_url: format!("ws://{address}"), // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
-            bridge_command: vec!["unused-fixture".into()],
             ..Default::default()
         };
         let mut cli = Cli::connect(&settings, "test").await.unwrap();
