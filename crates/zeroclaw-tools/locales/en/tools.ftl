@@ -11,6 +11,8 @@
 
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
+# Keep the DISMISSED status marker literal when translating the surrounding text.
+tool-escalate-result-dismissed = DISMISSED: the escalation was closed without a reply.
 
 tool-backup = Create, list, verify, and restore shared data directory backups
 
