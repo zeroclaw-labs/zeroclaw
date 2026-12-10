@@ -14587,7 +14587,6 @@ dependencies = [
  "chrono-tz",
  "console",
  "cron",
- "crossterm",
  "dialoguer",
  "directories",
  "encoding_rs",

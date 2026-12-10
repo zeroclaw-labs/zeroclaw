@@ -5,8 +5,8 @@
 )]
 //! Agent runtime — orchestration, security, observability, cron, SOP, skills, hardware, and more.
 
-pub mod cli_input;
 pub use zeroclaw_i18n as i18n;
+pub use zeroclaw_infra::cli_input;
 
 pub mod identity;
 pub mod live_config_authority;
@@ -45,7 +45,7 @@ pub mod plugin_runtime;
 #[cfg(feature = "plugins-wasm")]
 pub(crate) mod plugin_state;
 pub mod quickstart;
-pub mod rag;
+pub use zeroclaw_memory::rag;
 pub mod relay;
 pub mod relay_dashboard;
 pub use zeroclaw_infra::restart;
