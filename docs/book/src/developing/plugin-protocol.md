@@ -1236,19 +1236,21 @@ protected. Recovery claims a single directory generation before admission and
 deletion; it never uses a stale verdict to recursively delete a replacement at
 the package name.
 
-Install and recovery coordinate through a persistent hidden OS lock under the
-plugins root. Only install, update, remove, and listing what an interrupted
-update displaced open that root and its lock, so a host that only discovers
-plugins, such as one the daemon keeps, holds nothing in the plugins directory. On Windows an open root pins the plugins directory and
-its ancestors against rename until its host drops. A process that cannot take
-the lock within 60 seconds gives up and names the lock file. Any account that
-can read that file can hold the lock, so the plugins directory is treated as
-one account's state: on Unix the lock and each transaction lease are created
-readable and writable by their owner only (mode `0600`). A lock another
+Install, migration, and recovery coordinate through a persistent hidden OS
+lock under the plugins root. Only install, update, migrate, remove, and
+listing what an interrupted update displaced open that root and its lock, so
+a host that only discovers plugins, such as one the daemon keeps, holds
+nothing in the plugins directory. On Windows an open root pins the plugins
+directory and its ancestors against rename until its host drops. A process
+that cannot take the lock within 60 seconds gives up and names the lock file.
+Any account that can read that file can hold the lock, so the plugins
+directory is treated as one account's state: on Unix the lock and each
+transaction lease are created readable and writable by their owner only
+(mode `0600`). A lock another
 account created, for example with `sudo`, cannot be opened, so install,
-update and remove fail at once and name it; remove that file while nothing is
-installing. Where the operating
-system or filesystem offers no file locking, install, update and remove refuse. New
+update, migrate and remove fail at once and name it; remove that file while
+nothing is installing. Where the operating system or filesystem offers no
+file locking, install, update, migrate and remove refuse. New
 staging directories use unique generations and an OS-held lease, rather than a
 PID as ownership evidence. Recovery cleans an abandoned protocol stage only
 while recovering an actual final package, or while finishing the delete of one

@@ -1,4 +1,3 @@
-#![allow(clippy::to_string_in_format_args)]
 //! Memory subsystem: backends, embeddings, consolidation, retrieval.
 
 /// Opening delimiter for recalled memory injected into provider context.
@@ -48,7 +47,6 @@ pub mod vector;
 
 pub use agent_scoped::{AgentMemoryGrant, AgentScopedMemory};
 pub use agent_scoped_markdown::{AgentScopedMarkdownMemory, MarkdownPeer};
-#[allow(unused_imports)]
 use anyhow::Context;
 pub use audit::AuditedMemory;
 pub use backend::{
@@ -674,7 +672,6 @@ fn build_memory_with_storage(
         let embedder = create_embedder(resolved_embedding);
         let has_embedder = embedder.dimensions() > 0;
 
-        #[allow(clippy::cast_possible_truncation)]
         let mem = SqliteMemory::with_embedder(
             "sqlite",
             workspace_dir,
@@ -2949,7 +2946,6 @@ url = "http://localhost:6333"
         assert_eq!(embedder.name(), "openai");
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn resolve_embedding_config_no_endpoint_emits_loud_warning() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();

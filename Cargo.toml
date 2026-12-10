@@ -6,6 +6,7 @@ members = [
   "crates/zeroclaw-rpc-proto",
   "crates/zeroclaw-rpc-client",
   "crates/zeroclaw-infra",
+  "crates/zeroclaw-observability",
   "crates/zeroclaw-i18n",
   "crates/zeroclaw-config",
   "crates/zeroclaw-dist",
@@ -64,6 +65,7 @@ zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.0" }
 zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.0" }
 zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.0" }
 zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.0" }
+zeroclaw-observability = { path = "crates/zeroclaw-observability", version = "0.9.0" }
 zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.0", default-features = false }
 zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.0" }
 zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.0" }
