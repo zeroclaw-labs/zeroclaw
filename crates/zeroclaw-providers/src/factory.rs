@@ -2034,16 +2034,26 @@ impl FamilyProviderFactory for OvhModelProviderConfig {
         &self,
         alias: &str,
         key: Option<&str>,
-        _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        api_url: Option<&str>,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::openai::OpenAiModelProvider::builder(alias)
-                .credential(key)
-                .base_url(fixed_family_endpoint::<Self>())
-                .canonical_base_url(fixed_family_endpoint::<Self>())
-                .build(),
-        ))
+        let default_url = fixed_family_endpoint::<Self>();
+        let base_url = api_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(default_url);
+        let mut builder = crate::openai::OpenAiModelProvider::builder(alias)
+            .credential(key)
+            .base_url(base_url)
+            .canonical_base_url(default_url)
+            .max_tokens(
+                opts.provider_max_tokens
+                    .filter(|&max_tokens| max_tokens > 0),
+            );
+        if let Some(timeout_secs) = opts.provider_timeout_secs {
+            builder = builder.timeout_secs(timeout_secs);
+        }
+        Ok(Box::new(builder.build()))
     }
 }
 
@@ -3115,6 +3125,153 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "request waited for the server response instead of using configured timeout: {elapsed:?}"
+        );
+    }
+
+    async fn serve_ovh_fixture(
+        app: axum::Router,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        use zeroclaw_config::schema::{ProxyConfig, ProxyScope, set_runtime_proxy_config};
+
+        let proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        // Reject HTTPS tunnels locally so a request to the OVH default stays on loopback.
+        set_runtime_proxy_config(ProxyConfig {
+            enabled: true,
+            https_proxy: Some(format!("http://{addr}")),
+            scope: ProxyScope::Services,
+            services: vec!["model_provider.openai".to_string()],
+            ..Default::default()
+        });
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        (addr, server, proxy_guard)
+    }
+
+    #[tokio::test]
+    async fn ovh_factory_forwards_custom_endpoint_and_max_tokens() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let (capture, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                capture.send(body).expect("capture chat request");
+                Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+            }),
+        );
+        let (addr, server, _proxy_guard) = serve_ovh_fixture(app).await;
+        let cfg = OvhModelProviderConfig::default();
+        let api_url = format!("  http://{addr}/  ");
+
+        for (provider_max_tokens, expected) in
+            [(Some(321), Some(json!(321))), (None, None), (Some(0), None)]
+        {
+            let provider = cfg
+                .create_provider(
+                    "ovh-test",
+                    Some("test-key"),
+                    Some(&api_url),
+                    &ModelProviderRuntimeOptions {
+                        provider_max_tokens,
+                        ..Default::default()
+                    },
+                )
+                .expect("OVH provider should build");
+            assert_eq!(provider.default_base_url(), Some(OVH_DEFAULT_URL));
+            assert_eq!(
+                provider
+                    .chat_with_system(None, "hello", "ovh-model", None)
+                    .await
+                    .expect("OVH chat should use the custom endpoint"),
+                "ok"
+            );
+            let body = requests.try_recv().expect("capture chat request body");
+            assert_eq!(body.get("max_tokens"), expected.as_ref());
+        }
+
+        let default_chat_url = format!("{OVH_DEFAULT_URL}/chat/completions");
+        for api_url in [None, Some("   ")] {
+            let provider = cfg
+                .create_provider(
+                    "ovh-test",
+                    Some("test-key"),
+                    api_url,
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("OVH provider should build");
+            let error = provider
+                .chat_with_system(None, "hello", "ovh-model", None)
+                .await
+                .expect_err("local proxy should reject the HTTPS tunnel")
+                .downcast::<reqwest::Error>()
+                .expect("expected an HTTP client error");
+            assert_eq!(
+                error.url().map(reqwest::Url::as_str),
+                Some(default_chat_url.as_str()),
+                "a missing or blank URL should use the OVH default endpoint"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ovh_factory_forwards_provider_timeout_secs() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+        use tokio::time::{Duration, sleep, timeout};
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                sleep(Duration::from_secs(3)).await;
+                Json(json!({"choices": [{"message": {"content": "too late"}}]}))
+            }),
+        );
+        let (addr, server, _proxy_guard) = serve_ovh_fixture(app).await;
+        let api_url = format!("http://{addr}");
+        let provider = OvhModelProviderConfig::default()
+            .create_provider(
+                "ovh-test",
+                Some("test-key"),
+                Some(&api_url),
+                &ModelProviderRuntimeOptions {
+                    provider_timeout_secs: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("OVH provider should build");
+
+        let result = timeout(
+            Duration::from_secs(5),
+            provider.chat_with_system(None, "hello", "ovh-model", None),
+        )
+        .await;
+        server.abort();
+
+        let error = result
+            .expect("chat request should finish within 5 seconds")
+            .expect_err("slow OVH response should exceed the configured timeout")
+            .downcast::<reqwest::Error>()
+            .expect("expected an HTTP client error");
+        let chat_url = format!("{api_url}/chat/completions");
+        assert_eq!(
+            error.url().map(reqwest::Url::as_str),
+            Some(chat_url.as_str())
+        );
+        assert!(
+            error.is_timeout(),
+            "expected an HTTP timeout, got {error:?}"
         );
     }
 
