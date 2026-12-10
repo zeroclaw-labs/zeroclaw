@@ -1,0 +1,25 @@
+{
+  "date": "2026-12-04",
+  "source_revision": "ffbe13ebb",
+  "environment": "Windows, installed Google Chrome, Chromium sandbox enabled; synthetic intercepted HTTPS fixtures",
+  "results": [
+    {"command": "node --test crates/zeroclaw-tools/src/browser_credential_form.test.mjs", "passed": 21, "skipped": 0},
+    {"command": "ZEROCLAW_TEST_CHROMIUM=<installed Chrome> node --test scripts/browser/managed-browser.test.mjs", "passed": 6, "skipped": 0},
+    {"command": "cargo test --locked -p zeroclaw-tools --lib browser_private_reservation_denies_all_generic_actions_before_backend_access --no-default-features --features tools-external -j 2", "passed": 1, "skipped": 0},
+    {"command": "python3 scripts/ssh/test_ssh_task.py -v", "environment": "Linux under WSL", "passed": 22, "skipped": 0}
+  ],
+  "mutation_checks": {
+    "context_network_origin_filter_removed": "detected",
+    "origin_operation_page_check_removed": "detected",
+    "submit_page_origin_check_removed": "detected before form evaluation",
+    "open_https_check_removed": "detected before browser launch",
+    "single_form_check_removed": "detected with a valid second form"
+  },
+  "other_checks": ["workspace rustfmt", "comment hygiene", "locked offline dependency resolution", "git diff --check", "workflow YAML parsing"],
+  "limitations": [
+    "The Chromium result tests production helper isolation, form submission, output suppression and cleanup against intercepted synthetic pages; it is not independent external HTTPS service acceptance.",
+    "No physical audio, production identity, real credential, generic private-page observation or external account action was used.",
+    "Hosted CI must validate the final head separately. Draft, RFC 12422, parent landing, restacking and independent acceptance requirements remain open.",
+    "Splitting grant API/panel/catalog from the managed executor is deferred until parent decisions and restacking, as suggested by the reviewer."
+  ]
+}

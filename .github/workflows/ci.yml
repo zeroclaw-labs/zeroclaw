@@ -239,6 +239,8 @@ jobs:
 
       - name: Test docs version selector and root 404 redirect
         run: node --test scripts/docs/version_selector_test.mjs scripts/docs/root_404_test.mjs
+      - name: Test browser credential submission boundaries
+        run: node --test crates/zeroclaw-tools/src/browser_credential_form.test.mjs
 
   relay-container-smoke-changes:
     name: Detect Relay Container Smoke changes
@@ -1756,6 +1758,14 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 
+      - name: Run opt-in native SSH broker regressions
+        run: |
+          cargo test --locked -p zeroclaw-tools --features task-ssh-broker --lib task_ssh_broker::tests
+          cargo check --locked -p zeroclaw-tools --features task-ssh-broker --bin zeroclaw-ssh-task
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+
       - name: Verify config-only feature cannot compile a concrete tool
         run: >-
           cargo nextest run --locked -p zeroclaw-tools --no-default-features
@@ -2100,7 +2110,7 @@ jobs:
           # The generated dashboard contract includes schemas owned by the
           # config, runtime, and SOP graph crates and is rendered by the xtask generator.
           # Keep this trigger aligned with every source that can change it.
-          emit web      "^web/|^crates/zeroclaw-(config|gateway|runtime|sop-graph)/|^xtask/|^Cargo\.(toml|lock)$|^\.nvmrc$|${wf}"
+          emit web      "^web/|^scripts/browser/|^crates/zeroclaw-tools/src/(browser|managed_browser)|^crates/zeroclaw-(config|gateway|runtime|sop-graph)/|^xtask/|^Cargo\.(toml|lock)$|^\.nvmrc$|${wf}"
 
   nix-eval:
     name: Nix Module Eval
@@ -2244,6 +2254,15 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Typecheck generated dashboard contract
         run: cargo web check
+      - name: Install private browser test dependencies
+        run: |
+          npm ci --prefix scripts/browser --ignore-scripts
+          npx --prefix scripts/browser --no-install playwright-core install --with-deps chromium
+      - name: Test private browser isolation and cleanup
+        run: |
+          export ZEROCLAW_TEST_CHROMIUM="$(node --input-type=module -e 'import { chromium } from "./scripts/browser/node_modules/playwright-core/index.mjs"; console.log(chromium.executablePath())')"
+          test -x "$ZEROCLAW_TEST_CHROMIUM"
+          npm test --prefix scripts/browser
       - name: Run dashboard logic tests
         working-directory: web
         run: npm run test:logic
