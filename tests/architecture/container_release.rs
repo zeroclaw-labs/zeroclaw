@@ -359,6 +359,170 @@ fn compose_smoke_proves_override_precedence_through_the_published_port() {
 }
 
 #[test]
+fn shell_free_release_image_smoke_stays_wired_and_selected() {
+    let workflow = workflow("docker-image-pr.yml");
+    let dockerfile = repository_file("Dockerfile");
+    let smoke = repository_file("scripts/ci/smoke_release_image_no_shell.sh");
+
+    // The smoke only means something against the shell-free stage: the last
+    // stage of the root Dockerfile must stay the distroless release image.
+    let last_stage = dockerfile
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("FROM "))
+        .expect("Dockerfile must define stages");
+    assert!(
+        last_stage.contains("ZEROCLAW_BASE_DISTROLESS") && last_stage.ends_with(" AS release"),
+        "the root Dockerfile's last stage must stay the distroless release image: {last_stage}"
+    );
+
+    // Every shell-capability source and the smoke itself must trigger the
+    // workflow and count as a source-image input; otherwise a change to them
+    // skips the one check that exercises them.
+    let source_inputs = workflow
+        .lines()
+        .find(|line| line.trim_start().starts_with("source_inputs='"))
+        .expect("Docker workflow must define source_inputs");
+    let capability_inputs = workflow
+        .lines()
+        .find(|line| line.trim_start().starts_with("shell_capability_inputs='"))
+        .expect("Docker workflow must define shell_capability_inputs");
+    for (path_filter, regex_fragment) in [
+        (
+            "- scripts/ci/smoke_release_image_no_shell.sh",
+            r"scripts/ci/smoke_release_image_no_shell\.sh",
+        ),
+        (
+            "- scripts/ci/mock_chat_server.py",
+            r"scripts/ci/mock_chat_server\.py",
+        ),
+        (
+            "- crates/zeroclaw-config/src/platform/**",
+            "crates/zeroclaw-config/src/platform/.*",
+        ),
+        (
+            "- crates/zeroclaw-runtime/src/tools/mod.rs",
+            r"crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs",
+        ),
+        (
+            "- crates/zeroclaw-runtime/src/skills/mod.rs",
+            r"crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs",
+        ),
+        (
+            "- crates/zeroclaw-api/src/runtime_traits.rs",
+            r"crates/zeroclaw-api/src/runtime_traits\.rs",
+        ),
+    ] {
+        assert!(
+            workflow.contains(&format!("      {path_filter}\n")),
+            "Docker image PR workflow must trigger on {path_filter}"
+        );
+        assert!(
+            source_inputs.contains(regex_fragment),
+            "source_inputs must include {regex_fragment}"
+        );
+        assert!(
+            capability_inputs.contains(regex_fragment),
+            "shell_capability_inputs must include {regex_fragment}"
+        );
+    }
+
+    // The subset must be exactly the shell-capability sources and the smoke:
+    // an extra alternative (a Dockerfile, say) would make a PR that changes it
+    // build only the distroless image and skip the rest of the matrix.
+    assert_eq!(
+        capability_inputs.trim(),
+        r"shell_capability_inputs='^(scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs|crates/zeroclaw-api/src/runtime_traits\.rs)$'",
+        "shell_capability_inputs must list exactly the shell-capability inputs"
+    );
+
+    // The diff also lists what master changed since the PR branched, and the
+    // shell-capability files change often there. They must not take a PR
+    // that only touches the release workflow off the prebuilt-only path.
+    assert!(
+        workflow.contains(r#"grep -Ev "$shell_capability_inputs""#)
+            && workflow.contains(r#"[ -z "$non_capability_source" ]; then"#),
+        "the release-workflow shortcut must ignore the shell-capability inputs"
+    );
+
+    // A diff limited to those inputs builds only the distroless image with
+    // its smoke; any other source-image input in the diff widens it.
+    let narrow = workflow
+        .split_once("elif [ -n \"$source_changed\" ]")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.split_once("\n          elif ").or(Some((rest, ""))))
+        .map(|(branch, _)| branch)
+        .expect("Docker workflow must define the shell-capability branch");
+    assert!(
+        narrow.contains(r#"grep -Eqv "$shell_capability_inputs""#)
+            && narrow.contains(
+                r#""dockerfile":"Dockerfile","platform":"linux/amd64","tag":"zeroclaw-pr-source-default:build","cache-scope":"docker-source-default-amd64","gateway_smoke":true"#
+            ),
+        "the shell-capability branch must build the default amd64 image with its smoke"
+    );
+    assert_eq!(
+        narrow.matches("\"dockerfile\"").count(),
+        1,
+        "the shell-capability branch must build exactly one image"
+    );
+
+    // The full matrix must still contain exactly one distroless smoke lane.
+    let smoke_rows: Vec<_> = source_matrix_rows(&workflow)
+        .into_iter()
+        .filter(|row| row["dockerfile"] == "Dockerfile" && row["gateway_smoke"] == true)
+        .collect();
+    assert_eq!(
+        smoke_rows.len(),
+        1,
+        "the full matrix must keep exactly one Dockerfile row with gateway_smoke"
+    );
+    assert_eq!(smoke_rows[0]["platform"], "linux/amd64");
+
+    let step = workflow_step(
+        &workflow,
+        "Smoke shell-free release image serves a webhook turn",
+    );
+    for required in [
+        "if: matrix.dockerfile == 'Dockerfile' && matrix.gateway_smoke",
+        "ZEROCLAW_NO_SHELL_SMOKE_IMAGE: ${{ matrix.tag }}",
+        "run: bash scripts/ci/smoke_release_image_no_shell.sh",
+    ] {
+        assert!(
+            step.contains(required),
+            "shell-free smoke step is missing: {required}"
+        );
+    }
+
+    // The smoke must keep proving what it claims: the image runs but has no
+    // shell, the fixture leaves `runtime.shell` unset, the turn succeeds with
+    // the provider's reply, and the offered tools are checked.
+    for required in [
+        r#"docker run --rm --entrypoint zeroclaw "$image" --version"#,
+        "for shell_path in /bin/sh /usr/bin/sh /bin/bash /usr/bin/bash /busybox/sh",
+        ":/zeroclaw-data/.zeroclaw/config.toml:ro",
+        "require_pairing = false",
+        "/webhook",
+        r#"grep -q "$reply_text""#,
+        r#""file_read" not in names"#,
+        r#"{"shell", "schedule"}"#,
+    ] {
+        assert!(
+            smoke.contains(required),
+            "shell-free smoke is missing invariant: {required}"
+        );
+    }
+    let fixture = smoke
+        .split_once("<<CONFIG\n")
+        .and_then(|(_, rest)| rest.split_once("\nCONFIG\n"))
+        .map(|(fixture, _)| fixture)
+        .expect("the smoke must write its config as a CONFIG heredoc");
+    assert!(
+        !fixture.contains("shell"),
+        "the smoke fixture must leave the shell setting unset"
+    );
+}
+
+#[test]
 fn plugin_enabled_container_variants_stage_wit_and_have_source_build_coverage() {
     for name in ["Dockerfile.alpine", "Dockerfile.debian"] {
         let containerfile = repository_file(name);
