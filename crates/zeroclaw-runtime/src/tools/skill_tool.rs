@@ -207,10 +207,22 @@ impl Tool for SkillShellTool {
                     &self.security,
                     self.runtime.as_ref(),
                 )?;
+                if let Some(reason) = super::runtime_command_error::memory_watchdog_support_error(
+                    self.security.shell_max_memory_mb,
+                    self.runtime.name(),
+                    sandbox.name(),
+                ) {
+                    return Ok(ToolResult::err(reason));
+                }
                 sandbox.check_initialization()?;
                 sandbox.wrap_literal_command(cmd.as_std_mut())?;
                 configure_skill_env(&mut cmd);
-                return super::shell::run_bounded_process(cmd, self.timeout_secs).await;
+                return Ok(super::shell::run_shell_command(
+                    cmd,
+                    self.timeout_secs,
+                    self.security.shell_max_memory_mb,
+                )
+                .await);
             }
         };
         let command = self.substitute_args(template, &args);
@@ -762,7 +774,7 @@ mod tests {
     #[tokio::test]
     async fn skill_shell_memory_rejects_container_runtime_before_spawn() {
         let mut manifest = sample_skill_tool();
-        manifest.command = "echo hello".to_string();
+        manifest.command = "echo hello".into();
         let security = Arc::new(SecurityPolicy {
             shell_max_memory_mb: 128,
             ..(*test_security()).clone()
