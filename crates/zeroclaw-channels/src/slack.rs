@@ -10,10 +10,11 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::time::Instant as TokioInstant;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use zeroclaw_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, ProgressEvent,
-    SendMessage,
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, ListenerHealth,
+    ProgressEvent, SendMessage,
 };
 use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_runtime::i18n;
@@ -119,11 +120,30 @@ fn installation_method_cooldowns(bot_token: &str) -> MethodCooldowns {
     created
 }
 
+#[derive(Clone, Copy, Default)]
+enum SocketModeHealth {
+    #[default]
+    Pending,
+    ReceivingUntil(TokioInstant),
+    Unhealthy,
+}
+
+/// Mark the connection down even when the supervisor drops the listener future.
+struct SocketModeHealthGuard<'a>(&'a parking_lot::Mutex<SocketModeHealth>);
+
+impl Drop for SocketModeHealthGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = SocketModeHealth::Unhealthy;
+    }
+}
+
 /// Slack channel — polls conversations.history via Web API
 #[allow(clippy::struct_excessive_bools)]
 pub struct SlackChannel {
     bot_token: String,
     app_token: Option<String>,
+    /// The read loop publishes its inbound frame deadline for the supervisor.
+    socket_mode_health: parking_lot::Mutex<SocketModeHealth>,
     channel_ids: Vec<String>,
     /// The alias key under `[channels.slack.<alias>]` this handle is
     /// bound to. Used to scope peer-group writes and resolver lookups.
@@ -288,6 +308,14 @@ const SLACK_HISTORY_MAX_JITTER_MS: u64 = 500;
 const SLACK_SOCKET_MODE_INITIAL_BACKOFF_SECS: u64 = 3;
 const SLACK_SOCKET_MODE_MAX_BACKOFF_SECS: u64 = 120;
 const SLACK_SOCKET_MODE_MAX_JITTER_MS: u64 = 500;
+#[cfg(not(test))]
+const SLACK_SOCKET_MODE_PING_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const SLACK_SOCKET_MODE_PING_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(not(test))]
+const SLACK_SOCKET_MODE_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(test)]
+const SLACK_SOCKET_MODE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
 const SLACK_USER_CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 const SLACK_ATTACHMENT_IMAGE_MAX_BYTES: usize = 5 * 1024 * 1024;
 const SLACK_ATTACHMENT_IMAGE_INLINE_FALLBACK_MAX_BYTES: usize = 512 * 1024;
@@ -468,6 +496,7 @@ impl SlackChannel {
         Self {
             bot_token,
             app_token,
+            socket_mode_health: parking_lot::Mutex::default(),
             channel_ids,
             alias: alias.into(),
             peer_resolver,
@@ -1462,12 +1491,11 @@ impl SlackChannel {
         if ids.is_empty() { None } else { Some(ids) }
     }
 
-    fn configured_app_token(&self) -> Option<String> {
+    fn configured_app_token(&self) -> Option<&str> {
         self.app_token
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
     }
 
     fn normalize_group_reply_allowed_sender_ids(sender_ids: Vec<String>) -> Vec<String> {
@@ -4197,7 +4225,7 @@ impl SlackChannel {
 
         let resp = self
             .http_client()
-            .post("https://slack.com/api/apps.connections.open")
+            .post(self.slack_api_url("apps.connections.open"))
             .bearer_auth(app_token)
             .send()
             .await?;
@@ -4240,6 +4268,17 @@ impl SlackChannel {
             })
     }
 
+    async fn send_socket_mode_frame(
+        socket: &mut zeroclaw_config::schema::ProxiedWsStream,
+        frame: WsMessage,
+        deadline: TokioInstant,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout_at(deadline, socket.send(frame))
+            .await
+            .context("websocket send timed out")??;
+        Ok(())
+    }
+
     async fn listen_socket_mode(
         &self,
         tx: tokio::sync::mpsc::Sender<ChannelMessage>,
@@ -4257,6 +4296,7 @@ impl SlackChannel {
                     url
                 }
                 Err(e) => {
+                    *self.socket_mode_health.lock() = SocketModeHealth::Unhealthy;
                     let wait = Self::compute_socket_mode_retry_delay(open_url_attempt);
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4274,18 +4314,25 @@ impl SlackChannel {
                 }
             };
 
-            let (ws_stream, _) = match zeroclaw_config::schema::ws_connect_with_proxy(
-                &ws_url,
-                "channel.slack",
-                self.proxy_url.as_deref(),
+            let connection = tokio::time::timeout(
+                SLACK_SOCKET_MODE_STALL_TIMEOUT,
+                zeroclaw_config::schema::ws_connect_with_proxy(
+                    &ws_url,
+                    "channel.slack",
+                    self.proxy_url.as_deref(),
+                ),
             )
-            .await
+            .await;
+            let (mut socket, _) = match connection
+                .context("Socket Mode: websocket connect timed out")
+                .flatten()
             {
                 Ok(connection) => {
                     socket_reconnect_attempt = 0;
                     connection
                 }
                 Err(e) => {
+                    *self.socket_mode_health.lock() = SocketModeHealth::Unhealthy;
                     let wait = Self::compute_socket_mode_retry_delay(socket_reconnect_attempt);
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4308,53 +4355,66 @@ impl SlackChannel {
                 "Socket Mode: websocket connected"
             );
 
-            let (mut write, mut read) = ws_stream.split();
+            let health_guard = SocketModeHealthGuard(&self.socket_mode_health);
+            let connected_at = TokioInstant::now();
+            let first_frame_deadline = connected_at + SLACK_SOCKET_MODE_STALL_TIMEOUT;
+            let mut ping_at = connected_at + SLACK_SOCKET_MODE_PING_INTERVAL;
+            let mut max_age_at = None;
 
-            while let Some(frame) = read.next().await {
+            let disconnect_reason: String = loop {
+                let stall_at = match *self.socket_mode_health.lock() {
+                    SocketModeHealth::ReceivingUntil(deadline) => deadline,
+                    _ => first_frame_deadline,
+                };
+                let deadline = max_age_at.unwrap_or(stall_at).min(stall_at);
+                let frame = tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(deadline) => {
+                        break if max_age_at == Some(deadline) {
+                            "websocket reached maximum connection age".into()
+                        } else {
+                            "websocket stalled waiting for inbound frames".into()
+                        };
+                    }
+                    frame = socket.next() => frame,
+                    () = tokio::time::sleep_until(ping_at) => {
+                        let ping = WsMessage::Ping(Default::default());
+                        if let Err(e) = Self::send_socket_mode_frame(&mut socket, ping, deadline).await {
+                            break format!("ping send failed: {e}");
+                        }
+                        ping_at = TokioInstant::now() + SLACK_SOCKET_MODE_PING_INTERVAL;
+                        continue;
+                    }
+                };
+                let frame = match frame {
+                    Some(Ok(WsMessage::Close(_))) | None => {
+                        break "websocket closed by server".into();
+                    }
+                    Some(Err(e)) => break format!("websocket read failed: {e}"),
+                    Some(Ok(WsMessage::Frame(_))) => continue,
+                    Some(Ok(frame)) => frame,
+                };
+                let received_at = TokioInstant::now();
+                let stall_at = received_at + SLACK_SOCKET_MODE_STALL_TIMEOUT;
+                *self.socket_mode_health.lock() = SocketModeHealth::ReceivingUntil(stall_at);
+                ping_at = received_at + SLACK_SOCKET_MODE_PING_INTERVAL;
+
+                let deadline = max_age_at.unwrap_or(stall_at).min(stall_at);
                 let text = match frame {
-                    Ok(WsMessage::Text(text)) => text,
-                    Ok(WsMessage::Ping(payload)) => {
-                        if let Err(e) = write.send(WsMessage::Pong(payload)).await {
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                                "Socket Mode: pong send failed"
-                            );
-                            break;
+                    WsMessage::Text(text) => text,
+                    WsMessage::Ping(payload) => {
+                        if let Err(e) = Self::send_socket_mode_frame(
+                            &mut socket,
+                            WsMessage::Pong(payload),
+                            deadline,
+                        )
+                        .await
+                        {
+                            break format!("pong send failed: {e}");
                         }
                         continue;
                     }
-                    Ok(WsMessage::Close(_)) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                            "Socket Mode: websocket closed by server"
-                        );
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(e) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Socket Mode: websocket read failed"
-                        );
-                        break;
-                    }
+                    _ => continue,
                 };
 
                 let envelope: serde_json::Value = match serde_json::from_str(text.as_ref()) {
@@ -4376,18 +4436,14 @@ impl SlackChannel {
 
                 if let Some(envelope_id) = envelope.get("envelope_id").and_then(|v| v.as_str()) {
                     let ack = serde_json::json!({ "envelope_id": envelope_id });
-                    if let Err(e) = write.send(WsMessage::Text(ack.to_string().into())).await {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Socket Mode: ack send failed"
-                        );
-                        break;
+                    if let Err(e) = Self::send_socket_mode_frame(
+                        &mut socket,
+                        WsMessage::Text(ack.to_string().into()),
+                        deadline,
+                    )
+                    .await
+                    {
+                        break format!("ack send failed: {e}");
                     }
                 }
 
@@ -4395,14 +4451,17 @@ impl SlackChannel {
                     .get("type")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
+                if envelope_type == "hello" && max_age_at.is_none() {
+                    max_age_at = envelope
+                        .pointer("/debug_info/approximate_connection_time")
+                        .or_else(|| envelope.get("approximate_connection_time"))
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&seconds| seconds > 0)
+                        .and_then(|seconds| seconds.checked_mul(2))
+                        .and_then(|seconds| connected_at.checked_add(Duration::from_secs(seconds)));
+                }
                 if envelope_type == "disconnect" {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                        "Socket Mode: received disconnect event"
-                    );
-                    break;
+                    break "received disconnect event".into();
                 }
 
                 // Handle interactive payloads (block_actions from /config UI or approval buttons).
@@ -4642,15 +4701,17 @@ impl SlackChannel {
                 if tx.send(channel_msg).await.is_err() {
                     return Ok(());
                 }
-            }
+            };
 
+            drop(health_guard);
+            drop(socket);
             let wait = Self::compute_socket_mode_retry_delay(socket_reconnect_attempt);
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                 &format!(
-                    "Socket Mode: reconnecting in {:.3}s (attempt #{})...",
+                    "Socket Mode: {disconnect_reason}; reconnecting in {:.3}s (attempt #{})",
                     wait.as_secs_f64(),
                     socket_reconnect_attempt.saturating_add(1)
                 )
@@ -4716,12 +4777,13 @@ impl SlackChannel {
 
     fn compute_socket_mode_retry_delay(attempt: u32) -> Duration {
         let jitter_ms = Self::jitter_ms(SLACK_SOCKET_MODE_MAX_JITTER_MS);
-        Self::compute_exponential_backoff_delay(
+        let delay = Self::compute_exponential_backoff_delay(
             SLACK_SOCKET_MODE_INITIAL_BACKOFF_SECS,
             attempt,
             SLACK_SOCKET_MODE_MAX_BACKOFF_SECS,
             jitter_ms,
-        )
+        );
+        if cfg!(test) { delay / 1000 } else { delay }
     }
 
     fn next_retry_timestamp(wait: Duration) -> String {
@@ -6207,6 +6269,19 @@ impl Channel for SlackChannel {
         }
     }
 
+    fn listener_health(&self) -> Option<ListenerHealth> {
+        self.configured_app_token()?;
+        Some(match *self.socket_mode_health.lock() {
+            SocketModeHealth::Pending => ListenerHealth::Pending,
+            SocketModeHealth::ReceivingUntil(deadline) if TokioInstant::now() < deadline => {
+                ListenerHealth::Healthy
+            }
+            SocketModeHealth::ReceivingUntil(_) | SocketModeHealth::Unhealthy => {
+                ListenerHealth::Unhealthy
+            }
+        })
+    }
+
     async fn health_check(&self) -> bool {
         let bot_ok = match self
             .http_client()
@@ -6612,7 +6687,7 @@ mod tests {
             "slack_test_alias",
             Arc::new(Vec::new),
         );
-        assert_eq!(ch.configured_app_token().as_deref(), Some("xapp-123"));
+        assert_eq!(ch.configured_app_token(), Some("xapp-123"));
     }
 
     #[test]
@@ -7844,6 +7919,115 @@ mod tests {
         assert!(SlackChannel::evaluate_health(true, false, true));
         assert!(!SlackChannel::evaluate_health(true, true, false));
         assert!(SlackChannel::evaluate_health(true, true, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn socket_mode_listener_health_expires_without_inbound_frames() {
+        let mut channel = SlackChannel::new(
+            unique_test_bot_token(),
+            Some("xapp-fake".into()),
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        );
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Pending));
+
+        *channel.socket_mode_health.lock() =
+            SocketModeHealth::ReceivingUntil(TokioInstant::now() + SLACK_SOCKET_MODE_STALL_TIMEOUT);
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+        tokio::time::advance(SLACK_SOCKET_MODE_STALL_TIMEOUT).await;
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+
+        channel.app_token = None;
+        assert_eq!(channel.listener_health(), None);
+    }
+
+    #[tokio::test]
+    async fn socket_mode_probes_silent_socket_and_delivers_after_reconnect() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ws_server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth.test"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"ok": true, "user_id": "U_BOT"})),
+            )
+            .mount(&api)
+            .await;
+        let ws_url = format!("ws://{}", ws_server.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        Mock::given(method("POST"))
+            .and(path("/apps.connections.open"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true, "url": ws_url
+            })))
+            .expect(2..)
+            .mount(&api)
+            .await;
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            Some("xapp-fake".into()),
+            vec!["D_TEST".into()],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_TEST".into()]),
+        )
+        .with_api_base_url(api.uri());
+        channel.cache_sender_display_name("U_TEST", "Test user");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChannelMessage>(1);
+        let exchange = async {
+            let (stream, _) = ws_server.accept().await.unwrap();
+            let mut silent = tokio_tungstenite::accept_async(stream).await.unwrap();
+            silent
+                .send(WsMessage::text(
+                    r#"{"type":"hello","debug_info":{"approximate_connection_time":3600}}"#,
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(silent.next().await, Some(Ok(WsMessage::Ping(_)))));
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+
+            // Reading the ping queues a pong in tungstenite. Keep the first
+            // socket open without polling it again so that pong stays unsent.
+            let (stream, _) = ws_server.accept().await.unwrap();
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+            drop(silent);
+            let mut reconnected = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let event = json!({
+                "type": "events_api", "envelope_id": "env-reconnected",
+                "payload": {"event": {
+                    "type": "message", "channel": "D_TEST", "user": "U_TEST",
+                    "ts": "123.456", "text": "message after reconnect"
+                }}
+            });
+            reconnected
+                .send(WsMessage::text(event.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(
+                reconnected.next().await.unwrap().unwrap(),
+                WsMessage::text(r#"{"envelope_id":"env-reconnected"}"#)
+            );
+            assert_eq!(rx.recv().await.unwrap().content, "message after reconnect");
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+
+            reconnected
+                .send(WsMessage::text(r#"{"type":"disconnect"}"#))
+                .await
+                .unwrap();
+            assert!(matches!(reconnected.next().await, None | Some(Err(_))));
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = exchange => {},
+                result = channel.listen(tx) => panic!("Slack listener exited: {result:?}"),
+            }
+        })
+        .await
+        .expect("Slack listener did not probe, reconnect, and deliver within the test deadline");
     }
 
     #[test]
