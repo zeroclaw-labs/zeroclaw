@@ -1,6 +1,6 @@
 # Background work lifecycle
 
-ZeroClaw has several ways to continue work after the inbound request that started it. Cron jobs, SOP runs, delegated tasks, and runtime-spawned subagents share some execution machinery, but they do not share one lifecycle or one durable store. Goal mode defines a related target contract that is not yet wired end to end.
+ZeroClaw has several ways to continue work after the inbound request that started it. Cron jobs, SOP runs, delegated tasks, and runtime-spawned subagents share some execution machinery, but they do not share one lifecycle or one durable store. Goal foreground child work is a separate, synchronously owned path: it preserves the current Goal operation rather than creating detached background work.
 
 Use this page when a change adds scheduled or autonomous work, introduces a wait or approval state, changes cancellation or restart behavior, or connects child work to an owning task. The first design question is not "how does it run in the background?" but "which subsystem owns its lifecycle?"
 
@@ -59,9 +59,301 @@ Legacy delegate result files that contain status remain readable when no task ro
 
 ## Goal-mode target contract
 
-[ADR-008](./decisions/ADR-008-goal-mode-control-plane-and-usage-accounting.md) accepts the task control plane as the future authority for goal lifecycle, ownership, route, principal, parent relation, and recovery eligibility. The repository contains goal storage and control-plane APIs, but production goal admission and execution are not yet wired end to end.
+[ADR-008](./decisions/ADR-008-goal-mode-control-plane-and-usage-accounting.md) accepts the task control plane as the authority for goal lifecycle, ownership, route, principal, parent relation, and recovery eligibility. In the current Goal implementation candidate, Matrix and ZeroCode native IPC/WSS parent and verifier work now install the same operation-owned foreground root. The native overall timeout remains optional where no caller deadline exists, while cancellation and drain obligations remain; this wiring does not establish validation or deployment readiness.
 
-A background path may participate in goal mode only after it preserves the owning goal relationship and reports terminal state and model usage back to it. Until then, that path is ordinary background work rather than goal-mode execution.
+Supervised Start/Resume retains exact process-local launch custody from the committed admission through projection, acknowledgement, and worker registration. Cancellation transfers an unlaunched epoch to the same supervisor before releasing admission guards. One tracked initial cleanup attempt, followed only by bounded explicit control or lifecycle retries, reconciles the canonical winner without executing or replaying the request. Storage failure retains the actual cause and cleanup duty, blocks retirement and restart reopening, and returns through the existing error boundary; it does not imply a successful pause. The restart coordinator retains these supervisors until retirement is proved. This custody is not durable recovery intent: process death still uses the existing conservative previous-boot recovery, with no automatic resume.
+
+Before worker registration, a forward configuration revision conflict within
+the same canonical storage, configuration epoch and process generation can
+settle as `Paused/ExternalDependency` rather than a launch failure. This requires
+fresh authorization, enabled scope and valid configuration; it does not cover
+disabled scope, malformed configuration, authority failures or genuine operation
+failures. The canonical winner is preserved if another stop already settled.
+After successful settlement, Matrix and native IPC/WSS deliver a late lifecycle
+response following the initial Started/Resumed acknowledgement. No worker runs
+for the refused execution. Continuing requires a fresh authorized Resume on the
+same durable Goal and session; no automatic retry occurs. Response text supplied
+with a refused Resume is not appended or automatically replayed, so the explicit
+retry must supply any intended response again.
+
+After registration, an unrelated forward publication in the same config epoch
+does not interrupt the admitted worker. After the session-lane wait, it checks a
+fresh canonical configuration, scope eligibility and existing session authority.
+When those checks pass, an optional Resume response is appended once to the same
+session before the first parent turn. Disabled scopes, invalid configuration,
+different or older epochs and authority failures retain their existing failure
+policies; real policy revocation cancels before publication. A response is not
+replayed if acquisition is refused, fenced or fails before that append.
+
+Policy revocation, external interruption, session disposal and daemon retirement
+are distinct transitions. Disabling global Goal mode, removing/disabling an
+owning agent or revoking its bound Matrix channel cancels affected Running and
+Paused Goals in one exact canonical transaction before checkpoint fencing or
+config publication. All commands from the disabled scope reject. Re-enabling
+policy cannot resume those cancelled records; new permission becomes executable
+only after owning runtime replacement. See [Config lifecycle](./config-lifecycle.md#goal-policy-cutover).
+
+An authorized external interruption while the session remains instead fences
+the captured exact execution and requests OperatorPaused. Native SessionCancel
+and SessionAbort retain their separate existing grants and client-ownership
+rules, with post-wait session/incarnation checks. The command lock is released
+before admitted-work or failure-publication waits. Pause-write failures retain
+the actual cause and fence continuation while safe admitted work drains; they
+never justify cancelling the underlying admitted operation to manufacture
+settlement. Ordinary client EOF is neither an external stop nor disposal.
+
+Graceful Reload and Shutdown both close execution admission and fence every
+registered host and held launch before waiting on any one host. Clean eligible
+Running Goals pause as DaemonRestart; paused, cancelled and genuine terminal
+winners preserve their state. Current accounting, foreground child work and
+owed failure output settle before transport/process ownership ends. A real
+quiescence or retirement error remains an error through safe teardown and
+prevents replacement. No branch automatically resumes a Goal. Startup first
+performs conservative recovery, then cancels records ineligible under the new
+generation's actual policy before opening Goal-capable ingress.
+
+Native RPC session disposition uses a separate durable recovery record in the
+task control plane. The record identifies the exact old Goal task and execution
+epoch. It neither changes the Goal status on its own nor authorizes a session
+mutation. For a live-only change, Goal disposal and removal of the recovery
+record commit together before the live session changes. A prepared live-only
+record found during recovery means the change did not commit.
+
+Startup and later session admission can reconcile pending records. Proof that
+the session operation did not commit preserves the Goal. Proof of a commit
+allows cleanup of only the recorded Goal. An independently committing session
+store must prove the operation at its original backend instance. A missing
+target or an unavailable or different store does not prove a commit. Unresolved
+operations block reuse of the affected session ID. Recovery neither replays the
+command nor resumes a Goal; resume still needs explicit authorization.
+
+Goal children invoked by `delegate` or `spawn_subagent` remain in the parent's foreground operation. They share its accountant and ledger and obey the cross-tool depth-one child limit. A Goal-spawned subagent requires an owner-bound task row linked to the Goal and settles that row before returning; synchronous delegation does not create an additional task row. Cancellation or deadline signals the child and awaits settlement and required row cleanup before the parent publishes its terminal outcome; dropping the caller's future is not a substitute for that cleanup. Existing authorization, approval, target, and ordinary spend policies still apply.
+
+Tool-owned model calls and SOP `llm.generate` calls inside a Goal are admitted and accounted against the Goal and the ordinary spending limits, and honor Goal cancellation and deadlines. A Goal refusal or failure stops the Goal and preserves its original error before the lifecycle notice. An SOP stopped this way does not route through `on_failure`. Adapters unable to report Goal usage refuse without sending a request; behavior outside Goals is unchanged.
+
+The candidate's parent and verifier calls use the ordinary daily/monthly cost tracker as well as the Goal budget. The Goal accountant remains the only writer for their usage. An ordinary pre-call spend refusal can pause the Goal only after accounting and the actual tool phase are clean. Wait for the ordinary limit to reset or raise it, then explicitly resume; resumption checks the same ordinary gate again. Missing or invalid accounting, unresolved tool work, and genuine operation failures do not become resumable merely because a budget error is also present.
+
+A failed Goal subagent terminal-row write also prevents a new resumable budget pause, even when its model call was refused before admission and the parent tool result is paired. The original refusal and cleanup failure remain visible. A rolled-back write may leave the child row marked Running after its body has stopped; this path has no same-process cleanup retry queue. The existing generic reaper can mark a prior-owner row Lost only after its normal process-absence or process-reuse check, without replaying the child or claiming successful cleanup.
+
+When a Goal-owned live SOP driver stops on an owned refusal, accounting, child, or tool-phase error, it stops advancing the current and queued actions. The existing SOP settlement owner terminates the begun run and cancels unstarted queued work without executing retry, Goto, or compensation steps. Failed terminal writes remain owned by the existing maintenance queue and prevent a clean budget pause; maintenance settlement does not replay the SOP steps. Ordinary SOP retry and failure policy is unchanged.
+
+Detached/background delegate tasks do not become Goal children merely because a Goal initiated them. A background path may participate in Goal mode only after it preserves the owning Goal relationship and reports terminal state and model usage back to it; otherwise it remains ordinary background work.
+
+The following describes the RFC V1 candidate boundary; it does not change the
+implementation-status statement above. That statement remains until the
+production integration and cross-surface validation gates pass.
+
+### Ownership and accounting
+
+`zeroclaw-goal` owns Goal-specific control, execution, verifier, recovery, and
+operation-accounting policy. Canonical task records remain in
+`zeroclaw-api`; the runtime's existing SQLite task store persists Goal task
+state and its session binding. The runtime adapts the existing session and
+provider-pricing owners, while ordinary provider routing, fallback, tool
+dispatch, agent-loop execution, and canonical session history remain with
+their existing owners. Goal mode adds no parallel task store, session store,
+provider router, or usage ledger.
+
+Every Goal-owned model operation must settle actual-attempt usage through the
+canonical ledger before another Goal-owned model call is admitted. Known usage
+is retained before completeness is classified. Genuinely missing, invalid, or
+outcome-unknown accounting is terminal under V1; an unlimited budget does not
+make uncertain usage safe to retry.
+
+Goal parent and verifier calls also pass the ordinary `[cost]` daily and
+monthly pre-call check against the same canonical ledger, before sending a
+request. Foreground children retain their ordinary checks. These limits apply
+alongside the Goal budget; `--unlimited` removes only the Goal budget. A refused
+call sends no request and records no usage. With accounting complete, the Goal
+pauses as `budget_exhausted` rather than failing, and an explicit resume repeats
+the same check. The Goal accountant remains the only ledger writer.
+
+### Turn, session, and recovery boundaries
+
+When a parent turn is active, ordinary start, resume, pause, and budget changes
+are acknowledged promptly and applied at its next shared checkpoint. That
+checkpoint follows ordinary event delivery and session persistence, tool
+result pairing, and usage settlement. Status and other read-only commands do
+not interrupt the turn. Cancel, `pause now`, and `/stop` fence Goal execution
+immediately; they do not roll back an already-admitted external side effect.
+
+An immediate pause during a Goal turn leaves the Goal paused and resumable
+when that turn's usage and tool results have settled. The interrupted
+operation's error may be shown once. Work the interrupted turn performed
+after its last delivered reply is not carried into the resumed turn. A pause
+with unsettled usage or unpaired tool results still fails the Goal.
+
+Resume continues the same durable session and history. An optional, including
+multiline, response is appended once as a user message before the next Goal
+turn; plain resume adds no synthetic answer. Reload and graceful shutdown fence
+a running Goal and allow its admitted work to settle. The `daemon_restarted`
+pause remains resumable only if accounting and tool results settle cleanly;
+otherwise the Goal fails. If the daemon is killed before settlement, restart
+recovery applies the same completeness requirement. Restart never automatically
+launches the Goal again.
+
+### Parent-turn prompt assembly
+
+Both Goal hosts use `zeroclaw-goal`'s `GoalParentTurnInput` to compose a
+transient working transcript. Its single leading system row retains the
+ordinary base policy and states the controller-owned turn kind: start, resume,
+or continue. All Goal-authored authority statements precede the opening
+delimiter. At composition, the row ends with a delimited, verbatim copy of the
+user-declared objective, treated as untrusted data rather than permission or
+control input.
+Runtime notes merged after the row's final Goal delimiter retain their
+ordinary authority; the objective between the first and final delimiters
+remains untrusted. This framing is not a prompt-injection guarantee.
+The system row is recomposed for every parent turn, including after vision
+provider selection in the isolated Agent path and after an in-turn
+`model_switch`. A permitted switch continues the same parent turn; its
+tool-result pairing and usage settlement still finish before the next
+checkpoint. The switch does not create a new parent-turn iteration budget.
+
+Matrix Goal parent turns include the ordinary channel turn context in their
+system message by default. Setting `include_channel_turn_context = false`
+in `[goal]` omits it, narrowing ordinary prompt reuse. The setting is resolved
+once per parent turn: a reload applies from the next parent turn, not during
+an in-turn model switch. It never affects ZeroCode or verifier turns.
+Including changing context may reduce provider prompt-cache reuse; the effect
+depends on the provider and has not been measured.
+
+Each start or resume epoch also composes one user-role message containing the
+verbatim objective. The two projections serve different purposes: the user
+message admits an otherwise empty session through ordinary turn validation;
+the leading system row retains the objective through ordinary history trimming
+and provider context truncation, including fallback attempts that reuse the
+truncated request. Both derive from the same durable Goal task, not from a
+second objective store. Neither engine-composed projection enters canonical
+session history.
+
+Assembly preserves the canonical prefix's bytes and relative order, including
+the agent's previous question and the optional resume answer. It removes only
+a leading orphan tool-message span. The epoch objective follows an existing
+leading user row, including a history-trim breadcrumb; otherwise it precedes
+the body. A genuine user message may equal the objective without being moved,
+rejected, or deduplicated.
+
+Continuation refreshes the leading system row and preserves the body when its
+first row is already user-role. Otherwise it inserts a user-role objective at
+that position. It does not search message content to recognize engine-owned
+rows or restore an objective user message removed by ordinary trimming. A
+surviving genuine user row or breadcrumb satisfies the same structural rule.
+This follows the ordinary owners' provenance discipline: breadcrumb ownership
+comes from its recorded flag, and volatile memory preambles are handled by
+position, not by matching user text. The Goal assembler does not change the
+breadcrumb flag.
+
+A valid verifier continuation adds the previous candidate followed by an
+untrusted user-role feedback message to the working transcript. Feedback is
+not a system instruction or an authoritative user reply and is never persisted
+as canonical user history. Each later epoch re-derives its Goal projections
+from the task and obtains its prefix from the bound session owner.
+
+#### Context-retention limits
+
+- Static delimiters describe message structure, not prompt-injection immunity.
+  Objective and feedback bytes can contain the same delimiters or text that
+  resembles runtime instructions. Framing does not escape or normalize those
+  bytes, confer permissions, or replace ordinary authorization and tool policy.
+- On Matrix and ZeroCode, each Goal parent turn uses ordinary read-only memory
+  recall keyed by the raw admitting Goal command. As in an ordinary turn,
+  recalled context is placed at the start of the user-role working message
+  that is last when the model-and-tool loop begins. Later provider requests
+  from that loop keep it on that message while it remains in the working
+  transcript, even after tool results add newer user-role messages, and no
+  provider request carries more than one recalled block. It is removed at its
+  recorded position before the transcript carries forward. It does not become
+  canonical session history or a new memory entry.
+- Goal parent turns retain their surface's ordinary loop policy: Matrix uses
+  its configured pacing and loop detection; ZeroCode has no loop detector.
+  A repetition abort that ends an ordinary Matrix turn also ends a Matrix Goal
+  parent turn. The ordinary error appears once, followed by the V1
+  unpaired-tool-results failure when the interrupted calls have no recorded
+  results. The loop-detection note retains its ordinary effect after the final
+  Goal delimiter within that parent turn; it is not carried into the next turn.
+- A Matrix Goal parent turn uses the ordinary channel message timeout
+  (`channels.message_timeout_secs`, scaled as for ordinary turns) for each
+  parent-turn attempt. A model switch starts a fresh attempt timer. On expiry,
+  the ordinary timeout message appears once, followed by the existing
+  `parent_operation_failed` failure, or `goal_tool_pairing_incomplete` when
+  an executing tool was interrupted. ZeroCode Goal parent turns have no wall
+  clock limit, like ordinary ZeroCode turns.
+- Goal parent turns use their surface's ordinary tool exclusions and configured
+  execution-tree iteration limit. Each parent turn receives a fresh budget;
+  the verifier has no execution-tree budget. Matrix derives ingress
+  classification from the authenticated admitting channel message, and ZeroCode
+  retains its ordinary direct-agent classification. These inputs grant no new
+  permissions or approval exemptions.
+- Goal parent turns show the ordinary model-fallback notice and follow
+  permitted `model_switch` requests through the ordinary provider resolver.
+  Fallback notices remain presentation-only, outside the candidate, verifier
+  input, and canonical history. Matrix uses its ordinary thinking level, peer
+  list, and per-sender action limits. ZeroCode retains ordinary cross-agent SOP
+  step execution.
+- Matrix Goal parent turns honor ordinary `send_via` routing instructions.
+  A modality instruction applies to the Goal reply; a redirect delivers that
+  reply to the routed peer while Goal lifecycle notices stay in the Goal room.
+  Immediate sends keep their ordinary behavior.
+- Goal parent turns use ordinary tool receipts when configured. Signed receipts
+  accompany tool results on the provider path. ZeroCode's optional receipt block
+  appears once after successful response text on both native transports, but
+  remains presentation-only: it is not part of the candidate, verifier input,
+  or canonical history. Failed turns and disabled or hidden receipt display do
+  not emit that block.
+- Within one continuation chain, ordinary context recovery can remove the
+  earlier candidate while retaining the newer verifier-feedback boundary.
+  Preserving both at assembly does not promise that both reach every request
+  under overflow. The ordinary session path still persists the candidate.
+- Role-and-position assembly deliberately does not distinguish a genuine user
+  row from an engine objective by its bytes. A surviving user row can occupy
+  the leading body slot; the leading system row still carries the objective.
+  A consumer requiring finer provenance would need an explicit owner contract,
+  not content matching.
+
+### Verification, events, and presentation
+
+The verifier is the sole normal authority for Goal completion, continuation,
+or an input-related pause. Its strict structured result is `Complete`,
+`Continue`, or `Blocked`: completion checks the declared Goal's success
+criteria (not broader work), continuation requires concrete unmet work within
+that Goal, and a blocker requires user input, human escalation, or an external
+dependency. A valid `Blocked` result pauses execution; ordinary progress prose
+does not. Invalid or inconsistent verifier output follows V1's terminal
+protocol-failure path and is never rewritten into a successful decision.
+Provider and verifier-operation failures and genuinely incomplete accounting
+are also terminal under V1, not user-input pauses. Explicit operator pauses
+and daemon-restart recovery remain resumable; restart never auto-launches work.
+
+The agent's full response and ordinary visible events, including thinking,
+tool calls/results, drafts, text, and core errors, remain on their normal
+representation path.
+A failed Goal shows the original core error through the surface's ordinary
+error display before its Goal failure notice, which separately explains the
+lifecycle transition.
+Goal lifecycle notices supplement that output: start/resume precedes execution,
+and a blocker pause follows the agent's complete request. The pause rationale
+describes why execution stopped rather than replacing or paraphrasing the
+request. Matrix and ZeroCode share Goal decisions and transitions while using
+their native streaming, rendering, localization, and egress protections; the
+surfaces must not classify blockers or completion independently.
+Fluent catalogs and native rendering may differ, but status and transition
+semantics do not. Known accounting totals remain visible before a qualification
+that usage may be incomplete, and the status icon reflects the reported status.
+
+Verifier diagnostics correlate the task and execution epoch, candidate
+fingerprint, actual verifier provider/model when available, validation result,
+validated decision, bounded reason, and controller action. Verifier reasons
+are model output: the runtime applies the same credential leak scrub used for
+other log text before truncating them. An engine without that guard logs a
+withheld marker instead; engine-authored reasons are fixed text. These
+diagnostics distinguish a model verdict from the transition actually committed
+without logging unrestricted prompts, candidate text, blocker payloads, raw
+invalid verifier output, or hidden reasoning. These logs
+support diagnosis; they do not make verifier judgments deterministic. Repeated
+agent text remains visible and is not suppressed or treated as an automatic
+stagnation pause. A validated completion ends the loop; `Continue` is reserved
+for concrete unmet work within the declared Goal.
 
 ## Change checklist
 
@@ -82,4 +374,14 @@ For background-work changes, answer these before reviewer sign-off:
 - Delegation and subagent behavior: [Delegation & SubAgents](../agents/delegation.md), `crates/zeroclaw-runtime/src/tools/delegate.rs`, `crates/zeroclaw-runtime/src/tools/spawn_subagent.rs`, `crates/zeroclaw-runtime/src/subagent/mod.rs`
 - Durable task control plane and recovery: `crates/zeroclaw-runtime/src/control_plane/`
 - Goal-mode decision: [ADR-008](./decisions/ADR-008-goal-mode-control-plane-and-usage-accounting.md)
+- Goal policy, verifier, and execution supervision: `crates/zeroclaw-goal/src/control/`
+- Goal parent-turn assembly: `crates/zeroclaw-goal/src/control/parent_input.rs`
+- Goal task contracts: `crates/zeroclaw-goal/src/task.rs`,
+  `crates/zeroclaw-api/src/task.rs`
+- Goal SQLite, ZeroCode session, pricing and diagnostic-guard adapters:
+  `crates/zeroclaw-runtime/src/control_plane/task_store_sqlite/goal.rs`,
+  `crates/zeroclaw-runtime/src/rpc/goal.rs`,
+  `crates/zeroclaw-runtime/src/goal_accounting.rs`
+- Matrix Goal adapter: `crates/zeroclaw-channels/src/orchestrator/goal_execution.rs`
+- Goal command grammar: `crates/zeroclaw-commands/src/goal.rs`
 - SOP operator guide: [How SOPs run](../sop/how-it-works.md)
