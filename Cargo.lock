@@ -14901,6 +14901,7 @@ dependencies = [
  "zeroclaw-memory",
  "zeroclaw-providers",
  "zeroclaw-spawn",
+ "zeroize",
 ]
 
 [[package]]
