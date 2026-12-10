@@ -2461,6 +2461,7 @@ mod tests {
             "test-model",
             0,
             "turn-test",
+            false,
         )
         .expect("collect_tool_results must succeed");
 

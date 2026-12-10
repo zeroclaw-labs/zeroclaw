@@ -103,7 +103,7 @@ never justify cancelling the underlying admitted operation to manufacture
 settlement. Ordinary client EOF is neither an external stop nor disposal.
 
 A locally oversized provider request, a repeated tool call still awaiting
-approval, a repeated tool-output safeguard, or the Matrix parent-turn time
+approval, a tool repetition safeguard, or the Matrix parent-turn time
 limit can stop a parent turn without terminating its Goal. The Goal hosts
 checkpoint completed paired tool
 rounds in the original session before committing the pause. The Goal keeps its
@@ -316,12 +316,13 @@ still follow the normal failure paths.
   recorded position before the transcript carries forward. It does not become
   canonical session history or a new memory entry.
 - Goal parent turns retain their surface's ordinary loop policy: Matrix uses
-  its configured pacing and loop detection; ZeroCode has no loop detector.
-  A repetition abort that ends an ordinary Matrix turn also ends a Matrix Goal
-  parent turn. The ordinary error appears once, followed by the V1
-  unpaired-tool-results failure when the interrupted calls have no recorded
-  results. The loop-detection note retains its ordinary effect after the final
-  Goal delimiter within that parent turn; it is not carried into the next turn.
+  its configured pacing and loop detection; ZeroCode does not enable a
+  detector for its parent turn. A pattern-based circuit breaker in a Goal
+  parent or its foreground delegate stops the turn without another model
+  call. Completed results are paired before settlement. If the parent
+  checkpoint and usage settle cleanly, Matrix and ZeroCode show a resumable
+  pause and retain the diagnostic. Unpaired results or uncertain usage still
+  fail closed. The working loop-detection note is not carried to the next turn.
 - A Matrix Goal parent turn uses the ordinary scaled channel message timeout
   (`channels.message_timeout_secs`). Model switches keep the same deadline.
   On expiry, no new work is admitted and any running ordinary tool is

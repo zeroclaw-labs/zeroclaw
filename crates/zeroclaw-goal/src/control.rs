@@ -543,8 +543,8 @@ pub enum GoalLocalStopKind {
     ContextWindow,
     /// A repeated tool request still lacked approval before dispatch.
     PendingToolApproval,
-    /// The existing identical-output safeguard stopped a completed tool round.
-    IdenticalToolOutput,
+    /// A tool repetition safeguard stopped a completed tool round.
+    ToolRepetition,
     /// The host's parent deadline closed admission; dispatched requests drained
     /// and any interrupted ordinary tool was paired with its interruption result.
     TurnTimeout,
@@ -556,7 +556,8 @@ impl GoalLocalStopKind {
         match self {
             Self::ContextWindow => GoalPauseReason::ContextWindow,
             Self::PendingToolApproval => GoalPauseReason::PendingToolApproval,
-            Self::IdenticalToolOutput => GoalPauseReason::IdenticalToolOutput,
+            // Keep the existing persisted and wire name for tool repetition.
+            Self::ToolRepetition => GoalPauseReason::IdenticalToolOutput,
             Self::TurnTimeout => GoalPauseReason::TurnTimeout,
         }
     }

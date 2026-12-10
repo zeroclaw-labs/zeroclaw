@@ -31126,7 +31126,7 @@ mod tests {
     /// pause notice without putting ordinary chat into an error state.
     #[tokio::test]
     async fn local_stop_renders_native_goal_diagnostic_before_pause() {
-        let (mut chat, _writer_rx, _outbound) =
+        let (mut chat, mut writer_rx, _outbound) =
             goal_reconnect_chat(GoalReconnectPath::AttachEntry, false).await;
         let mut expected = active_state(&mut chat).entries().to_vec();
         for (reason, key) in [
@@ -31135,7 +31135,15 @@ mod tests {
             ("identical_tool_output", "zc-goal-paused-tool-repetition"),
             ("turn_timeout", "zc-goal-paused-turn-timeout"),
         ] {
-            let error = "turn failed: fixture local stop";
+            let error = if reason == "identical_tool_output" {
+                // Keep this fixture bounded like the runtime's guarded loop
+                // diagnostic while preserving the pattern-breaker wording
+                // that must cross the local notification transport.
+                "Agent loop aborted by loop detector: synthetic pattern breaker diagnostic"
+            } else {
+                "turn failed: fixture local stop"
+            };
+            assert!(error.len() <= 256, "synthetic diagnostic must stay bounded");
             chat.rpc.push_notification_for_test(
                 "session/update",
                 serde_json::json!({
@@ -31155,6 +31163,23 @@ mod tests {
             let state = active_state(&mut chat);
             assert_eq!(state.entries(), expected.as_slice());
             assert!(state.last_error.is_none());
+            if reason == "identical_tool_output" {
+                assert_eq!(
+                    state
+                        .entries()
+                        .iter()
+                        .filter(|entry| {
+                            matches!(entry, ChatEntry::SystemMessage(text) if text.as_ref() == error)
+                        })
+                        .count(),
+                    1,
+                    "the loop-break diagnostic must be rendered exactly once"
+                );
+                assert!(
+                    writer_rx.try_recv().is_err(),
+                    "a Goal loop pause must not settle through ordinary session/prompt"
+                );
+            }
         }
     }
 

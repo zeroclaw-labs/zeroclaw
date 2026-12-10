@@ -2078,6 +2078,27 @@ fn is_direct_goal_child_cancellation(error: &anyhow::Error) -> bool {
             || error.root_cause().is::<ToolExecutionCancelled>())
 }
 
+/// A foreground child stopped on the local detector after pairing its
+/// completed tool round. Only the root can checkpoint and pause the Goal.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct PairedGoalChildLoopStop(#[source] zeroclaw_api::turn_stop::TurnStop);
+
+fn direct_goal_child_loop_stop(
+    error: &anyhow::Error,
+) -> Option<&zeroclaw_api::turn_stop::TurnStop> {
+    // A child cleanup failure, timeout, or other outer context is not proof
+    // that the child stopped cleanly, even if it carries the same inner cause.
+    if !error.is::<zeroclaw_api::tool::GoalChildOperationError>() {
+        return None;
+    }
+    error
+        .chain()
+        .nth(1)?
+        .downcast_ref::<PairedGoalChildLoopStop>()
+        .map(|stop| &stop.0)
+}
+
 fn run_tool_call_loop_impl<'a>(
     p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
@@ -2359,6 +2380,26 @@ mod goal_settlement_phase_tests {
     }
 
     #[test]
+    fn goal_child_loop_pause_requires_direct_paired_stop() {
+        use zeroclaw_api::tool::GoalChildOperationError;
+
+        let stop = || TurnStop::close_out(TurnStopCode::LoopDetector, "fixture loop");
+        let paired = || anyhow::Error::new(PairedGoalChildLoopStop(stop()));
+        let direct = paired().context(GoalChildOperationError);
+        assert_eq!(direct_goal_child_loop_stop(&direct), Some(&stop()));
+        for error in [
+            paired(),
+            anyhow::Error::new(stop()).context(GoalChildOperationError),
+            paired()
+                .context("child cleanup failed")
+                .context(GoalChildOperationError),
+            direct.context("parent settlement failed"),
+        ] {
+            assert!(direct_goal_child_loop_stop(&error).is_none(), "{error:#}");
+        }
+    }
+
+    #[test]
     fn real_collection_error_before_append_keeps_child_refusal_ineligible() {
         use zeroclaw_goal::accounting::GoalOrdinarySpendRefusal;
         let calls: Vec<_> = (0..6).map(|_| call(None)).collect();
@@ -2384,6 +2425,7 @@ mod goal_settlement_phase_tests {
             "test-model",
             0,
             "goal-collection",
+            false,
         );
         let collection = match collection {
             Err(error) => error,
@@ -4869,6 +4911,12 @@ async fn run_tool_call_loop_body<'a>(
                 error,
             ));
         }
+        let admitted_goal_batch = pending_goal_tool_batch.is_some();
+        let defer_loop_break = admitted_goal_batch
+            && goal_phase.is_some()
+            && !cancelled_mid_batch
+            && child_terminal_error.is_none()
+            && !crate::sop::executor::step_capture_active();
         let collection = collect_tool_results(
             ordered_results,
             &tool_calls,
@@ -4880,11 +4928,13 @@ async fn run_tool_call_loop_body<'a>(
             active_model,
             iteration,
             turn_id,
+            defer_loop_break,
         );
         let CollectedResults {
             individual_results,
             tool_results,
             detection_relevant_output,
+            loop_stop,
         } = match collection {
             Ok(results) => results,
             Err(error) => {
@@ -4931,6 +4981,7 @@ async fn run_tool_call_loop_body<'a>(
         let mut local_repetition_stop = None;
         if !cancelled_mid_batch
             && child_terminal_error.is_none()
+            && loop_stop.is_none()
             && repetition_guard.is_none()
             && let Err(error) = check_identical_output_abort(
                 &detection_relevant_output,
@@ -4975,6 +5026,23 @@ async fn run_tool_call_loop_body<'a>(
                 &turn_state.history[paired_rows_start..],
             );
         }
+        if let Some(stop) = loop_stop {
+            let pending = std::collections::VecDeque::from(
+                crate::sop::executor::drain_live_actions(&live_sop_queue),
+            );
+            if !pending.is_empty() {
+                return Err(stop_goal_live_sop_actions(None, &pending, stop.into()));
+            }
+            if root_goal_turn() {
+                return Err(zeroclaw_goal::control::GoalLocalStop::new(
+                    zeroclaw_goal::control::GoalLocalStopKind::ToolRepetition,
+                    stop.into(),
+                )
+                .into());
+            }
+            return Err(PairedGoalChildLoopStop(stop).into());
+        }
+
         if let Some(error) = local_repetition_stop {
             let pending = std::collections::VecDeque::from(
                 crate::sop::executor::drain_live_actions(&live_sop_queue),
@@ -4983,7 +5051,7 @@ async fn run_tool_call_loop_body<'a>(
                 return Err(stop_goal_live_sop_actions(None, &pending, error));
             }
             return Err(zeroclaw_goal::control::GoalLocalStop::new(
-                zeroclaw_goal::control::GoalLocalStopKind::IdenticalToolOutput,
+                zeroclaw_goal::control::GoalLocalStopKind::ToolRepetition,
                 error,
             )
             .into());
@@ -5011,6 +5079,23 @@ async fn run_tool_call_loop_body<'a>(
                 && is_direct_goal_child_cancellation(&error)
             {
                 return Err(ToolLoopCancelled.into());
+            }
+            if root_goal_turn()
+                && admitted_goal_batch
+                && goal_phase.is_some_and(GoalToolPhase::clean)
+                && !crate::sop::executor::step_capture_active()
+                && !root_deadline_elapsed
+                && !cancellation_token
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+                && pending.is_empty()
+                && let Some(stop) = direct_goal_child_loop_stop(&error)
+            {
+                return Err(zeroclaw_goal::control::GoalLocalStop::new(
+                    zeroclaw_goal::control::GoalLocalStopKind::ToolRepetition,
+                    stop.clone().into(),
+                )
+                .into());
             }
             return Err(stop_goal_live_sop_actions(None, &pending, error));
         }

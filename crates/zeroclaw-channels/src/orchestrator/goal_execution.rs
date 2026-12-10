@@ -2382,7 +2382,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 zeroclaw_goal::control::GoalLocalStopKind::PendingToolApproval => {
                     "goal-mode-paused-tool-approval"
                 }
-                zeroclaw_goal::control::GoalLocalStopKind::IdenticalToolOutput => {
+                zeroclaw_goal::control::GoalLocalStopKind::ToolRepetition => {
                     "goal-mode-paused-tool-repetition"
                 }
                 zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout => {
@@ -13180,6 +13180,16 @@ mod tests {
         matrix_goal_llm_task_failure_delivery(false, false, false, false, true, false, false).await;
     }
 
+    #[test]
+    fn matrix_goal_delegate_pattern_breaker_pauses_after_pairing() {
+        super::super::tests::run_channel_dispatch_test(|| async {
+            matrix_goal_llm_task_failure_delivery_inner(
+                false, true, false, false, true, false, false, false,
+            )
+            .await;
+        });
+    }
+
     #[tokio::test]
     async fn matrix_ordinary_llm_task_error_uses_normal_delivery() {
         matrix_goal_llm_task_failure_delivery(true, false, false, false, false, false, true).await;
@@ -13256,6 +13266,7 @@ mod tests {
         let verifier_server = wiremock::MockServer::start().await;
         let pending_at_request = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let control_db = tmp.path().join("control/control_plane.db");
+        let delegate_identical = delegate && tool_success;
         let response = if provider_error {
             wiremock::ResponseTemplate::new(503).set_body_string(
                 "matrix safe provider failure password=matrix_inner_neutral_canary matrix safe provider tail",
@@ -13273,6 +13284,8 @@ mod tests {
         if !sop && !delegate_timeout && !cancel_inflight {
             let pending = Arc::clone(&pending_at_request);
             let database = control_db.clone();
+            let child_call = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let child_call_for_response = Arc::clone(&child_call);
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .respond_with(move |_: &wiremock::Request| {
                     if tool_success {
@@ -13290,9 +13303,23 @@ mod tests {
                             .unwrap();
                         pending.store(count, std::sync::atomic::Ordering::SeqCst);
                     }
-                    response.clone()
+                    if delegate_identical {
+                        let id = child_call_for_response
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1;
+                        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "choices": [{"message": {"role": "assistant", "tool_calls": [{
+                                "id": format!("child-tool-{id}"),
+                                "type": "function",
+                                "function": {"name": "memory_store", "arguments": "{\"key\":\"matrix-identical\",\"content\":\"benign\"}"}
+                            }]}}],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 3}
+                        }))
+                    } else {
+                        response.clone()
+                    }
                 })
-                .expect(1)
+                .expect(if delegate_identical { 5 } else { 1 })
                 .mount(&server)
                 .await;
         }
@@ -13368,7 +13395,7 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
             delegate,
             sop,
-            success: sop_success || tool_success || ordinary,
+            success: sop_success || (tool_success && !delegate_identical) || ordinary,
             goal_token: cancel_inflight.then(|| Arc::clone(&goal_token)),
         });
         let observer = Arc::new(MatrixSpendCleanupObserver::default());
@@ -13377,7 +13404,7 @@ mod tests {
             zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
         );
         let mut context = super::super::test_channel_ctx_with_backend_channel_and_provider(
-            backend,
+            backend.clone(),
             channel.clone(),
             provider.clone(),
             0,
@@ -13404,7 +13431,7 @@ mod tests {
                 .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "choices": [{"message": {"role": "assistant", "content": "{\"decision\":\"complete\",\"reason\":\"done\",\"blockers\":[]}"}}],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 2}
-                }))).expect(1).mount(&verifier_server).await;
+                }))).expect(if delegate_identical { 0 } else { 1 }).mount(&verifier_server).await;
             config.goal.verifier.model_provider = "openai.matrix-verifier".into();
             config.goal.verifier.model = Some("matrix-verifier".into());
             let verifier = config
@@ -13423,7 +13450,12 @@ mod tests {
                 .insert("matrix-verifier.output".into(), 1.0);
         }
         let risk = zeroclaw_config::schema::RiskProfileConfig {
-            auto_approve: vec!["llm_task".into(), "delegate".into(), "sop_execute".into()],
+            auto_approve: vec![
+                "llm_task".into(),
+                "delegate".into(),
+                "sop_execute".into(),
+                "memory_store".into(),
+            ],
             delegation_policy: DelegationPolicy {
                 mode: DelegationMode::Allow,
             },
@@ -13436,7 +13468,11 @@ mod tests {
         agent.model_provider = "openai.matrix-llm-task".into();
         agent.risk_profile = "matrix-llm-task".into();
         let mut target = agent.clone();
-        target.runtime_profile = "matrix-non-agentic".into();
+        target.runtime_profile = if delegate_identical {
+            "matrix-agentic".into()
+        } else {
+            "matrix-non-agentic".into()
+        };
         config.agents.insert("target".into(), target);
         config.runtime_profiles.insert(
             "matrix-non-agentic".into(),
@@ -13446,6 +13482,16 @@ mod tests {
                 ..Default::default()
             },
         );
+        if delegate_identical {
+            config.runtime_profiles.insert(
+                "matrix-agentic".into(),
+                zeroclaw_config::schema::RuntimeProfileConfig {
+                    agentic: true,
+                    max_execution_tree_iterations: Some(8),
+                    ..Default::default()
+                },
+            );
+        }
         let tracker = Arc::new(CostTracker::new(config.cost.clone(), tmp.path()).unwrap());
         let pricing = Arc::new(build_type_level_model_provider_pricing(&config));
         let security = Arc::new(
@@ -13696,7 +13742,7 @@ mod tests {
         let accounting = Arc::new(
             RuntimeGoalOperationAccountingFactory::new(
                 store.clone(),
-                tracker,
+                tracker.clone(),
                 "test",
                 Arc::new(ModelProviderGoalUsagePricer::new(pricing)),
             )
@@ -13763,6 +13809,102 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), supervisor.drain(&scope))
                 .await
                 .unwrap();
+        if delegate_identical {
+            assert_eq!(
+                outcome.unwrap(),
+                zeroclaw_goal::GoalExecutionOutcome::PausedForLocalStop
+            );
+            assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(server.received_requests().await.unwrap().len(), 5);
+            assert!(
+                verifier_server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let task = store.current_goal_for_session(key).await.unwrap().unwrap();
+            assert_eq!(task.status, TaskStatus::Paused);
+            let goal = store.get_goal_task(&task.id).await.unwrap().unwrap();
+            assert_eq!(
+                goal.pause_reason,
+                Some(zeroclaw_goal::GoalPauseReason::IdenticalToolOutput)
+            );
+            assert!(goal.pending_call_id.is_none());
+            assert!(goal.pending_tool_batch_id.is_none());
+            assert_eq!(
+                goal.accounting_state,
+                zeroclaw_goal::GoalAccountingState::Complete
+            );
+            let summary = tracker.get_summary_for_task(&task.id).unwrap();
+            assert_eq!(
+                summary.request_count, 6,
+                "parent and child usage must settle once each"
+            );
+            assert_eq!(summary.total_tokens, 67);
+            let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
+            let paired_rows = rows
+                .windows(2)
+                .filter(|pair| {
+                    if pair[0].role != "assistant" || pair[1].role != "tool" {
+                        return false;
+                    }
+                    let Ok(call) = serde_json::from_str::<serde_json::Value>(&pair[0].content)
+                    else {
+                        return false;
+                    };
+                    let Ok(result) = serde_json::from_str::<serde_json::Value>(&pair[1].content)
+                    else {
+                        return false;
+                    };
+                    call["tool_calls"][0]["name"] == "delegate"
+                        && call["tool_calls"][0]["id"] == "matrix-llm-task"
+                        && result["tool_call_id"] == "matrix-llm-task"
+                        && result["content"]
+                            == "Error executing delegate: Goal foreground child operation failed"
+                })
+                .count();
+            assert_eq!(paired_rows, 1, "durable parent call and result must match");
+            let results = observer.results.lock().unwrap();
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|(tool, id, success, result)| tool == "delegate"
+                        && id.as_deref() == Some("matrix-llm-task")
+                        && !*success
+                        && result
+                            .as_deref()
+                            .is_some_and(|result| {
+                                result == "Error executing delegate: Goal foreground child operation failed"
+                            }))
+                    .count(),
+                1,
+                "the parent delegate result must be paired"
+            );
+            drop(results);
+            let messages = channel.messages.lock().await;
+            let diagnostic = messages
+                .iter()
+                .position(|text| text.contains("Circuit breaker"))
+                .expect("raw circuit-breaker diagnostic must be delivered");
+            let notice = messages
+                .iter()
+                .position(|text| {
+                    text == &zeroclaw_runtime::i18n::get_required_cli_string(
+                        "goal-mode-paused-tool-repetition",
+                    )
+                })
+                .expect("native repetition notice must be delivered");
+            assert!(diagnostic < notice);
+            for key in [
+                "goal-mode-failure-agent-operation",
+                "goal-mode-failure-tool-results-unpaired",
+            ] {
+                let failure = zeroclaw_runtime::i18n::get_required_cli_string(key);
+                assert!(!messages.contains(&failure), "{failure}");
+            }
+            return Vec::new();
+        }
         if sop_success || tool_success {
             assert!(matches!(
                 outcome.unwrap(),
@@ -16560,7 +16702,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn matrix_goal_policy_loop_break_commits_pairing_failure_after_core_error() {
+    async fn matrix_goal_policy_loop_break_pauses_after_paired_checkpoint() {
         use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
         use zeroclaw_goal::GoalAccountingState;
         use zeroclaw_runtime::control_plane::{ControlPlaneHandle, TaskStatus};
@@ -16578,9 +16720,13 @@ mod tests {
             calls_per_round: 1,
         });
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let context =
-            matrix_policy_context(backend, channel.clone(), provider.clone(), calls.clone());
-        let key = "matrix_goal_policy_terminal_fixture";
+        let context = matrix_policy_context(
+            backend.clone(),
+            channel.clone(),
+            provider.clone(),
+            calls.clone(),
+        );
+        let key = "matrix_goal_policy_pause_fixture";
         super::super::foreground::install_goal_test_control_plane(
             &context.persist_locks,
             key,
@@ -16615,7 +16761,19 @@ mod tests {
             },
         )
         .unwrap();
-        let config = fixture_goal_config(&context);
+        let verifier = wiremock::MockServer::start().await;
+        let mut config = fixture_goal_config(&context);
+        config.goal.verifier.model_provider = "openai.fixture-loop-verifier".into();
+        config.goal.verifier.model = Some("fixture-loop-verifier".into());
+        let verifier_profile = config
+            .providers
+            .models
+            .ensure("openai", "fixture-loop-verifier")
+            .unwrap();
+        verifier_profile.uri = Some(verifier.uri());
+        verifier_profile.api_key = Some("synthetic-key".into());
+        verifier_profile.model = Some("fixture-loop-verifier".into());
+        verifier_profile.wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
         let live = zeroclaw_config::live::LiveConfig::new(config.clone());
         let settings =
             GoalHostSettings::from_config(&config, 1, control_plane.boot_id.clone()).unwrap();
@@ -16665,31 +16823,53 @@ mod tests {
             .launch_after_response(&settings_source, &mut submission)
             .await
             .unwrap();
-        let error =
+        let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(5), supervisor.drain(&scope))
                 .await
                 .unwrap()
-                .unwrap_err();
-        assert!(format!("{error:#}").contains("Circuit breaker"));
-        assert!(
-            format!("{error:#}").contains("Goal parent turn returned with an unpaired tool batch")
+                .unwrap();
+        assert_eq!(
+            outcome,
+            zeroclaw_goal::GoalExecutionOutcome::PausedForLocalStop
         );
         let task = store.current_goal_for_session(key).await.unwrap().unwrap();
-        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.status, TaskStatus::Paused);
         assert_eq!(
             store
                 .terminal_reason_for_session_goal(&task.id, key)
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("goal_tool_pairing_incomplete")
+            None
         );
         let goal = store.get_goal_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(
+            goal.pause_reason,
+            Some(zeroclaw_goal::GoalPauseReason::IdenticalToolOutput)
+        );
         assert_eq!(goal.pending_tool_batch_id, None);
         assert_eq!(goal.pending_tool_epoch, None);
         assert_eq!(goal.pending_call_id, None);
         assert_eq!(goal.pending_call_epoch, None);
         assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+        let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
+        let paired_rows: Vec<_> = rows
+            .windows(2)
+            .filter(|pair| pair[0].role == "assistant" && pair[1].role == "tool")
+            .map(|pair| {
+                let request = serde_json::from_str::<serde_json::Value>(&pair[0].content).unwrap();
+                let result = serde_json::from_str::<serde_json::Value>(&pair[1].content).unwrap();
+                (request, result)
+            })
+            .collect();
+        assert_eq!(paired_rows.len(), 4, "all completed rounds must be saved");
+        for (index, (request, result)) in paired_rows.iter().enumerate() {
+            let id = format!("policy-{}-0", index + 1);
+            assert_eq!(request["tool_calls"][0]["name"], "echo");
+            assert_eq!(request["tool_calls"][0]["id"], id);
+            assert_eq!(result["tool_call_id"], id);
+            assert_eq!(result["content"], "stable tool result");
+        }
         let messages = channel.messages.lock().await;
         assert_eq!(
             messages
@@ -16702,36 +16882,31 @@ mod tests {
             .iter()
             .position(|text| text.contains("Circuit breaker"))
             .unwrap();
-        let failure_text = zeroclaw_runtime::i18n::get_required_cli_string(
-            matrix_goal_failure_key(GoalFailureReason::ToolResultsUnpaired),
-        );
-        let failure = messages
+        let pause_text =
+            zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused-tool-repetition");
+        let pause = messages
             .iter()
-            .position(|text| text == &failure_text)
+            .position(|text| text == &pause_text)
             .unwrap();
         assert!(
-            core < failure,
+            core < pause,
             "original core error precedes transition notice"
         );
         assert_eq!(
-            messages
-                .iter()
-                .filter(|text| *text == &failure_text)
-                .count(),
+            messages.iter().filter(|text| *text == &pause_text).count(),
             1
         );
-        let parent_failure_text = zeroclaw_runtime::i18n::get_required_cli_string(
-            matrix_goal_failure_key(GoalFailureReason::AgentOperationFailed),
-        );
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|text| *text == &parent_failure_text)
-                .count(),
-            0
-        );
-        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
-        assert!(provider.requests.lock().unwrap().len() < 8);
+        for reason in [
+            GoalFailureReason::ToolResultsUnpaired,
+            GoalFailureReason::AgentOperationFailed,
+        ] {
+            let failure =
+                zeroclaw_runtime::i18n::get_required_cli_string(matrix_goal_failure_key(reason));
+            assert!(!messages.contains(&failure), "{failure}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(provider.requests.lock().unwrap().len(), 4);
+        assert!(verifier.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

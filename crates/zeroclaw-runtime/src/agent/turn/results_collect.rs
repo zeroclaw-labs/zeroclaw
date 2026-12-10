@@ -38,13 +38,14 @@ pub(crate) struct CollectedResults {
     pub(crate) tool_results: String,
     /// Concatenated non-ignored outputs feeding the identical-output hash.
     pub(crate) detection_relevant_output: String,
+    /// The first detector break, deferred only to finish pairing executed tools.
+    pub(crate) loop_stop: Option<TurnStop>,
 }
 
 /// Collect this round's tool results (upstream loop body, results-collection
 /// section): feed the loop detector (Warning/Block append system messages;
-/// Break bails), resolve each result's attachments (the tool's declarations
-/// alone), truncate, append receipts, and build the per-call and XML result
-/// forms.
+/// Break either bails or defers until pairing), resolve declared attachments,
+/// truncate, append receipts, and build the per-call and XML result forms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tool_results(
     ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
@@ -57,10 +58,12 @@ pub(crate) fn collect_tool_results(
     model: &str,
     iteration: usize,
     turn_id: &str,
+    defer_loop_break: bool,
 ) -> Result<CollectedResults> {
     let mut tool_results = String::new();
     let mut individual_results: Vec<ToolRoundResult> = Vec::new();
     let mut detection_relevant_output = String::new();
+    let mut loop_stop = None;
     // Use enumerate *before* filter_map so result_index stays aligned with
     // tool_calls even when some ordered_results entries are None.
     for (result_index, (tool_name, tool_call_id, outcome)) in ordered_results
@@ -68,7 +71,7 @@ pub(crate) fn collect_tool_results(
         .enumerate()
         .filter_map(|(i, opt)| opt.map(|v| (i, v)))
     {
-        if !loop_ignore_tools.contains(tool_name.as_str()) {
+        if loop_stop.is_none() && !loop_ignore_tools.contains(tool_name.as_str()) {
             if outcome.success {
                 detection_relevant_output.push_str(&outcome.output);
             }
@@ -130,11 +133,14 @@ pub(crate) fn collect_tool_results(
                             })),
                         "loop_detector_circuit_breaker"
                     );
-                    return Err(TurnStop::close_out(
+                    let stop = TurnStop::close_out(
                         TurnStopCode::LoopDetector,
                         format!("Agent loop aborted by loop detector: {msg}"),
-                    )
-                    .into());
+                    );
+                    if !defer_loop_break {
+                        return Err(stop.into());
+                    }
+                    loop_stop = Some(stop);
                 }
             }
         }
@@ -192,6 +198,7 @@ pub(crate) fn collect_tool_results(
         individual_results,
         tool_results,
         detection_relevant_output,
+        loop_stop,
     })
 }
 
@@ -319,6 +326,7 @@ mod tests {
             "test-model",
             0,
             "turn-test",
+            false,
         )?;
         Ok((collected, history))
     }
@@ -442,6 +450,7 @@ mod tests {
                 "test-model",
                 iteration,
                 "turn-test",
+                false,
             )?;
             check_identical_output_abort(
                 &collected.detection_relevant_output,
@@ -493,6 +502,7 @@ mod tests {
             "test-model",
             0,
             "turn-test",
+            false,
         )
         .unwrap();
 
@@ -539,6 +549,7 @@ mod tests {
             "test-model",
             0,
             "turn-test",
+            false,
         );
         let err = match err {
             Ok(_) => panic!("identical tool+args must break the turn"),
@@ -554,6 +565,58 @@ mod tests {
                 .starts_with("Agent loop aborted by loop detector:"),
             "the message must not change: {err}"
         );
+    }
+
+    #[test]
+    fn deferred_loop_break_preserves_every_completed_goal_tool_result() {
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        let mut history = Vec::new();
+        let tool_calls: Vec<_> = (0..6)
+            .map(|i| ParsedToolCall {
+                name: "fixture_tool".into(),
+                arguments: serde_json::json!({}),
+                tool_call_id: Some(format!("call-{i}")),
+            })
+            .collect();
+        let ordered = tool_calls
+            .iter()
+            .zip(0..)
+            .map(|(call, i)| {
+                Some((
+                    call.name.clone(),
+                    call.tool_call_id.clone(),
+                    outcome(&format!("executed output {i}"), true),
+                ))
+            })
+            .collect();
+        let collected = collect_tool_results(
+            ordered,
+            &tool_calls,
+            &mut history,
+            &mut detector,
+            &HashSet::new(),
+            10_000,
+            None,
+            "test-model",
+            0,
+            "turn-test",
+            true,
+        )
+        .expect("the detector must not interrupt this already-executed batch");
+        let stop = collected.loop_stop.expect("the detector must still stop");
+        assert_eq!(stop.code, TurnStopCode::LoopDetector);
+        assert!(stop.detail.contains("5 times consecutively"));
+        assert_eq!(collected.individual_results.len(), tool_calls.len());
+        for (i, (actual, call)) in collected
+            .individual_results
+            .iter()
+            .zip(tool_calls)
+            .enumerate()
+        {
+            assert_eq!(actual.tool_call_id, call.tool_call_id);
+            assert_eq!(actual.output, format!("executed output {i}"));
+            assert!(collected.tool_results.contains(&actual.output));
+        }
     }
 
     #[test]

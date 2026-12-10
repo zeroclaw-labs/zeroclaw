@@ -2444,7 +2444,7 @@ async fn clean_local_parent_stops_pause_only_after_checkpoint_and_never_verify()
     for kind in [
         GoalLocalStopKind::ContextWindow,
         GoalLocalStopKind::PendingToolApproval,
-        GoalLocalStopKind::IdenticalToolOutput,
+        GoalLocalStopKind::ToolRepetition,
         GoalLocalStopKind::TurnTimeout,
     ] {
         for fail_checkpoint in [false, true] {
