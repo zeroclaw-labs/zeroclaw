@@ -169,7 +169,8 @@ jobs:
         # 2. runs `npx openapi-typescript` to produce
         #    `web/src/lib/api-generated.ts` (gitignored — never
         #    committed since #4f60f4405),
-        # 3. runs `npm ci` + `npm run build` (tsc + vite).
+        # 3. runs `npm ci --ignore-scripts` (when node_modules is
+        #    missing or stale) + `npm run build` (tsc + vite).
         # Plain `cd web && npm run build` skips step 1+2 and tsc
         # fails on the missing import.
         run: cargo web build
