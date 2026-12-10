@@ -1,0 +1,22 @@
+# cargo-mutants configuration, shared by scripts/ci/mutants_report.py and by
+# local `cargo mutants` runs.
+# https://mutants.rs/
+
+test_tool = "nextest"
+additional_cargo_args = ["--locked"]
+
+# A mutant can turn a terminating loop into an endless one. Three times the
+# unmutated test time separates that from a slow run.
+timeout_multiplier = 3.0
+
+exclude_globs = [
+    # Needs the platform GUI toolchains, which the report runner does not install.
+    "apps/tauri/**",
+    # Build-time and repository tooling, not shipped behavior.
+    "**/build.rs",
+    "xtask/**",
+    "benches/**",
+    "fuzz/**",
+    # Third-party source.
+    "vendor/**",
+]
