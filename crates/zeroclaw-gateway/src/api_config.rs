@@ -1808,10 +1808,10 @@ pub async fn mutate_http_credential(
             let has_external_write = external_write.is_some();
             // Provider I/O must not hold the process-wide config writer.
             drop(guard);
-            if let Some((reference, write)) = external_write {
-                if let Err(status) = write.apply(&reference, present).await {
-                    return status.into_response();
-                }
+            if let Some((reference, write)) = external_write
+                && let Err(status) = write.apply(&reference, present).await
+            {
+                return status.into_response();
             }
             let Ok(guard) = state.begin_config_commit().await else {
                 return if has_external_write {
