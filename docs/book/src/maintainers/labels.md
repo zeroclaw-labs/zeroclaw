@@ -42,7 +42,7 @@ Some legacy labels may remain live during a staged migration. New or manual appl
 
 ## Automation contract
 
-Live PR label automation is split by source. `pr-path-labeler.yml` runs `actions/labeler` from `.github/labeler.yml` on PR open, reopen, and every pushed update. Because that workflow uses `sync-labels: true`, labels owned by `.github/labeler.yml` are recalculated from the current PR file set: matching path labels are added, and path labels that no longer match are removed.
+Live PR label automation is split by source. `pr-path-labeler.yml` runs `actions/labeler` from `.github/labeler.yml` on PR open, reopen, and every pushed update, for PRs that target `master`. Because that workflow uses `sync-labels: true`, labels owned by `.github/labeler.yml` are recalculated from the current PR file set: matching path labels are added, and path labels that no longer match are removed.
 
 `pr-size-labeler.yml` owns canonical `size:*` labels. It runs on PR open, reopen, and every pushed update, reads GitHub PR file metadata from the API, and applies the one canonical size label that matches the effective changed-line count. The workflow fetches the classifier script from the trusted workflow/default-branch revision; it must not check out, build, import, source, or execute pull-request code in its elevated label-writing context.
 
@@ -124,7 +124,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `heartbeat` | `crates/zeroclaw-runtime/src/heartbeat/**` |
 | `integration` | `src/integrations/**`, `crates/zeroclaw-runtime/src/integrations/**` |
 | `memory` | `src/memory/**`, `crates/zeroclaw-memory/src/**` |
-| `security` | `src/security/**`, `crates/zeroclaw-runtime/src/security/**` |
+| `security` | `src/security/**`, `crates/zeroclaw-security/src/security/**` |
 | `runtime` | `crates/zeroclaw-runtime/src/**` |
 | `quickstart` | `crates/zeroclaw-runtime/src/quickstart/**`, `crates/zeroclaw-gateway/src/api_quickstart.rs`, `apps/zerocode/src/quickstart_pane.rs`, `web/src/pages/quickstart/**` |
 | `desktop` | `apps/tauri/**` |
@@ -132,11 +132,11 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `web` | `web/**` |
 | `zerocode` | `apps/zerocode/**` |
 | `provider` | `src/providers/**`, `crates/zeroclaw-providers/src/**` |
-| `service` | `src/service/**`, `crates/zeroclaw-runtime/src/service/**` |
+| `service` | `src/service/**`, `crates/zeroclaw-service/**` |
 | `skills` | `src/skills/**`, `crates/zeroclaw-runtime/src/skills/**` |
 | `tool` | `src/tools/**`, `crates/zeroclaw-tools/src/**` |
 | `tunnel` | `src/tunnel/**`, `crates/zeroclaw-runtime/src/tunnel/**` |
-| `observability` | `src/observability/**`, `crates/zeroclaw-runtime/src/observability/**` |
+| `observability` | `src/observability/**`, `crates/zeroclaw-observability/src/observability/**` |
 | `tests` | `tests/**` |
 | `scripts` | `scripts/**` |
 | `dev` | `dev/**` |
@@ -151,7 +151,7 @@ Scoped path labels do not guarantee a same-prefix base label. Because `pr-path-l
 
 | Label | Matches |
 |---|---|
-| `observability:log` | `crates/zeroclaw-log/src/**`, `crates/zeroclaw-runtime/src/observability/log.rs` |
+| `observability:log` | `crates/zeroclaw-log/src/**`, `crates/zeroclaw-observability/src/observability/log.rs` |
 | `observability:otel` | `otel.rs`, OTel dependency feature regression coverage |
 | `observability:prometheus` | `prometheus.rs` |
 | `runtime:wasm` | first-party WASM plugin host files |
@@ -253,7 +253,6 @@ to one provider.
 | `provider:compatible` | `compatible.rs` |
 | `provider:copilot` | `copilot.rs` |
 | `provider:gemini` | `gemini.rs` |
-| `provider:glm` | `glm.rs` |
 | `provider:kilocli` | `kilocli.rs` |
 | `provider:ollama` | `ollama.rs` |
 | `provider:openai` | `openai.rs`, `openai_codex.rs` |

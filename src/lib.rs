@@ -59,7 +59,7 @@ pub mod routines;
 #[cfg(feature = "agent-runtime")]
 pub mod tools;
 #[cfg(feature = "agent-runtime")]
-pub(crate) mod trust;
+pub mod trust;
 #[cfg(feature = "agent-runtime")]
 pub(crate) mod tunnel;
 

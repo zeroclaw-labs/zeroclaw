@@ -15,13 +15,13 @@ relates-to:
   - https://github.com/zeroclaw-labs/zeroclaw/pull/8272
   - crates/zeroclaw-api/src/principal.rs
   - crates/zeroclaw-api/src/grants.rs
-  - crates/zeroclaw-runtime/src/security/auth_provider.rs
-  - crates/zeroclaw-runtime/src/security/principal_resolver.rs
+  - crates/zeroclaw-security/src/security/auth_provider/mod.rs
+  - crates/zeroclaw-security/src/security/principal_resolver.rs
   - crates/zeroclaw-runtime/src/rpc/dispatch.rs
   - crates/zeroclaw-runtime/src/rpc/wss.rs
-  - crates/zeroclaw-runtime/src/security/auth_provider/oidc.rs
-  - crates/zeroclaw-runtime/src/security/auth_provider/enrollment.rs
-  - crates/zeroclaw-runtime/src/security/cert_ledger.rs
+  - crates/zeroclaw-security/src/security/auth_provider/oidc.rs
+  - crates/zeroclaw-security/src/security/auth_provider/enrollment.rs
+  - crates/zeroclaw-security/src/security/cert_ledger.rs
   - crates/zeroclaw-memory/src/sqlite_permissions.rs
   - apps/zerocode/src/main.rs
   - ADR-013
@@ -192,12 +192,12 @@ Negative consequences:
 - [Security model](../../security/model.md)
 - `crates/zeroclaw-api/src/principal.rs`
 - `crates/zeroclaw-api/src/grants.rs`
-- `crates/zeroclaw-runtime/src/security/auth_provider.rs`
-- `crates/zeroclaw-runtime/src/security/principal_resolver.rs`
+- `crates/zeroclaw-security/src/security/auth_provider/mod.rs`
+- `crates/zeroclaw-security/src/security/principal_resolver.rs`
 - `crates/zeroclaw-runtime/src/rpc/dispatch.rs`
 - `crates/zeroclaw-runtime/src/rpc/wss.rs`
-- `crates/zeroclaw-runtime/src/security/auth_provider/oidc.rs`
-- `crates/zeroclaw-runtime/src/security/auth_provider/enrollment.rs`
-- `crates/zeroclaw-runtime/src/security/cert_ledger.rs`
+- `crates/zeroclaw-security/src/security/auth_provider/oidc.rs`
+- `crates/zeroclaw-security/src/security/auth_provider/enrollment.rs`
+- `crates/zeroclaw-security/src/security/cert_ledger.rs`
 - `apps/zerocode/src/main.rs`
 - `crates/zeroclaw-memory/src/sqlite_permissions.rs`

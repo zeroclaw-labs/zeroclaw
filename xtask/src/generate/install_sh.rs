@@ -63,12 +63,12 @@ const ZONE_LAYOUTS: [ZoneLayout; 12] = [
     ZoneLayout {
         zone: ZONE_RUST_BOOTSTRAP,
         range_start: "  # ── Preflight: Rust ───────────────────────────────────────────────",
-        range_end: "  # ── Preflight: 32-bit ARM ────────────────────────────────────────",
+        range_end: "  # ── Build feature flags ──────────────────────────────────────────",
     },
     ZoneLayout {
         zone: ZONE_FEATURE_PICKER,
         range_start: "  # Interactive picker — only when the operator did not pin features or",
-        range_end: "  # ── Detect existing installs ──────────────────────────────────────",
+        range_end: "  # ── Preflight: 32-bit ARM ────────────────────────────────────────",
     },
     ZoneLayout {
         zone: ZONE_CARGO_INSTALL,

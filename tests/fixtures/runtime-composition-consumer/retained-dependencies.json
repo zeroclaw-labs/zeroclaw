@@ -64,6 +64,22 @@
     "zeroclaw-macros": {
       "owner": "crates/zeroclaw-runtime/src/lib.rs",
       "reason": "Existing compile-time attribution/registration helpers used by runtime-owned agent and tools; no concrete adapter selection or runtime policy cache."
+    },
+    "zeroclaw-i18n": {
+      "owner": "crates/zeroclaw-i18n/src/lib.rs",
+      "reason": "Extracted i18n module (Fluent locale table, CLI/tool catalog loading, localization helpers) moved from zeroclaw-runtime; the runtime re-exports it as i18n for backward compatibility and channels/gateway depend on it directly for forward decoupling."
+    },
+    "zeroclaw-observability": {
+      "owner": "crates/zeroclaw-observability/src/observability/mod.rs",
+      "reason": "Extracted observability module (observer traits, event bus, Prometheus/OTel/log backends, cost tracking, process-stats sampling) moved from zeroclaw-runtime; the runtime re-exports it for backward compatibility and channels/gateway depend on it directly for forward decoupling."
+    },
+    "zeroclaw-security": {
+      "owner": "crates/zeroclaw-security/src/security/mod.rs",
+      "reason": "Extracted security and approval modules (OS sandboxes, audit logging, inbound auth providers, certificate ledger, leak/prompt-injection defense, ingress policy, OTP/estop, tool approval) moved from zeroclaw-runtime; the runtime re-exports them for backward compatibility and channels/gateway depend on them directly for forward decoupling."
+    },
+    "zeroclaw-service": {
+      "owner": "crates/zeroclaw-service/src/lib.rs",
+      "reason": "Extracted OS service management module (systemd, launchd, OpenRC, Windows Task Scheduler, and Windows spawn-failure guard) moved from zeroclaw-runtime; the runtime re-exports it as service for backward compatibility."
     }
   },
   "build": {}
