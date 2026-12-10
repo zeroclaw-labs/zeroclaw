@@ -28007,7 +28007,7 @@ impl Config {
     /// a file gets exactly one create and must then reload or use
     /// `force_save()`; `force_save()` is the explicit overwrite path.
     pub async fn save(&self) -> Result<()> {
-        self.save_impl(false).await.map(|_| ())
+        self.save_impl(false, &[]).await.map(|_| ())
     }
 
     /// Same as `save()`, but skips the loaded-provenance guard. Only for
@@ -28019,10 +28019,12 @@ impl Config {
     /// A bare filename such as `config.toml` is refused if its runtime-resolved
     /// destination already exists.
     pub async fn force_save(&self) -> Result<()> {
-        self.save_impl(true).await.map(|_| ())
+        self.save_impl(true, &[]).await.map(|_| ())
     }
 
-    async fn save_impl(&self, force: bool) -> Result<PathBuf> {
+    /// `annotations` are comments to write with the save; see
+    /// [`Self::save_dirty_with_comments`].
+    async fn save_impl(&self, force: bool, annotations: &[(String, String)]) -> Result<PathBuf> {
         // Encrypt secrets before serialization
         let mut config_to_save = self.clone();
         // Stamp the current schema version on every write. The in-memory
@@ -28124,7 +28126,7 @@ impl Config {
 
         // If an existing config file is present, sync the new values onto it
         // to preserve comments and formatting. Otherwise, use the fresh serialization.
-        let (doc, retired) = if existing.is_empty() {
+        let (mut doc, retired) = if existing.is_empty() {
             let doc: toml_edit::DocumentMut = new_toml
                 .parse()
                 .context("Failed to parse serialized config for retirement")?;
@@ -28164,6 +28166,7 @@ impl Config {
             restore_unread_sections(doc.as_table_mut(), unread)?;
             (doc, retired)
         };
+        crate::comment_writer::decorate_keys(doc.as_table_mut(), annotations);
 
         // sync_table preserves existing decor verbatim, so newly inserted
         // sections lack the blank-line gap before their header until the
@@ -28185,13 +28188,32 @@ impl Config {
     /// written. Falls back to a full `save()` when the file doesn't
     /// exist yet. Clears the dirty set on success.
     pub async fn save_dirty(&mut self) -> Result<()> {
+        self.save_dirty_with_comments(&[]).await
+    }
+
+    /// [`Self::save_dirty`], also giving each `(dotted path, comment)` of
+    /// `annotations` a leading `# comment` line, as
+    /// [`crate::comment_writer::apply_comments`] does, in the same write.
+    ///
+    /// Written after the save, by a second read-modify-write, the comment
+    /// re-reads the file and writes that copy back, so a save another writer
+    /// makes in between is lost unless the caller holds a lock that writer
+    /// also takes. `zeroclaw config set --comment` holds none. Written here,
+    /// the comment is serialized exactly as the value save is. With no dirty
+    /// path the comment is the only edit, and `apply_comments` writes it.
+    pub async fn save_dirty_with_comments(
+        &mut self,
+        annotations: &[(String, String)],
+    ) -> Result<()> {
         if self.dirty_paths.is_empty() {
-            return Ok(());
+            return crate::comment_writer::apply_comments(&self.config_path, annotations)
+                .await
+                .context("failed to write comment annotation");
         }
 
         let config_path = self.resolve_config_path_for_save().await?;
         if !config_path.exists() {
-            return match self.save_impl(false).await {
+            return match self.save_impl(false, annotations).await {
                 Ok(written) => {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
@@ -28318,6 +28340,7 @@ impl Config {
             "schema_version",
             toml_edit::value(i64::from(crate::migration::CURRENT_SCHEMA_VERSION)),
         );
+        crate::comment_writer::decorate_keys(doc.as_table_mut(), annotations);
 
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 

@@ -1,10 +1,18 @@
-//! Shared TOML comment-writing helpers used by both the gateway HTTP CRUD
-//! handlers and the CLI `zeroclaw config set --comment` / `zeroclaw config patch`
+//! Shared TOML comment-writing helpers used by the gateway HTTP CRUD handlers,
+//! the RPC `config/set` handler and, through
+//! `Config::save_dirty_with_comments`, the CLI `zeroclaw config set --comment`
 //! flow. Walks a `toml_edit::DocumentMut` to a leaf key by dotted path and
 //! decorates its leading whitespace with `# {comment}\n`. Empty comment string
 
 use std::path::Path;
 
+/// Read config.toml, decorate `annotations`, and write it back.
+///
+/// This is a read-modify-write of its own: a save another writer makes
+/// between its read and its write is overwritten. Call it only under the
+/// lock that serializes the save it follows (the gateway and RPC callers run
+/// it inside their config commit). A caller without such a lock writes the
+/// comment with its value through `Config::save_dirty_with_comments`.
 pub async fn apply_comments(
     config_path: &Path,
     annotations: &[(String, String)],
@@ -19,9 +27,7 @@ pub async fn apply_comments(
         Ok(d) => d,
         Err(_) => return Ok(()), // unparseable; bail without touching file
     };
-    for (path, comment) in annotations {
-        decorate_key(doc.as_table_mut(), path, comment);
-    }
+    decorate_keys(doc.as_table_mut(), annotations);
     // Replace the file as every save does, never truncate and rewrite it in
     // place: a crash between the two would leave it empty or partial.
     crate::schema::write_config_atomically(config_path, &doc.to_string())
@@ -100,6 +106,13 @@ pub mod test_post_read_pause {
             let _ = entry.reached.send(());
             let _ = entry.release.await;
         }
+    }
+}
+
+/// [`decorate_key`] for each `(dotted path, comment)` of `annotations`.
+pub(crate) fn decorate_keys(root: &mut toml_edit::Table, annotations: &[(String, String)]) {
+    for (path, comment) in annotations {
+        decorate_key(root, path, comment);
     }
 }
 
@@ -229,5 +242,157 @@ mod tests {
             .collect();
         leftovers.sort();
         assert_eq!(leftovers, vec!["config.toml".to_string()]);
+    }
+
+    fn current_config(body: &str) -> String {
+        format!(
+            "schema_version = {}\n\n{body}",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        )
+    }
+
+    fn annotation(path: &str, comment: &str) -> Vec<(String, String)> {
+        vec![(path.to_string(), comment.to_string())]
+    }
+
+    /// `zeroclaw config set <path> <value> --comment <text>` holds no lock a
+    /// running daemon also takes. When the comment was a second
+    /// read-modify-write after the value save, a save another writer
+    /// committed after the comment's read was overwritten by the copy it
+    /// read. The comment is now written by the value save itself, so a save
+    /// that lands after the value save is kept.
+    #[tokio::test]
+    async fn a_comment_keeps_a_save_that_lands_after_the_value_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let raw = current_config("[gateway]\nport = 4242\n");
+        tokio::fs::write(&path, &raw).await.unwrap();
+        let mut cli = crate::migration::migrate_to_current_salvaged(&raw).config;
+        cli.config_path = path.clone();
+        let mut daemon = cli.clone();
+
+        let mut gate = test_post_read_pause::arm(path.clone());
+        cli.set_prop_persistent("gateway.port", "4243").unwrap();
+        let mut cli_set = ::zeroclaw_spawn::spawn!(async move {
+            cli.save_dirty_with_comments(&annotation("gateway.port", "why"))
+                .await
+        });
+        // A comment written in a second read-modify-write stops here, after
+        // its read of the file and before its write.
+        let paused = tokio::select! {
+            () = gate.wait_paused() => true,
+            finished = &mut cli_set => {
+                finished.unwrap().unwrap();
+                false
+            }
+        };
+
+        // Another writer (the daemon) saves a change to a different key.
+        daemon
+            .set_prop_persistent("gateway.host", "10.1.2.3")
+            .unwrap();
+        daemon.save_dirty().await.unwrap();
+
+        gate.release();
+        if paused {
+            cli_set.await.unwrap().unwrap();
+        }
+        let body = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(
+            body.contains("host = \"10.1.2.3\""),
+            "the comment write overwrote another writer's save:\n{body}"
+        );
+        assert!(
+            body.contains("# why\nport = 4243\n"),
+            "the value and its comment:\n{body}"
+        );
+    }
+
+    /// Writing the comment inside the value save produces the same file as
+    /// saving the value and then running `apply_comments` on the result.
+    #[tokio::test]
+    async fn an_annotated_save_writes_what_save_then_comment_wrote() {
+        async fn both_ways(
+            raw: Option<&str>,
+            edit: fn(&mut crate::schema::Config),
+            annotations: &[(String, String)],
+        ) -> String {
+            let mut written = Vec::new();
+            for in_the_save in [false, true] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let path = dir.path().join("config.toml");
+                let mut config = match raw {
+                    Some(raw) => {
+                        std::fs::write(&path, raw).unwrap();
+                        crate::migration::migrate_to_current_salvaged(raw).config
+                    }
+                    None => crate::schema::Config::default(),
+                };
+                config.config_path = path.clone();
+                edit(&mut config);
+                if in_the_save {
+                    config.save_dirty_with_comments(annotations).await.unwrap();
+                } else {
+                    config.save_dirty().await.unwrap();
+                    apply_comments(&path, annotations).await.unwrap();
+                }
+                written.push(std::fs::read_to_string(&path).unwrap());
+            }
+            assert_eq!(written[0], written[1], "raw: {raw:?}");
+            written.remove(1)
+        }
+
+        let gateway = current_config("[gateway]\n# old\nport = 4242\n");
+        // An existing key: its old comment is replaced, line by line.
+        let out = both_ways(
+            Some(&gateway),
+            |c| c.set_prop_persistent("gateway.port", "4243").unwrap(),
+            &annotation("gateway.port", "first\nsecond"),
+        )
+        .await;
+        assert!(out.contains("# first\n# second\nport = 4243\n"), "{out}");
+        assert!(!out.contains("# old"), "{out}");
+        // A key the save adds to a table already in the file.
+        let out = both_ways(
+            Some(&gateway),
+            |c| c.set_prop_persistent("gateway.host", "10.1.2.3").unwrap(),
+            &annotation("gateway.host", "why"),
+        )
+        .await;
+        assert!(out.contains("# why\nhost = \"10.1.2.3\"\n"), "{out}");
+        // A key in a table the save adds to the file.
+        let out = both_ways(
+            Some(&gateway),
+            |c| {
+                c.set_prop_persistent("observability.backend", "log")
+                    .unwrap()
+            },
+            &annotation("observability.backend", "why"),
+        )
+        .await;
+        assert!(
+            out.contains("[observability]\n# why\nbackend = \"log\"\n"),
+            "{out}"
+        );
+        // A value set back to its default leaves the file, and its comment
+        // with it.
+        let out = both_ways(
+            Some(&gateway),
+            |c| c.set_prop_persistent("gateway.port", "42617").unwrap(),
+            &annotation("gateway.port", "why"),
+        )
+        .await;
+        assert!(!out.contains("port") && !out.contains("# why"), "{out}");
+        // No file yet: the save creates it.
+        let out = both_ways(
+            None,
+            |c| c.set_prop_persistent("gateway.port", "4243").unwrap(),
+            &annotation("gateway.port", "why"),
+        )
+        .await;
+        assert!(out.contains("# why\nport = 4243\n"), "{out}");
+        // A comment with no value change.
+        let out = both_ways(Some(&gateway), |_| {}, &annotation("gateway.port", "why")).await;
+        assert!(out.contains("# why\nport = 4242\n"), "{out}");
     }
 }

@@ -772,24 +772,6 @@ fn quickstart_step_label(step: zeroclaw_runtime::quickstart::QuickstartStep) -> 
     t(step.label_key(), step.label())
 }
 
-/// Decorate the value at `path` in `config.toml` with a leading `# {comment}`
-/// line, preserving any non-comment whitespace. Mirrors the gateway's
-/// `apply_comments`. Best-effort — silently bails on parse errors so a
-/// successful set isn't downgraded to a failure for a metadata problem.
-#[cfg(feature = "agent-runtime")]
-async fn apply_comment_inline(
-    config_path: &std::path::Path,
-    path: &str,
-    comment: &str,
-) -> Result<()> {
-    zeroclaw_config::comment_writer::apply_comments(
-        config_path,
-        &[(path.to_string(), comment.to_string())],
-    )
-    .await
-    .context("failed to write comment annotation")
-}
-
 #[cfg(feature = "agent-runtime")]
 fn config_patch_prop_kind(config: &Config, path: &str) -> Option<crate::config::PropKind> {
     config
@@ -13537,12 +13519,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
                 config.set_prop_persistent(&path, &selected_value)?;
-                Box::pin(config.save_dirty()).await?;
-                if let Some(c) = comment.as_ref()
-                    && !c.is_empty()
-                {
-                    apply_comment_inline(&config.config_path, &path, c).await?;
-                }
+                // The comment is written by the value save itself, so it is
+                // serialized exactly as the save is: a second write after it
+                // would re-read the file and could overwrite a save another
+                // process made in between.
+                let annotations: Vec<(String, String)> = comment
+                    .iter()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| (path.clone(), c.clone()))
+                    .collect();
+                Box::pin(config.save_dirty_with_comments(&annotations)).await?;
                 if json {
                     let envelope = if Config::prop_is_secret(&path) {
                         serde_json::json!({"path": path, "populated": true})
