@@ -263,6 +263,7 @@ fn default_eval_max_retries() -> u32 {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.eval"]
 pub struct EvalConfig {
+    /// Reserved for in-loop response scoring. Only false is supported.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_min_quality_score")]
@@ -288,9 +289,7 @@ fn default_eval_mode() -> String {
     "replay".to_string()
 }
 
-/// Configuration for the agent evaluation harness (`[eval]`), surfaced via the
-/// `zeroclaw eval` command. Distinct from `[agent.eval]`, which is the in-loop
-/// response-quality scorer.
+/// Suite and mode defaults for `zeroclaw eval run`.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "eval"]
@@ -374,9 +373,6 @@ pub struct ContextCompressionConfig {
     /// Summarizer provider as a `<type>.<alias>` reference into `providers.models`.
     #[serde(default)]
     pub summary_provider: crate::providers::ModelProviderRef,
-    /// DEPRECATED bare model id retained as a compatibility fallback.
-    #[serde(default)]
-    pub summary_model: Option<String>,
     #[serde(default = "default_identifier_policy")]
     pub identifier_policy: String,
     #[serde(default = "default_tool_result_retrim_chars")]
@@ -397,7 +393,6 @@ impl Default for ContextCompressionConfig {
             source_max_chars: default_source_max_chars(),
             timeout_secs: default_cc_timeout_secs(),
             summary_provider: crate::providers::ModelProviderRef::default(),
-            summary_model: None,
             identifier_policy: default_identifier_policy(),
             tool_result_retrim_chars: default_tool_result_retrim_chars(),
             tool_result_trim_exempt: Vec::new(),
@@ -631,6 +626,14 @@ pub struct EmailConfig {
     /// When true, the daemon observes new mail but never modifies any IMAP flag.
     #[serde(default)]
     pub observer_mode: bool,
+    /// When true, a reply quotes the message it answers below the agent's
+    /// text, the way mail clients do: an `On <date>, <sender> wrote:` line,
+    /// then the original as `>` lines in the plain-text part and as a
+    /// blockquote in the HTML part. Only messages this channel has received
+    /// since it started can be quoted; a reply to anything else goes out
+    /// without a quote.
+    #[serde(default)]
+    pub quote_original: bool,
 }
 
 impl ChannelConfig for EmailConfig {
@@ -665,6 +668,7 @@ impl Default for EmailConfig {
             html_body: true,
             oauth2: None,
             observer_mode: false,
+            quote_original: false,
         }
     }
 }

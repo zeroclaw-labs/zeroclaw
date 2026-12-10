@@ -67,7 +67,7 @@ async fn interactive_agent_renders_image_recovery_and_next_text_turn() {
     std::fs::write(
         config_dir.path().join("config.toml"),
         format!(
-            r#"schema_version = 3
+            r#"schema_version = 4
 locale = "en"
 
 [reliability]
@@ -179,7 +179,8 @@ runtime_profile = "default"
             .last()
             .expect("newest user message")["content"]
             .as_str()
-            .is_some_and(|text| text.ends_with("next text-only turn")),
+            // The follow-up also carries the note that no new image is attached.
+            .is_some_and(|text| text.contains("next text-only turn")),
         "the third request must be the next user turn, not another recovery attempt"
     );
     let saved: serde_json::Value =
@@ -216,7 +217,7 @@ async fn single_shot_agent_localizes_semantic_empty_terminal_failure() {
     std::fs::write(
         config_dir.path().join("config.toml"),
         format!(
-            r#"schema_version = 3
+            r#"schema_version = 4
 
 [reliability]
 provider_retries = 0
@@ -302,7 +303,7 @@ async fn interactive_agent_localizes_semantic_empty_terminal_failure() {
     std::fs::write(
         config_dir.path().join("config.toml"),
         format!(
-            r#"schema_version = 3
+            r#"schema_version = 4
 
 [reliability]
 provider_retries = 0

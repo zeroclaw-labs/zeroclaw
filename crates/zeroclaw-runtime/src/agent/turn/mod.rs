@@ -5,6 +5,7 @@ pub(crate) mod call_prep;
 pub(crate) mod context;
 pub(crate) mod context_recovery;
 pub(crate) mod delivery_defaults;
+pub(crate) mod elicitation;
 pub(crate) mod events;
 pub(crate) mod execution;
 pub(crate) mod history_append;
@@ -18,7 +19,7 @@ pub(crate) mod post_exec;
 pub(crate) mod progress;
 pub(crate) mod protocol_detect;
 pub(crate) mod provider_call;
-pub(crate) mod redact;
+pub(crate) use zeroclaw_infra::redact;
 pub(crate) mod repetition;
 pub(crate) mod results_collect;
 pub(crate) mod steering;
@@ -45,6 +46,8 @@ pub use execution::{
 pub(crate) use history_window::preflight_history_maintenance;
 pub use knobs::{LoopKnobs, MaxIterationBehavior};
 pub(crate) use max_iter::finish_after_max_iterations;
+#[cfg(test)]
+pub(crate) use outcome::MalformedToolProtocolExhausted;
 pub use outcome::{
     ContextWindowExceeded, append_safeguard_fallback_notice, context_window_exceeded_from_error,
     is_semantic_empty_terminal_completion, semantic_empty_terminal_completion_message,
@@ -102,6 +105,7 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
 use zeroclaw_api::ingress::{IngressContext, IngressDecision};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 
 /// The injector's exact raw-history position, carried through prefix trims.
@@ -936,6 +940,46 @@ pub struct ToolLoop<'a> {
     pub capability_binding: Option<&'a crate::composition::BoundCapabilities>,
 }
 
+/// Which tool rows the next request leaves out: those of turns older than
+/// the newest `keep_prior_turns + 1` (`keep_tool_context_turns`). Every path
+/// that estimates or builds a request from the working history applies it, so
+/// it counts and sends what the ordinary request build does.
+#[derive(Clone, Copy)]
+pub(crate) struct ToolContextRetention<'a> {
+    pub(crate) keep_prior_turns: usize,
+    pub(crate) known_tools: &'a std::collections::HashSet<String>,
+}
+
+#[cfg(test)]
+impl ToolContextRetention<'static> {
+    /// Keep every turn's tool rows, so a projection counts the working history
+    /// as it did before the collapse existed.
+    pub(crate) fn keep_all() -> Self {
+        static NO_TOOLS: std::sync::LazyLock<std::collections::HashSet<String>> =
+            std::sync::LazyLock::new(std::collections::HashSet::new);
+        Self {
+            keep_prior_turns: usize::MAX,
+            known_tools: &NO_TOOLS,
+        }
+    }
+}
+
+impl ToolContextRetention<'_> {
+    /// `history` as the next request sends it.
+    pub(crate) fn request_view(
+        &self,
+        history: &[ChatMessage],
+        crumb_present: bool,
+    ) -> crate::agent::history_trim::CollapsedToolContext {
+        crate::agent::history_trim::collapse_tool_context_older_than(
+            history,
+            self.keep_prior_turns,
+            crumb_present,
+            self.known_tools,
+        )
+    }
+}
+
 /// Project the token population of the NEXT provider request that would be
 /// built from `history`: prepare the messages through the multimodal boundary,
 /// add the next iteration's native tool-schema population, and scale by the
@@ -946,9 +990,9 @@ pub struct ToolLoop<'a> {
 /// The transient per-request growth such a hook adds is accounted by the
 /// caller through a measured reserve instead of a second execution.
 #[allow(clippy::too_many_arguments)]
-async fn projected_provider_facing_tokens(
+async fn projected_provider_facing_tokens<'policy>(
     history: &[ChatMessage],
-    multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     image_cache: Option<&mut zeroclaw_providers::multimodal::LocalImageCache>,
     tool_schema_tokens: usize,
@@ -1190,7 +1234,7 @@ fn surface_oversized_dispatch_if_needed(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn enforce_reported_budget(
+async fn enforce_reported_budget<'policy>(
     injected_memory_preamble: &mut Option<MemoryPreamble>,
     history: &mut Vec<ChatMessage>,
     reported_input_tokens: usize,
@@ -1217,7 +1261,7 @@ async fn enforce_reported_budget(
     // large base64 provider payload, so selection and the recount must describe
     // the same provider-facing population actually sent next — not the raw
     // transcript the marker-only estimate sees.
-    multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     mut image_cache: Option<&mut zeroclaw_providers::multimodal::LocalImageCache>,
     // The native-tool signal the NEXT iteration resolves to. The real iteration
@@ -1243,6 +1287,9 @@ async fn enforce_reported_budget(
     // as synthetic for the whole runtime lifetime. Set to true when this pass
     // inserts a fresh crumb so the owner stays authoritative.
     crumb_present: &mut bool,
+    // The next request leaves out older turns' tool rows. Every projection
+    // below counts that collapsed view, not the full working history.
+    tool_context: ToolContextRetention<'_>,
 ) {
     if context_token_budget == 0 {
         return;
@@ -1278,7 +1325,9 @@ async fn enforce_reported_budget(
     let calibrated_hook_reserve = (hook_reserve_tokens as f64 * ratio).round() as usize;
     let decision_budget = context_token_budget.saturating_sub(calibrated_hook_reserve);
     let projected_pre_trim = projected_provider_facing_tokens(
-        &taken_for_before,
+        &tool_context
+            .request_view(&taken_for_before, taken_had_crumb)
+            .messages,
         multimodal_config,
         degrade_strip_images,
         image_cache.as_deref_mut(),
@@ -1286,14 +1335,35 @@ async fn enforce_reported_budget(
         ratio,
     )
     .await;
-    let mut result = crate::agent::history_trim::trim_to_reported_budget_with_crumb(
-        taken,
-        context_token_budget,
-        reported_input_tokens,
-        reported_population_estimated,
-        tool_schema_tokens,
-        taken_had_crumb,
-    );
+    // The raw selection counts every row of the working history against the
+    // calibrated budget. When the next request leaves older tool rows out, that
+    // count charges for rows it never sends and can drop whole turns whose
+    // collapsed form fits, so the projection loop below, which counts the
+    // collapsed view, is the only one to select drops.
+    let collapse_hides_rows = tool_context
+        .request_view(&taken, taken_had_crumb)
+        .dropped_messages
+        > 0;
+    let mut result = if collapse_hides_rows {
+        crate::agent::history_trim::TrimResult {
+            history: taken,
+            dropped_messages: 0,
+            dropped_turns: 0,
+            kept_turns: taken_turns,
+            tokens_before: reported_input_tokens,
+            tokens_after: reported_input_tokens,
+            trimmed: false,
+        }
+    } else {
+        crate::agent::history_trim::trim_to_reported_budget_with_crumb(
+            taken,
+            context_token_budget,
+            reported_input_tokens,
+            reported_population_estimated,
+            tool_schema_tokens,
+            taken_had_crumb,
+        )
+    };
     let mut trimmed = result.history;
     let mut trimmed_any = result.trimmed;
     // Align the projected population with the request the NEXT iteration will
@@ -1330,7 +1400,9 @@ async fn enforce_reported_budget(
     // varies between iterations converge at the next enforcement pass.
     loop {
         tokens_after = projected_provider_facing_tokens(
-            &trimmed,
+            &tool_context
+                .request_view(&trimmed, taken_had_crumb)
+                .messages,
             multimodal_config,
             degrade_strip_images,
             image_cache.as_deref_mut(),
@@ -1358,7 +1430,7 @@ async fn enforce_reported_budget(
         *crumb_present = true;
         loop {
             tokens_after = projected_provider_facing_tokens(
-                &trimmed,
+                &tool_context.request_view(&trimmed, true).messages,
                 multimodal_config,
                 degrade_strip_images,
                 image_cache.as_deref_mut(),
@@ -1394,7 +1466,7 @@ async fn enforce_reported_budget(
         // back on top. A protected newest turn may remain above the soft target;
         // only the next actual dispatch can decide whether model capacity fits.
         result.tokens_after = projected_provider_facing_tokens(
-            &trimmed,
+            &tool_context.request_view(&trimmed, true).messages,
             multimodal_config,
             degrade_strip_images,
             image_cache,
@@ -1794,7 +1866,7 @@ async fn run_tool_call_loop_impl<'a>(
             // Phase 2: divert the turn into a managed SOP run instead of the loop.
             // Not reachable under the default policy; proceed-as-loop for now.
             IngressDecision::Gate { .. } => {
-                // TODO(PR C): hand this turn to the SOP run the gate names.
+                // The named SOP run does not receive the turn yet.
             }
             // Not reachable under the default policy; refuse the turn when it is.
             IngressDecision::Drop { ref reason } => {
@@ -1804,6 +1876,50 @@ async fn run_tool_call_loop_impl<'a>(
                 ));
             }
         }
+    }
+
+    // Pre-turn tool-elicitation hint. The DECISION was made at the
+    // dispatch edge, once per logical turn, against the immutable inbound
+    // text (`elicitation::prescan_inbound_for_elicitation`) — the engine
+    // only consumes it, and never scans provider-visible history: the
+    // channel turn preamble and memory enrichment both contain text that
+    // real tool triggers match. A recorded no-match is equally binding, so
+    // a model-switch retry cannot rescan enriched history into a new hit.
+    // On a hit, the one-line hint rides the latest user message's content —
+    // the same idiom as memory context, since a separate system message
+    // gets hoisted to context start by provider-side normalization.
+    // Ephemeral by construction: the user turn is persisted before this
+    // Vec is built. Telemetry records tool names only, never message text.
+    let mut hinted_tool: Option<String> = None;
+    let mut hint_call_recorded = false;
+    if ingress.origin == zeroclaw_api::ingress::TurnOrigin::Channel
+        && config
+            .zip(agent_alias)
+            .is_some_and(|(cfg, alias)| cfg.effective_tool_elicitation(alias))
+        && let Some(state) = elicitation::state_for(turn_id)
+        && let Some(tool_name) = state.decision
+    {
+        hint_call_recorded = state.call_recorded;
+        if !state.injected
+            && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
+        {
+            let existing = &turn_state.history[last_user_idx].content;
+            turn_state.history[last_user_idx].content =
+                format!("{existing}\n\n{}", elicitation::hint_message(&tool_name));
+            elicitation::mark_injected(turn_id);
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Agent)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "tool": tool_name,
+                        "trace_id": turn_id,
+                    })),
+                "hint_injected"
+            );
+        }
+        hinted_tool = Some(tool_name);
     }
 
     if let Some(turn_memory) = &memory {
@@ -2018,8 +2134,8 @@ async fn run_tool_call_loop_impl<'a>(
                     // Phase 2: divert this injection into the SOP run rather than
                     // history. Not reachable under the default policy.
                     IngressDecision::Gate { .. } => {
-                        // TODO(PR C): route this steering message into the gated
-                        // SOP run instead of appending it to history.
+                        // No SOP run receives the message yet; it is appended to
+                        // history as for `Loop`.
                     }
                     // Not reachable under the default policy; drop the injection
                     // (do not append it) when it is.
@@ -2089,6 +2205,10 @@ async fn run_tool_call_loop_impl<'a>(
                         pending_reported_usage,
                         observer,
                         turn_vision_source,
+                        ToolContextRetention {
+                            keep_prior_turns: keep_tool_context_turns,
+                            known_tools: &known_tool_names,
+                        },
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -2193,7 +2313,7 @@ async fn run_tool_call_loop_impl<'a>(
         let (prepared_messages, prepared_source_rows) =
             vision_route::prepare_messages_with_source_rows(
                 &collapsed.messages,
-                multimodal_config,
+                ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_mut().map(|state| &mut *state.cache),
             )
@@ -3138,7 +3258,7 @@ async fn run_tool_call_loop_impl<'a>(
             }
             let msg = ChatMessage::assistant(fallback.to_string());
             turn_state.push_dual(msg);
-            return Ok(accumulated_display_text);
+            return Err(outcome::MalformedToolProtocolExhausted.into());
         }
 
         // Earlier physical leaves are rejected routing/retry work. The final
@@ -3285,12 +3405,16 @@ async fn run_tool_call_loop_impl<'a>(
                     observer,
                     agent_alias,
                     turn_id,
-                    multimodal_config,
+                    ImagePreparationPolicy::for_turn(multimodal_config, config),
                     degrade_strip_images,
                     image_cache.as_mut().map(|state| &mut *state.cache),
                     use_native_tools,
                     0,
                     &mut turn_state.crumb_present,
+                    ToolContextRetention {
+                        keep_prior_turns: keep_tool_context_turns,
+                        known_tools: &known_tool_names,
+                    },
                 ))
                 .await;
             }
@@ -3350,22 +3474,44 @@ async fn run_tool_call_loop_impl<'a>(
                 .await;
         }
 
+        // A cancel that lands while a call waits for approval ends preparation
+        // before anything ran. Preparation has already abandoned its hook
+        // contexts and hands back the results it had settled (for example an
+        // operator denial), so the round continues below as an interrupted
+        // batch: settled calls keep their result, every other call gets the
+        // interrupted result, and the round is still recorded, keeping each
+        // tool call paired with a result.
+        let mut cancelled_in_preparation = false;
         let PreparedToolCalls {
             mut ordered_results,
             mut executable_indices,
             mut executable_calls,
             mut stream_calls,
-        } = prepare_tool_calls(
+        } = match prepare_tool_calls(
             &ctx,
             tools_registry,
             activated_tools,
+            excluded_tools,
             &tool_calls,
             &mut seen_tool_signatures,
             &mut prompt_approval_tool_signatures,
             iteration,
             knobs.dedup_enabled,
         )
-        .await?;
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(aborted) if is_tool_loop_cancelled(&aborted.error) => {
+                cancelled_in_preparation = true;
+                PreparedToolCalls {
+                    ordered_results: aborted.ordered_results,
+                    executable_indices: Vec::new(),
+                    executable_calls: Vec::new(),
+                    stream_calls: Vec::new(),
+                }
+            }
+            Err(aborted) => return Err(aborted.error),
+        };
 
         // Hooks and approvals have resolved the effective call. Admit one
         // recovery dispatch for the warned identity; record the remaining
@@ -3490,9 +3636,13 @@ async fn run_tool_call_loop_impl<'a>(
             knobs.provider_attempt_allowlist.clone(),
             execution,
         );
-        let execution_result = match shared_budget.clone() {
-            Some(budget) => ExecutionTreeBudget::scope(budget, Box::pin(execution)).await,
-            None => execution.await,
+        let execution_result = if cancelled_in_preparation {
+            Ok(Vec::new())
+        } else {
+            match shared_budget.clone() {
+                Some(budget) => ExecutionTreeBudget::scope(budget, Box::pin(execution)).await,
+                None => execution.await,
+            }
         };
         let executed_slots = match execution_result {
             Ok(slots) => slots,
@@ -3515,7 +3665,8 @@ async fn run_tool_call_loop_impl<'a>(
             }
         };
 
-        let cancelled_mid_batch = executed_slots.iter().any(Option::is_none);
+        let cancelled_mid_batch =
+            cancelled_in_preparation || executed_slots.iter().any(Option::is_none);
 
         let mut executed_completed_indices: Vec<usize> = Vec::new();
         let mut executed_completed_calls = Vec::new();
@@ -3534,6 +3685,25 @@ async fn run_tool_call_loop_impl<'a>(
                 executed_completed_stream_calls.push(stream_call);
                 executed_completed_outcomes.push(outcome);
             }
+        }
+
+        // Third elicitation telemetry event: the hinted tool was
+        // actually called this turn. Invocation-only — it correlates the
+        // hint with the call and deliberately claims nothing about the
+        // tool's own result (that is `tool_call_result`'s job), so the
+        // outcome stays Unknown even for a successful execution. Emitted at
+        // most once per turn; tool names only, never message text.
+        if let Some(hinted) = &hinted_tool
+            && !hint_call_recorded
+            && executed_completed_calls.iter().any(|c| c.name == *hinted)
+        {
+            hint_call_recorded = true;
+            elicitation::record_hint_call(turn_id);
+            ::zeroclaw_log::record!(
+                INFO,
+                elicitation::hinted_call_event(hinted, iteration + 1, turn_id),
+                "tool_called_after_hint"
+            );
         }
 
         let repetition_disposition = if let Some(guard) =
@@ -3806,6 +3976,10 @@ async fn run_tool_call_loop_impl<'a>(
         pending_reported_usage,
         observer,
         turn_vision_source,
+        ToolContextRetention {
+            keep_prior_turns: keep_tool_context_turns,
+            known_tools: &known_tool_names,
+        },
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -3921,6 +4095,11 @@ fn sop_step_excluded_tools(
 pub struct SopStepReassembly<'a> {
     pub config: &'a zeroclaw_config::schema::Config,
     pub live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    /// The owner whose private plane the running session's memory is pinned
+    /// to, or `None` for an unowned session. A re-assembled step agent's
+    /// memory is that owner's plane for the step agent, never the step
+    /// agent's shared plane.
+    pub memory_owner: Option<zeroclaw_api::memory_traits::PrincipalScope>,
     /// The capabilities and principal the enclosing turn was built from. A
     /// cross-agent step re-assembles its agent through them, so the step
     /// stays on the turn's provider, memory and tool sources. `None` only on
@@ -4004,6 +4183,40 @@ impl OwnedAgentExecution {
     }
 }
 
+/// The memory a SOP step agent runs over. A step of an owned session or run
+/// keeps the owner: the step agent's memory is the owner's plane for that
+/// agent, the same plane `memory/*` serves for this owner and agent, and a
+/// registry the factory builds over it is pinned to it. An unowned step gets
+/// the step agent's own memory.
+pub(crate) async fn step_agent_memory(
+    config: &zeroclaw_config::schema::Config,
+    alias: &str,
+    api_key: Option<&str>,
+    owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
+) -> Result<Arc<dyn zeroclaw_memory::Memory>> {
+    Ok(owned_step_memory(
+        zeroclaw_memory::create_memory_for_agent(config, alias, api_key).await?,
+        alias,
+        owner,
+    ))
+}
+
+/// `memory` on the owner's plane for `alias`, or unchanged for an unowned
+/// step.
+fn owned_step_memory(
+    memory: Arc<dyn zeroclaw_memory::Memory>,
+    alias: &str,
+    owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
+) -> Arc<dyn zeroclaw_memory::Memory> {
+    match owner {
+        Some(owner) => Arc::new(zeroclaw_memory::PrincipalPlaneMemory::new(
+            memory,
+            owner.clone().with_agent(Some(alias.to_string())),
+        )),
+        None => memory,
+    }
+}
+
 /// Re-assemble `alias`'s per-agent execution context the way a fresh agent turn
 /// would: the agent's security policy, memory, gated tool registry (through the
 /// one [`crate::tools::scoped::ScopedToolRegistry::assemble`] seam, connecting
@@ -4026,6 +4239,7 @@ pub(crate) async fn assemble_owned_execution(
     sop_engine: Arc<std::sync::Mutex<crate::sop::SopEngine>>,
     sop_audit: Option<Arc<crate::sop::SopAuditLogger>>,
     parent_approval: Option<&crate::approval::ApprovalManager>,
+    memory_owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
 ) -> Result<OwnedAgentExecution> {
     assemble_owned_execution_with_capabilities(
         config,
@@ -4036,6 +4250,7 @@ pub(crate) async fn assemble_owned_execution(
         sop_engine,
         sop_audit,
         parent_approval,
+        memory_owner,
         None,
     )
     .await
@@ -4053,6 +4268,7 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
     sop_engine: Arc<std::sync::Mutex<crate::sop::SopEngine>>,
     sop_audit: Option<Arc<crate::sop::SopAuditLogger>>,
     parent_approval: Option<&crate::approval::ApprovalManager>,
+    memory_owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
     execution_admission: Option<AgentExecutionAdmission>,
 ) -> Result<OwnedAgentExecution> {
     if let Some(admission) = execution_admission.as_ref() {
@@ -4085,7 +4301,11 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
                 "SOP step agent '{alias}' has no configured risk profile"
             ))
         })?;
-    let memory = capabilities.agent_memory(config, alias).await?;
+    let memory = owned_step_memory(
+        capabilities.agent_memory(config, alias).await?,
+        alias,
+        memory_owner,
+    );
 
     // Mirror a fresh agent turn: the headless SOP driver reaches this agent's
     // tools via `crate::agent::run`, which builds its runtime from
@@ -4118,7 +4338,11 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
             forwarded_environment: None,
             sop_engine: Some(sop_engine),
             sop_audit,
-            live_config,
+            live_config: live_config.or_else(|| {
+                execution_admission
+                    .as_ref()
+                    .map(|admission| admission.capability().config_handle())
+            }),
             execution_capability: execution_admission
                 .as_ref()
                 .map(AgentExecutionAdmission::capability),
@@ -4171,10 +4395,25 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
     let mcp_prompt_section = assembled.combined_mcp_prompt_section();
     let crate::tools::scoped::ScopedAssembled {
         registry,
+        ask_user_handle,
+        channel_room_handle,
+        reaction_handle,
+        poll_handle,
+        escalate_handle,
         activated_handle,
         mcp_tool_names,
         ..
     } = assembled;
+    // Match a fresh turn for the step agent, never the parent's channel scope.
+    crate::agent::loop_::seed_channel_handles(
+        config,
+        alias,
+        &ask_user_handle,
+        &channel_room_handle,
+        &reaction_handle,
+        &poll_handle,
+        &escalate_handle,
+    );
     // Stays sealed into `OwnedAgentExecution.tools_registry` (a `ScopedToolRegistry`).
     let tools_registry = registry;
 
@@ -4420,23 +4659,75 @@ async fn drive_live_sop_actions(
                     // that agent's execution context; same-agent steps keep the
                     // parent context unchanged.
                     let step_alias = step.agent.as_deref();
+                    // The run's owner, stored on the run, decides where its audit
+                    // rows and its steps' memory go, whichever session resumes
+                    // it. A run owned by someone other than this session's owner
+                    // runs under that owner: its step agent is re-assembled over
+                    // the owner's plane even when it is this loop's own agent.
+                    let run_owner = {
+                        let guard = match queued.engine.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard
+                            .get_run(&run_id)
+                            .and_then(|run| run.memory_owner.clone())
+                    };
+                    let run_audit =
+                        crate::sop::audit::audit_for_run(queued.audit.clone(), run_owner.as_ref());
+                    let session_owner = sop_reassembly
+                        .as_ref()
+                        .and_then(|reassembly| reassembly.memory_owner.clone());
+                    let foreign_owner = run_owner.is_some() && run_owner != session_owner;
                     // `agent_alias` is this loop's EFFECTIVE identity: a
                     // re-assembled sub-loop runs with its step agent as its own
                     // alias, so this comparison is correct at every nesting
                     // depth — a depth >= 2 step naming the outer agent compares
                     // against the re-assembled child's alias and re-assembles
                     // instead of inheriting the child's scope.
-                    let needs_reassembly = step_needs_reassembly(agent_alias, step_alias);
+                    let needs_reassembly =
+                        step_needs_reassembly(agent_alias, step_alias) || foreign_owner;
+                    let reassembly_alias = step_alias.or(agent_alias);
+                    // A foreign owner's execution is memoized apart from this
+                    // session's own, and keyed by the owner's whole scope: the
+                    // execution's memory and audit are on that scope's plane, so
+                    // runs of one principal in another agent, namespace or tenant
+                    // never share it.
+                    let cache_key = reassembly_alias.map(|alias| match &run_owner {
+                        Some(owner) if foreign_owner => format!(
+                            "{alias}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{:?}",
+                            owner.principal_id, owner.agent_alias, owner.namespace, owner.tenant_id
+                        ),
+                        _ => alias.to_string(),
+                    });
                     let mut assembly_error: Option<anyhow::Error> = None;
                     if needs_reassembly {
-                        let alias =
-                            step_alias.expect("needs_reassembly implies a step agent alias");
+                        // A foreign-owned step with no agent to run as (it names
+                        // none and this loop has no identity) gets the empty alias,
+                        // which fails assembly below, so the step is refused.
+                        let alias = reassembly_alias.unwrap_or_default();
+                        let cache_key = cache_key.as_deref().unwrap_or_default();
                         if let Some(reassembly) = sop_reassembly.as_ref() {
-                            let cache_matches = exec_cache.get(alias).is_some_and(|owned| {
+                            let cache_matches = exec_cache.get(cache_key).is_some_and(|owned| {
                                 owned.matches_admission(execution_admission.as_ref())
                             });
                             if !cache_matches {
+                                let step_owner =
+                                    run_owner.as_ref().or(reassembly.memory_owner.as_ref());
                                 let assembled = match reassembly.capabilities {
+                                    // The bound principal selects the step's provider
+                                    // credentials. Never pair them with another
+                                    // principal's memory and audit.
+                                    Some(bound)
+                                        if step_owner.is_some_and(|owner| {
+                                            bound.principal.as_ref().map(|p| p.as_str())
+                                                != Some(owner.principal_id.as_str())
+                                        }) =>
+                                    {
+                                        Err(anyhow::Error::msg(crate::i18n::get_required_cli_string(
+                                            "cli-sop-step-owner-principal-mismatch",
+                                        )))
+                                    }
                                     Some(bound) => {
                                         assemble_owned_execution_with_capabilities(
                                             execution_config.as_deref().unwrap_or(reassembly.config),
@@ -4445,8 +4736,9 @@ async fn drive_live_sop_actions(
                                             bound.principal.as_ref(),
                                             alias,
                                             Arc::clone(&queued.engine),
-                                            queued.audit.clone(),
+                                            run_audit.clone(),
                                             approval,
+                                            step_owner,
                                             execution_admission.clone(),
                                         )
                                         .await
@@ -4459,8 +4751,9 @@ async fn drive_live_sop_actions(
                                             None,
                                             alias,
                                             Arc::clone(&queued.engine),
-                                            queued.audit.clone(),
+                                            run_audit.clone(),
                                             approval,
+                                            step_owner,
                                             execution_admission.clone(),
                                         )
                                         .await
@@ -4468,7 +4761,7 @@ async fn drive_live_sop_actions(
                                 };
                                 match assembled {
                                     Ok(owned) => {
-                                        exec_cache.insert(alias.to_string(), owned);
+                                        exec_cache.insert(cache_key.to_string(), owned);
                                     }
                                     Err(e) => assembly_error = Some(e),
                                 }
@@ -4518,9 +4811,7 @@ async fn drive_live_sop_actions(
                         // re-assembled step agent when reassembly applied,
                         // otherwise the parent turn's (byte-identical to today).
                         let owned = if needs_reassembly {
-                            exec_cache.get(
-                                step_alias.expect("needs_reassembly implies a step agent alias"),
-                            )
+                            cache_key.as_deref().and_then(|key| exec_cache.get(key))
                         } else {
                             None
                         };
@@ -4653,7 +4944,11 @@ async fn drive_live_sop_actions(
                                         .expect("owned implies a reassembly handle")
                                         .config,
                                 ),
-                                step_alias.expect("needs_reassembly implies a step agent alias"),
+                                // A step that names no agent but runs under a
+                                // foreign owner is re-assembled as this loop's
+                                // agent, so the alias it ran as is the
+                                // re-assembly alias, not the step's own.
+                                reassembly_alias.expect("a re-assembled step has an agent alias"),
                                 &sop_excluded_tools,
                             ) {
                                 Ok(prompt) => {
@@ -4814,7 +5109,7 @@ async fn drive_live_sop_actions(
                                     // sub-loop, with the delegating agent kept
                                     // alongside as the parent correlation.
                                     agent_alias: if owned.is_some() {
-                                        step_alias
+                                        reassembly_alias
                                     } else {
                                         agent_alias
                                     },
@@ -4869,7 +5164,7 @@ async fn drive_live_sop_actions(
                     // assembly — the record names who SHOULD have run it),
                     // otherwise this loop's own agent.
                     let effective_agent = if needs_reassembly {
-                        step_alias.map(str::to_string)
+                        reassembly_alias.map(str::to_string)
                     } else {
                         agent_alias.map(str::to_string)
                     };
@@ -4900,7 +5195,7 @@ async fn drive_live_sop_actions(
                         step_result.clone(),
                     )?;
                     crate::sop::executor::audit_sop_step(
-                        queued.audit.as_deref(),
+                        run_audit.as_deref(),
                         &run_id,
                         &step_result,
                         finished_run.as_ref(),
@@ -5381,6 +5676,7 @@ mod reported_budget_tests {
             next_use_native_tools,
             hook_reserve_tokens,
             crumb_present,
+            super::ToolContextRetention::keep_all(),
         )
         .await;
     }
@@ -5419,6 +5715,132 @@ mod reported_budget_tests {
         ]
     }
 
+    /// Turns with large tool output and a short prompt and answer.
+    fn tool_heavy_history(turns: usize) -> Vec<ChatMessage> {
+        let output = "x".repeat(4_000);
+        let mut history = vec![ChatMessage::system("s")];
+        for n in 1..=turns {
+            history.push(ChatMessage::user(format!("request {n}")));
+            history.push(ChatMessage::assistant(format!(
+                r#"{{"tool_calls":[{{"id":"call_{n}","name":"shell","arguments":"{{}}"}}]}}"#
+            )));
+            history.push(ChatMessage::tool(format!(
+                r#"{{"tool_call_id":"call_{n}","content":"{output}"}}"#
+            )));
+            history.push(ChatMessage::assistant(format!("answer {n}")));
+        }
+        history
+    }
+
+    #[tokio::test]
+    async fn reported_budget_counts_the_collapsed_request_not_hidden_tool_output() {
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let retention = super::ToolContextRetention {
+            keep_prior_turns: 1,
+            known_tools: &known,
+        };
+        let history = tool_heavy_history(6);
+        // The provider reported the request it was sent: the collapsed view.
+        let sent = crate::agent::history::estimate_history_tokens(
+            &retention.request_view(&history, false).messages,
+        );
+        let full = crate::agent::history::estimate_history_tokens(&history);
+        let budget = sent * 3 / 2;
+        assert!(full > budget, "the full history must exceed the budget");
+
+        let observer = TrimObserver::default();
+        let mut kept = history.clone();
+        super::enforce_reported_budget(
+            &mut None,
+            &mut kept,
+            sent,
+            sent,
+            0,
+            budget,
+            None,
+            &observer,
+            None,
+            "turn-collapsed",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut false,
+            retention,
+        )
+        .await;
+        assert_eq!(
+            kept.len(),
+            history.len(),
+            "the collapsed request fits, so no turn is dropped"
+        );
+
+        // Counting the full history instead drops whole turns that fit.
+        let mut counted_in_full = history.clone();
+        super::enforce_reported_budget(
+            &mut None,
+            &mut counted_in_full,
+            sent,
+            sent,
+            0,
+            budget,
+            None,
+            &observer,
+            None,
+            "turn-full",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut false,
+            super::ToolContextRetention::keep_all(),
+        )
+        .await;
+        assert!(counted_in_full.len() < history.len());
+    }
+
+    #[tokio::test]
+    async fn reported_budget_still_trims_when_the_collapsed_request_is_over() {
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let retention = super::ToolContextRetention {
+            keep_prior_turns: 1,
+            known_tools: &known,
+        };
+        let history = tool_heavy_history(6);
+        let sent = crate::agent::history::estimate_history_tokens(
+            &retention.request_view(&history, false).messages,
+        );
+        let mut trimmed = history.clone();
+        let mut crumb_present = false;
+        super::enforce_reported_budget(
+            &mut None,
+            &mut trimmed,
+            sent,
+            sent,
+            0,
+            sent / 2,
+            None,
+            &TrimObserver::default(),
+            None,
+            "turn-over",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut crumb_present,
+            retention,
+        )
+        .await;
+        assert!(
+            trimmed.len() < history.len(),
+            "an over-budget request still trims"
+        );
+        assert!(crumb_present, "a real trim leaves the breadcrumb");
+    }
+
     #[tokio::test]
     async fn reported_budget_observer_identifies_the_effective_turn() {
         let mut history = big_history();
@@ -5441,6 +5863,7 @@ mod reported_budget_tests {
             false,
             0,
             &mut false,
+            super::ToolContextRetention::keep_all(),
         )
         .await;
         let events = observer.0.lock().expect("trim events lock");
@@ -5735,7 +6158,12 @@ mod reported_budget_tests {
                 .await
                 .expect("preparation must succeed for the regression");
         let prepared_estimated = crate::agent::history::estimate_history_tokens(&prepared.messages);
-        let raw_estimated = crate::agent::history::estimate_history_tokens(&history);
+        // Preparation also notes on the text-only follow-ups that no new image
+        // is attached, so compare against the prepared messages with only the
+        // image turn left raw: that isolates the per-image pricing.
+        let mut raw_image_turn = prepared.messages.clone();
+        raw_image_turn[1] = history[1].clone();
+        let raw_estimated = crate::agent::history::estimate_history_tokens(&raw_image_turn);
         assert_eq!(
             prepared_estimated, raw_estimated,
             "per-image pricing must stay identical between the raw marker and its prepared payload"
@@ -6810,7 +7238,7 @@ mod active_route_context_tests {
         // route (ratio 0.9 -> 7.2k budget) served by the mock endpoint.
         let config: Config = toml::from_str(&format!(
             r#"
-schema_version = 3
+schema_version = 4
 [providers.models.custom.text]
 model = "text-model"
 context_window = 200000
@@ -7243,6 +7671,226 @@ mod sop_step_reassembly_tests {
         tools.iter().map(|t| t.name().to_string()).collect()
     }
 
+    #[test]
+    fn cross_agent_channel_delivery_uses_step_authority() {
+        // The registered factory is process-global and write-once. Run this
+        // fixture alone rather than racing other channel-factory unit tests.
+        const CHILD: &str = "ZEROCLAW_SOP_CHANNEL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let receipt = tmp.path().join("passed");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent::turn::sop_step_reassembly_tests::cross_agent_channel_delivery_uses_step_authority",
+                    "--nocapture",
+                ])
+                .env(CHILD, &receipt)
+                .output()
+                .expect("isolated channel test starts");
+            assert!(
+                output.status.success(),
+                "isolated channel test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // An accidentally stale --exact filter must not pass with zero tests.
+            assert_eq!(
+                std::fs::read(receipt).expect("child ran the fixture"),
+                b"ok"
+            );
+            return;
+        }
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(check_cross_agent_channel_delivery());
+        std::fs::write(std::env::var_os(CHILD).unwrap(), b"ok").unwrap();
+    }
+
+    async fn check_cross_agent_channel_delivery() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+        use zeroclaw_config::multi_agent::{
+            AgentAlias, AgentMemoryConfig, MemoryBackendKind, PeerGroupConfig, PeerUsername,
+        };
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, ModelProviderConfig, OllamaModelProviderConfig,
+            RiskProfileConfig,
+        };
+
+        struct StubChannel(Arc<AtomicUsize>);
+        impl zeroclaw_api::attribution::Attributable for StubChannel {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Channel(
+                    zeroclaw_api::attribution::ChannelKind::Webhook,
+                )
+            }
+            fn alias(&self) -> &str {
+                "fixture"
+            }
+        }
+        #[async_trait::async_trait]
+        impl Channel for StubChannel {
+            fn name(&self) -> &str {
+                "webhook"
+            }
+            async fn send(&self, message: &SendMessage) -> Result<()> {
+                assert_eq!(message.content, "fixture body");
+                assert_eq!(message.recipient, "fixture-recipient");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn listen(&self, _: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let sends = Arc::new(AtomicUsize::new(0));
+        let channel: Arc<dyn Channel> = Arc::new(StubChannel(sends.clone()));
+        crate::agent::loop_::register_channel_map_fn(Box::new(move |config, alias| {
+            assert!(matches!(alias, "permitted" | "unauthorized" | "no-channel"));
+            if config.agents[alias].channels.is_empty() {
+                Default::default()
+            } else {
+                [("webhook.fixture".into(), channel.clone())].into()
+            }
+        }));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let results = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_results = results.clone();
+        // Exercise the real driver with an empty execution cache, including
+        // provider construction and cross-agent assembly. Each step gets one
+        // immediate send call, followed by a final response after its result.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let result = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["role"] == "tool");
+                let message = if let Some(result) = result {
+                    captured_results
+                        .lock()
+                        .unwrap()
+                        .push(result["content"].as_str().unwrap().to_string());
+                    serde_json::json!({"role":"assistant", "content":"done"})
+                } else {
+                    serde_json::json!({"role":"assistant", "content":"", "tool_calls":[{
+                        "id":"fixture-send", "type":"function",
+                        "function":{"name":"send_via", "arguments":serde_json::json!({
+                            "target":"webhook.fixture", "body":"fixture body"
+                        }).to_string()}
+                    }]})
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id":"fixture-response", "model":"fixture",
+                    "choices":[{"index":0, "message":message, "finish_reason":"stop"}]
+                }))
+            })
+            .expect(6)
+            .mount(&server)
+            .await;
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.tools.optional = vec!["send_via".into()];
+        config.risk_profiles.insert(
+            "fixture".into(),
+            RiskProfileConfig {
+                allowed_tools: vec!["send_via".into()],
+                auto_approve: vec!["send_via".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.providers.models.ollama.insert(
+            "fixture".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("fixture".into()),
+                    uri: Some(server.uri()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        for alias in ["permitted", "unauthorized", "no-channel"] {
+            config.agents.insert(
+                alias.into(),
+                AliasedAgentConfig {
+                    enabled: true,
+                    model_provider: "ollama.fixture".into(),
+                    risk_profile: "fixture".into(),
+                    channels: if alias == "no-channel" {
+                        vec![]
+                    } else {
+                        vec!["webhook.fixture".into()]
+                    },
+                    memory: AgentMemoryConfig {
+                        backend: MemoryBackendKind::Markdown,
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        config.peer_groups.insert(
+            "fixture".into(),
+            PeerGroupConfig {
+                channel: "webhook.fixture".into(),
+                agents: vec![AgentAlias::new("permitted"), AgentAlias::new("no-channel")],
+                external_peers: vec![PeerUsername::new("fixture-recipient")],
+                ..Default::default()
+            },
+        );
+        for (alias, expected_result) in [
+            ("permitted", "immediate"),
+            ("unauthorized", "not within any peer group"),
+            ("no-channel", "not found"),
+        ] {
+            let (engine, run_id, action) = start_single_cross_agent_step(alias);
+            let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
+            drive_step(
+                engine.clone(),
+                action,
+                &TextProvider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut vec![],
+                None,
+                None,
+                None,
+                Some("outer"),
+                Some(SopStepReassembly {
+                    config: &config,
+                    capabilities: None,
+                    live_config: None,
+                    memory_owner: None,
+                }),
+                None,
+                &mut std::collections::HashMap::new(),
+            )
+            .await;
+            let step_result = step1_result(&engine, &run_id);
+            assert_eq!(
+                step_result.status,
+                crate::sop::types::SopStepStatus::Completed,
+                "{step_result:?}"
+            );
+            assert_eq!(sends.load(Ordering::SeqCst), 1, "step {alias}");
+            let result = results
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("driver executed send_via");
+            assert!(result.contains(expected_result), "step {alias}: {result}");
+        }
+    }
+
     /// Real-scope tie: re-assembling a step's named agent yields THAT agent's
     /// own gated tool set, and distinct agents resolve distinct scopes — so the
     /// gate decision is load-bearing (choosing to re-assemble genuinely changes
@@ -7306,14 +7954,28 @@ mod sop_step_reassembly_tests {
             SopConfig::default(),
         )));
 
-        let reader =
-            assemble_owned_execution(&config, None, "reader", Arc::clone(&engine), None, None)
-                .await
-                .expect("reader assembles");
-        let writer =
-            assemble_owned_execution(&config, None, "writer", Arc::clone(&engine), None, None)
-                .await
-                .expect("writer assembles");
+        let reader = assemble_owned_execution(
+            &config,
+            None,
+            "reader",
+            Arc::clone(&engine),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("reader assembles");
+        let writer = assemble_owned_execution(
+            &config,
+            None,
+            "writer",
+            Arc::clone(&engine),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("writer assembles");
         let reader_names = tool_names(&reader.tools_registry);
         let writer_names = tool_names(&writer.tools_registry);
 
@@ -7333,6 +7995,186 @@ mod sop_step_reassembly_tests {
         // With no parent approval manager the child is non-interactive
         // (auto-deny), matching the headless driver.
         assert!(reader.approval.is_non_interactive());
+    }
+
+    /// A config with a step agent `stepper` on SQLite memory whose policy
+    /// admits the memory tools, as a cross-agent SOP step names it.
+    fn memory_step_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
+        use zeroclaw_config::multi_agent::{AgentMemoryConfig, MemoryBackendKind};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, ModelProviderConfig, OllamaModelProviderConfig,
+            RiskProfileConfig,
+        };
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.risk_profiles.insert(
+            "stepper".to_string(),
+            RiskProfileConfig {
+                allowed_tools: vec!["memory_store".to_string(), "memory_recall".to_string()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.providers.models.ollama.insert(
+            "p".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("test-model".to_string()),
+                    ..ModelProviderConfig::default()
+                },
+                ..OllamaModelProviderConfig::default()
+            },
+        );
+        config.agents.insert(
+            "stepper".to_string(),
+            AliasedAgentConfig {
+                enabled: true,
+                model_provider: "ollama.p".into(),
+                risk_profile: "stepper".into(),
+                memory: AgentMemoryConfig {
+                    backend: MemoryBackendKind::Sqlite,
+                },
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config
+    }
+
+    /// Run `tool` of a re-assembled step's registry with `args`.
+    async fn run_step_tool(
+        owned: &OwnedAgentExecution,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> zeroclaw_api::tool::ToolResult {
+        owned
+            .tools_registry
+            .iter()
+            .find(|t| t.name() == tool)
+            .unwrap_or_else(|| panic!("the step registry has {tool}"))
+            .execute(args)
+            .await
+            .unwrap()
+    }
+
+    /// A cross-agent step of an owned session re-assembles the step agent on
+    /// the owner's plane for that agent, never the step agent's shared plane.
+    ///
+    /// Its `memory_store` either lands on that plane or, where the step agent's
+    /// backend cannot scope by principal (per-agent SQLite does not forward the
+    /// principal-scoped calls yet), is refused before any effect. Either way
+    /// nothing reaches the step agent's shared plane or another principal's,
+    /// and `memory_recall` does not reach the step agent's shared rows.
+    #[tokio::test]
+    async fn an_owned_sessions_reassembled_step_keeps_the_owner_for_the_step_agent() {
+        use zeroclaw_api::memory_traits::PrincipalScope;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let config = memory_step_config(&tmp);
+        let step_shared = zeroclaw_memory::create_memory_for_agent(&config, "stepper", None)
+            .await
+            .unwrap();
+        step_shared
+            .store(
+                "shared-row",
+                "STEP-SHARED-SECRET",
+                zeroclaw_memory::MemoryCategory::Core,
+                None,
+            )
+            .await
+            .unwrap();
+        let owner = PrincipalScope::new("user:alice").with_agent(Some("outer".to_string()));
+        let engine = Arc::new(std::sync::Mutex::new(crate::sop::SopEngine::new(
+            zeroclaw_config::schema::SopConfig::default(),
+        )));
+
+        let owned = assemble_owned_execution(
+            &config,
+            None,
+            "stepper",
+            Arc::clone(&engine),
+            None,
+            None,
+            Some(&owner),
+        )
+        .await
+        .expect("the step agent assembles");
+
+        let stored = run_step_tool(
+            &owned,
+            "memory_store",
+            serde_json::json!({"key": "p-marker", "content": "P-MARKER"}),
+        )
+        .await;
+        assert!(
+            step_shared.get("p-marker").await.unwrap().is_none(),
+            "an owned session's step must not write the step agent's shared plane: {stored:?}"
+        );
+        let on_owner = owner.clone().with_agent(Some("stepper".to_string()));
+        if stored.success {
+            assert_eq!(
+                step_shared
+                    .get_for_principal(&on_owner, "p-marker")
+                    .await
+                    .unwrap()
+                    .expect("a successful store lands on the owner's plane for the step agent")
+                    .content,
+                "P-MARKER"
+            );
+        } else {
+            assert!(
+                stored
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("principal-scoped")),
+                "a refused store is refused for lack of principal scoping: {stored:?}"
+            );
+        }
+        let mallory = PrincipalScope::new("user:mallory").with_agent(Some("stepper".to_string()));
+        assert!(
+            step_shared
+                .get_for_principal(&mallory, "p-marker")
+                .await
+                .map(|row| row.is_none())
+                .unwrap_or(true)
+        );
+        let recalled = run_step_tool(
+            &owned,
+            "memory_recall",
+            serde_json::json!({"query": "STEP-SHARED-SECRET"}),
+        )
+        .await;
+        assert!(
+            !format!("{recalled:?}").contains("STEP-SHARED-SECRET"),
+            "the owned step must not recall the step agent's shared rows: {recalled:?}"
+        );
+    }
+
+    /// Control: an unowned session's step keeps the step agent's shared plane.
+    #[tokio::test]
+    async fn an_unowned_sessions_reassembled_step_keeps_the_shared_plane() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let config = memory_step_config(&tmp);
+        let engine = Arc::new(std::sync::Mutex::new(crate::sop::SopEngine::new(
+            zeroclaw_config::schema::SopConfig::default(),
+        )));
+        let owned = assemble_owned_execution(&config, None, "stepper", engine, None, None, None)
+            .await
+            .expect("the step agent assembles");
+        let stored = run_step_tool(
+            &owned,
+            "memory_store",
+            serde_json::json!({"key": "k", "content": "shared-row"}),
+        )
+        .await;
+        assert!(stored.success, "{stored:?}");
+        let step_shared = zeroclaw_memory::create_memory_for_agent(&config, "stepper", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            step_shared.get("k").await.unwrap().unwrap().content,
+            "shared-row"
+        );
     }
 
     #[tokio::test]
@@ -7403,6 +8245,7 @@ mod sop_step_reassembly_tests {
             Some(live_config.handle()),
             "stepper",
             Arc::clone(&engine),
+            None,
             None,
             None,
         )
@@ -7502,6 +8345,7 @@ mod sop_step_reassembly_tests {
             Arc::clone(&engine),
             None,
             Some(&parent),
+            None,
         )
         .await
         .expect("restricted assembles");
@@ -8645,12 +9489,36 @@ mod sop_step_reassembly_tests {
         String,
         crate::sop::types::SopRunAction,
     ) {
-        start_single_step_with_capability(Some(step_agent), None)
+        start_single_step_for(Some(step_agent), None, None)
     }
 
     fn start_single_step_with_capability(
         step_agent: Option<&str>,
         capability: Option<crate::live_config_authority::AgentExecutionCapability>,
+    ) -> (
+        Arc<std::sync::Mutex<crate::sop::SopEngine>>,
+        String,
+        crate::sop::types::SopRunAction,
+    ) {
+        start_single_step_for(step_agent, capability, None)
+    }
+
+    /// [`start_single_cross_agent_step`] for a run owned by `owner`.
+    fn start_single_cross_agent_step_for(
+        step_agent: &str,
+        owner: Option<zeroclaw_api::memory_traits::PrincipalScope>,
+    ) -> (
+        Arc<std::sync::Mutex<crate::sop::SopEngine>>,
+        String,
+        crate::sop::types::SopRunAction,
+    ) {
+        start_single_step_for(Some(step_agent), None, owner)
+    }
+
+    fn start_single_step_for(
+        step_agent: Option<&str>,
+        capability: Option<crate::live_config_authority::AgentExecutionCapability>,
+        owner: Option<zeroclaw_api::memory_traits::PrincipalScope>,
     ) -> (
         Arc<std::sync::Mutex<crate::sop::SopEngine>>,
         String,
@@ -8696,7 +9564,9 @@ mod sop_step_reassembly_tests {
             payload: None,
             timestamp: "2026-07-16T00:00:00Z".to_string(),
         };
-        let action = engine.start_run("cross-agent", event).expect("run starts");
+        let action = engine
+            .start_run_for("cross-agent", event, None, owner)
+            .expect("run starts");
         let run_id = match &action {
             SopRunAction::ExecuteStep { run_id, step, .. } => {
                 assert_eq!(
@@ -8780,11 +9650,54 @@ mod sop_step_reassembly_tests {
         multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
         capability_binding: Option<&crate::composition::BoundCapabilities>,
     ) {
+        drive_step_with_audit(
+            engine,
+            action,
+            None,
+            parent_provider,
+            parent_tools,
+            observer,
+            history,
+            history_has_trim_breadcrumb,
+            event_tx,
+            new_messages_out,
+            agent_alias,
+            sop_reassembly,
+            model_switch_callback,
+            exec_cache,
+            config,
+            multimodal_config,
+            capability_binding,
+        )
+        .await;
+    }
+
+    /// [`drive_step_full`] with the audit logger the queued action carries.
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_step_with_audit(
+        engine: Arc<std::sync::Mutex<crate::sop::SopEngine>>,
+        action: crate::sop::types::SopRunAction,
+        audit: Option<Arc<crate::sop::SopAuditLogger>>,
+        parent_provider: &dyn ModelProvider,
+        parent_tools: &crate::tools::scoped::ScopedToolRegistry,
+        observer: &dyn crate::observability::Observer,
+        history: &mut Vec<ChatMessage>,
+        history_has_trim_breadcrumb: Option<&mut bool>,
+        event_tx: Option<tokio::sync::mpsc::Sender<TurnEvent>>,
+        new_messages_out: Option<&mut Vec<ChatMessage>>,
+        agent_alias: Option<&str>,
+        sop_reassembly: Option<SopStepReassembly<'_>>,
+        model_switch_callback: Option<ModelSwitchCallback>,
+        exec_cache: &mut std::collections::HashMap<String, OwnedAgentExecution>,
+        config: Option<&zeroclaw_config::schema::Config>,
+        multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
+        capability_binding: Option<&crate::composition::BoundCapabilities>,
+    ) {
         use crate::sop::executor::QueuedSopAction;
 
         let queued = QueuedSopAction {
             engine: Arc::clone(&engine),
-            audit: None,
+            audit,
             action,
         };
         let mut local_history_has_trim_breadcrumb = false;
@@ -8843,6 +9756,509 @@ mod sop_step_reassembly_tests {
         )
         .await
         .expect("drive returns Ok");
+    }
+
+    /// Through the real driver: a cross-agent step of an owned session is
+    /// re-assembled from the handle's owner. The step agent's model call fails
+    /// here (no provider is reachable), but the driver has already assembled
+    /// and cached the step's execution, and that registry's memory tools are
+    /// on the owner's plane for the step agent, never its shared plane.
+    #[tokio::test]
+    async fn the_driver_reassembles_an_owned_sessions_step_under_its_owner() {
+        use zeroclaw_api::memory_traits::PrincipalScope;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let config = memory_step_config(&tmp);
+        let (engine, _run_id, action) = start_single_cross_agent_step("stepper");
+        let owner = PrincipalScope::new("user:alice").with_agent(Some("outer".to_string()));
+        let handle = SopStepReassembly {
+            config: &config,
+            capabilities: None,
+            live_config: None,
+            memory_owner: Some(owner.clone()),
+        };
+        let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let mut history = vec![ChatMessage::system("parent system prompt")];
+        let mut exec_cache = std::collections::HashMap::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            drive_step(
+                Arc::clone(&engine),
+                action,
+                &TextProvider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut history,
+                None,
+                None,
+                None,
+                Some("outer"),
+                Some(handle),
+                None,
+                &mut exec_cache,
+            ),
+        )
+        .await
+        .expect("the driver settles");
+        let owned = exec_cache
+            .get("stepper")
+            .expect("the driver re-assembled the step agent");
+
+        let stored = run_step_tool(
+            owned,
+            "memory_store",
+            serde_json::json!({"key": "d-marker", "content": "D-MARKER"}),
+        )
+        .await;
+        let step_shared = zeroclaw_memory::create_memory_for_agent(&config, "stepper", None)
+            .await
+            .unwrap();
+        assert!(
+            step_shared.get("d-marker").await.unwrap().is_none(),
+            "the driven step must not write the step agent's shared plane: {stored:?}"
+        );
+        assert!(
+            stored.success
+                || stored
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("principal-scoped")),
+            "the driven step stores on the owner's plane or refuses for lack of principal scoping: {stored:?}"
+        );
+    }
+
+    /// The same through the bound-capabilities arm: a turn that carries
+    /// supplied capabilities re-assembles an owned session's step agent with
+    /// the capabilities' memory put on the owner's plane for the step agent.
+    #[tokio::test]
+    async fn a_bound_cross_agent_step_of_an_owned_session_keeps_its_owner() {
+        use crate::composition::test_support::RecordingProviders;
+        use zeroclaw_api::memory_traits::PrincipalScope;
+
+        struct FixedMemory(Arc<dyn zeroclaw_memory::Memory>);
+        #[async_trait::async_trait]
+        impl crate::composition::MemorySource for FixedMemory {
+            async fn memory(
+                &self,
+                _request: &crate::composition::MemoryRequest<'_>,
+            ) -> anyhow::Result<Arc<dyn zeroclaw_memory::Memory>> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let config = stepper_config(tmp.path());
+        let shared: Arc<dyn zeroclaw_memory::Memory> = Arc::new(
+            zeroclaw_memory::SqliteMemory::new("sqlite", &tmp.path().join("bound")).unwrap(),
+        );
+        let bound = crate::composition::BoundCapabilities {
+            capabilities: crate::composition::RuntimeCapabilities {
+                providers: Arc::new(RecordingProviders::default()),
+                memory: Arc::new(FixedMemory(Arc::clone(&shared))),
+                ..crate::composition::RuntimeCapabilities::config_backed_unobserved()
+            },
+            principal: Some(zeroclaw_api::principal::PrincipalId(
+                "user:alice".to_string(),
+            )),
+        };
+        let (engine, _run_id, action) = start_single_cross_agent_step("stepper");
+        let owner = PrincipalScope::new("user:alice").with_agent(Some("outer".to_string()));
+        let handle = SopStepReassembly {
+            config: &config,
+            capabilities: Some(&bound),
+            live_config: None,
+            memory_owner: Some(owner.clone()),
+        };
+        let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let mut history = vec![ChatMessage::system("parent system prompt")];
+        let mut exec_cache = std::collections::HashMap::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            drive_step(
+                Arc::clone(&engine),
+                action,
+                &TextProvider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut history,
+                None,
+                None,
+                None,
+                Some("outer"),
+                Some(handle),
+                None,
+                &mut exec_cache,
+            ),
+        )
+        .await
+        .expect("the driver settles");
+        let owned = exec_cache
+            .get("stepper")
+            .expect("the driver re-assembled the step agent");
+
+        let stored = run_step_tool(
+            owned,
+            "memory_store",
+            serde_json::json!({"key": "b-marker", "content": "B-MARKER"}),
+        )
+        .await;
+        assert!(stored.success, "{stored:?}");
+        assert!(
+            shared.get("b-marker").await.unwrap().is_none(),
+            "the bound step must not write the shared plane"
+        );
+        assert!(
+            shared
+                .get_for_principal(
+                    &owner.clone().with_agent(Some("stepper".to_string())),
+                    "b-marker"
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "the bound step writes the owner's plane for the step agent"
+        );
+    }
+
+    /// Runs of one principal in different namespaces or tenants are different
+    /// owners. An unowned session driving both must not serve the second run's
+    /// step from the execution it assembled for the first, whose tools write
+    /// the first scope's plane.
+    #[tokio::test]
+    async fn owned_runs_in_different_scopes_never_share_a_step_execution() {
+        use crate::composition::test_support::RecordingProviders;
+        use zeroclaw_api::memory_traits::PrincipalScope;
+
+        struct FixedMemory(Arc<dyn zeroclaw_memory::Memory>);
+        #[async_trait::async_trait]
+        impl crate::composition::MemorySource for FixedMemory {
+            async fn memory(
+                &self,
+                _request: &crate::composition::MemoryRequest<'_>,
+            ) -> anyhow::Result<Arc<dyn zeroclaw_memory::Memory>> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        let first = PrincipalScope::new("user:alice")
+            .with_agent(Some("outer".to_string()))
+            .with_namespace(Some("first".to_string()));
+        for second in [
+            first.clone().with_namespace(Some("second".to_string())),
+            first.clone().with_tenant(Some("second".to_string())),
+        ] {
+            let tmp = tempfile::TempDir::new().expect("tempdir");
+            let config = stepper_config(tmp.path());
+            let shared: Arc<dyn zeroclaw_memory::Memory> = Arc::new(
+                zeroclaw_memory::SqliteMemory::new("sqlite", &tmp.path().join("bound")).unwrap(),
+            );
+            let bound = crate::composition::BoundCapabilities {
+                capabilities: crate::composition::RuntimeCapabilities {
+                    providers: Arc::new(RecordingProviders::default()),
+                    memory: Arc::new(FixedMemory(Arc::clone(&shared))),
+                    ..crate::composition::RuntimeCapabilities::config_backed_unobserved()
+                },
+                principal: Some(zeroclaw_api::principal::PrincipalId(
+                    "user:alice".to_string(),
+                )),
+            };
+            let mut exec_cache = std::collections::HashMap::new();
+            for owner in [&first, &second] {
+                let (engine, _run_id, action) =
+                    start_single_cross_agent_step_for("stepper", Some(owner.clone()));
+                let handle = SopStepReassembly {
+                    config: &config,
+                    capabilities: Some(&bound),
+                    live_config: None,
+                    memory_owner: None,
+                };
+                let parent_tools =
+                    crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+                let mut history = vec![ChatMessage::system("parent system prompt")];
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    drive_step(
+                        Arc::clone(&engine),
+                        action,
+                        &TextProvider,
+                        &parent_tools,
+                        &crate::observability::NoopObserver {},
+                        &mut history,
+                        None,
+                        None,
+                        None,
+                        Some("outer"),
+                        Some(handle),
+                        None,
+                        &mut exec_cache,
+                    ),
+                )
+                .await
+                .expect("the driver settles");
+            }
+            assert_eq!(
+                exec_cache.len(),
+                2,
+                "{second:?}: each owner scope gets its own step execution"
+            );
+            let mut on_second = 0;
+            for (index, owned) in exec_cache.values().enumerate() {
+                let key = format!("scope-marker-{index}");
+                let stored = run_step_tool(
+                    owned,
+                    "memory_store",
+                    serde_json::json!({"key": key, "content": "SCOPE-MARKER"}),
+                )
+                .await;
+                assert!(stored.success, "{stored:?}");
+                let plane = second.clone().with_agent(Some("stepper".to_string()));
+                if shared
+                    .get_for_principal(&plane, &key)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    on_second += 1;
+                }
+            }
+            assert_eq!(
+                on_second, 1,
+                "{second:?}: one execution writes the second run's plane"
+            );
+        }
+    }
+
+    /// A bound turn's principal selects the step's provider credentials. A
+    /// step whose memory owner is another principal, or an owned step on an
+    /// anonymous bound turn, is refused before any provider is asked.
+    #[tokio::test]
+    async fn a_bound_cross_agent_step_refuses_a_foreign_memory_owner() {
+        use crate::composition::test_support::{
+            NoTools, RecordingMemory, RecordingProviders, recording_capabilities,
+        };
+        use zeroclaw_api::memory_traits::PrincipalScope;
+
+        for principal in [
+            Some(zeroclaw_api::principal::PrincipalId(
+                "user:operator".to_string(),
+            )),
+            None,
+        ] {
+            let providers = Arc::new(RecordingProviders::default());
+            let memory = Arc::new(RecordingMemory::default());
+            let bound = crate::composition::BoundCapabilities {
+                capabilities: recording_capabilities(
+                    Arc::clone(&providers),
+                    Arc::clone(&memory),
+                    Arc::new(NoTools),
+                ),
+                principal: principal.clone(),
+            };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = stepper_config(tmp.path());
+            let (engine, run_id, action) = start_single_cross_agent_step("stepper");
+            let handle = SopStepReassembly {
+                config: &config,
+                capabilities: Some(&bound),
+                live_config: None,
+                memory_owner: Some(
+                    PrincipalScope::new("user:alice").with_agent(Some("outer".to_string())),
+                ),
+            };
+            let parent_tools =
+                crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+            let mut history = vec![ChatMessage::system("parent system prompt")];
+            let mut exec_cache = std::collections::HashMap::new();
+            drive_step(
+                Arc::clone(&engine),
+                action,
+                &TextProvider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut history,
+                None,
+                None,
+                None,
+                Some("outer"),
+                Some(handle),
+                None,
+                &mut exec_cache,
+            )
+            .await;
+
+            let result = step1_result(&engine, &run_id);
+            assert_ne!(
+                result.status,
+                crate::sop::types::SopStepStatus::Completed,
+                "{principal:?}: {result:?}"
+            );
+            assert!(
+                exec_cache.is_empty(),
+                "{principal:?}: nothing was assembled"
+            );
+            assert!(
+                providers.seen.lock().is_empty(),
+                "{principal:?}: no provider is asked for another principal's step"
+            );
+            assert!(
+                memory.agents.lock().is_empty(),
+                "{principal:?}: no memory is opened for the refused step"
+            );
+            assert_eq!(
+                result.output,
+                crate::i18n::get_required_cli_string("cli-sop-step-owner-principal-mismatch"),
+                "{principal:?}: the refusal reads from the catalogue"
+            );
+            assert!(!result.output.starts_with('{'), "{}", result.output);
+        }
+    }
+
+    /// A run owned by alice, driven in a session that is not hers (an
+    /// unowned one here, as an operator's session approving her run would
+    /// be), runs under alice: its step agent is re-assembled over alice's
+    /// plane even though the step names this loop's own agent, and memoized
+    /// apart from the session's own execution.
+    #[tokio::test]
+    async fn another_sessions_driver_runs_an_owned_run_under_its_owner() {
+        use zeroclaw_api::memory_traits::PrincipalScope;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let config = memory_step_config(&tmp);
+        let owner = PrincipalScope::new("user:alice").with_agent(Some("stepper".to_string()));
+        let (engine, run_id, action) =
+            start_single_cross_agent_step_for("stepper", Some(owner.clone()));
+        let handle = SopStepReassembly {
+            config: &config,
+            capabilities: None,
+            live_config: None,
+            memory_owner: None,
+        };
+        // The driving session carries the daemon's shared audit logger.
+        let audit_memory: Arc<dyn zeroclaw_memory::Memory> = Arc::new(
+            zeroclaw_memory::SqliteMemory::new("sqlite", &tmp.path().join("audit")).unwrap(),
+        );
+        let shared_audit = Arc::new(crate::sop::SopAuditLogger::new(Arc::clone(&audit_memory)));
+        let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let mut history = vec![ChatMessage::system("parent system prompt")];
+        let mut exec_cache = std::collections::HashMap::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            drive_step_with_audit(
+                Arc::clone(&engine),
+                action,
+                Some(shared_audit),
+                &TextProvider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut history,
+                None,
+                None,
+                None,
+                Some("stepper"),
+                Some(handle),
+                None,
+                &mut exec_cache,
+                None,
+                &zeroclaw_config::schema::MultimodalConfig::default(),
+                None,
+            ),
+        )
+        .await
+        .expect("the driver settles");
+        assert!(
+            !exec_cache.contains_key("stepper"),
+            "the owner's execution is not memoized as the session's own"
+        );
+        let category = zeroclaw_memory::MemoryCategory::Custom("sop".into());
+        let step_key = format!("sop_step_{run_id}_1");
+        let on_shared = audit_memory.list(Some(&category), None).await.unwrap();
+        assert!(
+            on_shared.iter().all(|row| row.key != step_key),
+            "the step is not audited through the session's shared logger"
+        );
+        let on_owner = audit_memory
+            .list_for_principal(&owner, Some(&category), None)
+            .await
+            .unwrap();
+        assert!(
+            on_owner.iter().any(|row| row.key == step_key),
+            "the step is audited on the run owner's plane"
+        );
+        let owned = exec_cache
+            .iter()
+            .find_map(|(key, owned)| (key != "stepper").then_some(owned))
+            .expect("the driver re-assembled the step agent under the run's owner");
+        let stored = run_step_tool(
+            owned,
+            "memory_store",
+            serde_json::json!({"key": "f-marker", "content": "F-MARKER"}),
+        )
+        .await;
+        let step_shared = zeroclaw_memory::create_memory_for_agent(&config, "stepper", None)
+            .await
+            .unwrap();
+        assert!(
+            step_shared.get("f-marker").await.unwrap().is_none(),
+            "an owned run driven elsewhere must not write the step agent's shared plane: {stored:?}"
+        );
+        assert!(
+            stored.success
+                || stored
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("principal-scoped")),
+            "{stored:?}"
+        );
+    }
+
+    /// The same for a step that names no agent: an unowned session approving
+    /// alice's run re-assembles its own agent under alice for that step, and
+    /// the step's prompt and attribution name the agent it ran as instead of
+    /// assuming the step named one.
+    #[tokio::test]
+    async fn another_sessions_driver_runs_an_owned_runs_unnamed_step_as_its_own_agent() {
+        use zeroclaw_api::memory_traits::PrincipalScope;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let config = memory_step_config(&tmp);
+        let owner = PrincipalScope::new("user:alice").with_agent(Some("stepper".to_string()));
+        let (engine, run_id, action) = start_single_step_for(None, None, Some(owner));
+        let handle = SopStepReassembly {
+            config: &config,
+            capabilities: None,
+            live_config: None,
+            memory_owner: None,
+        };
+        let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let mut history = vec![ChatMessage::system("parent system prompt")];
+        let mut exec_cache = std::collections::HashMap::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            drive_step(
+                Arc::clone(&engine),
+                action,
+                &TextProvider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut history,
+                None,
+                None,
+                None,
+                Some("stepper"),
+                Some(handle),
+                None,
+                &mut exec_cache,
+            ),
+        )
+        .await
+        .expect("the driver settles");
+        assert!(
+            !exec_cache.contains_key("stepper") && exec_cache.len() == 1,
+            "the step agent is re-assembled under the run's owner, apart from the session's own"
+        );
+        let result = step1_result(&engine, &run_id);
+        assert_eq!(
+            result.effective_agent.as_deref(),
+            Some("stepper"),
+            "the step is attributed to the agent it ran as: {result:?}"
+        );
     }
 
     fn step1_result(
@@ -8912,6 +10328,7 @@ mod sop_step_reassembly_tests {
             config: &config,
             live_config: None,
             capabilities: Some(bound),
+            memory_owner: None,
         };
         let parent_provider = TextProvider;
         let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
@@ -9238,6 +10655,7 @@ mod sop_step_reassembly_tests {
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
+            memory_owner: None,
             capabilities: None,
         };
 
@@ -9341,6 +10759,7 @@ mod sop_step_reassembly_tests {
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
+            memory_owner: None,
             capabilities: None,
         };
 
@@ -9440,6 +10859,7 @@ mod sop_step_reassembly_tests {
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
+            memory_owner: None,
             capabilities: None,
         };
 
@@ -9505,6 +10925,7 @@ mod sop_step_reassembly_tests {
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
+            memory_owner: None,
             capabilities: None,
         };
 
@@ -9562,6 +10983,7 @@ mod sop_step_reassembly_tests {
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
+            memory_owner: None,
             capabilities: None,
         };
 
@@ -9627,6 +11049,7 @@ mod sop_step_reassembly_tests {
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
+            memory_owner: None,
             capabilities: None,
         };
 
@@ -9685,6 +11108,7 @@ mod sop_step_reassembly_tests {
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
+            memory_owner: None,
             capabilities: None,
         };
 
@@ -9889,6 +11313,7 @@ mod sop_step_reassembly_tests {
         let handle = SopStepReassembly {
             config: &config,
             live_config: None,
+            memory_owner: None,
             capabilities: None,
         };
 

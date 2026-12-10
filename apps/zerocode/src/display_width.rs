@@ -40,7 +40,9 @@ pub(crate) fn char_display_width(ch: char) -> usize {
 ///
 /// Offsets are relative to `text`. Widths come from [`display_width`] so
 /// presentation sequences stay intact.
-pub(crate) fn grapheme_widths(text: &str) -> impl Iterator<Item = (usize, &str, usize)> + '_ {
+pub(crate) fn grapheme_widths(
+    text: &str,
+) -> impl DoubleEndedIterator<Item = (usize, &str, usize)> + '_ {
     text.grapheme_indices(true)
         .map(|(offset, grapheme)| (offset, grapheme, display_width(grapheme)))
 }

@@ -1,7 +1,7 @@
 //! Workspace architecture-invariant test entry. Each submodule here is a
 //! detector that fails the workspace test suite when the corresponding
-//! invariant is violated. See AGENTS.md §1 ("ABSOLUTE RULE — SINGLE
-//! SOURCE OF TRUTH") for context on why these gates exist.
+//! invariant is violated. See AGENTS.md "Single Source Of Truth" for
+//! context on why these gates exist.
 
 #[path = "architecture/no_duplicate_state.rs"]
 mod no_duplicate_state;
@@ -30,6 +30,8 @@ mod ci_runner_labels;
 #[path = "architecture/auth_boundary.rs"]
 mod auth_boundary;
 
+#[path = "architecture/rpc_proto_boundary.rs"]
+mod rpc_proto_boundary;
 #[path = "architecture/stream_error_terminal.rs"]
 mod stream_error_terminal;
 

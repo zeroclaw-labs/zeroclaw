@@ -34,6 +34,7 @@
 //! and the docs page together.
 
 use zeroclaw_config::opt_in_tools::OptInTool;
+use zeroclaw_config::schema::Config;
 
 /// Where a built-in tool sits under the proposed runtime composition contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,8 +83,10 @@ impl BuiltinToolCompilation {
                     OptInTool::ClaudeCode => cfg!(feature = "tool-claude-code"),
                     OptInTool::ClaudeCodeRunner => cfg!(feature = "tool-claude-code-runner"),
                     OptInTool::CodexCli => cfg!(feature = "tool-codex-cli"),
-                    OptInTool::GeminiCli => cfg!(feature = "tool-gemini-cli"),
                     OptInTool::OpenCodeCli => cfg!(feature = "tool-opencode-cli"),
+                    // Web search has no owner feature beyond its own: `compiled()`
+                    // already carries `tools-external`.
+                    OptInTool::WebSearch => true,
                 };
                 owner_compiled && tool.compiled()
             }
@@ -373,11 +376,6 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         compilation: BuiltinToolCompilation::OptIn(OptInTool::CodexCli),
     },
     BuiltinToolSpec {
-        name: "gemini_cli",
-        tier: ToolTier::Host,
-        compilation: BuiltinToolCompilation::OptIn(OptInTool::GeminiCli),
-    },
-    BuiltinToolSpec {
         name: "opencode_cli",
         tier: ToolTier::Host,
         compilation: BuiltinToolCompilation::OptIn(OptInTool::OpenCodeCli),
@@ -617,6 +615,115 @@ pub fn builtin_tools_in(tier: ToolTier) -> impl Iterator<Item = &'static Builtin
     BUILTIN_TOOLS.iter().filter(move |spec| spec.tier == tier)
 }
 
+/// The built-in names the runtime reserves before admitting plugin tools for
+/// `config`.
+///
+/// This is a declaration/reservation view, not the agent's selected tool set:
+/// off-by-default tools such as `weather` remain reserved whenever their
+/// implementation is compiled and their construction prerequisites are met.
+/// It deliberately excludes `tool_search`: that name is claimed only after the
+/// scoped registry knows whether native or guest search won.
+pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSet<&'static str> {
+    fn declared_in_this_configuration(spec: &BuiltinToolSpec, config: &Config) -> bool {
+        match spec.name {
+            // Names minted while assembling the scoped registry.
+            "execute_pipeline" => config.pipeline.enabled,
+            "mcp_resources" | "mcp_prompts" => true,
+            // Configured construction prerequisites.
+            "browser_open" => config.browser.enabled,
+            "browser" => config.browser.automation_enabled,
+            "browser_delegate" => config.browser_delegate.enabled,
+            "http_request" => config.http_request.enabled,
+            "web_fetch" => config.web_fetch.enabled,
+            "text_browser" => config.text_browser.enabled,
+            "security_ops" => config.security_ops.enabled,
+            "a2a_discover" | "a2a_send" | "a2a_get_task" | "a2a_cancel" => {
+                config.a2a.client.enabled
+            }
+            "llm_task" => {
+                config
+                    .resolved_model_provider_for_agent("default")
+                    .is_some()
+                    || config
+                        .agents
+                        .keys()
+                        .any(|agent| config.resolved_model_provider_for_agent(agent).is_some())
+            }
+            "web_search_tool" => config.web_search.enabled,
+            "knowledge" => config.knowledge.enabled,
+            "microsoft365" => config.microsoft365.enabled,
+            "composio" => {
+                config.composio.enabled
+                    && config
+                        .composio
+                        .api_key
+                        .as_deref()
+                        .is_some_and(|key| !key.trim().is_empty())
+            }
+            "discord_search" => config
+                .channels
+                .discord
+                .values()
+                .any(|discord| discord.archive),
+            "email_search" | "email_read" => {
+                config.channels.email.values().any(|email| email.enabled)
+            }
+            "delegate" => !config.agents.is_empty(),
+            "sop_list" | "sop_status" | "sop_advance" | "sop_execute" | "sop_approve" => {
+                config.sop.runtime_enabled()
+            }
+            "sop_workshop" => config.sop.runtime_enabled() && config.sop.procedural_memory_enabled,
+            "notion" => config.notion.enabled,
+            "jira" => config.jira.enabled,
+            "project_intel" | "report_template" => config.project_intel.enabled,
+            "backup" => config.backup.enabled,
+            "data_management" => config.data_retention.enabled,
+            "cloud_ops" | "cloud_patterns" => config.cloud_ops.enabled,
+            // These coding-CLI tools additionally need runtime shell access;
+            // the ordinary CLI host has it.
+            "google_workspace" => config.google_workspace.enabled,
+            "claude_code" => config.claude_code.enabled,
+            "claude_code_runner" => config.claude_code_runner.enabled,
+            "codex_cli" => config.codex_cli.enabled,
+            "opencode_cli" => config.opencode_cli.enabled,
+            "linkedin" => config.linkedin.enabled,
+            "image_gen" => config.image_gen.enabled,
+            "file_upload" => config
+                .file_upload
+                .url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty()),
+            "file_upload_bundle" => config
+                .file_upload_bundle
+                .url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty()),
+            "file_download" => config
+                .file_download
+                .url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty()),
+            // Runtime-context gates (effective skills, shell-policy access and
+            // subagent-caller state) are not available to CLI verification. The
+            // ordinary CLI host reserves these names, so reporting them keeps
+            // the check conservative without weakening runtime admission.
+            _ => spec.name != "tool_search",
+        }
+    }
+
+    BUILTIN_TOOLS
+        .iter()
+        .filter(|spec| spec.compiled())
+        .filter(|spec| declared_in_this_configuration(spec, config))
+        .map(|spec| spec.name)
+        .collect()
+}
+
+/// Whether `name` is reserved by a built-in host tool under `config`.
+pub fn is_reserved_builtin_tool_name(config: &Config, name: &str) -> bool {
+    reserved_builtin_tool_names(config).contains(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,6 +850,20 @@ mod tests {
     }
 
     #[test]
+    fn core_rows_match_configured_core_names() {
+        let mut core: Vec<_> = builtin_tools_in(ToolTier::Core)
+            .map(|spec| spec.name)
+            .collect();
+        let mut configured = zeroclaw_config::builtin_tools::CORE_TOOL_NAMES.to_vec();
+        core.sort_unstable();
+        configured.sort_unstable();
+        assert_eq!(
+            core, configured,
+            "Core inventory and CORE_TOOL_NAMES differ"
+        );
+    }
+
+    #[test]
     fn lookup_finds_rows_and_rejects_unknown_names() {
         let shell = builtin_tool("shell").expect("shell is inventoried");
         assert_eq!(shell.name, "shell");
@@ -791,6 +912,28 @@ mod tests {
                 "the default {list} list names tools missing from BUILTIN_TOOLS: {missing:?}"
             );
         }
+    }
+
+    #[test]
+    fn reserved_names_include_unselected_declared_tools() {
+        let mut config = Config::default();
+        config.tools.optional.clear();
+        let reserved = reserved_builtin_tool_names(&config);
+        assert!(
+            reserved.contains("weather") || !cfg!(feature = "tools-external"),
+            "an external-adapter build reserves weather even when it is not selected"
+        );
+        assert!(reserved.contains("shell"));
+        assert!(reserved.contains("mcp_resources"));
+        assert!(!reserved.contains("execute_pipeline"));
+        assert!(!reserved.contains("tool_search"));
+    }
+
+    #[test]
+    fn reserved_names_follow_pipeline_configuration() {
+        let mut config = Config::default();
+        config.pipeline.enabled = true;
+        assert!(reserved_builtin_tool_names(&config).contains("execute_pipeline"));
     }
 
     #[test]

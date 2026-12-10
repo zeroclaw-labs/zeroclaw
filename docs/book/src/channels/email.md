@@ -40,14 +40,21 @@ mutated at all.
 #### Tools-only: enable it, don't bind it
 
 To use an IMAP mailbox as a pull-only tool, set `enabled = true` on the alias and
-leave it out of every agent's `channels` list. Enabling the alias registers the
-`email_search` and `email_read` tools, while binding it to an agent is what starts
-the IMAP listener. The distinction matters for aliases with no SMTP configured
-(no `smtp_host` or `from_address`), which are inbound-only: they can receive mail,
-but `send` refuses to reply. If you bind such an alias, every inbound message from
-a sender your peer group admits dispatches an agent turn. The agent tries to
-reply, `send` refuses, and the reply fails, so you pay for a model turn on every
-email and get nothing back.
+leave it out of every agent's `channels` list **and** out of every approval route
+that would name it. Enabling the alias registers the `email_search` and
+`email_read` tools. Binding it to an agent is one way to start the IMAP listener;
+an SOP approval `request_route` / `escalation_route`, or an enabled agent's risk-
+profile `approver_channel`, also starts it. A route may name the bare channel type
+`email`; when exactly one email alias is enabled, that resolves to the alias. An
+alias that only an approval route names stays live so approval replies can be
+delivered, but it is not assigned to an agent for ordinary traffic.
+
+The distinction matters for aliases with no SMTP configured (no `smtp_host` or
+`from_address`), which are inbound-only: they can receive mail, but `send` refuses
+to reply. If you bind such an alias, every inbound message from a sender your peer
+group admits dispatches an agent turn. The agent tries to reply, `send` refuses,
+and the reply fails, so you pay for a model turn on every email and get nothing
+back.
 
 ```toml
 [channels.email.myserver]
@@ -67,7 +74,10 @@ channel under the default agent (the agent named `default`, otherwise the first
 alphabetically). In an email-only config, that means the IMAP listener starts anyway
 and you pay the per-email turn cost described above. To keep the alias tools-only,
 make sure some agent binds at least one other channel, as in the example where
-`agents.example` binds `telegram.home`.
+`agents.example` binds `telegram.home`, and also leave the alias out of SOP
+approval `request_route` / `escalation_route` values and every enabled agent's
+risk-profile `approver_channel` (including a bare `email` route when only one
+email alias is enabled).
 
 ### Gmail gotchas
 
@@ -95,8 +105,13 @@ Real-time delivery via Google Cloud Pub/Sub, no polling.
 
 1. Create a Google Cloud project, enable Gmail API and Pub/Sub API
 2. Create a Pub/Sub topic the Gmail service can publish to, set it as `topic`
-3. Authorize the agent's Gmail access and store the resulting token via the secret path above
-4. The agent watches for new-mail notifications and routes them to the bound agent
+3. Configure a non-empty `webhook_secret` and point your Pub/Sub push subscription
+   endpoint at `https://<your-gateway-host>/webhook/gmail?token=<webhook_secret>`
+   (or send `Authorization: Bearer <webhook_secret>` from an authenticating proxy).
+   Requests to `/webhook/gmail` fail closed with HTTP `401` when `webhook_secret`
+   is empty.
+4. Authorize the agent's Gmail access and store the resulting token via the secret path above
+5. The agent watches for new-mail notifications and routes them to the bound agent
 
 Gmail Push sends through the Gmail API using its own `oauth_token`, independently
 of SMTP. Omitting `smtp_host` and `from_address` disables sending only for an
@@ -107,6 +122,10 @@ IMAP+SMTP `[channels.email.<alias>]` block, not for Gmail Push.
 ## Reply threading
 
 Both email channels thread replies using `In-Reply-To` and `References` headers so conversations stay grouped in whatever client the sender uses.
+
+### Quoting the original
+
+Set `quote_original = true` on an IMAP+SMTP channel to have each reply quote the message it answers below the agent's text, the way mail clients do: an "On <date>, <sender> wrote:" line, then the original as `>` lines in the plain-text part and a blockquote in the HTML part. The channel remembers the last 256 messages it received since it started (each quoted up to 20,000 characters), so a reply to a message from before a restart, or to one it never received, goes out without a quote. Off by default.
 
 ## Outbound body format
 
