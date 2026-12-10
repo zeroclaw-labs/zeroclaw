@@ -33,6 +33,3 @@ tempfile = "3.26"
 [lints.clippy]
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zeroclaw_root_crate)'] }
