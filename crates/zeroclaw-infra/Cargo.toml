@@ -38,6 +38,7 @@ windows = { version = "0.61", features = ["Win32_System_Console", "Win32_Globali
 schema-export = ["dep:schemars"]
 
 [dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 
