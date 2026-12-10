@@ -119,6 +119,7 @@
     - [Creating a Gitea / Forgejo token (Codeberg)](./channels/git-gitea-forgejo.md)
   - [ACP (Agent Client Protocol)](./channels/acp.md)
 - [Tools & Extensibility](./tools/overview.md)
+  - [Choosing a tool set](./tools/choosing-a-tool-set.md)
   - [MCP (Model Context Protocol)](./tools/mcp.md)
   - [Browser automation](./tools/browser.md)
   - [Relationship memory](./tools/relationship-memory.md)

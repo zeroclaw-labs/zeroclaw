@@ -21,6 +21,8 @@ section.
 
 ## Minimal and full tools
 
+To decide between full, minimal and shell-only setups, and what each costs per model call, see [Choosing a tool set](choosing-a-tool-set.md).
+
 Configurations use **full** unless they select minimal: every built-in carried
 by this binary and allowed by its existing configuration, prerequisites and
 permission rules. Setup and config generation write `optional = ["*"]`. A file
