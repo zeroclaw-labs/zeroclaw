@@ -379,3 +379,8 @@ tool-send-via-param-background-target =
 
 tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
+
+# Native task SSH diagnostic categories; raw OpenSSH text never leaves memory.
+tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
+tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
+tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
