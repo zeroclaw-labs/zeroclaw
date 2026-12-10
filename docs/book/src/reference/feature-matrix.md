@@ -15,6 +15,8 @@ The generated **ZeroClaw** sections below each reflect a specific source: the cu
 | None | ❌ | Not available on that runtime |
 | Unknown | ❓ | Support not established: not yet assessed or the available evidence is inconclusive |
 
+For a plain-language comparison of how the projects differ, with a source for each claim, see [ZeroClaw vs Hermes Agent](https://www.zeroclaw.com/compare/hermes-agent) and [ZeroClaw vs OpenClaw](https://www.zeroclaw.com/compare/openclaw) on the ZeroClaw website.
+
 ## Runtime and deployment modes
 
 | Mode | Status | Reference |
