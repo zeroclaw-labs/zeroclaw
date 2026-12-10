@@ -8443,6 +8443,20 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub session_ttl_hours: u32,
 
+    /// Give each dashboard chat conversation a short generated topic title,
+    /// shown in the conversation picker in place of `Conversation <id>`.
+    /// After a turn that leaves enough of the user's own text to name the
+    /// conversation, the gateway sends a redacted excerpt of the user's
+    /// opening messages, once and in the background, to the agent's
+    /// `summary_provider` when one is set and otherwise to the model that
+    /// served the turn, and stores the answer with the session. A name set
+    /// by renaming always wins and is never replaced. Needs
+    /// `session_persistence` with the SQLite session backend. Set to
+    /// `false` to stop sending excerpts for titling; titles already stored
+    /// are kept but not shown until it is turned back on. Default: true.
+    #[serde(default = "default_true")]
+    pub session_titles: bool,
+
     /// Send WebSocket ping frames every N seconds to keep dashboard chat
     /// connections alive. Range:
     /// `0..=GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS`. 0 = disabled. Default: 30.
@@ -8596,6 +8610,7 @@ impl Default for GatewayConfig {
             idempotency_max_keys: default_gateway_idempotency_max_keys(),
             session_persistence: true,
             session_ttl_hours: 0,
+            session_titles: true,
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
             voice_silence_timeout_secs: default_voice_silence_timeout_secs(),
             pairing_code: PairingCodePolicy::default(),
@@ -40301,6 +40316,7 @@ allowed_numbers = ["+1", "+2"]
             idempotency_max_keys: 4096,
             session_persistence: true,
             session_ttl_hours: 0,
+            session_titles: false,
             websocket_ping_interval_secs: 30,
             voice_silence_timeout_secs: 15,
             pairing_code: PairingCodePolicy::default(),
@@ -40318,6 +40334,7 @@ allowed_numbers = ["+1", "+2"]
         assert!(parsed.require_pairing);
         assert!(parsed.session_persistence);
         assert_eq!(parsed.session_ttl_hours, 0);
+        assert!(!parsed.session_titles);
         assert!(!parsed.allow_public_bind);
         assert_eq!(parsed.paired_tokens, vec!["zc_test_token"]);
         assert_eq!(parsed.pair_rate_limit_per_minute, 12);
@@ -40329,6 +40346,15 @@ allowed_numbers = ["+1", "+2"]
         assert_eq!(parsed.idempotency_max_keys, 4096);
         assert!(parsed.check_updates);
         assert!(!parsed.allow_self_upgrade);
+    }
+
+    #[test]
+    async fn gateway_session_titles_default_on_when_the_key_is_absent() {
+        assert!(GatewayConfig::default().session_titles);
+        let parsed: GatewayConfig = toml::from_str("port = 42617\n").unwrap();
+        assert!(parsed.session_titles);
+        let parsed: GatewayConfig = toml::from_str("session_titles = false\n").unwrap();
+        assert!(!parsed.session_titles);
     }
 
     #[test]

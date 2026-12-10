@@ -965,6 +965,7 @@ async fn handle_socket(
             len: stored_messages.len(),
         }
     };
+    let mut title_settled = false;
 
     let (approval_event_tx, mut approval_event_rx) =
         tokio::sync::mpsc::channel::<WsChannelEvent>(8);
@@ -1092,6 +1093,7 @@ async fn handle_socket(
                                 &mut ping_interval,
                                 &ws_memory,
                                 &mut persisted_watermark,
+                                &mut title_settled,
                                 &content,
                                 &session_key,
                                 &session_id,
@@ -1332,6 +1334,7 @@ async fn handle_socket(
                     &mut ping_interval,
                     &ws_memory,
                     &mut persisted_watermark,
+                    &mut title_settled,
                     &content,
                     &session_key,
                     &session_id,
@@ -1958,6 +1961,69 @@ fn build_done_frame_json(
     done
 }
 
+/// After a completed turn, ask for a generated title for an unnamed, untitled
+/// session, in the background, so the conversation picker can say what it is
+/// about. `served` is the provider reference and model that served the
+/// turn's final call; an agent's `summary_provider` takes precedence.
+fn request_session_title(
+    state: &AppState,
+    agent: &zeroclaw_runtime::agent::Agent,
+    session_id: &str,
+    session_key: &str,
+    agent_alias: &str,
+    served: (&str, &str),
+    title_settled: &mut bool,
+) {
+    let (served_provider_ref, served_model) = served;
+    let (titles_enabled, route) = {
+        let config = state.config.read();
+        (
+            config.gateway.session_titles,
+            crate::session_title::TitleRoute::for_turn(
+                &config,
+                agent_alias,
+                served_provider_ref,
+                served_model,
+            ),
+        )
+    };
+    // The durable transcript's user turns, read in place. A trimmed history
+    // opens with a synthetic breadcrumb, not the user's words.
+    let user_messages = agent
+        .history()
+        .iter()
+        .filter_map(|message| match message {
+            zeroclaw_providers::ConversationMessage::Chat(chat) if chat.role != "system" => {
+                Some(chat)
+            }
+            _ => None,
+        })
+        .skip(usize::from(agent.history_has_trim_breadcrumb()))
+        .filter(|chat| chat.role == "user")
+        .map(|chat| chat.content.as_str());
+    let plan = crate::session_title::plan_title(
+        titles_enabled,
+        state.session_backend.as_ref(),
+        session_key,
+        session_id,
+        user_messages,
+        route,
+    );
+    match plan {
+        crate::session_title::TitlePlan::Request(request) => {
+            *title_settled = true;
+            let live_config = state.config.clone();
+            let events = state.event_tx.clone();
+            zeroclaw_spawn::spawn!(async move {
+                let config = live_config.read().clone();
+                request.run(&config, &events).await;
+            });
+        }
+        crate::session_title::TitlePlan::Done => *title_settled = true,
+        crate::session_title::TitlePlan::NotYet => {}
+    }
+}
+
 /// Process a single chat message through the agent and send the response.
 /// Uses [`Agent::turn_streamed`] so that intermediate text chunks, tool calls,
 /// and tool results are forwarded to the WebSocket client in real time.
@@ -1982,6 +2048,9 @@ async fn process_chat_message(
     // Transcript generation and length this connection's history reflects;
     // refreshed under the session permit before the turn, advanced by its writes.
     persisted_watermark: &mut PersistedWatermark,
+    // Set once this connection has asked for the session's generated title,
+    // or found it named or titled already, so each socket asks at most once.
+    title_settled: &mut bool,
     content: &str,
     session_key: &str,
     session_id: &str,
@@ -2634,6 +2703,18 @@ async fn process_chat_message(
             add_trim_to_done(&context_display, &mut done);
             for frame in success_terminal_ws_frames(safeguard_notice, done) {
                 let _ = sender.send(Message::Text(frame.to_string().into())).await;
+            }
+
+            if !*title_settled {
+                request_session_title(
+                    state,
+                    agent,
+                    session_id,
+                    session_key,
+                    &turn_alias,
+                    (provider_ref_full, effective_model),
+                    title_settled,
+                );
             }
 
             // Set session state to idle
@@ -3411,6 +3492,9 @@ data: {\"type\":\"message_stop\"}\n\n",
             .expect("WebSocket regression thread must not panic");
     }
 
+    /// The title the parked provider fixture gives a conversation.
+    const FIXTURE_TITLE: &str = "Staged deployment plan";
+
     /// Text the parked provider fixture finishes with once released.
     const PARKED_TURN_RESPONSE: &str = "finished while nobody was watching";
 
@@ -3544,11 +3628,16 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                     let mock_tails = Arc::clone(&mock_tails);
                     async move {
                         if request["stream"].as_bool() != Some(true) {
-                            assert!(
-                                request["system"]
-                                    .to_string()
-                                    .contains("memory consolidation engine")
-                            );
+                            let system = request["system"].to_string();
+                            if system.contains("You label conversations") {
+                                return Json(serde_json::json!({
+                                    "model": "claude-test",
+                                    "stop_reason": "end_turn",
+                                    "content": [{"type": "text", "text": FIXTURE_TITLE}]
+                                }))
+                                .into_response();
+                            }
+                            assert!(system.contains("memory consolidation engine"));
                             return Json(serde_json::json!({
                                 "model": "claude-test",
                                 "stop_reason": "end_turn",
@@ -3611,6 +3700,9 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             };
             config.memory.backend = "none".to_string();
             config.memory.auto_save = false;
+            // Off unless a test turns it on: a stored title sends its own
+            // frame, which the frame-order assertions do not expect.
+            config.gateway.session_titles = false;
             config.reliability.provider_retries = 0;
             config.providers.models.anthropic.insert(
                 "fixture".to_string(),
@@ -4237,6 +4329,86 @@ data: {\"type\":\"message_stop\"}\n\n",
                 assert_eq!(entry.kind, Some(kind));
                 assert_eq!(entry.agent_alias.as_deref(), Some("web"));
             }
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn websocket_turn_titles_its_session_and_tells_the_socket() {
+        run_ws_regression("ws-session-title", || async {
+            let mut fixture = ParkedTurnFixture::spawn_with(None, None, |config| {
+                config.gateway.session_titles = true;
+            })
+            .await;
+            let (mut client, _) = fixture.connect("titled-session").await;
+            fixture
+                .start_parked_turn(&mut client, "What did we decide about deploying?")
+                .await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            let frame = tokio::time::timeout(
+                Duration::from_secs(5),
+                next_frame_of(&mut client, "session_title"),
+            )
+            .await
+            .expect("the session's socket hears its title was stored");
+            assert_eq!(
+                frame,
+                serde_json::json!({"type": "session_title", "session_id": "titled-session"})
+            );
+            let meta = fixture
+                .backend
+                .get_session_metadata("gw_titled-session")
+                .expect("the session row");
+            assert_eq!(meta.title.as_deref(), Some(FIXTURE_TITLE));
+            assert_eq!(meta.name, None);
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn websocket_turn_leaves_a_named_session_untitled() {
+        run_ws_regression("ws-session-named", || async {
+            let mut fixture = ParkedTurnFixture::spawn_with(None, None, |config| {
+                config.gateway.session_titles = true;
+            })
+            .await;
+            let (mut client, _) = fixture.connect("named-session").await;
+            fixture
+                .start_parked_turn(&mut client, "What did we decide about deploying?")
+                .await;
+            fixture
+                .backend
+                .set_session_name("gw_named-session", "Release notes")
+                .expect("rename");
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            // A second turn proves the first one's background work has had
+            // time to run; no title frame may arrive in between.
+            send_chat(&mut client, "And the rollback plan?").await;
+            fixture.next_provider_request().await;
+            fixture.release_next();
+            let mut seen = Vec::new();
+            loop {
+                let frame = next_text_frame(&mut client).await;
+                let done = frame["type"] == "done";
+                seen.push(frame);
+                if done {
+                    break;
+                }
+            }
+            assert!(
+                seen.iter().all(|frame| frame["type"] != "session_title"),
+                "{seen:?}"
+            );
+            let meta = fixture
+                .backend
+                .get_session_metadata("gw_named-session")
+                .expect("the session row");
+            assert_eq!(meta.name.as_deref(), Some("Release notes"));
+            assert_eq!(meta.title, None);
             fixture.shutdown();
         });
     }
