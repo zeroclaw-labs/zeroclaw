@@ -29,7 +29,7 @@ Composite job with multiple matrix legs:
 - **test-cli-only**: the CLI-only build, which is the standard distribution without the dashboard and web gateway (`cargo generate features --selection cli-only`, resolved from `cli_excluded_features` in the root `Cargo.toml`). Runs clippy with `-D warnings` and the root crate's library, binary, component, integration, system and architecture tests on that feature set, then `scripts/ci/cli_only_ratchet.sh` against a dev build. The ratchet fails when the build links `zeroclaw-gateway` or `include_dir`, when `axum` is reached through anything but the channel listeners kept in the core, or when the binary contains `zeroclaw_gateway` symbols
 - **memory-postgres-test**: `cargo nextest run --locked -p zeroclaw-memory --features memory-postgres`, followed by the crate's serial ignored acceptance tests against an ephemeral PostgreSQL 17 service
 - **parallel-runtime-test**: repeated same-process runtime/channel tests from `scripts/ci/parallel_runtime_test_gate.sh`, run in parallel with the main test job for relevant PR paths and unconditionally on `master` pushes and merge queue runs
-- **security**: `cargo deny check`
+- **security**: `cargo deny check bans licenses sources` on every run, then `scripts/ci/advisory_diff_gate.py`, which fails only on advisories and yanked releases the change introduces. When `Cargo.lock`, a `Cargo.toml`, `deny.toml`, `.cargo/audit.toml` or `.cargo/config.toml` differs from the first parent, it runs `cargo deny check advisories` and `cargo audit` on both trees and compares them; otherwise it skips both scans. Findings that already stand on the base are printed as warnings and left to the Daily Advisory Scan
 - **nix-eval**: evaluates the NixOS module assertions (`nixos-module-eval` flake check)
 - **docs-style**: markdown lint, em-dash prose check, and changed-line link gate via `scripts/ci/docs_quality_gate.sh` and `scripts/ci/docs_links_gate.sh`
 
@@ -95,7 +95,7 @@ Runs `cargo clippy -p zeroclaw-desktop --all-targets -- -D warnings` and then `c
 
 ### Daily Advisory Scan (`daily-audit.yml`)
 
-Runs `cargo deny check advisories` and `cargo audit` daily at 09:00 UTC against `master`, with the same pinned cargo-deny and cargo-audit builds as the `Security` job in `ci.yml`. It only reports: on findings the run fails and opens one `security` issue for each distinct set of advisory IDs. A run that finds the same set as an open issue links that issue instead of opening another, and a new advisory gets its own issue even while an older one, such as a tracking issue for an accepted advisory, is still open.
+Runs `cargo deny check advisories` and `cargo audit` daily at 09:00 UTC against `master`, with the same pinned cargo-deny and cargo-audit builds as the `Security` job in `ci.yml`. It is the only check that fails on an advisory already present on `master`, because the `Security` job judges each change against its base. It only reports: on findings the run fails and opens one `security` issue for each distinct set of advisory IDs. A run that finds the same set as an open issue links that issue instead of opening another, and a new advisory gets its own issue even while an older one, such as a tracking issue for an accepted advisory, is still open.
 
 ### Daily npm Audit (`daily-npm-audit.yml`)
 
