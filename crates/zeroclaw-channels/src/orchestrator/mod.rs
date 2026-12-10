@@ -6633,6 +6633,7 @@ async fn run_draft_updater(
         turn_flush_narration,
         outbound_hooks,
         outbound_channel,
+        None,
         rx,
     )
     .await;
@@ -6655,6 +6656,7 @@ async fn run_draft_updater_with_leak_detection(
     turn_flush_narration: bool,
     outbound_hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     outbound_channel: String,
+    turn_routing: Option<(tools::TurnRoutingHandle, Option<bool>)>,
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
     use zeroclaw_runtime::agent::loop_::StreamDelta;
@@ -6760,13 +6762,41 @@ async fn run_draft_updater_with_leak_detection(
                 // Hooks can make non-idempotent decisions about a completed
                 // response. Do not disclose speculative text to a TTS provider
                 // before that decision; finalization will synthesize it instead.
+                // No route uses the sender verdict; an explicit mirror route instead
+                // falls back to the adapter's chat preference, just as final delivery does.
+                use zeroclaw_config::multi_agent::OutputModality;
+                let voice_override = turn_routing.as_ref().and_then(|(routing, sender_voice)| {
+                    let routes = routing.lock().unwrap_or_else(|error| error.into_inner());
+                    match routes.last() {
+                        None => *sender_voice,
+                        Some(route)
+                            if route.channel.as_deref().is_some_and(|ch| !ch.is_empty())
+                                || route
+                                    .recipient
+                                    .as_deref()
+                                    .is_some_and(|r| r != reply_target) =>
+                        {
+                            Some(false)
+                        }
+                        Some(route) => match route.modality {
+                            OutputModality::Text => Some(false),
+                            OutputModality::Voice => Some(true),
+                            OutputModality::Mirror => None,
+                        },
+                    }
+                });
                 if outbound_hooks.is_none() {
                     let phase = &accumulated[speech_phase_start..];
-                    let mut speech = redact_channel_outbound_leaks(
-                        &sanitize_streaming_draft_text(phase, &known_tool_names),
-                        &leak_detection,
-                        content_format,
-                    );
+                    let mut speech = if voice_override != Some(false) {
+                        redact_channel_outbound_leaks(
+                            &sanitize_streaming_draft_text(phase, &known_tool_names),
+                            &leak_detection,
+                            content_format,
+                        )
+                    } else {
+                        // An explicit text route also cancels any older speculation.
+                        String::new()
+                    };
                     // The display sanitizer trims trailing whitespace, but the
                     // speech segmenter needs the observed sentence/paragraph
                     // delimiter. Restore only this structural whitespace, never
@@ -6776,7 +6806,12 @@ async fn run_draft_updater_with_leak_detection(
                         speech.push_str(&phase[phase.trim_end().len()..]);
                     }
                     if let Err(error) = channel
-                        .prepare_voice_draft(&reply_target, &draft_id, &speech)
+                        .prepare_voice_draft(
+                            &reply_target,
+                            &draft_id,
+                            &speech,
+                            voice_override == Some(true),
+                        )
                         .await
                     {
                         ::zeroclaw_log::record!(
@@ -10485,6 +10520,13 @@ async fn process_channel_message_body(
     // finalize the same cumulative stream they used for paragraph offsets.
     // Other draft modes still finalize the canonical response unchanged.
     let streamed_draft_text = Arc::new(Mutex::new(String::new()));
+    // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
+    // the tool-call loop below. Allocating per turn (rather than clearing a shared
+    // handle) keeps concurrent same-agent turns from reading each other's routes.
+    let turn_routing: tools::TurnRoutingHandle =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let sender_voice = sender_prefers_voice(&ctx, &msg);
     let draft_updater = if use_draft_streaming {
         // Partial: accumulate text and edit a single draft message.
         if let (Some(rx), Some(draft_id_ref), Some(channel_ref)) = (
@@ -10532,6 +10574,7 @@ async fn process_channel_message_body(
                 let streamed_draft_text = Arc::clone(&streamed_draft_text);
                 let leak_detection = ctx.prompt_config.security.leak_detection.clone();
                 let content_format = turn_outbound_content_format(&ctx, &channel_composite);
+                let draft_routing = (Arc::clone(&turn_routing), sender_voice);
                 Some(zeroclaw_spawn::spawn!(async move {
                     let _lease = draft_lease;
                     run_draft_updater_with_leak_detection(
@@ -10545,6 +10588,7 @@ async fn process_channel_message_body(
                         turn_flush_narration,
                         outbound_hooks,
                         outbound_channel,
+                        Some(draft_routing),
                         rx,
                     )
                     .await;
@@ -10684,12 +10728,6 @@ async fn process_channel_message_body(
             .with_attrs(::serde_json::json!({"elapsed_before_llm_ms": elapsed_before_llm_ms})),
         "starting LLM call"
     );
-    // Fresh per-turn routing handle, scoped into TURN_ROUTING for the duration of
-    // the tool-call loop below. Allocating per turn (rather than clearing a shared
-    // handle) keeps concurrent same-agent turns from reading each other's routes.
-    let turn_routing: tools::TurnRoutingHandle =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-
     let tool_receipts_collector: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let receipt_scope = ctx.receipt_generator.as_ref().map(|generator| {
@@ -11451,8 +11489,7 @@ async fn process_channel_message_body(
                 // verdict follows the message's `voice_origin`. `None` (no
                 // groups configured, or a non-Matrix channel) keeps that
                 // membership fallback intact.
-                let (suppress, force_voice) =
-                    voice_override_from_sender_verdict(sender_prefers_voice(&ctx, &msg));
+                let (suppress, force_voice) = voice_override_from_sender_verdict(sender_voice);
                 (
                     target_channel.clone(),
                     msg.reply_target.clone(),
@@ -11465,7 +11502,8 @@ async fn process_channel_message_body(
                 let is_redirect = turn_route
                     .as_ref()
                     .and_then(|r| r.channel.as_deref())
-                    .is_some();
+                    .is_some()
+                    || delivery_recipient != msg.reply_target;
                 // Preserve the transport result until delivery logging and hooks
                 // distinguish complete, partial, and failed delivery.
                 enum ReplyDelivery {
@@ -11493,11 +11531,11 @@ async fn process_channel_message_body(
                         .await
                         .map(|()| ReplyDelivery::Complete)
                 } else if let Some(ref draft_id) = draft_message_id {
-                    // Same channel with draft. For force-voice routing: cancel the
-                    // draft placeholder and deliver via send_final() so force_voice
-                    // reaches the channel's voice path (finalize_draft has no
-                    // force_voice concept).
-                    if force_voice_override {
+                    // Same-channel voice delivery transfers any prepared audio
+                    // before releasing draft ownership.
+                    if force_voice_override && !channel.supports_voice_draft_finalization() {
+                        // Preserve the legacy path for adapters without prepared
+                        // voice support; optional preview cleanup is best-effort.
                         let _ = channel.cancel_draft(&delivery_recipient, draft_id).await;
                         channel
                             .send_final(
@@ -11528,11 +11566,12 @@ async fn process_channel_message_body(
                             delivered_response.clone()
                         };
                         match channel
-                            .finalize_draft(
+                            .finalize_draft_with_modality(
                                 &delivery_recipient,
                                 draft_id,
                                 &draft_final_response,
                                 suppress,
+                                force_voice_override,
                             )
                             .await
                         {
@@ -17457,6 +17496,16 @@ pub async fn start_channels_with_authority(
     .await
 }
 
+fn channel_hook_runner(config: &Config) -> Option<Arc<zeroclaw_runtime::hooks::HookRunner>> {
+    if !config.hooks.enabled {
+        return None;
+    }
+    let runner = zeroclaw_runtime::hooks::HookRunner::from_root_config(config);
+    // The runner owns installed handlers; the default enabled flag alone
+    // does not mean outbound content has a hook decision to await.
+    (!runner.is_empty()).then(|| Arc::new(runner))
+}
+
 /// Start supervised channels with an owned config snapshot and the daemon
 /// generation's plugin-webhook route registry.
 pub async fn start_channels_with_plugin_webhooks(
@@ -18152,13 +18201,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             media_pipeline: config.media_pipeline.clone(),
             transcription_config: config.transcription.clone(),
             agent_transcription_provider: agent.transcription_provider.as_str().to_string(),
-            hooks: if config.hooks.enabled {
-                Some(Arc::new(
-                    zeroclaw_runtime::hooks::HookRunner::from_root_config(&config),
-                ))
-            } else {
-                None
-            },
+            hooks: channel_hook_runner(&config),
             non_cli_excluded_tools: Arc::new(risk_profile.excluded_tools.clone()),
             autonomy_level: risk_profile.level,
             tool_call_dedup_exempt: Arc::new(agent.resolved.tool_call_dedup_exempt.clone()),
@@ -26813,7 +26856,7 @@ api_key = "anthropic-key"
         /// Text handed to `update_draft`, in order, so a test can assert on
         /// what the transport actually received rather than on a sanitizer it
         /// called itself. Progress text lands in `progress_messages`.
-        voice_preparations: tokio::sync::Mutex<Vec<String>>,
+        voice_preparations: tokio::sync::Mutex<Vec<(String, bool)>>,
         draft_updates: tokio::sync::Mutex<Vec<String>>,
         /// When set, `update_draft`/`finalize_draft` faithfully model the real
         /// Discord/Matrix MultiMessage confirmed-prefix bookkeeping: each
@@ -27366,8 +27409,12 @@ api_key = "anthropic-key"
             _recipient: &str,
             _message_id: &str,
             text: &str,
+            force_voice: bool,
         ) -> anyhow::Result<()> {
-            self.voice_preparations.lock().await.push(text.to_owned());
+            self.voice_preparations
+                .lock()
+                .await
+                .push((text.to_owned(), force_voice));
             Ok(())
         }
 
@@ -58361,9 +58408,180 @@ Done."#;
     /// `update_draft_progress`. Unlike the per-frame tests above, this one
     /// fails if the sanitizer call is ever dropped from the wiring.
     #[cfg(feature = "channel-telegram")]
+    #[derive(Clone, Copy)]
+    enum SpeechReplyRoutingFixture {
+        ChatAddressVoicePeer,
+        SenderVoicePeer,
+        ExplicitVoiceRoute,
+    }
+
+    /// Production-boundary proof for Telegram streaming voice preparation.
+    /// The sender-voice case keeps the configured peer distinct from the group
+    /// reply address, while the explicit-route case starts from a text peer and
+    /// routes through the real `send_via` tool.
+    #[cfg(feature = "channel-telegram")]
+    struct SpeechReplyModelProvider {
+        continue_reply: Arc<tokio::sync::Notify>,
+        explicit_voice_route: bool,
+        stream_calls: AtomicUsize,
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    impl SpeechReplyModelProvider {
+        fn new(continue_reply: Arc<tokio::sync::Notify>, explicit_voice_route: bool) -> Self {
+            Self {
+                continue_reply,
+                explicit_voice_route,
+                stream_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    impl zeroclaw_api::attribution::Attributable for SpeechReplyModelProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            DummyModelProvider.role()
+        }
+        fn alias(&self) -> &str {
+            "speech-fixture"
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[async_trait::async_trait]
+    impl ModelProvider for SpeechReplyModelProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("speech fixture requires the streaming path")
+        }
+        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+            zeroclaw_api::model_provider::ProviderCapabilities {
+                native_tool_calling: self.explicit_voice_route,
+                ..Default::default()
+            }
+        }
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+        fn supports_streaming_tool_events(&self) -> bool {
+            self.explicit_voice_route
+        }
+        fn stream_chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+            _: zeroclaw_api::model_provider::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            use futures_util::StreamExt as _;
+            use zeroclaw_api::model_provider::{StreamChunk, StreamEvent, ToolCall};
+            if self.explicit_voice_route
+                && self
+                    .stream_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+            {
+                return futures_util::stream::iter([
+                    Ok(StreamEvent::ToolCall(ToolCall {
+                        id: "speech-route-1".to_string(),
+                        name: "send_via".to_string(),
+                        arguments: r#"{"modality":"voice"}"#.to_string(),
+                        extra_content: None,
+                    })),
+                    Ok(StreamEvent::Final),
+                ])
+                .boxed();
+            }
+            let ready = self.continue_reply.clone();
+            Box::pin(futures_util::stream::once(async { Ok(StreamEvent::TextDelta(StreamChunk::delta(
+                "The opening sentence is long enough to synthesize before generation has finished. ")))
+            }).chain(futures_util::stream::once(async move {
+                ready.notified().await;
+                Ok(StreamEvent::TextDelta(StreamChunk::delta("The final paragraph completes the response.")))
+            })).chain(futures_util::stream::once(async { Ok(StreamEvent::Final) })))
+        }
+    }
+
+    #[cfg(feature = "channel-telegram")]
     #[tokio::test]
     #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
     async fn speech_stream_reaches_tts_before_final_and_uploads_one_telegram_voice_note() {
+        assert_speech_reply_through_routing(
+            false,
+            false,
+            SpeechReplyRoutingFixture::ChatAddressVoicePeer,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_recovers_after_speculative_tts_failure() {
+        assert_speech_reply_through_routing(
+            true,
+            false,
+            SpeechReplyRoutingFixture::ChatAddressVoicePeer,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_final_reply_survives_preview_deletion_timeout() {
+        assert_speech_reply_through_routing(
+            false,
+            true,
+            SpeechReplyRoutingFixture::ChatAddressVoicePeer,
+        )
+        .await;
+    }
+
+    /// Telegram peer groups name senders, while a group
+    /// reply is addressed to the chat. A sender configured for voice must still
+    /// start synthesis from the opening stream chunk before generation resumes.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_group_sender_voice_peer_synthesizes_before_paused_generation() {
+        assert_speech_reply_through_routing(
+            false,
+            false,
+            SpeechReplyRoutingFixture::SenderVoicePeer,
+        )
+        .await;
+    }
+
+    /// An explicit voice route can target an otherwise
+    /// text peer, so preparation must honor that route before generation pauses.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_explicit_voice_route_to_text_peer_synthesizes_before_paused_generation()
+    {
+        assert_speech_reply_through_routing(
+            false,
+            false,
+            SpeechReplyRoutingFixture::ExplicitVoiceRoute,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    async fn assert_speech_reply_through_routing(
+        fail_first: bool,
+        fail_cleanup: bool,
+        routing_fixture: SpeechReplyRoutingFixture,
+    ) {
         use wiremock::{
             Mock, MockServer, Request, ResponseTemplate,
             matchers::{method, path, path_regex},
@@ -58371,14 +58589,17 @@ Done."#;
         use zeroclaw_config::schema::{
             AliasedAgentConfig, OpenAITtsProviderConfig, StreamMode, TtsProviderConfig,
         };
-        use zeroclaw_runtime::agent::loop_::StreamDelta;
         let server = MockServer::start().await;
         let (tts_tx, mut tts_rx) = tokio::sync::mpsc::unbounded_channel();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
         Mock::given(method("POST"))
             .and(path("/speech"))
             .respond_with(move |request: &Request| {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 tts_tx.send(body["input"].as_str().unwrap().to_owned()).ok();
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 && fail_first {
+                    return ResponseTemplate::new(500);
+                }
                 ResponseTemplate::new(200)
                     .set_body_bytes(crate::tts::speech::tests::silence_wav(2400))
             })
@@ -58403,6 +58624,17 @@ Done."#;
             )
             .mount(&server)
             .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/deleteMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .expect(if fail_cleanup { 1 } else { 0 })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/editMessageText$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})))
+            .mount(&server)
+            .await;
         let mut config = Config::default();
         config.tts.enabled = true;
         config.agents.insert(
@@ -58424,6 +58656,17 @@ Done."#;
                 },
             },
         );
+        let explicit_voice_route = matches!(
+            routing_fixture,
+            SpeechReplyRoutingFixture::ExplicitVoiceRoute
+        );
+        let voice_peers = match routing_fixture {
+            SpeechReplyRoutingFixture::ChatAddressVoicePeer => {
+                vec!["-1001234567890".to_string()]
+            }
+            SpeechReplyRoutingFixture::SenderVoicePeer => vec!["111".to_string()],
+            SpeechReplyRoutingFixture::ExplicitVoiceRoute => Vec::new(),
+        };
         let telegram = Arc::new(
             crate::telegram::TelegramChannel::new(
                 "fixture".into(),
@@ -58432,34 +58675,65 @@ Done."#;
                 false,
             )
             .with_api_base(server.uri())
-            .with_streaming(StreamMode::MultiMessage, 0)
-            .with_voice_peer_resolver(Arc::new(|| vec!["123".into()]))
+            .with_streaming(
+                if fail_cleanup {
+                    StreamMode::Partial
+                } else {
+                    StreamMode::MultiMessage
+                },
+                0,
+            )
+            .with_fixture_timeout(Duration::from_secs(10))
+            .with_voice_peer_resolver(Arc::new({
+                let voice_peers = voice_peers.clone();
+                move || voice_peers.clone()
+            }))
             .with_tts(&config),
         );
-        let draft = telegram
-            .send_draft(&SendMessage::new("...", "123"))
-            .await
-            .unwrap()
-            .unwrap();
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
-        let channel: Arc<dyn Channel> = telegram.clone();
-        let updater_draft = draft.clone();
-        let updater = zeroclaw_spawn::spawn!(run_draft_updater(
-            channel,
-            "123".into(),
-            updater_draft,
-            no_tools(),
-            true,
-            None,
-            zeroclaw_config::schema::LeakDetectionConfig::default(),
-            "telegram".into(),
-            rx,
+        let continue_reply = Arc::new(tokio::sync::Notify::new());
+        let tools: Vec<Box<dyn Tool>> = if explicit_voice_route {
+            vec![Box::new(tools::SendViaTool::new(
+                Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+                Arc::new(parking_lot::RwLock::new(
+                    HashMap::<String, Arc<dyn Channel>>::new(),
+                )),
+                Arc::new(HashMap::<String, zeroclaw_config::multi_agent::PeerGroupConfig>::new),
+            ))]
+        } else {
+            Vec::new()
+        };
+        let mut ctx = telegram_voice_delivery_ctx(
+            telegram.clone(),
+            Arc::new(SpeechReplyModelProvider::new(
+                continue_reply.clone(),
+                explicit_voice_route,
+            )),
+            tools,
+        );
+        assert!(
+            config.hooks.enabled,
+            "exercise the default enabled hook configuration"
+        );
+        Arc::get_mut(&mut ctx).unwrap().hooks = channel_hook_runner(&config);
+        let (sender, platform_sender_id) = match routing_fixture {
+            SpeechReplyRoutingFixture::ChatAddressVoicePeer
+            | SpeechReplyRoutingFixture::SenderVoicePeer => ("@alice", "111"),
+            SpeechReplyRoutingFixture::ExplicitVoiceRoute => ("@bob", "222"),
+        };
+        let message = telegram_group_message(sender, platform_sender_id);
+        if matches!(routing_fixture, SpeechReplyRoutingFixture::SenderVoicePeer) {
+            assert!(
+                voice_peers.iter().all(|peer| peer != &message.reply_target),
+                "the configured voice sender must remain distinct from the group reply address"
+            );
+        }
+        let process = zeroclaw_spawn::spawn!(process_channel_message(
+            ctx,
+            message,
+            CancellationToken::new(),
         ));
         let opener =
             "The opening sentence is long enough to synthesize before generation has finished.";
-        tx.send(StreamDelta::Text(format!("{opener} ")))
-            .await
-            .unwrap();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), tts_rx.recv())
                 .await
@@ -58468,21 +58742,21 @@ Done."#;
             opener
         );
         assert!(
+            !process.is_finished(),
+            "generation must still be paused when synthesis receives the opening sentence"
+        );
+        assert!(
             voice_rx.try_recv().is_err(),
             "speculation must never upload a partial voice note"
         );
-        tx.send(StreamDelta::Text(
-            "The final paragraph completes the response.".into(),
-        ))
-        .await
-        .unwrap();
-        drop(tx);
-        updater.await.unwrap();
-        let final_text = format!("{opener} The final paragraph completes the response.");
-        telegram
-            .finalize_draft("123", &draft, &final_text, false)
+        continue_reply.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), process)
             .await
+            .unwrap()
             .unwrap();
+        if fail_first {
+            assert_eq!(tts_rx.recv().await.as_deref(), Some(opener));
+        }
         let upload = tokio::time::timeout(Duration::from_secs(5), voice_rx.recv())
             .await
             .unwrap()
@@ -58507,7 +58781,87 @@ Done."#;
     }
 
     #[tokio::test]
-    async fn speech_preparation_uses_only_safe_current_phase_and_waits_for_hooks() {
+    async fn speech_preparation_reads_live_text_only_and_redirect_routes() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+        let recording = Arc::new(DraftRecordingChannel::new(false, false));
+        let routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let channel_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        channel_map.write().insert(
+            "telegram.other".into(),
+            recording.clone() as Arc<dyn Channel>,
+        );
+        let route_tool = tools::SendViaTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            channel_map,
+            Arc::new(|| {
+                HashMap::from([(
+                    "other".into(),
+                    voice_peer_group("telegram.other", &["other-peer"]),
+                )])
+            }),
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let draft_channel = recording.clone();
+        let draft_routing = routing.clone();
+        let task = zeroclaw_spawn::spawn!(run_draft_updater_with_leak_detection(
+            draft_channel,
+            "peer".into(),
+            "draft".into(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            "telegram".into(),
+            Some((draft_routing, None)),
+            rx,
+        ));
+        for (arguments, allowed, forced) in [
+            (None, true, false),
+            (Some(serde_json::json!({"modality": "text"})), false, false),
+            (
+                Some(serde_json::json!({"target": "other", "modality": "voice"})),
+                false,
+                false,
+            ),
+            (Some(serde_json::json!({"modality": "voice"})), true, true),
+        ] {
+            routing.lock().unwrap().clear();
+            if let Some(arguments) = arguments {
+                let result = tools::TURN_ROUTING
+                    .scope(Some(routing.clone()), route_tool.execute(arguments))
+                    .await
+                    .unwrap();
+                assert!(result.success, "{result:?}");
+            }
+            let before = recording.voice_preparations.lock().await.len();
+            tx.send(StreamDelta::Text(
+                "A sufficiently long sentence for speech preparation. ".into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let prepared = recording.voice_preparations.lock().await;
+                    if let Some((text, force_voice)) = prepared.get(before) {
+                        assert_eq!(*force_voice, forced);
+                        assert_eq!(!text.is_empty(), allowed);
+                        break;
+                    }
+                    drop(prepared);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn speech_preparation_uses_default_hook_configuration_and_waits_for_handlers() {
         use zeroclaw_runtime::agent::loop_::StreamDelta;
         for hooks_enabled in [false, true] {
             let recording = Arc::new(DraftRecordingChannel::new(false, false));
@@ -58524,7 +58878,10 @@ Done."#;
                 tx.send(event).await.unwrap();
             }
             drop(tx);
-            let hooks = hooks_enabled.then(|| Arc::new(zeroclaw_runtime::hooks::HookRunner::new()));
+            let mut config = Config::default();
+            assert!(config.hooks.enabled);
+            config.hooks.builtin.command_logger = hooks_enabled;
+            let hooks = channel_hook_runner(&config);
             run_draft_updater(
                 channel,
                 "peer".into(),
@@ -58545,10 +58902,10 @@ Done."#;
                 );
             } else {
                 assert_eq!(prepared.len(), 2);
-                assert_eq!(prepared[0], "First narration.");
-                assert!(prepared[1].contains("Safe final response."));
-                assert!(!prepared[1].contains("private"));
-                assert!(!prepared[1].contains("First narration"));
+                assert_eq!(prepared[0].0, "First narration.");
+                assert!(prepared[1].0.contains("Safe final response."));
+                assert!(!prepared[1].0.contains("private"));
+                assert!(!prepared[1].0.contains("First narration"));
             }
         }
     }
@@ -58768,6 +59125,7 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
             rx,
         )
         .await;
@@ -58848,6 +59206,7 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
             rx,
         )
         .await;
@@ -58938,6 +59297,7 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
             rx,
         )
         .await;
@@ -59009,6 +59369,7 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
             rx,
         )
         .await;
@@ -59080,6 +59441,7 @@ Done."#;
                 false,
                 None,
                 String::new(),
+                None,
                 rx,
             )
             .await;
@@ -59192,6 +59554,7 @@ Done."#;
                 false,
                 None,
                 String::new(),
+                None,
                 rx,
             )
             .await;
@@ -59308,6 +59671,7 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
             rx,
         )
         .await;
@@ -59459,6 +59823,7 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
             rx,
         )
         .await;
@@ -59546,6 +59911,7 @@ Done."#;
             false,
             None,
             String::new(),
+            None,
             rx,
         )
         .await;

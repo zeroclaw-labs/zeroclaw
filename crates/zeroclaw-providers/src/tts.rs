@@ -18,7 +18,7 @@ const GOOGLE_TTS_ENDPOINT: &str = "https://texttospeech.googleapis.com/v1/text:s
 const GOOGLE_TTS_API_KEY_HEADER: &str = "x-goog-api-key";
 
 /// Maximum time allowed for a local ffmpeg transcode.
-const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 // ── TtsProvider trait ────────────────────────────────────────────
 
@@ -1014,7 +1014,8 @@ async fn write_audio_and_wait_with_output(
     .with_context(|| format!("ffmpeg transcode timed out after {timeout:?}"))?
 }
 
-async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
+/// Transcode provider audio into an OGG/Opus container.
+pub async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
     use std::process::Stdio;
 
     let child = tokio::process::Command::new("ffmpeg")
@@ -1068,11 +1069,6 @@ pub struct TtsManager {
     default_voice: String,
     max_text_length: usize,
 }
-
-#[cfg(feature = "channel-telegram")]
-pub(crate) mod speech;
-#[cfg(feature = "channel-telegram")]
-pub(crate) use speech::SpeechJob;
 
 impl TtsManager {
     pub fn from_config(config: &Config) -> Result<Self> {
@@ -1257,12 +1253,9 @@ impl TtsManager {
         self.tts_providers.get(alias).map(|p| p.output_format())
     }
 
-    /// Encode ordered provider-format audio blobs into a single OGG/Opus
-    /// container suitable for a Telegram voice note.
-    #[cfg(feature = "channel-telegram")]
-    pub(crate) async fn concat_parts_to_opus(&self, parts: &[Vec<u8>]) -> Result<Vec<u8>> {
-        let format = self.agent_output_format().unwrap_or("wav").to_string();
-        speech::concat_parts_to_opus(parts, &format).await
+    /// Maximum number of characters accepted by a single synthesis request.
+    pub fn max_text_length(&self) -> usize {
+        self.max_text_length
     }
 }
 

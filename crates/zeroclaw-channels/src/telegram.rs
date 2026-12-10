@@ -4552,6 +4552,19 @@ impl TelegramChannel {
         Ok(())
     }
 
+    /// Bound requests to a local test fixture.
+    #[cfg(test)]
+    pub(crate) fn with_fixture_timeout(mut self, timeout: Duration) -> Self {
+        self.fixture_http_client = Some(
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(timeout)
+                .build()
+                .unwrap(),
+        );
+        self
+    }
+
     /// Override the Telegram Bot API base URL.
     /// Useful for local Bot API servers or testing.
     pub fn with_api_base(mut self, api_base: String) -> Self {
@@ -5427,6 +5440,16 @@ impl TelegramChannel {
                 .lock()
                 .remove(&Self::multi_draft_key(recipient, id))
         });
+        self.queue_voice_reply(recipient, content, job, force);
+    }
+
+    fn queue_voice_reply(
+        &self,
+        recipient: &str,
+        content: &str,
+        job: Option<crate::tts::SpeechJob>,
+        force: bool,
+    ) {
         if !force && !self.is_voice_chat(recipient) {
             return;
         }
@@ -5444,6 +5467,7 @@ impl TelegramChannel {
             );
             return;
         }
+        let had_prepared_job = job.is_some();
         let job = job.unwrap_or_else(|| crate::tts::SpeechJob::start(tts_manager.clone()));
         let text = content.to_owned();
         let (chat_id, thread_id) = Self::parse_reply_target(recipient);
@@ -5454,7 +5478,21 @@ impl TelegramChannel {
         let bot_token = self.bot_token.clone();
         let proxy_url = self.proxy_url.clone();
         zeroclaw_spawn::spawn!(async move {
-            match job.finish(&text).await {
+            let mut result = job.finish(&text).await;
+            if had_prepared_job && let Err(error) = &result {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
+                    "Speculative TTS failed; synthesizing approved final response"
+                );
+                // At most one fresh final attempt, using the approved text only.
+                // Failed speculative clips never become a partial voice upload.
+                result = crate::tts::SpeechJob::start(tts_manager.clone())
+                    .finish(&text)
+                    .await;
+            }
+            match result {
                 Ok(parts) => {
                     Self::deliver_voice_parts(
                         &api_base,
@@ -5484,7 +5522,6 @@ impl TelegramChannel {
 
     /// Discard the ephemeral voice-chat registration and upload one turn's
     /// audio as a single voice note, logging the outcome.
-    #[allow(clippy::too_many_arguments)]
     async fn deliver_voice_parts(
         api_base: &str,
         bot_token: &str,
@@ -5545,7 +5582,6 @@ impl TelegramChannel {
 
     /// Concatenate a turn's ordered audio parts into one OGG/Opus container and
     /// upload it as a Telegram voice note. Returns the uploaded byte length.
-    #[allow(clippy::too_many_arguments)]
     async fn send_voice_parts(
         api_base: &str,
         bot_token: &str,
@@ -5556,7 +5592,11 @@ impl TelegramChannel {
         tts_manager: &crate::tts::TtsManager,
     ) -> anyhow::Result<usize> {
         // Re-mux, not byte concatenation: each part is a complete container.
-        let audio_bytes = tts_manager.concat_parts_to_opus(&parts).await?;
+        let audio_bytes = crate::tts::speech::concat_parts_to_opus(
+            &parts,
+            tts_manager.agent_output_format().unwrap_or("wav"),
+        )
+        .await?;
         let audio_len = audio_bytes.len();
         anyhow::ensure!(!audio_bytes.is_empty(), "TTS returned empty audio");
 
@@ -9635,8 +9675,9 @@ impl Channel for TelegramChannel {
         recipient: &str,
         message_id: &str,
         text: &str,
+        force_voice: bool,
     ) -> anyhow::Result<()> {
-        if !self.is_voice_chat(recipient)
+        if (!force_voice && !self.is_voice_chat(recipient))
             || text.is_empty()
             || crate::util::voice_reply_skip_reason(text)
                 .is_some_and(|reason| reason != "too_short")
@@ -10085,6 +10126,32 @@ impl Channel for TelegramChannel {
                 Ok(())
             }
         }
+    }
+
+    fn supports_voice_draft_finalization(&self) -> bool {
+        true
+    }
+
+    async fn finalize_draft_with_modality(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        suppress_voice: bool,
+        force_voice: bool,
+    ) -> anyhow::Result<()> {
+        if suppress_voice || !force_voice {
+            return self
+                .finalize_draft(recipient, message_id, text, suppress_voice)
+                .await;
+        }
+        let job = self
+            .voice_drafts
+            .lock()
+            .remove(&Self::multi_draft_key(recipient, message_id));
+        crate::util::cancel_draft_best_effort(self, recipient, message_id).await;
+        self.queue_voice_reply(recipient, &strip_tool_call_tags(text), job, true);
+        Ok(())
     }
 
     async fn cancel_draft(&self, recipient: &str, message_id: &str) -> anyhow::Result<()> {
