@@ -1149,21 +1149,6 @@ async fn handle_socket(
 
                 let msg_type = parsed["type"].as_str().unwrap_or("");
 
-                // ── Voice duplex event dispatch (gated by feature flag + runtime config) ──
-                #[cfg(feature = "gateway-voice-duplex")]
-                {
-                    // Multi-instance shape: presence in the map = enabled.
-                    let duplex_enabled = !state.config.read().channels.voice_duplex.is_empty();
-                    if duplex_enabled {
-                        if let Some(voice_event) = crate::voice_duplex::try_parse_voice_event(&msg) {
-                            if let Some(error_frame) = crate::voice_duplex::handle_voice_event(voice_event) {
-                                let _ = sender.send(Message::Text(error_frame.to_string().into())).await;
-                            }
-                            continue;
-                        }
-                    }
-                }
-
                 // ── approval_response (operator answered a tool prompt) ──
                 if msg_type == "approval_response" {
                     // A SOP-kind frame resolves a SOP gate via the shared
@@ -1930,7 +1915,10 @@ fn build_done_frame_json(
 ///
 /// Returns `true` when the client went away mid-turn. The turn still ran to
 /// completion and was persisted; the caller should stop servicing the socket.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "socket halves, approvals, ping timer and watermark are separate borrows"
+)]
 async fn process_chat_message(
     state: &AppState,
     agent: &mut zeroclaw_runtime::agent::Agent,
