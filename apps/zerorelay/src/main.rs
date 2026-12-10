@@ -927,47 +927,6 @@ mod tests {
         assert!(resolve_dashboard(&no_domain).is_err());
     }
 
-    /// Accept any server certificate: the test asserts WHICH certificate the
-    /// relay presents, not the PKI.
-    #[derive(Debug)]
-    struct AnyServerCert;
-    impl rustls::client::danger::ServerCertVerifier for AnyServerCert {
-        fn verify_server_cert(
-            &self,
-            _e: &CertificateDer<'_>,
-            _i: &[CertificateDer<'_>],
-            _n: &rustls::pki_types::ServerName<'_>,
-            _o: &[u8],
-            _t: rustls::pki_types::UnixTime,
-        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
-        {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _m: &[u8],
-            _c: &CertificateDer<'_>,
-            _d: &rustls::DigitallySignedStruct,
-        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-        {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _m: &[u8],
-            _c: &CertificateDer<'_>,
-            _d: &rustls::DigitallySignedStruct,
-        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-        {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
     /// Handshake with `server_name`, offering `alpn`: the leaf the relay
     /// presented and the protocol it chose.
     async fn handshake(
@@ -983,7 +942,7 @@ mod tests {
         .with_safe_default_protocol_versions()
         .unwrap()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyServerCert))
+        .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
         .with_no_client_auth();
         cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         let name = rustls::pki_types::ServerName::try_from(server_name.to_string()).unwrap();

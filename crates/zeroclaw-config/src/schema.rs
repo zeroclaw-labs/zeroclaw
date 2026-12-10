@@ -798,7 +798,6 @@ pub struct Config {
 ///
 /// When enabled, each client engagement gets an isolated workspace with
 /// separate memory, audit, secrets, and tool restrictions.
-#[allow(clippy::struct_excessive_bools)]
 /// Opaque state the Quickstart flow writes so it can tell, on a
 /// re-run, which sections the user has already walked through at least
 /// once — which lets it offer "Reconfigure? [y/N]" skip gates instead of
@@ -5938,6 +5937,24 @@ where
     Ok(T::deserialize(raw).unwrap_or_default())
 }
 
+/// `runtime.kind` refuses a value it doesn't know instead of falling back to
+/// `native`: a mistyped `docker` would otherwise run every command on the host
+/// with no container around it. An empty value still means the default.
+fn deserialize_runtime_kind<'de, D>(deserializer: D) -> std::result::Result<RuntimeKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.as_str() {
+        "" => Ok(RuntimeKind::default()),
+        "cloudflare" => Err(de::Error::custom(
+            "runtime.kind = \"cloudflare\" was never implemented and has been removed; \
+             use \"native\" or \"docker\"",
+        )),
+        other => RuntimeKind::deserialize(de::value::StrDeserializer::<D::Error>::new(other)),
+    }
+}
+
 /// Deserialize an `Option<String>` that maps an empty literal `""` to
 /// `None`. Used by `JiraConfig::email` so a config that round-tripped
 /// `email = ""` to disk (the legacy `email: String` had no
@@ -7808,7 +7825,6 @@ impl Default for MultimodalConfig {
 /// When enabled, inbound channel messages with media attachments are
 /// pre-processed before reaching the agent: audio is transcribed, images are
 /// annotated, and videos are summarised.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "media_pipeline"]
@@ -8301,7 +8317,6 @@ pub const GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS: u64 = 86_400;
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "gateway"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct GatewayConfig {
     /// Gateway port (default: 42617)
     #[serde(default = "default_gateway_port")]
@@ -9800,7 +9815,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -9868,7 +9883,9 @@ pub struct WebSearchConfig {
 }
 
 fn default_web_search_provider() -> String {
-    "duckduckgo".into()
+    crate::web_search_providers::WebSearchProvider::DEFAULT
+        .canonical_name()
+        .into()
 }
 
 fn default_web_search_max_results() -> usize {
@@ -10242,7 +10259,6 @@ impl Default for GoogleWorkspaceConfig {
 // ── Knowledge ───────────────────────────────────────────────────
 
 /// Knowledge graph configuration for capturing and reusing expertise.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "knowledge"]
@@ -13425,7 +13441,6 @@ pub enum SearchMode {
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "memory"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct MemoryConfig {
     /// Dotted reference to the active storage instance: `<backend>.<alias>`
     /// (e.g. `"sqlite.default"`, `"postgres.work"`). Resolves through
@@ -15918,6 +15933,15 @@ pub struct RuntimeProfileConfig {
     /// Shell subprocess timeout in seconds. `0` inherits the global timeout.
     /// Parent-subset enforced for subagents.
     pub shell_timeout_secs: u64,
+    /// Opt-in native shell/skill subprocess RSS threshold in MiB. `0` disables
+    /// monitoring. Visible descendants are sampled while the command runs;
+    /// this is not a hard allocation ceiling and can overshoot between samples.
+    /// Shared resident pages may be counted more than once. Container runtimes
+    /// must use their own memory limits. A monitoring failure stops the
+    /// command; on macOS that includes a command that starts a descendant
+    /// under another user (for example `sudo` or a setuid helper), whose
+    /// memory cannot be read. Parent-subset enforced for subagents.
+    pub shell_max_memory_mb: u64,
     // ── Delegation tuning ──
     /// Maximum delegation recursion depth. `0` inherits the default.
     pub max_delegation_depth: u32,
@@ -15978,8 +16002,10 @@ pub struct RuntimeProfileConfig {
     /// channels, `0` also skips persisting the current turn's tool rows.
     /// `None` inherits the global default (2).
     pub keep_tool_context_turns: Option<usize>,
-    /// Maximum memory entries injected per turn. `None` inherits global default (5).
-    /// Set to `0` for unlimited.
+    /// Base number of memory candidates automatic memory injection requests
+    /// per session scope; reranking can multiply it. `None` inherits the
+    /// global default (5). Set to `0` for no profile limit. Requests are
+    /// capped at 1,024 candidates either way.
     pub memory_recall_limit: Option<usize>,
     /// How skills are injected into the system prompt for agents on this
     /// profile. `None` inherits the global `[skills] prompt_injection_mode`;
@@ -16016,6 +16042,7 @@ impl Default for RuntimeProfileConfig {
             max_actions_per_hour: 20,
             max_cost_per_day_cents: 500,
             shell_timeout_secs: 60,
+            shell_max_memory_mb: 0,
             max_delegation_depth: 0,
             delegation_timeout_secs: None,
             agentic_timeout_secs: None,
@@ -16122,7 +16149,6 @@ pub enum RuntimeKind {
     #[default]
     Native,
     Docker,
-    Cloudflare,
 }
 
 impl RuntimeKind {
@@ -16131,7 +16157,6 @@ impl RuntimeKind {
         match self {
             Self::Native => "native",
             Self::Docker => "docker",
-            Self::Cloudflare => "cloudflare",
         }
     }
 }
@@ -16141,8 +16166,8 @@ impl RuntimeKind {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "runtime"]
 pub struct RuntimeConfig {
-    /// Runtime kind: native | docker | cloudflare.
-    #[serde(default, deserialize_with = "deserialize_enum_lenient")]
+    /// Runtime kind: native | docker.
+    #[serde(default, deserialize_with = "deserialize_runtime_kind")]
     pub kind: RuntimeKind,
 
     /// Docker runtime settings (used when `kind = "docker"`).
@@ -16566,7 +16591,6 @@ pub struct ClassificationRule {
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "heartbeat"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct HeartbeatConfig {
     /// Enable periodic heartbeat pings. Default: `false`. When enabled,
     /// `agent` must name a configured agent — there is no default agent
@@ -17108,7 +17132,6 @@ pub enum ProviderFallbackFooter {
 /// each channel type is a keyed table of named instances (aliases).
 /// `[channels.telegram.default]` is the conventional single-instance key.
 /// Access via `config.channels.telegram.get("default")`.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels"]
@@ -17232,10 +17255,6 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub voice_wake: HashMap<String, VoiceWakeConfig>,
-    /// Voice duplex instances (`[channels.voice_duplex.<alias>]`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[nested]
-    pub voice_duplex: HashMap<String, VoiceDuplexConfig>,
     /// MQTT channel instances (`[channels.mqtt.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17607,7 +17626,6 @@ impl ChannelsConfig {
             || self.bluesky.values().any(|c| c.enabled)
             || self.voice_call.values().any(|c| c.enabled)
             || self.voice_wake.values().any(|c| c.enabled)
-            || self.voice_duplex.values().any(|c| c.enabled)
             || self.mqtt.values().any(|c| c.enabled)
             || self.amqp.values().any(|c| c.enabled)
             || self.filesystem.values().any(|c| c.enabled)
@@ -17622,7 +17640,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 33] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -17653,7 +17671,6 @@ impl ChannelsConfig {
             ("git", !self.git.is_empty(), true),
             ("voice_call", !self.voice_call.is_empty(), true),
             ("voice_wake", !self.voice_wake.is_empty(), false),
-            ("voice_duplex", !self.voice_duplex.is_empty(), false),
             ("mqtt", !self.mqtt.is_empty(), false),
             ("amqp", !self.amqp.is_empty(), false),
             ("filesystem", !self.filesystem.is_empty(), false),
@@ -17750,7 +17767,6 @@ impl Default for ChannelsConfig {
             git: HashMap::new(),
             voice_call: HashMap::new(),
             voice_wake: HashMap::new(),
-            voice_duplex: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
             filesystem: HashMap::new(),
@@ -17966,6 +17982,104 @@ fn default_matrix_message_max_bytes() -> usize {
     48_000
 }
 
+/// One entry in `channels.telegram.<alias>.trusted_groups`.
+///
+/// A plain `<chat_id>` grants access to every message in the group, while
+/// `<chat_id>:<thread_id>` restricts the grant to one forum topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedGroupScope {
+    /// Every topic in the group.
+    Group { chat_id: i64 },
+    /// One exact forum topic in the group.
+    Topic { chat_id: i64, thread_id: i64 },
+}
+
+impl TrustedGroupScope {
+    /// Parse a `trusted_groups` entry.
+    pub fn parse(entry: &str) -> Option<Self> {
+        parse_trusted_group_scope(entry).ok()
+    }
+
+    /// Whether this scope covers `chat_id` and, for a topic scope, the exact
+    /// `thread_id`. A group scope ignores `thread_id`.
+    pub fn matches(self, chat_id: i64, thread_id: Option<i64>) -> bool {
+        match self {
+            Self::Group {
+                chat_id: trusted_chat,
+            } => trusted_chat == chat_id,
+            Self::Topic {
+                chat_id: trusted_chat,
+                thread_id: trusted_thread,
+            } => trusted_chat == chat_id && thread_id == Some(trusted_thread),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustedGroupScopeError {
+    Empty,
+    TooManySeparators,
+    ChatIdNotNumeric,
+    ChatIdNotNegative,
+    ThreadIdNotNumeric,
+    ThreadIdNotPositive,
+}
+
+impl TrustedGroupScopeError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Empty => {
+                "must be a negative numeric Telegram group chat.id or a \"<chat_id>:<thread_id>\" topic entry"
+            }
+            Self::TooManySeparators => {
+                "must contain at most one ':' separator (\"<chat_id>\" or \"<chat_id>:<thread_id>\"); wildcards and ranges are not accepted"
+            }
+            Self::ChatIdNotNumeric | Self::ChatIdNotNegative => {
+                "must start with a negative numeric Telegram group chat.id (for example \"-1001234567890\"); a user ID or username is not accepted"
+            }
+            Self::ThreadIdNotNumeric | Self::ThreadIdNotPositive => {
+                "must use a positive numeric message_thread_id after the ':' (for example \"-1001234567890:42\")"
+            }
+        }
+    }
+}
+
+fn parse_trusted_group_scope(entry: &str) -> Result<TrustedGroupScope, TrustedGroupScopeError> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return Err(TrustedGroupScopeError::Empty);
+    }
+    match entry.split_once(':') {
+        None => {
+            let chat_id = entry
+                .parse::<i64>()
+                .map_err(|_| TrustedGroupScopeError::ChatIdNotNumeric)?;
+            if chat_id >= 0 {
+                return Err(TrustedGroupScopeError::ChatIdNotNegative);
+            }
+            Ok(TrustedGroupScope::Group { chat_id })
+        }
+        Some((chat_id, thread_id)) => {
+            if thread_id.contains(':') {
+                return Err(TrustedGroupScopeError::TooManySeparators);
+            }
+            let chat_id = chat_id
+                .parse::<i64>()
+                .map_err(|_| TrustedGroupScopeError::ChatIdNotNumeric)?;
+            if chat_id >= 0 {
+                return Err(TrustedGroupScopeError::ChatIdNotNegative);
+            }
+            let thread_id = thread_id
+                .parse::<i64>()
+                .map_err(|_| TrustedGroupScopeError::ThreadIdNotNumeric)?;
+            if thread_id <= 0 {
+                return Err(TrustedGroupScopeError::ThreadIdNotPositive);
+            }
+            Ok(TrustedGroupScope::Topic { chat_id, thread_id })
+        }
+    }
+}
+
 /// Telegram bot channel configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -18026,18 +18140,30 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub mention_only: bool,
-    /// Telegram group/supergroup `chat.id` values whose member messages are
-    /// authorized without a matching peer-group sender entry.
+    /// Telegram group/supergroup scopes whose member messages are authorized
+    /// without a matching peer-group sender entry.
     ///
-    /// This is an additional grant, not a restriction: groups absent from the
-    /// list keep using the normal peer-group sender allowlist. Entries are
-    /// negative numeric chat IDs; positive user IDs and non-numeric values are
-    /// rejected by config validation.
+    /// Each entry is either a negative numeric `chat.id`, which grants every
+    /// message in that group, or `"<chat_id>:<thread_id>"`, which grants only
+    /// that exact forum topic. Topic entries require a positive numeric
+    /// `message_thread_id` and `is_topic_message = true` on the update, so a
+    /// general chat message or an ordinary reply-thread is not covered. Positive
+    /// user IDs, usernames, wildcards, and malformed entries are rejected by
+    /// config validation.
     ///
-    /// The grant does not bypass `mention_only`, does not override `ignore`
-    /// deny entries, and does not grant approval authority. It applies to
-    /// text, voice, attachment, and media-group updates from groups and
-    /// supergroups only; direct messages are unaffected.
+    /// Topic entries put a group into topic-only mode unless the same group also
+    /// has a whole-group entry. In topic-only mode, messages outside the listed
+    /// topics, including the general chat, are ignored silently for every
+    /// sender, including peer-authorized senders. Add the plain `chat.id` entry
+    /// to trust the whole group and disable topic-only mode. Groups and topics
+    /// without a matching entry keep using the normal peer-group sender
+    /// allowlist, so for whole-group entries this remains an additional grant,
+    /// not a restriction.
+    ///
+    /// The grant does not bypass `mention_only` within an allowed topic, does
+    /// not override `ignore` deny entries, and does not grant approval
+    /// authority. It applies to text, voice, attachment, and media-group updates
+    /// from groups and supergroups only; direct messages are unaffected.
     #[tab(Behavior)]
     #[serde(default)]
     pub trusted_groups: Vec<String>,
@@ -18169,20 +18295,15 @@ impl TelegramConfig {
 
     /// Validate `trusted_groups` entries.
     ///
-    /// The field is a chat-level grant, so a user ID or username here would
-    /// silently authorize nothing. Reject anything that is not a negative
-    /// numeric chat ID instead of accepting a no-op entry.
+    /// The field is a chat- or topic-level grant, so a user ID, username, or
+    /// malformed topic entry here would silently authorize nothing. Reject it
+    /// instead of accepting a no-op entry.
     pub fn validate_trusted_groups(&self, alias: &str) -> Result<()> {
         for (index, entry) in self.trusted_groups.iter().enumerate() {
             let path = format!("channels.telegram.{alias}.trusted_groups[{index}]");
-            let trimmed = entry.trim();
-            let valid = trimmed.parse::<i64>().is_ok_and(|chat_id| chat_id < 0);
-            if !valid {
-                validation_bail!(
-                    InvalidFormat,
-                    path,
-                    "{path} must be a negative numeric Telegram group chat.id (for example \"-1001234567890\"); a user ID or username is not accepted"
-                );
+            if let Err(error) = parse_trusted_group_scope(entry) {
+                let reason = error.message();
+                validation_bail!(InvalidFormat, path, "{path} {reason}");
             }
         }
         Ok(())
@@ -18229,7 +18350,6 @@ pub enum DiscordReactionScope {
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.discord"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct DiscordConfig {
     /// Whether this channel is active. The runtime only loads channels whose
     /// `enabled = true`. Default: `false` so an operator who pastes a partial
@@ -18416,7 +18536,6 @@ pub const MAX_SLACK_THREAD_CONTEXT_MAX_MESSAGES: usize = 50;
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.slack"]
-#[allow(clippy::struct_excessive_bools)]
 pub struct SlackConfig {
     /// Whether this channel is active. The runtime only loads channels whose
     /// `enabled = true`. Default: `false` so an operator who pastes a partial
@@ -21936,25 +22055,6 @@ pub struct GitEventRoute {
     pub sop: Option<String>,
 }
 
-/// Voice duplex configuration (`[channels.voice_duplex]`).
-///
-/// Enables full-duplex voice event handling over WebSocket.
-/// When disabled (default), voice events are rejected as unknown types.
-#[derive(Debug, Clone, Serialize, Deserialize, Configurable, Default)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-pub struct VoiceDuplexConfig {
-    /// Whether this channel is active. The runtime only loads channels whose
-    /// `enabled = true`. Default: `false` so an operator who pastes a partial
-    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
-    /// live before the rest of its config is filled in.
-    #[serde(default)]
-    pub enabled: bool,
-    /// Tools excluded from this channel's tool spec. When set, these tools
-    /// are not exposed to the model when responding via this channel.
-    #[serde(default)]
-    pub excluded_tools: Vec<String>,
-}
-
 /// Voice wake word detection channel configuration.
 ///
 /// Listens on the default microphone for a configurable wake word,
@@ -24285,12 +24385,8 @@ impl Config {
         // and markdown (MEMORY.md, IDENTITY.md, SOUL.md) lives at
         // `Config::agent_workspace_dir(alias)` instead.
         let data_dir = install_data_dir(&zeroclaw_dir);
-        create_owner_only_dir(&data_dir).with_context(|| {
-            format!(
-                "Failed to create data directory: {}",
-                data_dir.display().to_string()
-            )
-        })?;
+        create_owner_only_dir(&data_dir)
+            .with_context(|| format!("Failed to create data directory: {}", data_dir.display()))?;
         // Legacy alias retained for clarity in the struct initializer
         // and existing field assignments below.
         let workspace_dir = data_dir;
@@ -24385,7 +24481,7 @@ impl Config {
                      V0.8.0 also replaced the env-var override grammar; see \
                      https://github.com/zeroclaw-labs/zeroclaw/blob/master/docs/book/src/reference/env-vars.md \
                      for the migration recipes.",
-                        config_path.display().to_string(),
+                        config_path.display(),
                         crate::migration::CURRENT_SCHEMA_VERSION
                     )
                 );
@@ -24494,7 +24590,7 @@ impl Config {
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                         &format!(
                             "skill-bundle '{alias}' directory creation failed at {}: {e}",
-                            dir.display().to_string()
+                            dir.display()
                         )
                     );
                 }
@@ -24867,12 +24963,11 @@ impl Config {
         if !web_search.compiled() && web_search.enabled_in(self) {
             warnings.push(crate::validation_warnings::ValidationWarning::new(
                 crate::validation_warnings::TOOL_COMPILED_OUT,
-                format!(
-                    "[web_search] is enabled, but this build was compiled without the \
-                     `tools-external` feature, so the tool is unavailable and its settings \
-                     are not checked. Use a build that includes `tools-external` (the \
-                     `tools-compat` bundle), or disable the section."
-                ),
+                "[web_search] is enabled, but this build was compiled without the \
+                 `tools-external` feature, so the tool is unavailable and its settings \
+                 are not checked. Use a build that includes `tools-external` (the \
+                 `tools-compat` bundle), or disable the section."
+                    .to_string(),
                 "web_search.enabled".to_string(),
             ));
         }
@@ -25458,6 +25553,13 @@ impl Config {
         self.cost.rates.validate()?;
 
         for (profile_alias, profile) in &self.runtime_profiles {
+            if profile.eval.enabled {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("runtime_profiles.{profile_alias}.eval.enabled"),
+                    "runtime_profiles.{profile_alias}.eval.enabled must be false: in-loop response scoring is not implemented"
+                );
+            }
             if profile.max_execution_tree_iterations == Some(0) {
                 validation_bail!(
                     InvalidNumericRange,
@@ -25736,6 +25838,26 @@ impl Config {
                     Some(url) => validate_http_base_url(&path, url)?,
                 }
             }
+        }
+
+        // Web search: an unknown provider name used to fall back to DuckDuckGo
+        // at search time, so a typo quietly changed which service saw every
+        // query. Checked only when the tool can run, like other opt-in tools.
+        if crate::opt_in_tools::OptInTool::WebSearch.runs_in(self)
+            && crate::web_search_providers::WebSearchProvider::from_config_name(
+                &self.web_search.search_provider,
+            )
+            .is_none()
+        {
+            let known = crate::web_search_providers::WebSearchProvider::ALL
+                .map(|provider| provider.canonical_name())
+                .join(", ");
+            validation_bail!(
+                InvalidEnumVariant,
+                "web_search.search_provider",
+                "web_search.search_provider = {:?} is not a known provider; use one of: {known}",
+                self.web_search.search_provider
+            );
         }
 
         for name in self.http_request.secrets.keys() {
@@ -26350,7 +26472,7 @@ impl Config {
                             .with_attrs(::serde_json::json!({
                                 "profile": profile_name,
                                 "temperature": temp,
-                                "error": format!("{}", e),
+                                "error": e,
                             })),
                         "providers.models.<alias>.temperature rejected"
                     );
@@ -26406,7 +26528,7 @@ impl Config {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                     .with_attrs(::serde_json::json!({"path": w.path, "code": w.code})),
-                &format!("{}", w.message)
+                &w.message
             );
         }
 
@@ -28422,7 +28544,7 @@ async fn write_config_atomically_with_sync(
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                 &format!(
                     "Failed to harden config permissions to 0600 at {}: {}",
-                    config_path.display().to_string(),
+                    config_path.display(),
                     err
                 )
             );
@@ -29428,22 +29550,15 @@ fn set_path_in_doc(root: &mut toml_edit::Table, segs: &[&str], value: &toml::Val
     }
 }
 
-#[allow(clippy::unused_async)] // async needed on unix for tokio File I/O; no-op on other platforms
 async fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let dir = File::open(path).await.with_context(|| {
-            format!(
-                "Failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
-        dir.sync_all().await.with_context(|| {
-            format!(
-                "Failed to fsync directory metadata: {}",
-                path.display().to_string()
-            )
-        })?;
+        let dir = File::open(path)
+            .await
+            .with_context(|| format!("Failed to open directory for fsync: {}", path.display()))?;
+        dir.sync_all()
+            .await
+            .with_context(|| format!("Failed to fsync directory metadata: {}", path.display()))?;
         Ok(())
     }
 
@@ -29455,12 +29570,7 @@ async fn sync_directory(path: &Path) -> Result<()> {
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .with_context(|| {
-                format!(
-                    "Failed to open directory for fsync: {}",
-                    path.display().to_string()
-                )
-            })?;
+            .with_context(|| format!("Failed to open directory for fsync: {}", path.display()))?;
         // FlushFileBuffers on directory handles returns ERROR_ACCESS_DENIED on
         // Windows (OS Error 5). This is expected — NTFS does not support
         // flushing directory metadata the same way Unix does. The individual
@@ -29472,15 +29582,12 @@ async fn sync_directory(path: &Path) -> Result<()> {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     &format!(
                         "Ignoring expected ACCESS_DENIED when fsyncing directory on Windows: {}",
-                        path.display().to_string()
+                        path.display()
                     )
                 );
             } else {
                 return Err(e).with_context(|| {
-                    format!(
-                        "Failed to fsync directory metadata: {}",
-                        path.display().to_string()
-                    )
+                    format!("Failed to fsync directory metadata: {}", path.display())
                 });
             }
         }
@@ -34211,6 +34318,40 @@ enabled = true
     }
 
     #[test]
+    async fn validate_rejects_unknown_web_search_provider_while_enabled() {
+        let mut config = Config::default();
+        for name in ["keenable", "Keenable", " ddg ", "default", ""] {
+            config.web_search.search_provider = name.into();
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{name:?} must be accepted: {err}"));
+        }
+
+        config.web_search.search_provider = "kenable".into();
+        if cfg!(feature = "tools-external") {
+            let err = config
+                .validate()
+                .expect_err("an unknown provider must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("web_search.search_provider"), "{msg}");
+            assert!(msg.contains("\"kenable\""), "{msg}");
+            assert!(
+                msg.contains("keenable"),
+                "error must list the known names: {msg}"
+            );
+        } else {
+            config
+                .validate()
+                .expect("a compiled-out tool's settings are not checked");
+        }
+
+        config.web_search.enabled = false;
+        config
+            .validate()
+            .expect("a disabled section's provider is not checked");
+    }
+
+    #[test]
     async fn validate_global_voice_silence_timeout_bounds() {
         let mut config = Config::default();
         assert_eq!(config.gateway.voice_silence_timeout_secs, 15);
@@ -35146,6 +35287,130 @@ custom_ca_secret = "corp_ca"
     }
 
     #[test]
+    async fn validate_accepts_trusted_topic_entries() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["-1001234567890:42".into(), " -1009876543210:7 ".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("default".to_string(), tg);
+        config
+            .validate()
+            .expect("a negative chat ID with a positive thread ID must be accepted");
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_topic_with_zero_or_negative_thread() {
+        for entry in ["-1001234567890:0", "-1001234567890:-5"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_groups: vec![entry.into()],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            let err = config
+                .validate()
+                .expect_err("a topic thread ID must be positive");
+            assert!(
+                err.to_string()
+                    .contains("channels.telegram.home.trusted_groups[0]"),
+                "error must name the offending entry; got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_topic_with_missing_part() {
+        for entry in ["-1001234567890:", ":42"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_groups: vec![entry.into()],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            config
+                .validate()
+                .expect_err("both sides of the colon are required");
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_topic_with_multiple_colons() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["-1001234567890:42:7".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("only one colon separator is accepted");
+        assert!(
+            err.to_string()
+                .contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_group_wildcards() {
+        for entry in ["-1001234567890:*", "-1001234567890*"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_groups: vec![entry.into()],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            config
+                .validate()
+                .expect_err("wildcards and prefix wildcards are not accepted");
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_positive_chat_id_in_trusted_topic() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["1001234567890:42".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("a user ID is not a group chat ID");
+        assert!(
+            err.to_string()
+                .contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_non_numeric_trusted_topic_thread() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["-1001234567890:release".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("a topic thread ID must be numeric");
+        assert!(
+            err.to_string()
+                .contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {err}"
+        );
+    }
+
+    #[test]
     async fn telegram_api_base_url_default_uses_official_endpoint() {
         assert_eq!(
             TelegramConfig::default().api_base_url,
@@ -35709,16 +35974,38 @@ log_tool_io = "off"
     }
 
     #[test]
-    async fn runtime_kind_unknown_falls_back_to_default() {
+    async fn runtime_kind_rejects_unknown_values() {
         let docker: RuntimeConfig = toml::from_str("kind = \"docker\"").unwrap();
         assert_eq!(docker.kind, RuntimeKind::Docker);
-        let cf: RuntimeConfig = toml::from_str("kind = \"cloudflare\"").unwrap();
-        assert_eq!(cf.kind, RuntimeKind::Cloudflare);
-        let bogus: RuntimeConfig = toml::from_str("kind = \"bogus\"").unwrap();
-        assert_eq!(bogus.kind, RuntimeKind::Native);
         let empty: RuntimeConfig = toml::from_str("kind = \"\"").unwrap();
         assert_eq!(empty.kind, RuntimeKind::Native);
         assert_eq!(RuntimeKind::default(), RuntimeKind::Native);
+
+        let cloudflare = toml::from_str::<RuntimeConfig>("kind = \"cloudflare\"")
+            .expect_err("the retired cloudflare kind must not load");
+        assert!(
+            cloudflare.to_string().contains("never implemented"),
+            "{cloudflare}"
+        );
+        for typo in ["dokcer", "Docker", "bogus"] {
+            let err = toml::from_str::<RuntimeConfig>(&format!("kind = \"{typo}\""))
+                .expect_err("an unknown runtime kind must not load as native");
+            assert!(err.to_string().contains("unknown variant"), "{err}");
+        }
+    }
+
+    #[test]
+    async fn runtime_kind_set_prop_rejects_unknown_values() {
+        let mut config = Config::default();
+        config.set_prop("runtime.kind", "docker").unwrap();
+        assert_eq!(config.runtime.kind, RuntimeKind::Docker);
+        for rejected in ["dokcer", "cloudflare"] {
+            assert!(
+                config.set_prop("runtime.kind", rejected).is_err(),
+                "runtime.kind = {rejected:?} must be refused"
+            );
+            assert_eq!(config.runtime.kind, RuntimeKind::Docker);
+        }
     }
 
     #[test]
@@ -36575,7 +36862,6 @@ auto_save = true
                 bluesky: HashMap::new(),
                 git: HashMap::new(),
                 voice_call: HashMap::new(),
-                voice_duplex: HashMap::new(),
                 voice_wake: HashMap::new(),
                 mqtt: HashMap::new(),
                 amqp: HashMap::new(),
@@ -39115,7 +39401,6 @@ access_token = "tok"
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
-            voice_duplex: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -39784,7 +40069,6 @@ allowed_numbers = ["+1", "+2"]
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
-            voice_duplex: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -40926,7 +41210,6 @@ wire_api = "ws"
     /// `config.data_dir` differs. Every layout must agree, and the loaded
     /// data directory must stay where that layout keeps its databases.
     #[test]
-    #[allow(clippy::large_futures)]
     async fn runtime_dirs_match_the_loaded_data_dir_in_every_layout() {
         let _env_guard = env_override_lock().await;
         let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
@@ -41038,7 +41321,6 @@ wire_api = "ws"
     /// database ends up readable in the loaded `data_dir`, and the legacy
     /// copy is moved out and kept in the migration backup.
     #[test]
-    #[allow(clippy::large_futures)]
     async fn an_interrupted_v2_migration_resumes_despite_the_pre_load_lock() {
         let _env_guard = env_override_lock().await;
         let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
@@ -41543,7 +41825,6 @@ default_model = "legacy-model"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_logs_existing_config_as_initialized() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -41605,7 +41886,6 @@ default_model = "persisted-profile"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_reports_retired_wati_config_without_leaking_its_token() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -41681,7 +41961,6 @@ api_token = "legacy-placeholder-token"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_reports_retired_node_transport_without_logging_secret() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -41734,7 +42013,6 @@ shared_secret = "retired-node-transport-sentinel"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_assigns_degraded_security_for_malformed_section() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -41784,7 +42062,6 @@ audit = "should-be-a-table-not-a-string"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_assigns_degraded_sections_for_malformed_channel_alias() {
         // Regression: `doctor` was blind to degraded_sections even though
         // load_or_init already populates it correctly. A [channels.telegram]
@@ -41926,7 +42203,6 @@ name = "weather-tool"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_marks_whole_config_degraded_for_unparseable_file() {
         let _env_guard = env_override_lock().await;
         let temp_home =
@@ -41969,7 +42245,6 @@ name = "weather-tool"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_keeps_agents_with_object_form_delegates() {
         // Regression for the observed regression: a current
         // schema config containing an object-form delegate must not degrade and
@@ -42054,7 +42329,6 @@ runtime_profile = "default"
     }
 
     #[test]
-    #[allow(clippy::large_futures)]
     async fn load_or_init_migrates_agents_with_object_form_delegates() {
         // Same shape as above, but without schema_version so the migration path
         // proves it accepts mixed string/object delegates before validation.
@@ -51200,19 +51474,29 @@ api_key = "op://zeroclaw/provider/openai-api-key"
     }
 
     #[cfg(unix)]
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "test asserts Tokio worker responsiveness"
     )]
     #[test(flavor = "multi_thread", worker_threads = 1)]
     async fn onepassword_reference_load_does_not_block_runtime_worker() {
-        let _env_guard = env_override_lock().await;
-        let dir = TempDir::new().unwrap();
-        let bin_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        write_fake_op(
-            &bin_dir,
-            r#"#!/bin/sh
+        const CHILD_ENV: &str = "ZEROCLAW_ONEPASSWORD_RESPONSIVENESS_CHILD";
+        const TEST_NAME: &str =
+            "schema::tests::onepassword_reference_load_does_not_block_runtime_worker";
+
+        // PATH, ZEROCLAW_CONFIG_DIR and ZEROCLAW_WORKSPACE are process-global,
+        // and the check needs a multi-thread runtime whose single worker must
+        // stay free. Changing the environment here would mutate it underneath
+        // the runtime this test already owns, so the environment is handed to a
+        // dedicated subprocess that starts with it and builds its own runtime.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let _env_guard = env_override_lock().await;
+            let dir = TempDir::new().unwrap();
+            let bin_dir = dir.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            write_fake_op(
+                &bin_dir,
+                r#"#!/bin/sh
 if [ "$1" = "read" ] && [ "$2" = "op://zeroclaw/provider/openai-api-key" ]; then
   sleep 3
   printf '%s\n' 'sk-proj-from-onepassword'
@@ -51220,20 +51504,69 @@ if [ "$1" = "read" ] && [ "$2" = "op://zeroclaw/provider/openai-api-key" ]; then
 fi
 exit 65
 "#,
-        );
-        let path = match std::env::var_os("PATH") {
-            Some(existing) if !existing.is_empty() => {
-                format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
-            }
-            _ => bin_dir.display().to_string(),
-        };
-        let _path_guard = EnvValueGuard::set("PATH", path);
-        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
-        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+            );
+            let path = match std::env::var_os("PATH") {
+                Some(existing) if !existing.is_empty() => {
+                    format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
+                }
+                _ => bin_dir.display().to_string(),
+            };
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            // The child writes its output to files rather than pipes: with a
+            // pipe a wedged child would fill the buffer and never be collected.
+            let stdout_path = dir.path().join("child.stdout");
+            let stderr_path = dir.path().join("child.stderr");
+            let mut child = std::process::Command::new(
+                std::env::current_exe().expect("test executable must be available"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("PATH", path)
+            .env("ZEROCLAW_CONFIG_DIR", dir.path())
+            .env("HOME", &home)
+            .env_remove("ZEROCLAW_DATA_DIR")
+            .env_remove("ZEROCLAW_WORKSPACE")
+            .stdout(std::fs::File::create(&stdout_path).unwrap())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .expect("spawn responsiveness test subprocess");
 
-        let config_path = dir.path().join("config.toml");
+            // Bound the wait: this test holds `env_override_lock` while the
+            // child runs, so a hung child must not wedge the whole suite.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("poll responsiveness subprocess") {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            assert!(
+                status.is_some_and(|status| status.success()) && stdout.contains("1 passed"),
+                "responsiveness test subprocess {}:\n{stdout}\n{stderr}",
+                match status {
+                    Some(status) => format!("failed with status {status}"),
+                    None => "did not finish within 120s".to_string(),
+                }
+            );
+            return;
+        }
+
+        // Subprocess: the environment arrived with the process, before this
+        // runtime existed, so nothing below has to change it.
+        let config_dir = PathBuf::from(
+            std::env::var_os("ZEROCLAW_CONFIG_DIR")
+                .expect("the spawning test passes ZEROCLAW_CONFIG_DIR"),
+        );
         std::fs::write(
-            &config_path,
+            config_dir.join("config.toml"),
             r#"
 schema_version = 4
 
@@ -57131,7 +57464,7 @@ model_provider = \"ollama.default\"
         undeliverable.sort_unstable();
         assert_eq!(
             undeliverable,
-            ["amqp", "filesystem", "mqtt", "voice_duplex", "voice_wake"],
+            ["amqp", "filesystem", "mqtt", "voice_wake"],
             "only input-only transports may be non-deliverable; update channel_presence and is_channel_deliverable together"
         );
     }
@@ -57396,6 +57729,28 @@ model_provider = \"ollama.default\"
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn runtime_profile_cannot_enable_unimplemented_response_scoring() {
+        let mut config = Config::default();
+        let profile = config.runtime_profiles.entry("quality".into()).or_default();
+        profile.eval.enabled = true;
+        let error = config
+            .validate()
+            .expect_err("reserved scoring option must fail validation");
+        assert!(
+            error
+                .to_string()
+                .contains("runtime_profiles.quality.eval.enabled")
+        );
+        config
+            .runtime_profiles
+            .get_mut("quality")
+            .unwrap()
+            .eval
+            .enabled = false;
+        config.validate().expect("disabled scoring remains valid");
     }
 
     #[tokio::test]
