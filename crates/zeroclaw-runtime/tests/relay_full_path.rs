@@ -36,44 +36,6 @@ impl RelayClientRoute {
     }
 }
 
-/// Accept any server cert: the test pins nothing, it asserts the handshake and
-/// byte round-trip, not the PKI (covered by the dedicated mTLS tests).
-#[derive(Debug)]
-struct NoServerVerify;
-impl rustls::client::danger::ServerCertVerifier for NoServerVerify {
-    fn verify_server_cert(
-        &self,
-        _e: &rustls::pki_types::CertificateDer<'_>,
-        _i: &[rustls::pki_types::CertificateDer<'_>],
-        _n: &rustls::pki_types::ServerName<'_>,
-        _o: &[u8],
-        _t: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 fn write_temp(content: &str) -> tempfile::NamedTempFile {
     use std::io::Write;
     let mut f = tempfile::NamedTempFile::new().unwrap();
@@ -198,13 +160,15 @@ async fn zerocode_to_relay_to_daemon_full_path() {
     // dial until the asynchronously-spawned bridge has registered the node-id.
     let client_io = dial_relay_with_retry(relay_addr, "relay-device", RelayClientRoute::Wss).await;
 
+    // Accept any inner server cert: this test checks the handshake and byte
+    // round-trip; certificate validation is covered by the dedicated mTLS tests.
     let inner_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
     .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoServerVerify))
+    .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
     .with_client_auth_cert(client_chain, client_key)
     .unwrap();
     let connector = tokio_tungstenite::Connector::Rustls(Arc::new(inner_cfg));
@@ -322,7 +286,7 @@ async fn enrollment_post_round_trips_through_relay_route() {
     .with_safe_default_protocol_versions()
     .unwrap()
     .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoServerVerify))
+    .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
     .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(inner_cfg));
     let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
@@ -385,7 +349,7 @@ async fn try_dial_relay(
     .with_safe_default_protocol_versions()
     .unwrap()
     .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoServerVerify))
+    .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
     .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(relay_addr).await.ok()?;
     let req = ClientRequestBuilder::new("wss://localhost/".parse().unwrap())
