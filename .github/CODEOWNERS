@@ -64,6 +64,7 @@
 /src/rag/**               @tidux @Audacity88
 /src/routines/**          @tidux @Audacity88
 /src/service/**           @tidux @Audacity88
+/crates/zeroclaw-service/** @tidux @Audacity88
 /src/sop/**               @tidux @Audacity88
 /src/trust/**             @tidux @Audacity88
 /src/tunnel/**            @tidux @Audacity88

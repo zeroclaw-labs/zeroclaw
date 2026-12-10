@@ -513,7 +513,7 @@ jobs:
         # release optimization and thin LTO before the short smoke.
         shell: bash
         run: >-
-          cargo build --profile dev --locked -p zeroclaw-runtime
+          cargo build --profile dev --locked -p zeroclaw-service
           --example windows_service_smoke_fixture
           --target x86_64-pc-windows-msvc
       - name: Exercise installed Windows service lifecycle

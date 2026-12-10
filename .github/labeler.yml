@@ -455,7 +455,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/service/**"
-          - "crates/zeroclaw-runtime/src/service/**"
+          - "crates/zeroclaw-service/**"
 
 "skills":
   - changed-files:
