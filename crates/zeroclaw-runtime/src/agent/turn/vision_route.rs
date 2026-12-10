@@ -182,11 +182,37 @@ pub(crate) async fn resolve_vision_provider_with_allowed_refs(
                     "a turn built from a provider source has no config to resolve its vision route",
                 )),
                 (None, Some(config)) => {
-                    zeroclaw_providers::create_model_provider_from_ref_with_model(config, vp)
+                    let config_for_build = config.clone();
+                    let vp_for_build = vp.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        zeroclaw_providers::create_model_provider_from_ref_with_model(
+                            &config_for_build,
+                            &vp_for_build,
+                        )
                         .map(|resolved| (resolved.provider, resolved.model))
+                    })
+                    .await
+                    .map_err(|join_error| {
+                        anyhow::Error::msg(format!(
+                            "vision model provider construction task failed: {join_error}"
+                        ))
+                    })
+                    .and_then(|res| res)
                 }
-                (None, None) => zeroclaw_providers::create_model_provider(vp, None)
-                    .map(|provider| (provider, None)),
+                (None, None) => {
+                    let vp_for_build = vp.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        zeroclaw_providers::create_model_provider(&vp_for_build, None)
+                            .map(|provider| (provider, None))
+                    })
+                    .await
+                    .map_err(|join_error| {
+                        anyhow::Error::msg(format!(
+                            "vision model provider construction task failed: {join_error}"
+                        ))
+                    })
+                    .and_then(|res| res)
+                }
             }
             .map_err(|error| {
                 ::zeroclaw_log::record!(

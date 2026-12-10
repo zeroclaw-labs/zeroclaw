@@ -2,6 +2,7 @@
 //! crate. Each invocation surfaces `Role::Tool(ToolKind::*)` and uses
 //! the tool's `name()` as its alias so log emissions can attribute
 //! tool activity with the same `<kind>.<alias>` composite the rest of
+//! the workspace uses.
 
 use zeroclaw_api::attribution::{ToolKind, ToolProvenance};
 use zeroclaw_api::tool_attribution;

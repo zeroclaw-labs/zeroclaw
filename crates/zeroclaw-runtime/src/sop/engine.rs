@@ -24,6 +24,7 @@ use super::types::{
 use crate::calendar::{CALENDAR_NO_SHOW_TOPIC, CalendarNoShowEvent};
 use crate::live_config_authority::AgentExecutionCapability;
 use crate::security::{ContentSafety, new_marker_id};
+use crate::sop::external_content::SopContentSafetyExt;
 use serde_json::Value;
 use zeroclaw_config::schema::SopConfig;
 
@@ -59,9 +60,8 @@ pub struct SopEngine {
     /// claim standing in for a park that still is not durable. Cleared (and the
     /// claim released) once a later retry persists successfully.
     claims_pending_persist: std::collections::HashSet<String>,
-    /// Approval broker (EPIC G): membership + quorum authorization wrapping the
-    /// `resolve_gate` chokepoint. Defaults to a pass-through (no policies) so
-    /// behavior is unchanged until a `[sop.approval]` policy is configured.
+    /// Approval broker: membership + quorum authorization wrapping the
+    /// `resolve_gate` chokepoint.
     approval_broker: Arc<super::approval::ApprovalBroker>,
     /// A2: per-message dispatch idempotency for at-least-once transports. Maps a
     /// redelivery-stable `(sop_name, delivery key)` to the run that already started for
@@ -125,7 +125,7 @@ pub struct SopEngine {
     pending_orphan_settlements: OrphanedRunSettlementQueue,
     /// Decision models by alias, consulted by dispatch for SOPs with a
     /// `[decision]` table. An SOP whose alias is absent resolves fail-closed.
-    decision_models: HashMap<String, Arc<dyn super::decision::DecisionModel>>,
+    decision_models: HashMap<String, Arc<dyn zeroclaw_api::decision::DecisionModel>>,
     /// Store revision of the last record of each held run that this engine
     /// read or wrote. Every write is stamped one past it, so the store's
     /// revision guard refuses a write from a copy another writer (a second
@@ -150,7 +150,7 @@ fn dispatch_dedup_composite(sop_name: &str, dedup_key: &str) -> String {
     format!("{sop_name}\u{0}{dedup_key}")
 }
 
-/// Outcome of one [`SopEngine::run_maintenance_tick`] pass (EPIC A1), for
+/// Outcome of one [`SopEngine::run_maintenance_tick`] pass, for
 /// observability. All counts are 0 on a quiet tick.
 #[derive(Debug, Default, Clone)]
 pub struct MaintenanceSummary {
@@ -160,8 +160,7 @@ pub struct MaintenanceSummary {
     pub reaped_claims: usize,
     /// Terminal runs pruned past the retention policy.
     pub pruned_runs: usize,
-    /// Requested cancellations terminalized after an earlier boundary write
-    /// failed and the store recovered.
+    /// Requested cancellations terminalized by a maintenance retry.
     pub finalized_cancellations: usize,
     /// Step-budget failures terminalized after an earlier store failure.
     pub finalized_step_budget_failures: usize,
@@ -169,9 +168,7 @@ pub struct MaintenanceSummary {
     /// whose driver a reload aborted) terminalized on a retry after the first
     /// terminal write failed.
     pub settled_orphaned_runs: usize,
-    /// Timeout actions produced. Mostly self-applied (`Escalate` re-stamps,
-    /// `Cancel` finalizes); an opt-in `AutoApprove` yields a resumed `ExecuteStep`
-    /// the caller logs until EPIC A2's live executor exists.
+    /// Actions returned by approval-timeout handling.
     pub timeout_actions: Vec<SopRunAction>,
 }
 
@@ -511,14 +508,17 @@ impl SopEngine {
     /// Register decision models by alias (see [`super::decision`]).
     pub fn with_decision_models(
         mut self,
-        models: HashMap<String, Arc<dyn super::decision::DecisionModel>>,
+        models: HashMap<String, Arc<dyn zeroclaw_api::decision::DecisionModel>>,
     ) -> Self {
         self.decision_models.extend(models);
         self
     }
 
     /// The decision model an SOP selected by `alias`, if configured.
-    pub fn decision_model(&self, alias: &str) -> Option<Arc<dyn super::decision::DecisionModel>> {
+    pub fn decision_model(
+        &self,
+        alias: &str,
+    ) -> Option<Arc<dyn zeroclaw_api::decision::DecisionModel>> {
         self.decision_models.get(alias).cloned()
     }
 
@@ -582,8 +582,8 @@ impl SopEngine {
         self.execution_capability.is_some()
     }
 
-    /// Inject the approval broker (built from `[sop.approval]` config). Defaults to
-    /// a pass-through; `build_sop_engine` replaces it with the configured broker.
+    /// Inject the approval broker;
+    /// `build_sop_engine` replaces the default with the configured broker.
     pub fn with_approval_broker(mut self, broker: Arc<super::approval::ApprovalBroker>) -> Self {
         self.approval_broker = broker;
         self
@@ -1505,8 +1505,12 @@ impl SopEngine {
                     .steps
                     .iter()
                     .find(|step| step.number == run.current_step)?;
-                pending_step_blocks_direct_advance(&sop_for_run(sop, run.decided_mode), step)
-                    .then(|| (sop.clone(), step.clone()))
+                pending_step_blocks_direct_advance(
+                    &sop_for_run(sop, run.decided_mode),
+                    step,
+                    run_has_executed_step(run),
+                )
+                .then(|| (sop.clone(), step.clone()))
             }) else {
                 continue;
             };
@@ -1993,7 +1997,7 @@ impl SopEngine {
 
     /// Live *executing* run counts `(for_sop, total)`. The store's CAS claims are
     /// the authoritative concurrency source (shared across engine holders); parked
-    /// runs release their claim (A1), so they are excluded. Falls back to the
+    /// runs release their claim, so they are excluded. Falls back to the
     /// in-memory view (also parked-excluded) only if the store call errors.
     pub(crate) fn exec_counts(&self, sop_name: &str) -> (usize, usize) {
         match self.store.claim_counts(sop_name) {
@@ -2726,6 +2730,7 @@ impl SopEngine {
                 && pending_step_blocks_direct_advance(
                     &sop_for_run(&sop, run.decided_mode),
                     &current_step,
+                    run_has_executed_step(run),
                 )
         }) {
             ::zeroclaw_log::record!(
@@ -3258,6 +3263,10 @@ impl SopEngine {
         // SOP-level mode needs it (strictly stronger than the old
         // approval_mode-conditional escalation), so the mode param is gone.
         let decided_mode = self.active_runs.get(run_id).and_then(|r| r.decided_mode);
+        let run_started = self
+            .active_runs
+            .get(run_id)
+            .is_some_and(run_has_executed_step);
         let sop = sop_for_run(sop, decided_mode);
         let action = resolve_step_action(
             self.execution_capability.as_ref(),
@@ -3265,6 +3274,7 @@ impl SopEngine {
             &step,
             run_id.to_string(),
             context,
+            run_started,
         );
         let parked_for_approval = matches!(action, SopRunAction::WaitApproval { .. });
         let has_prior_gate_presentation = parked_for_approval
@@ -5087,7 +5097,7 @@ impl SopEngine {
     }
 
     /// Save a procedural-memory proposal into the shared SOP store. This is the
-    /// production-facing engine surface EPIC F consumes for approval/write-back.
+    /// production-facing engine surface for proposal approval/write-back.
     pub fn save_proposal(&self, proposal: &ProposalRecord) -> Result<(), StoreError> {
         self.store.save_proposal(proposal)
     }
@@ -5230,10 +5240,12 @@ impl SopEngine {
         self.finish_cancel_after_refused_write(run_id, advanced)
     }
 
-    /// Fail a run whose headless driver consumed its bounded step budget.
-    /// The engine owns the durable terminal transition so the active run and
-    /// its concurrency claim are released together.
+    /// Finalize an exhausted headless run, giving an accepted cancellation
+    /// precedence over the budget failure.
     pub(crate) fn fail_headless_step_budget(&mut self, run_id: &str) -> Result<SopRunAction> {
+        if let Some(cancelled) = self.finish_requested_cancellation(run_id)? {
+            return Ok(cancelled);
+        }
         self.step_budget_finalization_ready
             .insert(run_id.to_string());
         let result = self.finish_run(
@@ -5241,10 +5253,7 @@ impl SopEngine {
             SopRunStatus::Failed,
             Some("SOP headless driver step budget exhausted".to_string()),
         );
-        if result.is_ok() {
-            self.step_budget_finalization_ready.remove(run_id);
-        }
-        result
+        self.finish_cancel_after_refused_write(run_id, result)
     }
 
     /// Advance a deterministic run with the output of the current step.
@@ -6224,8 +6233,10 @@ impl SopEngine {
         let timeout_actions = self.check_approval_timeouts();
         self.retry_pending_park_persists();
         self.retry_capacity_blocked_gated_pends();
-        let finalized_step_budget_failures = self.retry_ready_step_budget_finalizations();
-        let finalized_cancellations = self.retry_ready_cancellation_finalizations();
+        let (finalized_step_budget_failures, cancelled_during_budget_retry) =
+            self.retry_ready_step_budget_finalizations();
+        let finalized_cancellations =
+            cancelled_during_budget_retry + self.retry_ready_cancellation_finalizations();
         // Before the heartbeat, so a run that settles this pass releases its
         // claim instead of having it renewed once more.
         let settled_orphaned_runs = self.retry_pending_orphan_settlements();
@@ -6269,20 +6280,22 @@ impl SopEngine {
         }
     }
 
-    fn retry_ready_step_budget_finalizations(&mut self) -> usize {
+    fn retry_ready_step_budget_finalizations(&mut self) -> (usize, usize) {
         let ready: Vec<String> = self
             .step_budget_finalization_ready
             .iter()
             .cloned()
             .collect();
-        let mut finalized = 0;
+        let mut failed = 0;
+        let mut cancelled = 0;
         for run_id in ready {
             if !self.adopt_stale_copy_for_retry(&run_id) {
                 continue;
             }
             match self.active_runs.get(&run_id).map(|run| run.status) {
                 Some(SopRunStatus::Running) => match self.fail_headless_step_budget(&run_id) {
-                    Ok(_) => finalized += 1,
+                    Ok(SopRunAction::Cancelled { .. }) => cancelled += 1,
+                    Ok(_) => failed += 1,
                     Err(error) => {
                         ::zeroclaw_log::record!(
                             WARN,
@@ -6311,7 +6324,7 @@ impl SopEngine {
                 }
             }
         }
-        finalized
+        (failed, cancelled)
     }
 
     fn retry_ready_cancellation_finalizations(&mut self) -> usize {
@@ -6595,6 +6608,10 @@ impl SopEngine {
                 sop_name,
                 reason: reason.unwrap_or_default(),
             },
+            SopRunStatus::Cancelled => SopRunAction::Cancelled {
+                run_id: run_id_owned,
+                sop_name,
+            },
             _ => SopRunAction::Completed {
                 run_id: run_id_owned,
                 sop_name,
@@ -6654,7 +6671,7 @@ impl SopEngine {
         Ok(action)
     }
 
-    // ── EPIC C: out-of-band approval plane ──────────────────────────
+    // ── Out-of-band approval plane ──────────────────────────
 
     /// Read-only config access for the approval resolver.
     pub fn config(&self) -> &SopConfig {
@@ -6750,7 +6767,7 @@ impl SopEngine {
         self.store.list_events(run_id)
     }
 
-    /// EPIC G (broker quorum): record an approver's vote on a still-waiting gate as
+    /// Broker quorum: record an approver's vote on a still-waiting gate as
     /// an append-only ledger row (kind `gate_vote`, actor = the principal). Quorum is
     /// counted from these rows so votes are durable and survive a restart. Distinct
     /// from `gate_resolved`, which is appended only once the gate actually clears.
@@ -6875,7 +6892,7 @@ impl SopEngine {
         self.store.append_event(&ev).map(|_| ())
     }
 
-    /// EPIC G (broker quorum): the recorded approval votes on `run_id` AT `step`, read
+    /// Broker quorum: the recorded approval votes on `run_id` AT `step`, read
     /// from the append-only `gate_vote` ledger rows. Each row carries the canonical
     /// `voter_key` (source-qualified, `Http`/`Ws` collapsed - see
     /// [`super::approval::ApprovalPrincipal::voter_key`]) plus the `policy` in effect
@@ -6994,7 +7011,7 @@ pub(crate) struct GateVote {
     pub decision_identity: Option<String>,
 }
 
-/// Classification of a run's approval-gate state (EPIC C `resolve_gate`).
+/// Classification of a run's approval-gate state, for `resolve_gate`.
 pub(crate) enum GateState {
     /// Waiting on approval at this step number (resolvable).
     Waiting { step: u32 },
@@ -7178,14 +7195,27 @@ fn sop_for_run(sop: &Sop, decided_mode: Option<SopExecutionMode>) -> std::borrow
     }
 }
 
-fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, step: &SopStep) -> bool {
+/// Whether the run has executed a step. A supervised run gates once, before
+/// its first executed step; a step that an earlier `decide` answer (or a route)
+/// skipped never executes, so it must not consume that single gate. Recorded
+/// results are the only durable evidence: a step parked at its gate has none.
+fn run_has_executed_step(run: &SopRun) -> bool {
+    run.step_results.iter().any(|result| {
+        matches!(
+            result.status,
+            SopStepStatus::Completed | SopStepStatus::Failed
+        )
+    })
+}
+
+fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, run_started: bool) -> bool {
     match mode {
         // Deterministic mode is handled via start_deterministic_run;
         // if we reach here via the standard path, treat as Auto.
         SopExecutionMode::Auto | SopExecutionMode::Deterministic => false,
         SopExecutionMode::Supervised => {
-            // Supervised: approval only before the first step
-            step.number == 1
+            // Supervised: approval once, before the first step that actually runs
+            !run_started
         }
         SopExecutionMode::StepByStep => true,
         SopExecutionMode::PriorityBased => match sop.priority {
@@ -7194,24 +7224,24 @@ fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, step: &SopSt
             SopPriority::Critical | SopPriority::High => true,
             SopPriority::Normal | SopPriority::Low => {
                 // Supervised behavior for normal/low
-                step.number == 1
+                !run_started
             }
         },
     }
 }
 
-fn step_requires_approval_gate(sop: &Sop, step: &SopStep) -> bool {
+fn step_requires_approval_gate(sop: &Sop, step: &SopStep, run_started: bool) -> bool {
     if step.requires_confirmation {
         return true;
     }
 
     let effective_mode = step.mode.unwrap_or(sop.execution_mode);
-    execution_mode_needs_approval(sop.execution_mode, sop, step)
-        || execution_mode_needs_approval(effective_mode, sop, step)
+    execution_mode_needs_approval(sop.execution_mode, sop, run_started)
+        || execution_mode_needs_approval(effective_mode, sop, run_started)
 }
 
-fn pending_step_blocks_direct_advance(sop: &Sop, step: &SopStep) -> bool {
-    step.kind == SopStepKind::Checkpoint || step_requires_approval_gate(sop, step)
+fn pending_step_blocks_direct_advance(sop: &Sop, step: &SopStep, run_started: bool) -> bool {
+    step.kind == SopStepKind::Checkpoint || step_requires_approval_gate(sop, step, run_started)
 }
 
 /// Determine the action for a step based on the effective execution mode.
@@ -7224,6 +7254,7 @@ fn resolve_step_action(
     step: &SopStep,
     run_id: String,
     context: String,
+    run_started: bool,
 ) -> SopRunAction {
     let mut step = step.clone();
     step.agent = step
@@ -7231,7 +7262,7 @@ fn resolve_step_action(
         .map(str::to_string);
     let step = &step;
 
-    if step_requires_approval_gate(sop, step) {
+    if step_requires_approval_gate(sop, step, run_started) {
         SopRunAction::WaitApproval {
             run_id,
             step: step.clone(),
@@ -13370,7 +13401,7 @@ mod tests {
 
     #[test]
     fn maintenance_tick_fires_fail_closed_timeout() {
-        // EPIC A1: the daemon tick drives check_approval_timeouts. An overdue gate
+        // The daemon maintenance tick drives check_approval_timeouts. An overdue gate
         // under the default fail-closed Escalate stays WaitingApproval (no
         // self-approve) and the escalation is recorded; the summary counts it.
         let mut engine = SopEngine::new(SopConfig {
@@ -13445,7 +13476,11 @@ mod tests {
 
         let actions = engine.check_approval_timeouts();
         assert_eq!(actions.len(), 1);
-        assert!(matches!(actions[0], SopRunAction::Completed { .. }));
+        assert!(
+            matches!(actions[0], SopRunAction::Cancelled { .. }),
+            "the action must report the cancellation it stored, got {:?}",
+            actions[0]
+        );
         assert_eq!(
             engine.get_run(&run_id).unwrap().status,
             SopRunStatus::Cancelled,
@@ -14125,7 +14160,7 @@ mod tests {
 
     #[test]
     fn restore_fails_closed_when_retention_inspection_errors() {
-        // Finding 3: if inspecting the terminal-rollback retention marker ERRORS during
+        // If inspecting the terminal-rollback retention marker ERRORS during
         // restore, we must fail CLOSED and KEEP the claim - a transient read failure must
         // not discard a claim the marker exists to preserve. (The prior code mapped the
         // error to `retained = false`, routing a legitimate marker into the release branch.)
