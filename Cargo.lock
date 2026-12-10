@@ -14117,6 +14117,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "cap-std",
  "chacha20poly1305 0.11.0",
  "chrono",
  "clap",
@@ -14271,6 +14272,7 @@ dependencies = [
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tools",
+ "zeroclaw-tunnel",
  "zeroize",
 ]
 
@@ -14656,6 +14658,7 @@ dependencies = [
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
+ "zeroclaw-tunnel",
  "zeroize",
  "zerorelay",
 ]
@@ -14896,6 +14899,21 @@ dependencies = [
  "zeroclaw-log",
  "zeroclaw-memory",
  "zeroclaw-providers",
+ "zeroclaw-spawn",
+]
+
+[[package]]
+name = "zeroclaw-tunnel"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "serde_json",
+ "tokio",
+ "windows 0.61.3",
+ "zeroclaw-config",
+ "zeroclaw-log",
  "zeroclaw-spawn",
 ]
 

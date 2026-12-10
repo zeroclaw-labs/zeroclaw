@@ -18,8 +18,9 @@ pub mod agent_lifecycle;
 // The `approval` and `security` modules now live in `crates/zeroclaw-security`;
 // re-exports here preserve existing `crate::approval::*` / `crate::security::*`
 // paths so internal code and open PRs don't churn on move days.
+pub use zeroclaw_config::browse;
 pub use zeroclaw_security::approval;
-pub mod browse;
+
 pub mod calendar;
 pub mod composition;
 pub mod control_plane;
@@ -38,7 +39,7 @@ pub mod enroll;
 pub use zeroclaw_infra::health;
 pub mod heartbeat;
 pub mod hooks;
-pub mod integrations;
+pub use zeroclaw_providers::integrations;
 pub mod peers;
 pub mod platform;
 pub mod plugin_runtime;
@@ -56,7 +57,7 @@ pub mod skills;
 pub mod sop;
 pub mod subagent;
 pub mod tools;
-pub mod tunnel;
+pub use zeroclaw_tunnel as tunnel;
 pub use zeroclaw_tools::verifiable_intent;
 
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};

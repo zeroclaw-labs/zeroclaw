@@ -2245,7 +2245,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .filter(|p| !p.is_empty());
 
     // ── Tunnel ────────────────────────────────────────────────
-    let tunnel = match zeroclaw_runtime::tunnel::create_tunnel(&config.tunnel) {
+    let tunnel = match zeroclaw_tunnel::create_tunnel(&config.tunnel) {
         Ok(t) => t,
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -2274,7 +2274,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                 // own TLS; publish them as raw TCP passthrough where the
                 // provider supports it. Resolved from this run's config, the
                 // same source the daemon starts those listeners from.
-                let services = zeroclaw_runtime::tunnel::daemon_tcp_services(&config);
+                let services = zeroclaw_tunnel::daemon_tcp_services(&config);
                 match tun.publish_tcp_services(&services).await {
                     Ok(published) => {
                         for p in &published {

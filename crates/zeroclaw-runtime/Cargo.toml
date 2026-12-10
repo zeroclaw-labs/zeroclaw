@@ -16,6 +16,7 @@ zeroclaw-i18n.workspace = true
 zeroclaw-observability.workspace = true
 zeroclaw-security.workspace = true
 zeroclaw-service.workspace = true
+zeroclaw-tunnel.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-relay-proto.workspace = true

@@ -122,7 +122,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `doctor` | `src/doctor/**`, `crates/zeroclaw-runtime/src/doctor/**` |
 | `health` | `crates/zeroclaw-runtime/src/health/**` |
 | `heartbeat` | `crates/zeroclaw-runtime/src/heartbeat/**` |
-| `integration` | `src/integrations/**`, `crates/zeroclaw-runtime/src/integrations/**` |
+| `integration` | `src/integrations/**`, `crates/zeroclaw-providers/src/integrations/**` |
 | `memory` | `src/memory/**`, `crates/zeroclaw-memory/src/**` |
 | `security` | `src/security/**`, `crates/zeroclaw-security/src/security/**` |
 | `runtime` | `crates/zeroclaw-runtime/src/**` |
@@ -135,7 +135,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `service` | `src/service/**`, `crates/zeroclaw-service/**` |
 | `skills` | `src/skills/**`, `crates/zeroclaw-runtime/src/skills/**` |
 | `tool` | `src/tools/**`, `crates/zeroclaw-tools/src/**` |
-| `tunnel` | `src/tunnel/**`, `crates/zeroclaw-runtime/src/tunnel/**` |
+| `tunnel` | `src/tunnel/**`, `crates/zeroclaw-tunnel/**` |
 | `observability` | `src/observability/**`, `crates/zeroclaw-observability/src/observability/**` |
 | `tests` | `tests/**` |
 | `scripts` | `scripts/**` |

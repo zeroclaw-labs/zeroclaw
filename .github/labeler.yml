@@ -264,7 +264,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/integrations/**"
-          - "crates/zeroclaw-runtime/src/integrations/**"
+          - "crates/zeroclaw-providers/src/integrations/**"
 
 "memory":
   - changed-files:
@@ -581,7 +581,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/tunnel/**"
-          - "crates/zeroclaw-runtime/src/tunnel/**"
+          - "crates/zeroclaw-tunnel/**"
 
 "observability":
   - changed-files:
