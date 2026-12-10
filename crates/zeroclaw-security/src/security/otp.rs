@@ -50,12 +50,8 @@ impl OtpValidator {
                 secret_path.display()
             );
         }
-        let encoded = fs::read_to_string(&secret_path).with_context(|| {
-            format!(
-                "Failed to read OTP secret file {}",
-                secret_path.display().to_string()
-            )
-        })?;
+        let encoded = fs::read_to_string(&secret_path)
+            .with_context(|| format!("Failed to read OTP secret file {}", secret_path.display()))?;
         let decrypted = store
             .decrypt(encoded.trim())
             .context("Failed to decrypt OTP secret file")?;
