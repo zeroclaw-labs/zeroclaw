@@ -109,6 +109,8 @@ pub mod sessions;
 #[cfg(feature = "tools-external")]
 pub mod text_browser;
 pub mod tool_search;
+pub mod verifiable_intent;
+pub mod verifiable_intent_tool;
 #[cfg(feature = "tools-external")]
 pub mod weather_tool;
 pub mod web_fetch;
