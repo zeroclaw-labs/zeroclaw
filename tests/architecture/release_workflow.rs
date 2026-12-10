@@ -613,7 +613,7 @@ fn immutable_stable_release_recipe_has_real_command_and_failure_baselines() {
     let outside = format!("{}{}", &release[..start], &release[end..]);
     assert_eq!(
         format!("{:x}", Sha256::digest(outside.as_bytes())),
-        "11f39276e96d5b16a9ee6c6d89b6e15e929fa6c21ab7b52f898fdd5188560c91"
+        "b3532457777977fa3fa3d54690537a2b5a517e61ffaa042db5eb081455238a0c"
     );
     let matrix = yaml_block(build, "      matrix:\n");
     for context in RELEASE_RECIPE_CONTEXTS {
@@ -1125,7 +1125,7 @@ fn assert_manual_qualification_wiring(manual: &str) {
         assert!(job.contains("needs: [release-tool-smoke"));
         assert!(job.contains("if: ${{ inputs.qualification_profile == 'stable-gnu-ubuntu22' }}"));
         assert!(job.contains("dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537"));
-        assert!(job.contains("toolchain: 1.98.0"));
+        assert!(job.contains("toolchain: 1.100.1"));
         assert!(!job.contains("CARGO_INCREMENTAL:"));
         let receipt_header = match role {
             "web" => "      - name: Record same-run web inputs\n",

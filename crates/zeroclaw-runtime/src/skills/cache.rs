@@ -459,8 +459,7 @@ mod tests {
         let skills_dir = tmp.path().join("skills");
         write(&skills_dir, "alpha", "AAAA\n");
         let skill_md = skills_dir.join("alpha/SKILL.md");
-        let original_mtime =
-            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&skill_md).unwrap());
+        let original_mtime = std::fs::metadata(&skill_md).unwrap().modified().unwrap();
 
         let calls = AtomicUsize::new(0);
         let load = || {
@@ -476,9 +475,13 @@ mod tests {
         // Rewrite with same byte length, then forcibly restore the original mtime
         // so length + mtime are byte-for-byte identical to the cached state.
         std::fs::write(&skill_md, "BBBB\n").unwrap();
-        filetime::set_file_mtime(&skill_md, original_mtime).unwrap();
-        let after =
-            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&skill_md).unwrap());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&skill_md)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+            .unwrap();
+        let after = std::fs::metadata(&skill_md).unwrap().modified().unwrap();
         assert_eq!(after, original_mtime, "test precondition: mtime restored");
         assert_eq!(
             std::fs::metadata(&skill_md).unwrap().len(),
