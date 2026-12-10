@@ -435,7 +435,6 @@ impl Memory for PostgresMemory {
                 ",
             );
 
-            #[allow(clippy::cast_possible_wrap)]
             let limit_i64 = limit as i64;
 
             let rows = match (since_ref, until_ref) {
@@ -799,7 +798,6 @@ impl Memory for PostgresMemory {
                 ",
             );
 
-            #[allow(clippy::cast_possible_wrap)]
             let limit_i64 = limit as i64;
 
             let rows = match (since_ref, until_ref) {
