@@ -249,6 +249,13 @@ disabling and re-enabling persistence via `init_from_config` drops the
 old worker (channel close triggers its final sync and thread exit) and
 spawns a fresh one.
 
+The worker is a detached thread, so events still in its queue when the
+process ends would never be written. A process that exits normally
+therefore first gives the worker up to 10 seconds to write what is
+queued, and to sync the file if any of it is unsynced. If that time runs
+out it prints a warning on stderr and exits anyway. A process that is
+killed loses what was queued.
+
 Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
 
 | Key | Type | Notes |
