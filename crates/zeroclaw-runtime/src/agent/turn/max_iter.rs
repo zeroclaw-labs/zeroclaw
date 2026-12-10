@@ -2504,6 +2504,7 @@ mod tests {
         for limit in [
             CompletionLimit::LocalIterations(10),
             CompletionLimit::ExecutionTree,
+            CompletionLimit::LoopDetected,
         ] {
             let prompt = format!(
                 "{}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}",
