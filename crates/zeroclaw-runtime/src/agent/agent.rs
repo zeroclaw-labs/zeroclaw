@@ -1969,7 +1969,7 @@ impl Agent {
                     .into_iter()
                     .filter(|message| message.role != "system")
                     .collect();
-                let prospective = input.goal_start_transcript(
+                let (prospective, _) = input.goal_start_transcript(
                     &self.build_system_prompt_with_dispatcher(base_dispatcher.as_ref())?,
                     prefix,
                 )?;
@@ -2106,19 +2106,20 @@ impl Agent {
             ),
         };
 
-        let (mut working_history, mut history_has_trim_breadcrumb) = match source {
+        let (mut working_history, mut history_has_trim_breadcrumb, framing) = match source {
             IsolatedTranscriptSource::Canonical { prefix } => {
-                let history = input.goal_start_transcript(&system.content, prefix)?;
-                (history, self.history_has_trim_breadcrumb)
+                let (history, framing) = input.goal_start_transcript(&system.content, prefix)?;
+                (history, self.history_has_trim_breadcrumb, framing)
             }
             IsolatedTranscriptSource::Continuation {
                 mut history,
                 history_has_trim_breadcrumb,
             } => {
-                input.refresh_goal_continuation(&system.content, &mut history)?;
-                (history, history_has_trim_breadcrumb)
+                let framing = input.refresh_goal_continuation(&system.content, &mut history)?;
+                (history, history_has_trim_breadcrumb, framing)
             }
         };
+        let breadcrumb_at_assembly = history_has_trim_breadcrumb;
         let mut injected_memory_preamble = None;
         let turn_id = Self::new_turn_id();
         let knobs = crate::agent::loop_::LoopKnobs {
@@ -2442,6 +2443,14 @@ impl Agent {
 
         if let Some(preamble) = injected_memory_preamble.take() {
             preamble.strip_from_history(&mut working_history);
+        }
+        if let Some(framing) = framing {
+            input.release_turn_framing(
+                framing,
+                &mut working_history,
+                breadcrumb_at_assembly,
+                history_has_trim_breadcrumb,
+            );
         }
         Ok(IsolatedTurnOutcome {
             response,
@@ -16114,6 +16123,147 @@ mod tests {
         assert_eq!(
             canonical_system.content,
             agent.build_system_prompt().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_turn_keeps_only_one_carried_objective_without_assistant_prefill() {
+        use zeroclaw_goal::{
+            GoalParentTurn, GoalParentTurnKind, GoalParentTurnResult,
+            control::{goal_parent_turn_input, goal_verifier_feedback_message},
+        };
+
+        fn body(history: &[ChatMessage]) -> Vec<(&str, &str)> {
+            assert_eq!(history[0].role, "system");
+            history[1..]
+                .iter()
+                .map(|row| (row.role.as_str(), row.content.as_str()))
+                .collect()
+        }
+
+        let objective = "bounded repair";
+        let recall_query = "/goal start bounded repair";
+        let input = |kind| {
+            goal_parent_turn_input(&GoalParentTurn {
+                kind,
+                objective: objective.into(),
+                working_history: Vec::new(),
+            })
+        };
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = blank_input_agent(Box::new(TranscriptCaptureModelProvider {
+            alias: "goal-framing-fixture".into(),
+            responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                text: Some("first candidate".into()),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: None,
+            }]),
+            seen_messages: requests.clone(),
+        }));
+
+        let start = agent
+            .run_isolated_turn(
+                IsolatedTranscriptSource::Canonical {
+                    prefix: vec![ChatMessage::assistant("prior")],
+                },
+                &input(GoalParentTurnKind::Start),
+                recall_query,
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.response, "first candidate");
+        assert_eq!(
+            body(&start.working_history),
+            [
+                ("assistant", "prior"),
+                ("user", objective),
+                ("assistant", "first candidate"),
+            ]
+        );
+        assert!(!start.history_has_trim_breadcrumb);
+
+        // Mirror the host splitting off the final response and the controller
+        // adding that candidate once alongside the verifier's feedback.
+        let result =
+            GoalParentTurnResult::from_completed_agent_turn(start.response, start.working_history)
+                .unwrap();
+        let feedback = goal_verifier_feedback_message("Finish the remaining criterion.");
+        let mut history = result.working_history().to_vec();
+        history.push(ChatMessage::assistant(result.candidate()));
+        history.push(feedback.clone());
+        let continuation = agent
+            .run_isolated_turn(
+                IsolatedTranscriptSource::Continuation {
+                    history,
+                    history_has_trim_breadcrumb: start.history_has_trim_breadcrumb,
+                },
+                &input(GoalParentTurnKind::Continue),
+                recall_query,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            body(&continuation.working_history),
+            [
+                ("assistant", "prior"),
+                ("user", objective),
+                ("assistant", "first candidate"),
+                ("user", feedback.content.as_str()),
+                ("assistant", "done"),
+            ]
+        );
+
+        let resume = agent
+            .run_isolated_turn(
+                IsolatedTranscriptSource::Canonical {
+                    prefix: vec![
+                        ChatMessage::user("earlier request"),
+                        ChatMessage::assistant("prior"),
+                    ],
+                },
+                &input(GoalParentTurnKind::Resume),
+                "/goal resume",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            body(&resume.working_history),
+            [
+                ("user", "earlier request"),
+                ("assistant", "prior"),
+                ("user", objective),
+                ("assistant", "done"),
+            ]
+        );
+
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            body(&requests[0]),
+            [
+                ("user", objective),
+                ("assistant", "prior"),
+                ("user", objective),
+            ]
+        );
+        assert_eq!(
+            body(&requests[1]),
+            [
+                ("user", objective),
+                ("assistant", "prior"),
+                ("user", objective),
+                ("assistant", "first candidate"),
+                ("user", feedback.content.as_str()),
+            ]
+        );
+        assert_eq!(
+            body(&requests[2]),
+            [
+                ("user", "earlier request"),
+                ("assistant", "prior"),
+                ("user", objective),
+            ]
         );
     }
 

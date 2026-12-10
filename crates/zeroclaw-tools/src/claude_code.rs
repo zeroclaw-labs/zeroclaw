@@ -8,7 +8,7 @@ use zeroclaw_config::schema::ClaudeCodeConfig;
 
 use crate::coding_cli::{
     CodingCliCommand, CodingCliExecutionError, CodingCliExecutor, DirectCodingCliExecutor,
-    add_coding_cli_env,
+    add_coding_cli_env, resolve_working_directory,
 };
 
 pub struct ClaudeCodeTool {
@@ -133,58 +133,9 @@ impl Tool for ClaudeCodeTool {
 
         let json_schema = args.get("json_schema").filter(|v| v.is_object());
 
-        // Validate working directory — require both paths to exist (reject
-        // non-existent paths instead of falling back to the raw value, which
-        // could bypass the workspace containment check via symlinks or
-        // specially-crafted path components).
-        let work_dir = if let Some(wd) = args.get("working_directory").and_then(|v| v.as_str()) {
-            let wd_path = std::path::PathBuf::from(wd);
-            let wd_path = if wd_path.is_relative() {
-                self.security.workspace_dir.join(&wd_path)
-            } else {
-                wd_path
-            };
-            let workspace = &self.security.workspace_dir;
-            let canonical_wd = match wd_path.canonicalize() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "working_directory '{}' does not exist or is not accessible",
-                            wd
-                        )),
-                    });
-                }
-            };
-            let canonical_ws = match workspace.canonicalize() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "workspace directory '{}' does not exist or is not accessible",
-                            workspace.display()
-                        )),
-                    });
-                }
-            };
-            if !canonical_wd.starts_with(&canonical_ws) {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!(
-                        "working_directory '{}' is outside the workspace '{}'",
-                        wd,
-                        workspace.display()
-                    )),
-                });
-            }
-            canonical_wd
-        } else {
-            self.security.workspace_dir.clone()
+        let work_dir = match resolve_working_directory(&self.security.workspace_dir, &args) {
+            Ok(dir) => dir,
+            Err(refusal) => return Ok(refusal),
         };
 
         // Build CLI command

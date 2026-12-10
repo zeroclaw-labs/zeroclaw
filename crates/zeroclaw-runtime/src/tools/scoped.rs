@@ -3708,7 +3708,7 @@ mod tests {
                 accountant,
             };
             let input = zeroclaw_goal::control::goal_parent_turn_input(&turn);
-            let mut history =
+            let (mut history, _) =
                 input.goal_start_transcript("registered parent system", turn.working_history)?;
             let mut hooks = crate::hooks::HookRunner::new();
             hooks.register(Box::new(RegisteredPipelineHooks(self.observations.clone())));

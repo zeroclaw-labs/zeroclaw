@@ -1647,7 +1647,8 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 &thinking,
                 turn_context.as_deref(),
             );
-            let history = match turn.kind {
+            let breadcrumb_at_assembly = self.history_has_trim_breadcrumb;
+            let (history, framing) = match turn.kind {
                 GoalParentTurnKind::Start
                 | GoalParentTurnKind::Resume
                 | GoalParentTurnKind::ObjectiveChanged => {
@@ -1655,8 +1656,9 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 }
                 GoalParentTurnKind::Continue => {
                     let mut history = turn.working_history;
-                    input.refresh_goal_continuation(&base_system_prompt, &mut history)?;
-                    history
+                    let framing =
+                        input.refresh_goal_continuation(&base_system_prompt, &mut history)?;
+                    (history, framing)
                 }
             };
             ensure!(
@@ -1668,10 +1670,24 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             );
             let channel = find_channel_for_message(&self.context.channels_by_name, &self.message)
                 .context("Matrix Goal channel is no longer available")?;
-            Ok::<_, anyhow::Error>((foreground_handle, provider, history, Arc::clone(channel)))
+            Ok::<_, anyhow::Error>((
+                foreground_handle,
+                provider,
+                history,
+                framing,
+                breadcrumb_at_assembly,
+                Arc::clone(channel),
+            ))
         }
         .await;
-        let (foreground_handle, mut provider, mut history, prepared_channel) = match preparation {
+        let (
+            foreground_handle,
+            mut provider,
+            mut history,
+            framing,
+            breadcrumb_at_assembly,
+            prepared_channel,
+        ) = match preparation {
             Ok(prepared) => prepared,
             Err(error) => {
                 if let Some(channel) =
@@ -1870,8 +1886,8 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                     min_relevance_score: self.context.min_relevance_score,
                     ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &self.context.prompt_config.memory,
-                        self.context
-                            .prompt_config
+                        defaults
+                            .config
                             .effective_memory_recall_limit(&self.context.agent_alias),
                     )
                 },
@@ -2211,6 +2227,14 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
         let _ = operation;
         if let Some(preamble) = injected_memory_preamble.take() {
             preamble.strip_from_history(&mut history);
+        }
+        if let Some(framing) = framing {
+            input.release_turn_framing(
+                framing,
+                &mut history,
+                breadcrumb_at_assembly,
+                self.history_has_trim_breadcrumb,
+            );
         }
         let parent = self
             .complete_parent_turn(channel.as_ref(), candidate, history)
@@ -6771,13 +6795,14 @@ mod tests {
             objective: "Goal objective".to_owned(),
             working_history: Vec::new(),
         });
-        let history = input
+        let (history, framing) = input
             .goal_start_transcript(
                 "system prompt",
                 vec![ChatMessage::user("earlier user message")],
             )
             .unwrap();
 
+        assert!(framing.is_none());
         assert_eq!(history.len(), 3);
         assert_eq!(history[0].role, "system");
         assert_eq!(history[1].content, "earlier user message");
@@ -6839,6 +6864,7 @@ mod tests {
     async fn assert_matrix_goal_recall_is_turn_local(
         recover_first_request: bool,
         profile_limit: Option<(usize, usize)>,
+        reloaded_profile_limit: Option<usize>,
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let provider = Arc::new(GoalMemoryRecordingProvider {
@@ -6862,6 +6888,15 @@ mod tests {
         ctx.memory = Arc::new(super::super::tests::RecallMemory {
             expected_limit: profile_limit.map(|(_, expected)| expected),
         });
+        if let Some(limit) = reloaded_profile_limit {
+            let mut config = context.prompt_config.as_ref().clone();
+            config
+                .runtime_profiles
+                .get_mut("test")
+                .unwrap()
+                .memory_recall_limit = Some(limit);
+            install_matrix_turn_context_reload(&context, config, provider.clone());
+        }
         let session_key = GoalSessionKey::matrix("matrix_goal_memory_fixture").unwrap();
         let history_key = session_key.durable_id();
         install_matrix_test_control_plane(&context, tmp.path(), &history_key);
@@ -8262,13 +8297,23 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_recall_does_not_accumulate_across_continuations() {
-        assert_matrix_goal_recall_is_turn_local(false, None).await;
+        assert_matrix_goal_recall_is_turn_local(false, None, None).await;
     }
 
     #[tokio::test]
     async fn matrix_goal_recall_honors_the_agent_profile_limit() {
-        assert_matrix_goal_recall_is_turn_local(false, Some((3, 3))).await;
-        assert_matrix_goal_recall_is_turn_local(false, Some((0, usize::MAX))).await;
+        assert_matrix_goal_recall_is_turn_local(false, Some((3, 3)), None).await;
+        assert_matrix_goal_recall_is_turn_local(
+            false,
+            Some((0, zeroclaw_memory::rerank::MAX_CANDIDATE_POOL)),
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_recall_follows_reloaded_agent_profile_limit() {
+        assert_matrix_goal_recall_is_turn_local(false, Some((3, 7)), Some(7)).await;
     }
 
     /// Prompt-guided results add a user row without starting another recall.
@@ -8497,35 +8542,30 @@ mod tests {
                 );
             }
             let histories = [("carried", carried), ("durable", backend.load(&key))];
-            for (surface, history) in &histories {
-                eprintln!(
-                    "recall control goal={goal} surface={surface} owned_blocks={}",
+            for (surface, history) in histories {
+                assert!(
                     history
                         .iter()
-                        .filter(|row| row.content.contains("memory_key_1"))
-                        .count()
+                        .all(|row| !row.content.contains("memory_key_1")),
+                    "goal={goal} surface={surface}"
                 );
-            }
-            for (surface, history) in histories {
-                if goal {
-                    assert!(
+                if !goal || surface == "carried" {
+                    assert_eq!(
                         history
                             .iter()
-                            .all(|row| !row.content.contains("memory_key_1")),
+                            .filter(|row| {
+                                row.role == "user"
+                                    && if goal {
+                                        row.content == "bounded repair"
+                                    } else {
+                                        row.content.starts_with('[')
+                                            && row.content.ends_with("] bounded repair")
+                                    }
+                            })
+                            .count(),
+                        1,
                         "goal={goal} surface={surface}"
                     );
-                } else {
-                    // Ordinary resync restores raw input only on the newest user
-                    // row, leaving recall on the earlier injection row.
-                    let owned: Vec<_> = history
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, row)| row.content.contains("memory_key_1"))
-                        .collect();
-                    assert_eq!(owned.len(), 1, "goal={goal} surface={surface}");
-                    let newest = history.iter().rposition(|row| row.role == "user").unwrap();
-                    assert_eq!(owned[0].1.role, "user");
-                    assert!(owned[0].0 < newest, "goal={goal} surface={surface}");
                 }
                 assert!(
                     history
@@ -8536,9 +8576,226 @@ mod tests {
         }
     }
 
+    fn recall_fixture_rows(history: &[ChatMessage]) -> Vec<(&str, &str)> {
+        history
+            .iter()
+            .map(|row| (row.role.as_str(), row.content.as_str()))
+            .collect()
+    }
+
+    async fn run_matrix_recall_framing_turn(
+        provider: Arc<dyn ModelProvider>,
+        objective: &str,
+        mut prefix: Vec<ChatMessage>,
+    ) -> (GoalParentTurnResult, bool, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_infra::session_backend::SessionBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut context = matrix_policy_context(
+            backend.clone(),
+            Arc::new(MatrixGoalErrorRecordingChannel::default()),
+            provider,
+            calls.clone(),
+        );
+        Arc::get_mut(&mut context).unwrap().memory =
+            Arc::new(super::super::tests::RecallMemory::default());
+        let message = ChannelMessage::new(
+            "recall-event",
+            "user",
+            "room",
+            format!("/goal start {objective}"),
+            "matrix",
+            1,
+        );
+        let key = super::super::conversation_history_key(&message);
+        for row in &prefix {
+            backend.append(&key, row).unwrap();
+        }
+        let session_key = GoalSessionKey::matrix(key.clone()).unwrap();
+        install_matrix_test_control_plane(&context, tmp.path(), &key);
+        let operation = GoalOperationScope::new(
+            GoalExecutionScope::new("recall-framing-fixture", session_key.durable_id(), 1).unwrap(),
+        );
+        let mut lease = MatrixGoalExecutionLease {
+            _foreground: Arc::new(tokio::sync::Mutex::new(())).lock_owned().await,
+            context,
+            session_key,
+            message,
+            pending_delivery: None,
+            pending_receipts: None,
+            pending_route: None,
+            pending_fallback: None,
+            history_has_trim_breadcrumb: false,
+        };
+        let mut turn = GoalParentTurn {
+            kind: GoalParentTurnKind::Start,
+            objective: objective.to_owned(),
+            working_history: Vec::new(),
+        };
+        turn.working_history = lease
+            .canonical_history(&goal_parent_turn_input(&turn))
+            .await
+            .unwrap();
+        let result = lease.run_parent_turn(&operation, turn).await.unwrap();
+        lease
+            .append_parent_candidate(result.candidate().into())
+            .await
+            .unwrap();
+        prefix.push(ChatMessage::assistant(result.candidate()));
+        assert_eq!(
+            recall_fixture_rows(&backend.load(&key)),
+            recall_fixture_rows(&prefix)
+        );
+        (
+            result,
+            lease.history_has_trim_breadcrumb,
+            calls.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_recall_assistant_first_releases_framing_after_xml_tool_round() {
+        let provider = Arc::new(MatrixRecallToolRoundProvider::default());
+        let objective = "bounded repair";
+        let (result, has_breadcrumb, calls) = run_matrix_recall_framing_turn(
+            provider.clone(),
+            objective,
+            vec![ChatMessage::assistant("acknowledged")],
+        )
+        .await;
+        assert_eq!(result.candidate(), "bounded recall candidate");
+        assert!(!has_breadcrumb);
+        assert_eq!(calls, 1);
+
+        let requests = provider.requests.lock().unwrap();
+        let [first, after_tool] = requests.as_slice() else {
+            panic!("expected initial and post-tool requests");
+        };
+        assert_eq!(
+            recall_fixture_rows(&first[1..3]),
+            [("user", objective), ("assistant", "acknowledged")]
+        );
+        assert_eq!(first.len(), 4);
+        let recalled = &first[3];
+        assert_eq!(recalled.role, "user");
+        assert!(
+            recalled
+                .content
+                .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
+        );
+        assert!(recalled.content.ends_with(objective));
+        assert_eq!(
+            recall_fixture_rows(&after_tool[1..4]),
+            recall_fixture_rows(&first[1..4])
+        );
+        let newest_user = after_tool.iter().rfind(|row| row.role == "user").unwrap();
+        assert!(newest_user.content.starts_with("[Tool results]\n"));
+        for request in requests.iter() {
+            assert_eq!(
+                request
+                    .iter()
+                    .filter(|row| row.content.contains("memory_key_1"))
+                    .count(),
+                1
+            );
+        }
+
+        let carried = result.working_history();
+        assert_eq!(
+            recall_fixture_rows(&carried[1..3]),
+            [("assistant", "acknowledged"), ("user", objective)]
+        );
+        assert_eq!(
+            carried
+                .iter()
+                .filter(|row| row.role == "user" && row.content == objective)
+                .count(),
+            1
+        );
+        assert!(
+            carried
+                .iter()
+                .all(|row| !row.content.contains("memory_key_1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_recall_assistant_first_preserves_equal_rows_after_recovery() {
+        let provider = Arc::new(GoalMemoryRecordingProvider {
+            requests: Mutex::new(Vec::new()),
+            recover_first_request: true,
+        });
+        // Neither the replacement breadcrumb nor an authored user row can
+        // be identified as disposable framing by its exact objective bytes.
+        let breadcrumb = zeroclaw_runtime::agent::history_trim::breadcrumb();
+        let objective = breadcrumb.content.as_str();
+        // Fit the initial dispatch's context window, but make the oldest
+        // turn large enough for recovery from the fixture provider's error.
+        let older_context = "older context ".repeat(4_000);
+        let (result, has_breadcrumb, calls) = run_matrix_recall_framing_turn(
+            provider.clone(),
+            objective,
+            vec![
+                ChatMessage::assistant(older_context.as_str()),
+                ChatMessage::user(objective),
+                ChatMessage::assistant("retained answer"),
+            ],
+        )
+        .await;
+        assert_eq!(result.candidate(), "candidate with recalled context");
+        assert!(has_breadcrumb);
+        assert_eq!(calls, 0);
+
+        let requests = provider.requests.lock().unwrap();
+        let [first, retry] = requests.as_slice() else {
+            panic!("expected a single context-recovery retry");
+        };
+        assert_eq!(first.len(), 6);
+        assert_eq!(retry.len(), 5);
+        assert_eq!(
+            recall_fixture_rows(&first[1..5]),
+            [
+                ("user", objective), // Turn-local framing before recovery.
+                ("assistant", older_context.as_str()),
+                ("user", objective), // Authored row.
+                ("assistant", "retained answer"),
+            ]
+        );
+        let retained = [
+            ("user", objective), // Recovery breadcrumb.
+            ("user", objective), // Authored row.
+            ("assistant", "retained answer"),
+        ];
+        assert_eq!(recall_fixture_rows(&retry[1..4]), retained);
+        let recalled = &first[5];
+        assert_eq!(recalled.role, "user");
+        assert!(
+            recalled
+                .content
+                .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
+        );
+        assert!(recalled.content.ends_with(objective));
+        assert_eq!(retry[4].role, recalled.role);
+        assert_eq!(retry[4].content, recalled.content);
+        assert_eq!(
+            recall_fixture_rows(&result.working_history()[1..]),
+            [
+                retained[0],
+                retained[1],
+                retained[2],
+                ("user", objective), // Carried engine objective, recall stripped.
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn matrix_goal_recall_strip_follows_recovery_trim_remapping() {
-        assert_matrix_goal_recall_is_turn_local(true, None).await;
+        assert_matrix_goal_recall_is_turn_local(true, None, None).await;
     }
 
     #[tokio::test]

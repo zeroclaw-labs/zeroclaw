@@ -47,7 +47,7 @@ pub use goal_execution::{
     GoalFailureNoticeDelivery, GoalLaunchFailureReported, GoalPolicyCutover, GoalPolicyFence,
     GoalResumeWait, GoalSessionQuiescence, GoalSupervisorRetired, dispose_unowned_session_goal,
 };
-pub use parent_input::{GoalParentTurnInput, goal_parent_turn_input};
+pub use parent_input::{GoalParentTurnInput, GoalTurnFraming, goal_parent_turn_input};
 pub use policy::{
     GoalAgentPolicySnapshot, GoalPolicyDecision, GoalPolicyRevocation, GoalPolicySnapshot,
     classify_goal_ingress_policy, classify_goal_policy, revoke_goals_under_policy,
