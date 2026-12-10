@@ -182,12 +182,12 @@ pub(crate) async fn finish_after_max_iterations(
         None => (model_provider, provider_name, model, dispatch_model),
     };
     let closeout_instructions = if matches!(limit, CompletionLimit::LoopDetected) {
-        "Do not retry tools or claim unverified success. Distinguish completed actions with evidence, failed attempts, and pending work. Explain the blocker and the next safe step."
+        ". Do not retry tools or claim unverified success. Distinguish completed actions with evidence, failed attempts, and pending work. Explain the blocker and the next safe step"
     } else {
         ""
     };
     let summary_prompt = ChatMessage::user(format!(
-        "{exhaustion}. {closeout_instructions}{}",
+        "{exhaustion}{closeout_instructions}{}",
         crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
     ));
     let summary_prompt_mirror = summary_prompt.clone();
