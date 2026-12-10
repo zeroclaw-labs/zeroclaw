@@ -748,10 +748,10 @@ mod tests {
         ] {
             let (tx, mut rx) = mpsc::channel(8);
             let pending = new_pending_approvals();
-            let channel = WsApprovalChannel::new(tx, Arc::clone(&pending), Duration::from_secs(1));
+            let channel = plain_channel(tx, Arc::clone(&pending), Duration::from_secs(1));
             let request = approval_request();
             let respond = async {
-                let Some(TurnEvent::ApprovalRequest { request_id, .. }) = rx.recv().await else {
+                let Some(WsChannelEvent::Approval { request_id, .. }) = rx.recv().await else {
                     panic!("expected an approval prompt on the originating WebSocket");
                 };
                 pending
