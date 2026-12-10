@@ -4,9 +4,41 @@ import test from 'node:test';
 import {
   awaitsExplicitSend,
   holdForExplicitSend,
+  readChatUrl,
   releaseExplicitSend,
   splitUrlPrompt,
 } from './chatUrlPrompt.logic.ts';
+
+test('a fresh chat link carries a new-conversation request and a prompt', () => {
+  assert.deepEqual(readChatUrl('/agent/ops/new', '?q=hello&keep=one&keep=two'), {
+    fresh: true,
+    prompt: 'hello',
+    pathname: '/agent/ops',
+    search: '?keep=one&keep=two',
+  });
+});
+
+test('a fresh chat link works without a prompt or with a blank q parameter', () => {
+  for (const search of ['?mode=list', '?mode=list&q=+']) {
+    assert.deepEqual(readChatUrl('/AGENT/ops/NEW/', search), {
+      fresh: true,
+      prompt: null,
+      pathname: '/AGENT/ops',
+      search: '?mode=list',
+    });
+  }
+});
+
+test('q on the ordinary chat route asks to fill the current conversation', () => {
+  assert.deepEqual(readChatUrl('/agent/new', '?q=hello'), {
+    fresh: false,
+    prompt: 'hello',
+    pathname: '/agent/new',
+    search: '',
+  });
+  assert.equal(readChatUrl('/agent/ops', '?mode=list'), null);
+  assert.equal(readChatUrl('/agent/ops/new/workspace', ''), null);
+});
 
 test('a q parameter is the prompt, decoded as a browser search entry encodes it', () => {
   // Browsers fill a search entry's %s with `+` for spaces; a hand-written link
