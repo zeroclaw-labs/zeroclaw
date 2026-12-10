@@ -14651,6 +14651,7 @@ dependencies = [
  "zeroclaw-relay-proto",
  "zeroclaw-rpc-proto",
  "zeroclaw-security",
+ "zeroclaw-service",
  "zeroclaw-sop-graph",
  "zeroclaw-spawn",
  "zeroclaw-tls",
@@ -14698,6 +14699,26 @@ dependencies = [
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroize",
+]
+
+[[package]]
+name = "zeroclaw-service"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "cap-std",
+ "directories",
+ "libc",
+ "process-wrap",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "which",
+ "windows 0.61.3",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-spawn",
 ]
 
 [[package]]
