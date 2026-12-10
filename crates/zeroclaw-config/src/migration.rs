@@ -2105,7 +2105,7 @@ fn channel_alias_is_invalid(chan_type: &str, alias_value: &toml::Value) -> bool 
 pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     let _attribution = ::zeroclaw_log::attribution_span!(&ConfigLoadAttribution).entered();
     let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read config at {}", path.display().to_string()))?;
+        .with_context(|| format!("failed to read config at {}", path.display()))?;
     let (migrated, notices) = match migrate_file_with_notices(&raw)? {
         Some(migrated) => migrated,
         None => return Ok(None),
@@ -2119,18 +2119,13 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     } else {
         None
     };
-    let parent = path.parent().with_context(|| {
-        format!(
-            "config path {} has no parent directory",
-            path.display().to_string()
-        )
-    })?;
-    let file_name = path.file_name().and_then(|s| s.to_str()).with_context(|| {
-        format!(
-            "config path {} has no file name",
-            path.display().to_string()
-        )
-    })?;
+    let parent = path
+        .parent()
+        .with_context(|| format!("config path {} has no parent directory", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .with_context(|| format!("config path {} has no file name", path.display()))?;
     let backup_path = parent.join(format!("{file_name}.backup"));
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
 
@@ -2150,10 +2145,7 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
             )
         })?;
         std::io::Write::write_all(&mut temp, migrated.as_bytes()).with_context(|| {
-            format!(
-                "failed to write migrated config to {}",
-                temp_path.display().to_string()
-            )
+            format!("failed to write migrated config to {}", temp_path.display())
         })?;
         temp.sync_all().with_context(|| {
             format!(
@@ -2167,8 +2159,8 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     replace_private_backup(path, &backup_path).with_context(|| {
         format!(
             "failed to write backup {} before migration (temp file intact at {})",
-            backup_path.display().to_string(),
-            temp_path.display().to_string(),
+            backup_path.display(),
+            temp_path.display(),
         )
     })?;
     // 3. Atomic rename. On failure, restore from backup so the operator
@@ -2192,8 +2184,8 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         anyhow::bail!(
             "failed to atomically replace {} with migrated config: {rename_err} \
              (backup retained at {})",
-            path.display().to_string(),
-            backup_path.display().to_string(),
+            path.display(),
+            backup_path.display(),
         );
     }
 
@@ -2517,19 +2509,13 @@ fn hard_link_for_backup(original: &Path, link: &Path) -> std::io::Result<()> {
 /// Uses `FILE_FLAG_BACKUP_SEMANTICS` on Windows, tolerating the expected
 /// `ERROR_ACCESS_DENIED` (5) from `FlushFileBuffers` on directory handles while
 /// propagating directory-open and all other flush errors.
-#[allow(clippy::unused_async)] // kept sync to mirror Config::save()'s helper
 fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let dir = std::fs::File::open(path).with_context(|| {
-            format!(
-                "failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
-        dir.sync_all().with_context(|| {
-            format!("failed to fsync directory: {}", path.display().to_string())
-        })?;
+        let dir = std::fs::File::open(path)
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
+        dir.sync_all()
+            .with_context(|| format!("failed to fsync directory: {}", path.display()))?;
     }
     #[cfg(windows)]
     {
@@ -2539,28 +2525,18 @@ fn sync_directory(path: &Path) -> Result<()> {
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .with_context(|| {
-                format!(
-                    "failed to open directory for fsync: {}",
-                    path.display().to_string()
-                )
-            })?;
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
         if let Err(e) = dir.sync_all() {
             if e.raw_os_error() != Some(5) {
-                return Err(e).with_context(|| {
-                    format!("failed to fsync directory: {}", path.display().to_string())
-                });
+                return Err(e)
+                    .with_context(|| format!("failed to fsync directory: {}", path.display()));
             }
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = std::fs::File::open(path).with_context(|| {
-            format!(
-                "failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
+        let _ = std::fs::File::open(path)
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
     }
     Ok(())
 }
@@ -2586,9 +2562,8 @@ pub fn ensure_disk_at_current_version(path: &Path) -> Result<()> {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(anyhow::Error::from(e)).with_context(|| {
-                format!("failed to read config at {}", path.display().to_string())
-            });
+            return Err(anyhow::Error::from(e))
+                .with_context(|| format!("failed to read config at {}", path.display()));
         }
     };
     let value: toml::Value =
@@ -2600,13 +2575,13 @@ pub fn ensure_disk_at_current_version(path: &Path) -> Result<()> {
     if from > CURRENT_SCHEMA_VERSION {
         anyhow::bail!(
             "config at {} is schema_version {from}, newer than this binary supports ({})",
-            path.display().to_string(),
+            path.display(),
             CURRENT_SCHEMA_VERSION,
         );
     }
     anyhow::bail!(
         "config at {} is schema_version {from}; run `zeroclaw config migrate` to update before modifying",
-        path.display().to_string(),
+        path.display(),
     );
 }
 
