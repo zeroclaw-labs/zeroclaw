@@ -95,7 +95,6 @@ impl Fixture {
         config.gateway.session_persistence = false;
         config.memory.backend = "none".into();
         config.memory.auto_save = false;
-        config.memory.response_cache_enabled = false;
         config.reliability.provider_retries = 0;
         config.providers.models.custom.insert(
             "fixture".into(),
