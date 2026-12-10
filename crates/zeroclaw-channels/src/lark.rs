@@ -1417,7 +1417,6 @@ impl LarkChannel {
 
     /// WS long-connection event loop.  Returns Ok(()) when the connection closes
     /// (the caller reconnects).
-    #[allow(clippy::too_many_lines)]
     async fn listen_ws(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         self.ensure_bot_open_id().await;
         let (wss_url, client_config) = self.get_ws_endpoint().await?;

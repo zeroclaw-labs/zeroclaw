@@ -361,3 +361,7 @@ ed25519-dalek = { version = "3", optional = true }
 curve25519-dalek = { version = "5", features = ["digest"], optional = true }
 x25519-dalek = { version = "3", features = ["static_secrets"], optional = true }
 getrandom = { version = "0.4", optional = true }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
