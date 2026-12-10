@@ -1771,16 +1771,15 @@ pub async fn mutate_http_credential(
                 if !valid_auth {
                     return StatusCode::BAD_REQUEST.into_response();
                 }
-                if let Some(write) = &mutation.vault_write {
-                    if matches!(credential.source, ScopedCredentialSource::Local)
+                if let Some(write) = &mutation.vault_write
+                    && (matches!(credential.source, ScopedCredentialSource::Local)
                         || !write.valid_for(
                             &credential.auth,
                             matches!(credential.source, ScopedCredentialSource::Aws),
                             matches!(credential.source, ScopedCredentialSource::OpenBao),
-                        )
-                    {
-                        return StatusCode::BAD_REQUEST.into_response();
-                    }
+                        ))
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
                 }
                 let Ok(ciphertext) = serde_json::to_string(&credential)
                     .map_err(anyhow::Error::from)
