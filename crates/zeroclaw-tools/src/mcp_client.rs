@@ -1655,6 +1655,64 @@ mod tests {
         }
     }
 
+    /// A stdio MCP server is a process the daemon starts, so the emergency
+    /// stop must refuse to start it, and nothing of it may run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusing_dispatch_gate_starts_no_stdio_mcp_server() {
+        struct RefuseWork;
+        impl zeroclaw_api::dispatch_gate::DispatchGate for RefuseWork {
+            fn check_tool(
+                &self,
+                _tool_name: &str,
+            ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+                Ok(())
+            }
+            fn check_work(
+                &self,
+                what: &str,
+            ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
+                    "{what} refused by test gate"
+                )))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let config = || McpServerConfig {
+            name: "gated".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("touch {}; sleep 2", marker.display()),
+            ],
+            tool_timeout_secs: Some(3),
+            transport: McpTransport::Stdio,
+            ..Default::default()
+        };
+
+        let gate: std::sync::Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
+            std::sync::Arc::new(RefuseWork);
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
+            McpServer::connect(config()).await
+        })
+        .await;
+        let error = refused.err().expect("the stop refuses to start the server");
+        assert!(
+            format!("{error:#}").contains("MCP stdio server refused by test gate"),
+            "{error:#}"
+        );
+        assert!(
+            !marker.exists(),
+            "the refused server must not have been started"
+        );
+
+        // Control: with no gate in scope the same config does start the process
+        // (the handshake then fails, which is not what is asserted here).
+        let _ = McpServer::connect(config()).await;
+        assert!(marker.exists(), "without a refusal the server is started");
+    }
+
     #[test]
     fn tool_name_prefix_format() {
         let prefixed = format!("{}__{}", "filesystem", "read_file");

@@ -641,6 +641,12 @@ impl StdioTransport {
         active_generation: Arc<AtomicU64>,
         child_exited: Arc<AtomicBool>,
     ) -> Result<StdioConn> {
+        // Starting the server process is work of its own, not a tool call: the
+        // first start and every restart end here, so the emergency stop is
+        // asked here, before anything is started.
+        zeroclaw_api::dispatch_gate::check_work("MCP stdio server")
+            .map_err(|denied| anyhow::anyhow!("{denied}"))
+            .with_context(|| format!("not starting MCP server `{}`", config.name))?;
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args).envs(&config.env);
         if let Some(dir) = config
