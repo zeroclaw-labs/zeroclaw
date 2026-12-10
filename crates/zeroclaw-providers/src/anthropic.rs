@@ -17,23 +17,55 @@ use zeroclaw_config::schema::CacheTtl;
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
-/// Output-token cap sent when the config sets no `max_tokens`. The Messages
-/// API requires one, and thinking tokens count against it. On models where
-/// adaptive thinking is always on, the shared 4096 baseline can be spent on
-/// thinking before any text or tool call is written, so the reply ends with
-/// `stop_reason: "max_tokens"` and only a thinking block. 32,000 is at or below
-/// the max output Anthropic publishes for every model in its models table (64K
-/// or 128K), and for the retired Opus 4 and 4.1 (32K).
+/// Output-token cap sent to Anthropic's own endpoint when the config sets no
+/// `max_tokens`. The Messages API requires one, and thinking tokens count
+/// against it. On models where adaptive thinking is always on, the shared 4096
+/// baseline can be spent on thinking before any text or tool call is written,
+/// so the reply ends with `stop_reason: "max_tokens"` and only a thinking block.
+/// 32,000 is at or below the max output Anthropic publishes for every model in
+/// its models table (64K or 128K), and for the retired Opus 4 and 4.1 (32K).
+/// A custom endpoint keeps the baseline (see [`unset_max_tokens`]).
 const MAX_TOKENS_DEFAULT: u32 = 32_000;
-/// Whole-request timeout for a non-streamed call when the config sets no
-/// `timeout_secs`. A reply that may run to `MAX_TOKENS_DEFAULT` tokens can take
-/// minutes, and the shared 120-second baseline cuts it off before it arrives.
-/// 600 seconds is the default that Anthropic's own SDKs give a non-streaming
-/// request; Anthropic recommends streaming for anything longer. Streamed calls
-/// have no whole-request deadline, and their header wait keeps the baseline.
+/// Whole-request timeout for a non-streamed call to Anthropic's own endpoint
+/// when the config sets no `timeout_secs`. A reply that may run to
+/// `MAX_TOKENS_DEFAULT` tokens can take minutes, and the shared 120-second
+/// baseline cuts it off before it arrives. 600 seconds is the default that
+/// Anthropic's own SDKs give a non-streaming request; Anthropic recommends
+/// streaming for anything longer. Streamed calls have no whole-request
+/// deadline, and their header wait keeps the baseline. A custom endpoint keeps
+/// the baseline (see [`unset_timeout_secs`]).
 const TIMEOUT_SECS_DEFAULT: u64 = 600;
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
+
+/// Whether `base_url` is Anthropic's own API rather than a custom `uri` such
+/// as another vendor's Messages-compatible endpoint (MiniMax, Z.AI) or a
+/// gateway. Anthropic's published model limits only hold for its own API.
+pub(crate) fn is_first_party_endpoint(base_url: &str) -> bool {
+    base_url.trim_end_matches('/') == BASE_URL
+}
+
+/// Output-token cap for a request to `base_url` when the config sets no
+/// `max_tokens`. A custom endpoint keeps the shared baseline, because its
+/// output limit is unknown and may be lower than 32,000.
+fn unset_max_tokens(base_url: &str) -> u32 {
+    if is_first_party_endpoint(base_url) {
+        MAX_TOKENS_DEFAULT
+    } else {
+        zeroclaw_api::model_provider::BASELINE_MAX_TOKENS
+    }
+}
+
+/// Whole-request timeout for a non-streamed request to `base_url` when the
+/// config sets no `timeout_secs`. It follows [`unset_max_tokens`]: a custom
+/// endpoint, which keeps the smaller token cap, keeps the shared baseline.
+fn unset_timeout_secs(base_url: &str) -> u64 {
+    if is_first_party_endpoint(base_url) {
+        TIMEOUT_SECS_DEFAULT
+    } else {
+        zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS
+    }
+}
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
 /// structural check so this adapter and the pre-dispatch resolvability count
 /// cannot drift apart on what an image may weigh (see
@@ -107,7 +139,7 @@ pub struct AnthropicModelProvider {
     single_tool_rounds_supported: bool,
     max_tokens: u32,
     /// Whole-request deadline for a non-streamed call: the configured
-    /// `timeout_secs`, or `TIMEOUT_SECS_DEFAULT`.
+    /// `timeout_secs`, or [`unset_timeout_secs`] for this endpoint.
     timeout_secs: u64,
     /// How long a streamed call waits for response headers, and for the body
     /// of an error response: the configured `timeout_secs`, or the shared
@@ -833,17 +865,19 @@ impl AnthropicBuilder {
         self
     }
 
-    /// Override the maximum output tokens for API requests. Defaults to
-    /// 32,000 (`MAX_TOKENS_DEFAULT`) when unset.
+    /// Override the maximum output tokens for API requests. When unset,
+    /// Anthropic's own endpoint gets 32,000 (`MAX_TOKENS_DEFAULT`) and a custom
+    /// base URL gets [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`].
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
     }
 
     /// Override the HTTP request timeout for LLM API calls. When unset, a
-    /// non-streamed call gets 600 seconds (`TIMEOUT_SECS_DEFAULT`) and a streamed
-    /// call waits [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`] for its
-    /// response headers.
+    /// non-streamed call to Anthropic's own endpoint gets 600 seconds
+    /// (`TIMEOUT_SECS_DEFAULT`), one to a custom base URL gets
+    /// [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`], and a streamed
+    /// call waits the baseline for its response headers.
     pub fn timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = Some(timeout_secs);
         self
@@ -881,13 +915,18 @@ impl AnthropicBuilder {
     }
 
     pub fn build(self) -> AnthropicModelProvider {
+        let base_url = self.base_url.unwrap_or_else(|| BASE_URL.to_string());
         AnthropicModelProvider {
             alias: self.alias,
             credential: self.credential,
-            base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             single_tool_rounds_supported: self.single_tool_rounds_supported,
-            max_tokens: self.max_tokens.unwrap_or(MAX_TOKENS_DEFAULT),
-            timeout_secs: self.timeout_secs.unwrap_or(TIMEOUT_SECS_DEFAULT),
+            max_tokens: self
+                .max_tokens
+                .unwrap_or_else(|| unset_max_tokens(&base_url)),
+            timeout_secs: self
+                .timeout_secs
+                .unwrap_or_else(|| unset_timeout_secs(&base_url)),
+            base_url,
             stream_phase_timeout_secs: self
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
@@ -3120,11 +3159,11 @@ impl ModelProvider for AnthropicModelProvider {
     }
 
     fn default_max_tokens(&self) -> u32 {
-        MAX_TOKENS_DEFAULT
+        unset_max_tokens(&self.base_url)
     }
 
     fn default_timeout_secs(&self) -> u64 {
-        TIMEOUT_SECS_DEFAULT
+        unset_timeout_secs(&self.base_url)
     }
 
     fn default_base_url(&self) -> Option<&str> {
@@ -7019,15 +7058,17 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
-    /// With no `max_tokens` configured, the body posted to `/v1/messages`
-    /// carries the Anthropic family default rather than the shared 4096
-    /// baseline; a configured value still wins.
+    /// An `anthropic` entry whose `uri` points somewhere other than Anthropic's
+    /// own API (here a local mock) posts the shared 4096 baseline when no
+    /// `max_tokens` is configured, as it did before the 32,000 default; a
+    /// configured value wins in either direction.
     #[tokio::test]
-    async fn anthropic_factory_sends_family_max_tokens_unless_configured() {
+    async fn anthropic_factory_custom_uri_sends_baseline_max_tokens_unless_configured() {
         use crate::ModelProviderRuntimeOptions;
         use crate::factory::FamilyProviderFactory;
         use axum::{Json, Router, routing::post};
         use std::sync::{Arc, Mutex};
+        use zeroclaw_api::model_provider::BASELINE_MAX_TOKENS;
         use zeroclaw_config::schema::AnthropicModelProviderConfig;
 
         let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -7059,15 +7100,19 @@ data: {\"type\":\"message_stop\"}\n\n";
         });
         let base_url = format!("http://{addr}");
 
-        for (configured, expected) in [(None, MAX_TOKENS_DEFAULT), (Some(2048), 2048)] {
+        for (configured, expected) in [
+            (None, BASELINE_MAX_TOKENS),
+            (Some(2048), 2048),
+            (Some(64_000), 64_000),
+        ] {
             let opts = ModelProviderRuntimeOptions {
                 provider_max_tokens: configured,
                 ..Default::default()
             };
             let provider = AnthropicModelProviderConfig::default()
-                .create_provider("native", Some("test-key"), Some(&base_url), &opts)
+                .create_provider("gateway", Some("test-key"), Some(&base_url), &opts)
                 .expect("anthropic provider should build");
-            assert_eq!(provider.default_max_tokens(), MAX_TOKENS_DEFAULT);
+            assert_eq!(provider.default_max_tokens(), BASELINE_MAX_TOKENS);
 
             provider
                 .chat_with_system(None, "hello", "claude-opus-5-5", None)
@@ -7088,23 +7133,75 @@ data: {\"type\":\"message_stop\"}\n\n";
         server.abort();
     }
 
-    /// With no `timeout_secs` configured, a non-streamed call gets the family's
-    /// 600 seconds while a streamed call's header wait keeps the shared
-    /// baseline; a configured value sets both.
+    /// The factory gives an entry with no `uri`, or with Anthropic's own URL,
+    /// the family defaults, and an entry with any other `uri` the shared
+    /// baselines, when `max_tokens` and `timeout_secs` are unset.
     #[test]
-    fn anthropic_timeouts_use_family_default_unless_configured() {
-        use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
+    fn anthropic_factory_unset_defaults_follow_the_endpoint() {
+        use crate::ModelProviderRuntimeOptions;
+        use crate::factory::FamilyProviderFactory;
+        use zeroclaw_api::model_provider::{BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS};
+        use zeroclaw_config::schema::AnthropicModelProviderConfig;
 
-        let unset = AnthropicModelProvider::builder("native").build();
-        assert_eq!(unset.timeout_secs, TIMEOUT_SECS_DEFAULT);
-        assert_eq!(unset.stream_phase_timeout_secs, BASELINE_TIMEOUT_SECS);
-        assert_eq!(unset.default_timeout_secs(), TIMEOUT_SECS_DEFAULT);
+        let first_party = (MAX_TOKENS_DEFAULT, TIMEOUT_SECS_DEFAULT);
+        let baseline = (BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS);
+        for (uri, expected) in [
+            (None, first_party),
+            (Some("https://api.anthropic.com"), first_party),
+            (Some("https://api.anthropic.com/"), first_party),
+            (Some("https://api.minimax.io/anthropic"), baseline),
+            (Some("https://api.z.ai/api/anthropic"), baseline),
+            (Some("https://your-gateway.example.com"), baseline),
+        ] {
+            let provider = AnthropicModelProviderConfig::default()
+                .create_provider(
+                    "entry",
+                    Some("test-key"),
+                    uri,
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("anthropic provider should build");
+            assert_eq!(
+                (
+                    provider.default_max_tokens(),
+                    provider.default_timeout_secs()
+                ),
+                expected,
+                "uri {uri:?}"
+            );
+        }
+    }
 
-        let configured = AnthropicModelProvider::builder("native")
-            .timeout_secs(45)
+    /// With nothing configured, a non-streamed call to Anthropic's own API
+    /// gets 32,000 tokens and 600 seconds, and one to a custom base URL keeps
+    /// the baselines; a streamed call's header wait keeps the baseline on both.
+    /// Configured values set all three on both.
+    #[test]
+    fn anthropic_builder_defaults_follow_the_endpoint_unless_configured() {
+        use zeroclaw_api::model_provider::{BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS};
+
+        let first_party = AnthropicModelProvider::builder("first-party").build();
+        assert_eq!(first_party.max_tokens, MAX_TOKENS_DEFAULT);
+        assert_eq!(first_party.timeout_secs, TIMEOUT_SECS_DEFAULT);
+        assert_eq!(first_party.stream_phase_timeout_secs, BASELINE_TIMEOUT_SECS);
+
+        let custom = AnthropicModelProvider::builder("custom")
+            .base_url("https://api.minimax.io/anthropic")
             .build();
-        assert_eq!(configured.timeout_secs, 45);
-        assert_eq!(configured.stream_phase_timeout_secs, 45);
+        assert_eq!(custom.max_tokens, BASELINE_MAX_TOKENS);
+        assert_eq!(custom.timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(custom.stream_phase_timeout_secs, BASELINE_TIMEOUT_SECS);
+
+        for base_url in [BASE_URL, "https://api.minimax.io/anthropic"] {
+            let configured = AnthropicModelProvider::builder("configured")
+                .base_url(base_url)
+                .max_tokens(2048)
+                .timeout_secs(45)
+                .build();
+            assert_eq!(configured.max_tokens, 2048, "{base_url}");
+            assert_eq!(configured.timeout_secs, 45, "{base_url}");
+            assert_eq!(configured.stream_phase_timeout_secs, 45, "{base_url}");
+        }
     }
 
     /// The issue's exact repro, through the mock server so the assertion is on
