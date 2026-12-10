@@ -512,6 +512,65 @@ for (const scenario of ['unknown', 'disabled'] as const) {
   });
 }
 
+test('picker labels prefer a name, then a generated title, then the id', async () => {
+  listedSessions = [
+    {
+      session_id: 'A', session_key: 'gw_A', message_count: 2,
+      last_activity: '2026-08-05T00:00:00Z', created_at: '2026-08-05T00:00:00Z',
+      agent_alias: 'ops', channel_id: null,
+    },
+    {
+      session_id: 'B', session_key: 'gw_B', title: 'Postgres migration', message_count: 4,
+      last_activity: '2026-08-04T00:00:00Z', created_at: '2026-08-04T00:00:00Z',
+      agent_alias: 'ops', channel_id: null,
+    },
+    {
+      session_id: 'C', session_key: 'gw_C', name: 'Billing DB', title: 'Database work',
+      message_count: 6, last_activity: '2026-08-03T00:00:00Z',
+      created_at: '2026-08-03T00:00:00Z', agent_alias: 'ops', channel_id: null,
+    },
+  ];
+  const runtime = new FakeSessionRuntime();
+  runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  const trigger = () => mounted.renderer.root.findAllByType('button')
+    .find((button) => button.props.title === 'Conversations');
+  assert.equal(nodeText(trigger()!), 'Conversation A');
+
+  // The gateway stores a title for the active conversation and says so on its
+  // socket: the header label follows without the menu being opened.
+  const listings = () => requestedUrls.filter((url) => url === 'GET /api/sessions').length;
+  const before = listings();
+  listedSessions = listedSessions.map((s) =>
+    s.session_id === 'A' ? { ...s, title: 'Rust lifetimes' } : s);
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'session_title', session_id: 'A' });
+  });
+  await settle();
+  assert.equal(listings(), before + 1);
+  assert.equal(nodeText(trigger()!), 'Rust lifetimes');
+
+  await act(async () => { trigger()!.props.onClick(); });
+  await settle();
+  const rows = mounted.renderer.root.findAllByType('button').map(nodeText);
+  assert.ok(rows.some((text) => text.startsWith('Postgres migration4 messages')), rows.join(' | '));
+  assert.ok(rows.some((text) => text.startsWith('Billing DB6 messages')), rows.join(' | '));
+  assert.equal(rows.some((text) => text.includes('Database work')), false, rows.join(' | '));
+
+  // Renaming a titled conversation starts from its title.
+  const rename = mounted.renderer.root.findAllByType('button')
+    .find((button) => button.props['aria-label'] === 'Rename: Postgres migration');
+  assert.ok(rename);
+  await act(async () => { rename.props.onClick(); });
+  const editor = mounted.renderer.root.findAllByType('input')
+    .find((input) => input.props['aria-label'] === 'Rename');
+  assert.equal(editor?.props.value, 'Postgres migration');
+  await unmount(mounted.renderer);
+});
+
 test('selecting the active picker row closes the menu', async () => {
   const runtime = new FakeSessionRuntime();
   runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
