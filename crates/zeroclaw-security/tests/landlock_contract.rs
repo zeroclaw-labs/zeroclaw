@@ -14,8 +14,8 @@
 
 use std::path::Path;
 use std::process::Command;
-use zeroclaw_runtime::security::landlock::LandlockSandbox;
-use zeroclaw_runtime::security::traits::Sandbox;
+use zeroclaw_security::security::landlock::LandlockSandbox;
+use zeroclaw_security::security::traits::Sandbox;
 
 #[test]
 fn landlock_contract() {

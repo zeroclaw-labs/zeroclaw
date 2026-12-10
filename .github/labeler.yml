@@ -288,27 +288,27 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/security/**"
-          - "crates/zeroclaw-runtime/src/security/**"
+          - "crates/zeroclaw-security/src/security/**"
 
 "security:bubblewrap":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/bubblewrap.rs"
+          - "crates/zeroclaw-security/src/security/bubblewrap.rs"
 
 "security:docker":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/docker.rs"
+          - "crates/zeroclaw-security/src/security/docker.rs"
 
 "security:leak-detector":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/leak_detector.rs"
+          - "crates/zeroclaw-security/src/security/leak_detector.rs"
 
 "security:pairing":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/pairing.rs"
+          - "crates/zeroclaw-security/src/security/pairing.rs"
           - "crates/zeroclaw-gateway/src/api_pairing.rs"
           - "apps/tauri/src/commands/pairing.rs"
           - "web/src/pages/Pairing.tsx"
@@ -316,19 +316,19 @@
 "security:policy":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/policy.rs"
+          - "crates/zeroclaw-security/src/security/policy.rs"
           - "crates/zeroclaw-config/src/policy.rs"
 
 "security:secrets":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/secrets.rs"
+          - "crates/zeroclaw-security/src/security/secrets.rs"
           - "crates/zeroclaw-config/src/secrets.rs"
 
 "security:traits":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/traits.rs"
+          - "crates/zeroclaw-security/src/security/traits.rs"
 
 "runtime":
   - changed-files:

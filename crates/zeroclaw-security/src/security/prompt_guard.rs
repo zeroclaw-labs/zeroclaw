@@ -29,7 +29,10 @@ pub enum GuardAction {
 }
 
 impl GuardAction {
-    #[allow(clippy::should_implement_trait)]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "infallible parse with a default fallback, not FromStr"
+    )]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "block" => Self::Block,
