@@ -2849,6 +2849,18 @@ model = "gpt-5.4-mini"
     }
 }
 
+/// Canonical LowRefusal OpenAI-compatible API base URL.
+pub const LOWREFUSAL_DEFAULT_URL: &str = "https://lowrefusal.com/v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.lowrefusal"]
+pub struct LowRefusalModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Obscurify.ai ──
 
 #[derive(
@@ -4099,6 +4111,7 @@ impl_default_family_endpoint! {
     AtlasCloudModelProviderConfig,
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
+    LowRefusalModelProviderConfig,
     ObscurifyModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
