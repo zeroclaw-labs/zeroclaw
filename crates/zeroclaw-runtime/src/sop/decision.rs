@@ -587,6 +587,22 @@ fn validate_choice(
 mod tests {
     use super::*;
 
+    #[test]
+    fn tagged_probability_answers_accept_numbers_and_reject_strings() {
+        let answer: Answer = serde_json::from_str(r#"{"type":"noul","noul":0.7}"#).unwrap();
+        assert_eq!(answer, Answer::Noul { noul: 0.7 });
+        let answer: Answer = serde_json::from_str(
+            r#"{"type":"choice","choice":"auto","probabilities":{"auto":0.8,"supervised":0.2},"confidence":0.95}"#,
+        ).unwrap();
+        assert!(matches!(answer, Answer::Choice { confidence, .. } if confidence == 0.95));
+        for invalid in [
+            r#"{"type":"noul","noul":"0.7"}"#,
+            r#"{"type":"choice","choice":"auto","probabilities":{"auto":"0.8"},"confidence":0.95}"#,
+        ] {
+            assert!(serde_json::from_str::<Answer>(invalid).is_err());
+        }
+    }
+
     fn spec() -> SopDecisionSpec {
         SopDecisionSpec {
             model: "jev".into(),

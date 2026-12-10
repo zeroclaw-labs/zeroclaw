@@ -14885,6 +14885,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "chrono",
+ "data-encoding",
  "directories",
  "fantoccini",
  "flate2",
@@ -14898,12 +14899,14 @@ dependencies = [
  "nanohtml2text",
  "parking_lot",
  "probe-rs",
+ "quick-xml",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
  "ring",
  "rustix 1.1.6",
  "rustls",
+ "rustls-native-certs 0.8.5",
  "rustls-pki-types",
  "scopeguard",
  "serde",
@@ -14935,6 +14938,7 @@ dependencies = [
  "zeroclaw-memory",
  "zeroclaw-providers",
  "zeroclaw-spawn",
+ "zeroize",
 ]
 
 [[package]]

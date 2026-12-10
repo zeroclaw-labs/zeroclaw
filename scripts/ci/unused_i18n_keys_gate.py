@@ -17,6 +17,9 @@ GATE = "scripts/ci/unused_i18n_keys_gate.py"
 # Each prefix must still be used to build a key in web/src, or the gate
 # reports it as stale.
 DYNAMIC_PREFIXES = (
+    "http_credentials.setup_",  # credential source setup instructions
+    "http_credentials.source_",  # credential source labels
+    "http_credentials.webdav.",  # WebDAV operation labels
     "plugins.filter.",  # Plugins page filter options
     "sops.kind_",  # SOP kind badges
     "sops.run_state.",  # SOP step run states
