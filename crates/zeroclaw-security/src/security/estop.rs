@@ -660,6 +660,16 @@ fn estop_settings_a_reload_cannot_change(
     if estop.require_otp_to_resume != authority.require_otp_to_resume {
         changed.push("security.estop.require_otp_to_resume");
     }
+    // The OTP validator keeps the `security.otp` settings it was built with
+    // (the lockout threshold among them), so a reload does not change how a
+    // `resume` code is checked either. `OtpConfig` has no `PartialEq`; its
+    // serialized form is compared instead.
+    if let Some(validator) = authority.otp.as_ref()
+        && serde_json::to_value(&config.security.otp).ok()
+            != serde_json::to_value(validator.config()).ok()
+    {
+        changed.push("security.otp");
+    }
     changed
 }
 
@@ -928,6 +938,41 @@ mod tests {
         let mut still_off = estop_config(&state);
         still_off.enabled = false;
         assert!(estop_settings_a_reload_cannot_change(None, &config_with(still_off)).is_empty());
+
+        // With a code required, the OTP settings the validator was built with
+        // are fixed too.
+        let mut with_code = estop_config(&state);
+        with_code.require_otp_to_resume = true;
+        let otp_authority =
+            EstopAuthority::new(&with_code, dir.path(), Some(otp_validator(dir.path()))).unwrap();
+        let config_with_otp = |otp: OtpConfig| {
+            let mut config = config_with(with_code.clone());
+            config.security.otp = otp;
+            config
+        };
+        let started_with = OtpConfig {
+            enabled: true,
+            ..OtpConfig::default()
+        };
+        assert!(
+            estop_settings_a_reload_cannot_change(
+                Some(&otp_authority),
+                &config_with_otp(started_with.clone())
+            )
+            .is_empty(),
+            "the OTP settings the validator was built with are not a change"
+        );
+        let more_attempts = OtpConfig {
+            challenge_max_attempts: started_with.challenge_max_attempts + 1,
+            ..started_with
+        };
+        assert_eq!(
+            estop_settings_a_reload_cannot_change(
+                Some(&otp_authority),
+                &config_with_otp(more_attempts)
+            ),
+            vec!["security.otp"]
+        );
     }
 
     #[test]

@@ -208,6 +208,11 @@ impl OtpValidator {
         Ok(accepted)
     }
 
+    /// The `security.otp` settings this validator was built with.
+    pub(crate) fn config(&self) -> &OtpConfig {
+        &self.config
+    }
+
     pub fn otpauth_uri(&self) -> String {
         let secret = encode_base32_secret(&self.secret);
         let account = "zeroclaw";
