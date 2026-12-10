@@ -679,7 +679,9 @@ impl McpServer {
                 // next writer, so the server comes back once the stop is lifted.
                 self.recovery.defer_for_stop();
                 return Err(reset_error).with_context(|| {
-                    format!("MCP server `{server_name}` is waiting for the emergency stop to be lifted")
+                    format!(
+                        "MCP server `{server_name}` is waiting for the emergency stop to be lifted"
+                    )
                 });
             }
             // A failed reset leaves the session unrecoverable: fail closed so
@@ -2277,8 +2279,7 @@ mod tests {
             request: &JsonRpcRequest,
             lifecycle: &McpRequestLifecycle,
         ) -> Result<crate::mcp_protocol::JsonRpcResponse> {
-            if request.method == "tools/call"
-                && self.tool_calls.fetch_add(1, Ordering::SeqCst) == 0
+            if request.method == "tools/call" && self.tool_calls.fetch_add(1, Ordering::SeqCst) == 0
             {
                 lifecycle.mark_outcome_unknown(0);
                 std::future::pending().await
