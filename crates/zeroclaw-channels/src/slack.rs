@@ -374,19 +374,17 @@ fn parse_outbound_attachment_markers(
 ) -> (String, Vec<SlackOutboundAttachmentMarker>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind = SlackOutboundAttachmentKind::from_marker(kind.trim())?;
@@ -403,15 +401,14 @@ fn parse_outbound_attachment_markers(
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
-
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -5310,12 +5307,7 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
                 let avail = remaining.floor_char_boundary(
                     max_chars.saturating_sub(SLACK_TRUNCATION_INDICATOR.len()),
                 );
-                let break_at = remaining[..avail]
-                    .rfind('\n')
-                    .map(|i| i + 1)
-                    .or_else(|| remaining[..avail].rfind(' ').map(|i| i + 1))
-                    .unwrap_or(avail);
-                let mut chunk = remaining[..break_at].to_string();
+                let mut chunk = slack_chunk_head(remaining, avail).0.to_string();
                 chunk.push_str(SLACK_TRUNCATION_INDICATOR);
                 chunks.push(chunk);
             }
@@ -5324,17 +5316,25 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
 
         // Normal chunk: find a good break point.
         let limit = remaining.floor_char_boundary(max_chars);
-        let break_at = remaining[..limit]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .or_else(|| remaining[..limit].rfind(' ').map(|i| i + 1))
-            .unwrap_or(limit);
-
-        chunks.push(remaining[..break_at].to_string());
-        remaining = &remaining[break_at..];
+        let (chunk, rest) = slack_chunk_head(remaining, limit);
+        chunks.push(chunk.to_string());
+        remaining = rest;
     }
 
     chunks
+}
+
+/// Split `text` after the last newline (else space) within its first `limit`
+/// bytes, or at `limit` when there is neither. `limit` must come from
+/// `floor_char_boundary`; were it not, the whole text would be the head.
+fn slack_chunk_head(text: &str, limit: usize) -> (&str, &str) {
+    let window = text.get(..limit).unwrap_or(text);
+    let break_at = window
+        .rfind('\n')
+        .map(|i| i + 1)
+        .or_else(|| window.rfind(' ').map(|i| i + 1))
+        .unwrap_or(limit);
+    text.split_at_checked(break_at).unwrap_or((text, ""))
 }
 
 impl ::zeroclaw_api::attribution::Attributable for SlackChannel {
@@ -5566,12 +5566,10 @@ impl Channel for SlackChannel {
         // Fire-and-forget: spawn the HTTP call so we don't block the
         // draft updater task (which would back-pressure the tool loop).
         let display_text = if text.len() > SLACK_MESSAGE_MAX_CHARS {
-            text[..text
-                .char_indices()
+            text.char_indices()
                 .take_while(|(idx, _)| *idx < SLACK_MESSAGE_MAX_CHARS)
-                .last()
-                .map_or(0, |(idx, ch)| idx + ch.len_utf8())]
-                .to_string()
+                .map(|(_, ch)| ch)
+                .collect::<String>()
         } else {
             text.to_string()
         };

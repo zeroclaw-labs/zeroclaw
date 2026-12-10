@@ -415,7 +415,7 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
         end = next;
     }
     let mut out = String::with_capacity(end + suffix.len());
-    out.push_str(&text[..end]);
+    out.push_str(text.get(..end).unwrap_or_default());
     out.push_str(suffix);
     out
 }
@@ -463,10 +463,10 @@ fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
             let forced = (end..=text.len())
                 .find(|&i| text.is_char_boundary(i))
                 .unwrap_or(text.len());
-            chunks.push(&text[start..forced]);
+            chunks.push(text.get(start..forced).unwrap_or_default());
             start = forced;
         } else {
-            chunks.push(&text[start..split_at]);
+            chunks.push(text.get(start..split_at).unwrap_or_default());
             start = split_at;
         }
     }
@@ -4066,7 +4066,7 @@ fn lark_is_text_filename(name: &str) -> bool {
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
     if text.len() > 50_000 {
         let end = text.floor_char_boundary(50_000);
-        format!("{}...\n[truncated]", &text[..end])
+        format!("{}...\n[truncated]", text.get(..end).unwrap_or_default())
     } else {
         text.into_owned()
     }

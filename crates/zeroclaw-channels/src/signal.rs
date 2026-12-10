@@ -1103,20 +1103,18 @@ fn data_uri_file_name(path: &Path) -> String {
 fn redact_data_uris(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(512));
     let mut rest = text;
-    while let Some(start) = rest.find("data:") {
-        let at_token_start = rest[..start]
+    while let Some((head, tail)) = rest.split_once("data:") {
+        let at_token_start = head
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_ascii_alphanumeric());
-        let (head, tail) = rest.split_at(start);
         out.push_str(head);
         if at_token_start {
             out.push_str("data:<redacted>");
-            let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-            rest = &tail[end..];
+            rest = tail.trim_start_matches(|c: char| !c.is_whitespace());
         } else {
             out.push_str("data:");
-            rest = &tail["data:".len()..];
+            rest = tail;
         }
     }
     out.push_str(rest);
@@ -1339,9 +1337,9 @@ impl Channel for SignalChannel {
 
                 buffer.push_str(&text);
 
-                while let Some(newline_pos) = buffer.find('\n') {
-                    let line = buffer[..newline_pos].trim_end_matches('\r').to_string();
-                    buffer = buffer[newline_pos + 1..].to_string();
+                while let Some((line, rest)) = buffer.split_once('\n') {
+                    let line = line.trim_end_matches('\r').to_string();
+                    buffer = rest.to_string();
 
                     // Skip SSE comments (keepalive)
                     if line.starts_with(':') {
