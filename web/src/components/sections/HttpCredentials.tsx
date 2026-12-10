@@ -82,9 +82,9 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
           <p className="break-all text-sm">{row.origin} · {t("plugin_tls.configured")}</p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="ghost" disabled={disabled} onClick={() => {
-              void update({ name: row.name, operation: "replace", permissions: { expected_revision: row.revision, http_allowed: !row.http_allowed } });
+              void update({ name: row.name, operation: "replace", permissions: { expected_revision: row.revision, http_use_allowed: !row.http_use_allowed } });
             }}>
-              {t(row.http_allowed ? "http_credentials.revoke" : "http_credentials.grant")}
+              {t(row.http_use_allowed ? "http_credentials.revoke" : "http_credentials.grant")}
             </Button>
             <Button size="sm" disabled={disabled} onClick={() => { setRemoving(null); setEditing(row); }}>
               {t("plugin_tls.replace")}

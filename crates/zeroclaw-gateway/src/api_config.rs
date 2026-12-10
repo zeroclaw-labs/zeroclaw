@@ -482,7 +482,10 @@ pub(crate) async fn persist_and_swap(
         reason = "the error carries an axum Response so callers can forward its status and body"
     )
 )]
-#[expect(clippy::too_many_arguments, reason = "credential audit receives the request actor and mutation metadata")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "credential audit receives the request actor and mutation metadata"
+)]
 async fn persist_and_swap_retaining(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -1391,7 +1394,7 @@ struct HttpCredentialMutation {
 #[serde(deny_unknown_fields)]
 struct HttpCredentialGrant {
     expected_revision: Option<String>,
-    http_allowed: bool,
+    http_use_allowed: bool,
 }
 
 struct ScopedCredentialAudit {
@@ -1419,6 +1422,10 @@ impl ScopedCredentialAudit {
             "Scoped credential mutation"
         );
     }
+}
+
+fn credential_revision_token(revision: zeroclaw_config::live::ConfigRevision) -> String {
+    format!("v1:{}:{}", revision.epoch(), revision.sequence())
 }
 
 pub async fn list_http_credentials(
@@ -1472,8 +1479,8 @@ pub async fn list_http_credentials(
                     name,
                     serde_json::json!({
                         "name": name, "origin": record.origin, "kind": kind,
-                        "header": header, "http_allowed": record.http_allowed,
-                        "revision": format!("{:?}", guard.published_revision())
+                        "header": header, "http_use_allowed": record.http_use_allowed,
+                        "revision": credential_revision_token(guard.published_revision())
                     }),
                 ));
             }
@@ -1553,20 +1560,20 @@ pub async fn mutate_http_credential(
                         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                     };
                     if permissions.expected_revision.as_deref()
-                        != Some(format!("{:?}", guard.published_revision()).as_str())
+                        != Some(credential_revision_token(guard.published_revision()).as_str())
                     {
                         return StatusCode::CONFLICT.into_response();
                     }
-                    record.http_allowed = permissions.http_allowed;
+                    record.http_use_allowed = permissions.http_use_allowed;
                     (
                         Some(record),
                         "update_grant",
-                        Some(serde_json::json!(permissions.http_allowed)),
+                        Some(serde_json::json!(permissions.http_use_allowed)),
                     )
                 }
                 (Some(mut record), None) if edit.1 != "delete" => {
                     // Creation always starts denied. Rotation preserves the prior grant.
-                    record.http_allowed = if present {
+                    record.http_use_allowed = if present {
                         let Some(prior) = existing() else {
                             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                         };
@@ -1574,7 +1581,7 @@ pub async fn mutate_http_credential(
                             == Some(prior.origin.as_str())
                             && std::mem::discriminant(&record.auth)
                                 == std::mem::discriminant(&prior.auth)
-                            && prior.http_allowed
+                            && prior.http_use_allowed
                     } else {
                         false
                     };

@@ -515,7 +515,7 @@ impl HttpRequestTool {
         let credential: ScopedHttpCredential = serde_json::from_str(&plaintext).map_err(|_| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-invalid"))
         })?;
-        if !credential.http_allowed {
+        if !credential.http_use_allowed {
             return Err(anyhow::Error::msg(scoped_credential_message(
                 "tool-http-credential-not-granted",
             )));
@@ -1446,7 +1446,7 @@ mod tests {
                 directory.path(),
                 ScopedHttpCredential {
                     origin: "https://example.com".into(),
-                    http_allowed: allowed,
+                    http_use_allowed: allowed,
                     auth: ScopedHttpAuth::UserPassword {
                         username: "fixture".into(),
                         password: "fixture-password".into(),
@@ -1502,7 +1502,7 @@ mod tests {
         tool.scoped_credential_fixture(
             dir.path(),
             ScopedHttpCredential {
-                http_allowed: true,
+                http_use_allowed: true,
                 origin: "https://example.com".into(),
                 auth: ScopedHttpAuth::ApiKey {
                     value: "fixture-key".into(),

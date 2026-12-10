@@ -21,7 +21,7 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
     }
     if (failRefresh) throw new Error('synthetic refresh failure');
     return Response.json({ encryption_enabled: true, credentials: [
-      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_allowed: false, revision: 'revision-1' },
+      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_use_allowed: false, revision: 'revision-1' },
     ], unavailable_credentials: unavailable });
   };
   const { createRoot } = await import('react-dom/client');
@@ -50,7 +50,7 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
     const grant = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Grant HTTP'));
     assert.ok(grant);
     await act(async () => { grant.click(); });
-    assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: 'revision-1', http_allowed: true } });
+    assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: 'revision-1', http_use_allowed: true } });
     assert.match(container.textContent ?? '', /change was saved.*list could not be refreshed/i);
 
   } finally {
