@@ -7,7 +7,9 @@ use std::fs;
 use std::sync::Arc;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
-use zeroclaw_config::schema::{ClassificationRule, Config, DelegateTargetConfig, ModelRouteConfig};
+use zeroclaw_config::schema::{
+    ClassificationRule, Config, DelegateTargetConfig, ModelProviderConfig, ModelRouteConfig,
+};
 use zeroclaw_providers::ProviderDispatch;
 
 const DEFAULT_AGENT_MAX_DEPTH: u32 = 3;
@@ -683,6 +685,15 @@ impl ModelRoutingConfigTool {
             );
         }
 
+        let model_was_set = !matches!(model_update, MaybeSet::Unset);
+        let temperature_was_set = !matches!(temperature_update, MaybeSet::Unset);
+
+        // This load-modify-save serializes with the process's other config
+        // writers, which commit under the same lock. It is released before
+        // the probe: holding it across a network call would stall every
+        // config write for as long as the provider takes to answer.
+        let config_write_lock = zeroclaw_config::write_lock::shared_config_write_lock();
+        let save_guard = config_write_lock.lock().await;
         let mut cfg = self.load_config_without_env()?;
 
         // Determine which models entry to update.
@@ -742,8 +753,10 @@ impl ModelRoutingConfigTool {
             }
             MaybeSet::Unset => {}
         }
+        let written_entry = entry.clone();
 
         cfg.save().await?;
+        drop(save_guard);
 
         // Probe the effective model with a minimal API call to catch invalid
         // model IDs before the channel hot-reload picks up the change. The
@@ -770,25 +783,39 @@ impl ModelRoutingConfigTool {
                     .unwrap_or("(none)")
                     .to_string();
 
-                // Restore the previous entry when there was one. When there
-                // was not, this `set_default` call is what created the alias,
+                // Restore the previous values when the alias existed. When it
+                // did not, this `set_default` call is what created the alias,
                 // so leaving it behind would persist an alias that just failed
                 // validation — and report `Reverted to '(none)'` while doing
                 // it. Remove it instead, so the rollback claim holds for a
                 // newly added alias as well.
-                let reverted_to = match previous_provider_entry {
-                    Some(prev_entry) => {
-                        if let Some(slot) = cfg.providers.models.ensure(&type_k, &alias_k) {
-                            *slot = prev_entry;
-                        }
-                        format!("Reverted to '{reverted_model}'.")
-                    }
-                    None => {
-                        cfg.providers.models.remove_alias(&type_k, &alias_k);
+                let undone = self
+                    .roll_back_set_default(
+                        &type_k,
+                        &alias_k,
+                        previous_provider_entry.as_ref(),
+                        &written_entry,
+                        model_was_set,
+                        temperature_was_set,
+                    )
+                    .await
+                    .map_err(|error| {
+                        anyhow::Error::msg(format!(
+                            "Model '{model_name}' failed validation, and rolling back \
+                             '{provider_name}' failed, so it may still hold the rejected \
+                             value: {error}"
+                        ))
+                    })?;
+                let reverted_to = match (undone, previous_provider_entry.is_some()) {
+                    (true, true) => format!("Reverted to '{reverted_model}'."),
+                    (true, false) => {
                         format!("Removed the newly created '{provider_name}' alias.")
                     }
+                    (false, _) => format!(
+                        "Undid this call's changes to '{provider_name}' except where another \
+                         writer changed it during the probe; those changes were kept."
+                    ),
                 };
-                cfg.save().await?;
 
                 let safe_probe_err = zeroclaw_providers::sanitize_api_error(&probe_err.to_string());
 
@@ -825,6 +852,71 @@ impl ModelRoutingConfigTool {
             .into(),
             error: None,
         })
+    }
+
+    /// Undo what `set_default` saved to `<type_k>.<alias_k>`, and nothing else.
+    ///
+    /// Another writer may save while the probe is pending, so the file is
+    /// read again under the config write lock, only the values this call
+    /// wrote are restored, each only while it still holds what this call
+    /// wrote, and only those paths are saved. Saving the pre-probe snapshot
+    /// instead would revert every config change made during the probe.
+    ///
+    /// Returns `false` when another writer changed or removed something this
+    /// call wrote; that change is kept.
+    async fn roll_back_set_default(
+        &self,
+        type_k: &str,
+        alias_k: &str,
+        previous: Option<&ModelProviderConfig>,
+        written: &ModelProviderConfig,
+        model_was_set: bool,
+        temperature_was_set: bool,
+    ) -> anyhow::Result<bool> {
+        let config_write_lock = zeroclaw_config::write_lock::shared_config_write_lock();
+        let _guard = config_write_lock.lock().await;
+        let mut cfg = self.load_config_without_env()?;
+        let alias_path = format!("providers.models.{type_k}.{alias_k}");
+        let Some(current) = cfg.providers.models.find(type_k, alias_k).cloned() else {
+            return Ok(false);
+        };
+
+        if previous.is_none() && toml::Value::try_from(&current)? == toml::Value::try_from(written)?
+        {
+            cfg.providers.models.remove_alias(type_k, alias_k);
+            cfg.mark_dirty(&alias_path);
+            cfg.save_dirty().await?;
+            return Ok(true);
+        }
+
+        // An alias this call created that another writer has since written to
+        // stays; only the values this call set on it are cleared.
+        let mut undone = previous.is_some();
+        let mut dirty = Vec::new();
+        let Some(entry) = cfg.providers.models.ensure(type_k, alias_k) else {
+            return Ok(false);
+        };
+        if model_was_set {
+            if current.model == written.model {
+                entry.model = previous.and_then(|p| p.model.clone());
+                dirty.push(format!("{alias_path}.model"));
+            } else {
+                undone = false;
+            }
+        }
+        if temperature_was_set {
+            if current.temperature == written.temperature {
+                entry.temperature = previous.and_then(|p| p.temperature);
+                dirty.push(format!("{alias_path}.temperature"));
+            } else {
+                undone = false;
+            }
+        }
+        for path in &dirty {
+            cfg.mark_dirty(path);
+        }
+        cfg.save_dirty().await?;
+        Ok(undone)
     }
 
     /// Build the configuration the probe validates against, using the same
@@ -4081,6 +4173,288 @@ mod tests {
             "rollback must restore the previous model on disk, not keep the rejected one"
         );
         assert_eq!(after.model.as_deref(), Some("gpt-known"));
+    }
+
+    /// An endpoint that rejects every model, `delay` after the request: the
+    /// window in which another writer can save while the probe is pending.
+    async fn mount_slow_model_not_found(server: &wiremock::MockServer, delay: std::time::Duration) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_delay(delay)
+                    .set_body_json(serde_json::json!({
+                        "error": {
+                            "message": "The model `gpt-missing` does not exist or you do not have access to it.",
+                            "type": "invalid_request_error",
+                            "param": "model",
+                            "code": "model_not_found"
+                        }
+                    })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Save an alias whose model `set_default` will try to replace, keyed and
+    /// pointed at `server` so the probe reaches it.
+    async fn seed_probed_alias(
+        base: &Config,
+        server: &wiremock::MockServer,
+        alias: &str,
+    ) -> Arc<Config> {
+        let mut saved = base.clone();
+        {
+            let entry = saved.providers.models.ensure("openai", alias).unwrap();
+            entry.api_key = Some("sk-test-key".to_string());
+            entry.model = Some("gpt-known".to_string());
+            entry.uri = Some(format!("{}/v1", server.uri()));
+        }
+        saved.save().await.unwrap();
+        Arc::new(saved)
+    }
+
+    /// Wait until the probe reaches `server`. Bounded, so a probe that went
+    /// elsewhere fails the test instead of hanging it.
+    async fn wait_for_probe_request(server: &wiremock::MockServer) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let seen = server
+                    .received_requests()
+                    .await
+                    .map_or(0, |requests| requests.len());
+                if seen >= 1 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the probe reaches the mock endpoint");
+    }
+
+    /// Another config writer in this process, writing the way the gateway and
+    /// RPC commits do: under the shared config write lock, saving only the
+    /// path it changed.
+    async fn set_prop_as_another_writer(tmp: &TempDir, path: &str, value: &str) {
+        let _commit = zeroclaw_config::write_lock::shared_config_write_lock()
+            .lock_owned()
+            .await;
+        let cfg_path = tmp.path().join("config.toml");
+        let contents = tokio::fs::read_to_string(&cfg_path).await.unwrap();
+        let mut other = zeroclaw_config::migration::migrate_to_current(&contents).unwrap();
+        other.config_path = cfg_path.clone();
+        other.data_dir = tmp.path().join("data");
+        other.loaded_from = Some(cfg_path);
+        other.set_prop_persistent(path, value).unwrap();
+        other.save_dirty().await.unwrap();
+    }
+
+    /// A probe can take as long as the provider takes to answer. A config
+    /// write another component saves in that window must survive the
+    /// rollback: the rollback undoes what this call wrote, not the file.
+    #[tokio::test]
+    async fn set_default_rollback_keeps_a_config_write_made_during_the_probe() {
+        let _env_guard = env_override_test_lock().await;
+        // The proxy_config tests route `model_provider.openai` through a
+        // proxy while they run; the probe must reach the mock endpoint.
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        const ALIAS: &str = "rollback_concurrent_write_case";
+        let server = wiremock::MockServer::start().await;
+        mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
+        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
+
+        let other_writer = async {
+            wait_for_probe_request(&server).await;
+            set_prop_as_another_writer(&tmp, "runtime.docker.cpu_limit", "2.5").await;
+            let written = std::fs::read_to_string(&cfg_path).unwrap();
+            assert!(
+                written.contains("cpu_limit") && written.contains("gpt-missing"),
+                "precondition: the other write landed while the probe was pending:\n{written}"
+            );
+        };
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": format!("openai.{ALIAS}"),
+                "model": "gpt-missing"
+            })),
+            other_writer
+        );
+
+        let result = result.unwrap();
+        assert!(!result.success, "the probe must fail: {result:?}");
+        assert!(
+            result.output.contains("Reverted to 'gpt-known'"),
+            "{result:?}"
+        );
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", ALIAS)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-known")
+        );
+        let after = std::fs::read_to_string(&cfg_path).unwrap();
+        let reloaded = zeroclaw_config::migration::migrate_to_current(&after).unwrap();
+        assert_eq!(
+            reloaded.runtime.docker.cpu_limit,
+            Some(2.5),
+            "the rollback reverted a config write made during the probe:\n{after}"
+        );
+    }
+
+    /// When another writer sets the same model during the probe, that value
+    /// is no longer this call's to undo.
+    #[tokio::test]
+    async fn set_default_rollback_keeps_another_writers_model_for_the_same_alias() {
+        let _env_guard = env_override_test_lock().await;
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        const ALIAS: &str = "rollback_same_key_case";
+        let server = wiremock::MockServer::start().await;
+        mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
+        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
+
+        let other_writer = async {
+            wait_for_probe_request(&server).await;
+            set_prop_as_another_writer(
+                &tmp,
+                &format!("providers.models.openai.{ALIAS}.model"),
+                "gpt-operator",
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": format!("openai.{ALIAS}"),
+                "model": "gpt-missing"
+            })),
+            other_writer
+        );
+
+        let result = result.unwrap();
+        assert!(!result.success, "the probe must fail: {result:?}");
+        assert!(
+            !result.output.contains("Reverted to"),
+            "nothing was reverted: {result:?}"
+        );
+        assert!(
+            result
+                .output
+                .contains("another writer changed it during the probe"),
+            "{result:?}"
+        );
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", ALIAS)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-operator")
+        );
+    }
+
+    /// The save is a read-modify-write of the whole file, so it waits for any
+    /// other writer that holds the shared config write lock.
+    #[tokio::test]
+    async fn set_default_does_not_save_while_another_writer_holds_the_write_lock() {
+        let _env_guard = env_override_test_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let tool = ModelRoutingConfigTool::new(test_config(&tmp).await, test_security());
+        let before = std::fs::read_to_string(&cfg_path).unwrap();
+
+        let lock = zeroclaw_config::write_lock::shared_config_write_lock();
+        let held = lock.lock().await;
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": "openai.write_lock_case",
+                "model": "gpt-held"
+            })),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert_eq!(
+                    std::fs::read_to_string(&cfg_path).unwrap(),
+                    before,
+                    "set_default saved while another writer held the config write lock"
+                );
+                drop(held);
+            }
+        );
+
+        let result = result.unwrap();
+        assert!(result.success, "{result:?}");
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", "write_lock_case")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-held")
+        );
+    }
+
+    /// The rollback is a read-modify-write too. The lock is not held across
+    /// the probe (that would stall every config write for as long as the
+    /// provider takes), so another writer can hold it when the probe fails,
+    /// and the rollback waits for it.
+    #[tokio::test]
+    async fn set_default_rollback_does_not_save_while_another_writer_holds_the_write_lock() {
+        let _env_guard = env_override_test_lock().await;
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        const ALIAS: &str = "rollback_write_lock_case";
+        let server = wiremock::MockServer::start().await;
+        mount_slow_model_not_found(&server, std::time::Duration::from_millis(200)).await;
+        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
+
+        let lock = zeroclaw_config::write_lock::shared_config_write_lock();
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": format!("openai.{ALIAS}"),
+                "model": "gpt-missing"
+            })),
+            async {
+                wait_for_probe_request(&server).await;
+                let held = lock.lock().await;
+                // The probe fails while this writer holds the lock.
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                assert_eq!(
+                    read_saved_provider_entry(&cfg_path, "openai", ALIAS)
+                        .unwrap()
+                        .model
+                        .as_deref(),
+                    Some("gpt-missing"),
+                    "the rollback saved while another writer held the config write lock"
+                );
+                drop(held);
+            }
+        );
+
+        let result = result.unwrap();
+        assert!(!result.success, "the probe must fail: {result:?}");
+        assert!(
+            result.output.contains("Reverted to 'gpt-known'"),
+            "{result:?}"
+        );
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", ALIAS)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-known")
+        );
     }
 
     /// When the environment overrides the alias model, the probe validates the
