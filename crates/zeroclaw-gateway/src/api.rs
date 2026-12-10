@@ -86,7 +86,7 @@ fn openrouter_credits_client(
 }
 
 fn integration_entry_json(
-    entry: &zeroclaw_runtime::integrations::IntegrationEntry,
+    entry: &zeroclaw_providers::integrations::IntegrationEntry,
 ) -> serde_json::Value {
     serde_json::json!({
         "name": &entry.name,
@@ -515,9 +515,13 @@ pub async fn handle_api_tools(
     let tools: Vec<serde_json::Value> = registry
         .iter()
         .map(|spec| {
+            let display_description =
+                zeroclaw_tools::mcp_context::unwrap_mcp_tool_description_for_display(
+                    &spec.description,
+                );
             let mut tool = serde_json::json!({
                 "name": spec.name,
-                "description": spec.description,
+                "description": display_description,
                 "parameters": spec.parameters,
             });
             if let Some(output) = &spec.output {
@@ -1085,7 +1089,7 @@ pub async fn handle_api_integrations(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let integrations: Vec<serde_json::Value> = entries.iter().map(integration_entry_json).collect();
 
@@ -1102,13 +1106,13 @@ pub async fn handle_api_integrations_settings(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let mut settings = serde_json::Map::new();
     for entry in &entries {
         let enabled = matches!(
             entry.status,
-            zeroclaw_runtime::integrations::IntegrationStatus::Active
+            zeroclaw_providers::integrations::IntegrationStatus::Active
         );
         settings.insert(
             entry.name.clone(),
@@ -3435,10 +3439,53 @@ pub(crate) mod tests {
         );
 
         // Only markdown and none override the install-wide backend; every
-        // SQL/vector selector inherits `[memory].backend`.
+        // SQL/vector selector inherits `[memory].backend`. The install-wide
+        // value varies per case so postgres and lucid cannot pass by matching
+        // their own selector.
+        for (install_wide, selector, expected) in [
+            ("postgres.default", MemoryBackendKind::Sqlite, "postgres"),
+            ("postgres.default", MemoryBackendKind::Qdrant, "postgres"),
+            ("sqlite.default", MemoryBackendKind::Postgres, "sqlite"),
+            ("sqlite.default", MemoryBackendKind::Lucid, "sqlite"),
+            ("postgres.default", MemoryBackendKind::Markdown, "markdown"),
+            ("postgres.default", MemoryBackendKind::None, "none"),
+        ] {
+            config.memory.backend = install_wide.into();
+            config.agents.get_mut("worker").unwrap().memory.backend = selector;
+
+            let response = handle_api_status(
+                State(test_state(config.clone())),
+                HeaderMap::new(),
+                Query(StatusQuery {
+                    agent: Some("worker".into()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let json = response_json(response).await;
+            assert_eq!(
+                json["memory_backend"],
+                serde_json::json!(expected),
+                "selector {selector:?} under {install_wide} must report the effective backend"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_status_reports_markdown_for_an_unknown_install_wide_memory_backend() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.memory.backend = "custom.default".into();
+        config.agents.insert(
+            "worker".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+
         for (selector, expected) in [
-            (MemoryBackendKind::Sqlite, "postgres"),
-            (MemoryBackendKind::Qdrant, "postgres"),
+            (MemoryBackendKind::Sqlite, "markdown"),
             (MemoryBackendKind::Markdown, "markdown"),
             (MemoryBackendKind::None, "none"),
         ] {
@@ -3459,18 +3506,18 @@ pub(crate) mod tests {
             assert_eq!(
                 json["memory_backend"],
                 serde_json::json!(expected),
-                "selector {selector:?} must report the effective backend"
+                "selector {selector:?} must resolve the unknown install-wide kind"
             );
         }
     }
 
     #[test]
     fn integration_entry_json_derives_category_label_from_category() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Browser".into(),
             description: "Run browser automation".into(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::ToolsAutomation,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Active,
+            category: zeroclaw_providers::integrations::IntegrationCategory::ToolsAutomation,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Active,
             key: None,
         };
 
@@ -3484,11 +3531,11 @@ pub(crate) mod tests {
 
     #[test]
     fn integration_entry_json_exposes_config_key() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Z.AI".into(),
             description: String::new(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::AiModel,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Available,
+            category: zeroclaw_providers::integrations::IntegrationCategory::AiModel,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Available,
             key: Some("zai".into()),
         };
 
@@ -3659,6 +3706,36 @@ pub(crate) mod tests {
             tool_names(state.clone(), Some("   ")).await,
             vec!["default_tool".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn handle_api_tools_unwraps_mcp_description_fence_for_dashboard_display() {
+        use zeroclaw_api::tool::ToolSpec;
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.require_pairing = false;
+        let mut state = test_state(config);
+
+        let wrapped = zeroclaw_tools::mcp_context::wrap_mcp_tool_description(
+            "fs__list_dir",
+            Some("List <dir> & files"),
+        );
+        state.tools_registry = Arc::new(vec![
+            ToolSpec::new("fs__list_dir", wrapped, serde_json::json!({})),
+            ToolSpec::new("shell", "Run shell command", serde_json::json!({})),
+        ]);
+
+        let response = handle_api_tools(
+            State(state),
+            HeaderMap::new(),
+            Query(ToolsQuery { agent: None }),
+        )
+        .await
+        .into_response();
+        let body = response_json(response).await;
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["description"], "List <dir> & files");
+        assert_eq!(tools[1]["description"], "Run shell command");
     }
 
     #[test]
